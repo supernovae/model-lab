@@ -597,10 +597,12 @@ def test_a_promoted_child_extends_rope_context_from_its_parent(tmp_path: Path) -
         settings["attention"].update(attention)
         return RunConfig.model_validate(settings)
 
+    # The child also swaps the dense attention kernel, as long recomputed rows need.
     extended = child(
         64,
         rope_base=50000.0,
         rope_scaling={"type": "yarn", "original_max_seq_len": 32},
+        implementation="sdpa",
     )
     train(extended, run_id="extended", promote=checkpoint, stop_after_step=1)
     manifest = read_manifest(parent.logging.root_dir / "extended/manifest.json")
@@ -620,6 +622,11 @@ def test_a_promoted_child_extends_rope_context_from_its_parent(tmp_path: Path) -
             "rope_scaling": {"type": "yarn", "original_max_seq_len": 32},
         },
     }
+    assert decision["attention_implementation"] == {
+        "source": parent.attention.implementation,
+        "target": "sdpa",
+    }
+    assert parent.attention.implementation != "sdpa"
     # A context cannot shrink, and a full-state resume keeps its architecture.
     with pytest.raises(ValueError, match="cannot lower model.max_seq_len"):
         train(child(16, rope_base=50000.0), run_id="shorter", promote=checkpoint)

@@ -103,13 +103,29 @@ def rope_extension_transition(
     """The declared context extension from ``source`` to ``target``, if any.
 
     A promoted child may change RoPE (``attention.rope_base`` and
-    ``attention.rope_scaling``) and raise ``model.max_seq_len``; every other
-    architecture setting must match. RoPE has no weights, so the parent's
+    ``attention.rope_scaling``), raise ``model.max_seq_len`` and, with dense
+    attention, change ``attention.implementation``; every other architecture
+    setting must match. RoPE has no weights, so the parent's
     tensors load unchanged. Returns ``None`` when the architectures differ in
     anything else.
     """
     source_settings = source.model_dump(mode="json")
     target_settings = target.model_dump(mode="json")
+    source_kernel = source_settings.get("attention", {}).get("implementation")
+    target_kernel = target_settings.get("attention", {}).get("implementation")
+    kernel_change = (
+        source_kernel != target_kernel
+        and source.attention_kinds == target.attention_kinds == {"dense"}
+    )
+    if kernel_change:
+        # Dense attention computes the same function under every kernel (a
+        # full-state resume already admits the change as a runtime
+        # optimization); long rows need a kernel that can be recomputed.
+        # The default kernel is left out of a serialized config.
+        if source_kernel is None:
+            target_settings["attention"].pop("implementation", None)
+        else:
+            target_settings["attention"]["implementation"] = source_kernel
     if architecture_sha256(_without_rope(source_settings)) != architecture_sha256(
         _without_rope(target_settings)
     ):
@@ -119,11 +135,17 @@ def rope_extension_transition(
             "context extension cannot lower model.max_seq_len "
             f"({source.model.max_seq_len} -> {target.model.max_seq_len})"
         )
-    return {
+    decision: dict[str, object] = {
         "kind": "rope_extension",
         "source": _rope_settings(source),
         "target": _rope_settings(target),
     }
+    if kernel_change:
+        decision["attention_implementation"] = {
+            "source": source.attention.implementation,
+            "target": target.attention.implementation,
+        }
+    return decision
 
 
 def runtime_optimization_transition(
@@ -666,7 +688,8 @@ def load_continuation(
                         ""
                         if promote is None
                         else "; a promoted child may change only attention.rope_base, "
-                        "attention.rope_scaling and model.max_seq_len"
+                        "attention.rope_scaling, model.max_seq_len and, with dense "
+                        "attention, attention.implementation"
                     )
                 )
             decisions.append(extension)
