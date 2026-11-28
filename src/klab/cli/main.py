@@ -1728,7 +1728,9 @@ def _sweep(args: argparse.Namespace) -> None:
 def _report_run(args: argparse.Namespace) -> None:
     """Keep verified observations and advisory triage separate in one run view."""
     from klab.evaluation.evidence import experiment_evidence
+    from klab.training.manifest import context_extension
 
+    extension = None
     run_id = args.record
     if Path(run_id).name != run_id or run_id in {".", ".."}:
         raise SystemExit("klab report: run ID must be one safe path component")
@@ -1742,6 +1744,7 @@ def _report_run(args: argparse.Namespace) -> None:
         if not manifest.exists() and not manifest.is_symlink():
             raise FileNotFoundError(f"run manifest unavailable: {manifest}")
         evidence = experiment_evidence(runs_dir / run_id)
+        extension = context_extension(json.loads(manifest.read_text("utf-8")))
     except FileNotFoundError as error:
         evidence = {"status": "missing_evidence", "reason": str(error)}
     except (OSError, ValueError, TypeError, KeyError) as error:
@@ -1750,6 +1753,7 @@ def _report_run(args: argparse.Namespace) -> None:
     payload = {
         "format": "klab-run-report-v1",
         "run_id": run_id,
+        "context_extension": extension,
         "evidence": evidence,
         "triage": triage
         if triage is not None
@@ -1758,6 +1762,10 @@ def _report_run(args: argparse.Namespace) -> None:
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
+        if extension is not None:
+            print(f"CONTEXT EXTENSION: {run_id}")
+            for name, change in extension.items():
+                print(f"  {name}: {change['parent']} -> {change['run']}")
         print(f"RUN EVIDENCE: {run_id}")
         print(json.dumps(evidence, indent=2, sort_keys=True))
         print(_triage_summary(triage, error, run_id=run_id, runs_dir=runs_dir))

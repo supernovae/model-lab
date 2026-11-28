@@ -50,6 +50,7 @@ from klab.dashboard.stores import (
 )
 from klab.evaluation.post_train_triage import read_triage, triage_summary
 from klab.training.checkpoints import CheckpointManager, _safe_member
+from klab.training.manifest import context_extension
 from klab.training.metric_registry import metric_spec
 from klab.workdir import resolve_work_dir
 
@@ -1147,6 +1148,25 @@ def checkpoint_view(view: DashboardSnapshot, root: Path) -> None:
         )
     st.subheader("Parent checkpoint identity")
     st.dataframe(parents, width="stretch", hide_index=True)
+    extensions = [
+        {
+            "run_id": run_id,
+            "setting": name,
+            "parent": json.dumps(change["parent"]),
+            "this run": json.dumps(change["run"]),
+        }
+        for run_id in selected_ids
+        for name, change in (
+            context_extension(view.manifests.get(run_id, {})) or {}
+        ).items()
+    ]
+    if extensions:
+        st.subheader("Context extension")
+        st.caption(
+            "What this stage changed from its parent's context: length, RoPE "
+            "base and scaling, and the attention kernel when that changed."
+        )
+        st.dataframe(extensions, width="stretch", hide_index=True)
     lineage = []
     for record in records:
         if record.run_id not in selected_ids:

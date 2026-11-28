@@ -478,7 +478,10 @@ the preceding observation, displays the saved configuration, shows recent events
 and inspects an explicitly selected checkpoint generation (newest by default).
 It reads projected metadata only; no weights are loaded and no inference runs.
 Save-time verification is distinct from a current local file check; the
-**Checkpoints** tab verifies files.
+**Checkpoints** tab verifies files. For a child stage that lengthened its
+parent's context, the tab's **Context extension** table lists the parent's and
+the run's context length, RoPE base and scaling, and the attention kernel when
+that changed.
 
 The **Evaluation** tab draws every `validation/` metric against the step for the
 selected runs, so several runs overlay (for example the arms of a sweep). Dotted

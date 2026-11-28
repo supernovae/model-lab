@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+from klab.canonical import canonical_digest
 from klab.dashboard import ui
 from klab.dashboard.lineage import lineages, stitch
 from klab.dashboard.queries import metric_series, run_facts, runs
@@ -94,7 +95,16 @@ def test_run_page_opens_the_linked_tab_with_the_attempt_outcome(tmp_path) -> Non
     from streamlit.testing.v1 import AppTest
 
     store = ExperimentStore(tmp_path)
+    # The attempt is a child stage that lengthened its parent's context.
+    rope = {"rope_base": 10000.0, "rope_scaling": None}
+    extension = {
+        "kind": "rope_extension",
+        "source": {"max_seq_len": 4096, "attention": rope},
+        "target": {"max_seq_len": 16384, "attention": {**rope, "rope_base": 1e6}},
+    }
     store.create_run("job-a0", {"name": "job"}, {})
+    manifest = {"resource_decisions": [extension]}
+    store.register_manifest("job-a0", canonical_digest(manifest), manifest)
     _train(store, "job-a0", 0, 8, 1000.0)
     store.log_event("job-a0", 8, 800, 8.0, "run_failed", {"reason": "nonfinite loss"})
     store.finish_run("job-a0", "failed")
@@ -114,6 +124,15 @@ def test_run_page_opens_the_linked_tab_with_the_attempt_outcome(tmp_path) -> Non
     app.button_group[0].set_value("checkpoints").run()
     assert [h.value for h in app.header] == ["Checkpoints"]
     assert app.query_params["tab"] == ["checkpoints"]
+    assert "Context extension" in [h.value for h in app.subheader]
+    shown = next(
+        frame.value for frame in app.dataframe if "this run" in frame.value.columns
+    )
+    assert dict(zip(shown["setting"], shown["this run"], strict=True)) == {
+        "max_seq_len": "16384",
+        "rope_base": "1000000.0",
+        "rope_scaling": "null",
+    }
 
 
 def test_engram_tables_follow_the_config_and_readings_never_invent_values() -> None:
