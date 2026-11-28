@@ -5,18 +5,18 @@ from __future__ import annotations
 import fcntl
 import json
 import logging
-import os
 import sys
 import tempfile
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from klab.canonical import canonical_digest, reject_duplicate_keys
 from klab.config.models import RunConfig
 from klab.corpus.mixture_schedule import PORTABLE_SEGMENTS
+from klab.corpus.release_verify import verification_settings
 from klab.data.encoding import (
     TOKENIZER_BATCH_DOCUMENTS,
     TOKENIZER_BATCH_SOURCE_BYTES,
@@ -37,7 +37,6 @@ from klab.data.verification import (
     _receipt_from_proofs,
     _relocate_proofs,
     _verify_file_with_hasher,
-    _written_file,
     verify_file,
 )
 from klab.memory import (
@@ -180,6 +179,8 @@ def _inventory(
         if path.is_file():
             name = path.relative_to(root).as_posix()
             proof = copied.get(name) if copied is not None else None
+            if proof is None and copied is not None:
+                proof = copied[name] = verify_file(path)
             if proof is not None and (
                 not _owned_file(proof)
                 or proof.path != path.resolve(strict=True)
@@ -198,24 +199,29 @@ def _inventory(
     return result
 
 
+def _record_file_proofs(
+    proofs: dict[str, VerifiedFile],
+    store: ProofStore | None,
+    mode: Literal["cold", "verified_reuse"],
+) -> None:
+    if store is not None and mode == "verified_reuse":
+        for proof in proofs.values():
+            if proof.cold_verified:
+                store.record(file_binding(proof.path, proof.sha256), proof)
+
+
 def _verify_inventory(
     root: Path,
     inventory: object,
     *,
     memo: dict[object, VerifiedFile] | None = None,
     published_manifest: str | None = None,
-    manifest_sha256: str,
     proof_store: ProofStore | None = None,
     verification_mode: Literal["cold", "verified_reuse"] = "cold",
 ) -> dict[str, VerifiedFile]:
     if not isinstance(inventory, list):
         raise TypeError("stage inventory must be a list")
     seen: set[str] = set()
-    closure = {
-        "manifest_sha256": manifest_sha256,
-        "inventory_sha256": canonical_digest(inventory),
-        "published_manifest": published_manifest,
-    }
     proofs: dict[str, VerifiedFile] = {}
     from klab.training.pilot_progress import current_pilot_progress
 
@@ -245,17 +251,6 @@ def _verify_inventory(
             raise ValueError(f"stage member length mismatch: {name}")
         if not isinstance(item.get("sha256"), str):
             raise ValueError(f"invalid stage member digest: {name}")  # noqa: TRY004 - invalid serialized schema
-        binding = (
-            file_binding(
-                path,
-                item["sha256"],
-                kind="stage_inventory_file",
-                identifier=name,
-                closure=closure,
-            )
-            if verification_mode == "verified_reuse" and proof_store is not None
-            else None
-        )
         if active:
             proofs[name] = _verify_file_with_hasher(
                 path,
@@ -264,7 +259,6 @@ def _verify_inventory(
                 hash_file=hash_staged_file,
                 proof_store=proof_store,
                 verification_mode=verification_mode,
-                binding=binding,
             )
         else:
             proofs[name] = verify_file(
@@ -273,7 +267,6 @@ def _verify_inventory(
                 memo=memo,
                 proof_store=proof_store,
                 verification_mode=verification_mode,
-                binding=binding,
             )
     actual = {
         path.relative_to(root).as_posix()
@@ -418,7 +411,14 @@ def scoped_source_sha256(kind: str) -> str:
     return str(scoped_authority(kind)["sha256"])
 
 
-def verify_stage_bundle(
+@dataclass(frozen=True)
+class VerifiedStageBundle:
+    manifest: dict[str, Any]
+    prepared: PreparedData
+    proofs: dict[str, VerifiedFile]
+
+
+def load_verified_stage_bundle(
     root: Path,
     config: RunConfig,
     *,
@@ -426,9 +426,8 @@ def verify_stage_bundle(
     allow_runtime_drift: bool = False,
     proof_store: ProofStore | None = None,
     verification_mode: Literal["cold", "verified_reuse"] = "cold",
-    _proofs: dict[str, VerifiedFile] | None = None,
     _seals: dict[str, VerifiedFile] | None = None,
-) -> dict[str, Any]:
+) -> VerifiedStageBundle:
     """Verify frozen inputs; a pilot may read only the sealed pre-pilot input manifest.
 
     ``_seals`` are proofs this process already made; a file whose fingerprint
@@ -461,14 +460,53 @@ def verify_stage_bundle(
         (proof.path, proof.fingerprint): proof for proof in (_seals or {}).values()
     }
     assets = root / "assets"
-    proofs = _verify_inventory(
-        assets,
-        inputs.get("artifacts"),
-        memo=proof_memo,
-        manifest_sha256=inputs["sha256"],
-        proof_store=proof_store,
-        verification_mode=verification_mode,
-    )
+    if purpose == "training":
+        bundle = _read_sealed(root / "bundle.json")
+        if bundle.get("status") != "complete" or bundle.get("through") not in {
+            "validate",
+            "smoke",
+            "warmup",
+        }:
+            raise ValueError("stage bundle has not completed asset validation")
+        if bundle.get("inputs_sha256") != inputs["sha256"]:
+            raise ValueError("stage bundle input identity mismatch")
+        inventory = bundle.get("artifacts")
+        if not isinstance(inventory, list):
+            raise TypeError("stage inventory must be a list")
+        published_assets = [
+            {**row, "relative_path": row["relative_path"].removeprefix("assets/")}
+            for row in inventory
+            if isinstance(row, dict)
+            and isinstance(row.get("relative_path"), str)
+            and row["relative_path"].startswith("assets/")
+        ]
+        declared_assets = inputs.get("artifacts")
+        if not isinstance(declared_assets, list) or sorted(
+            canonical_digest(item) for item in declared_assets
+        ) != sorted(canonical_digest(item) for item in published_assets):
+            raise ValueError("stage bundle asset inventory differs from its inputs")
+        verified = _verify_inventory(
+            root,
+            inventory,
+            memo=proof_memo,
+            published_manifest="bundle.json",
+            proof_store=proof_store,
+            verification_mode=verification_mode,
+        )
+        proofs = {
+            name.removeprefix("assets/"): proof
+            for name, proof in verified.items()
+            if name.startswith("assets/")
+        }
+    else:
+        bundle = {"sha256": inputs["sha256"], "pilot_reports": [], "stages": []}
+        proofs = _verify_inventory(
+            assets,
+            inputs.get("artifacts"),
+            memo=proof_memo,
+            proof_store=proof_store,
+            verification_mode=verification_mode,
+        )
     data = _load_inventory_prepared(
         assets,
         proofs,
@@ -497,33 +535,36 @@ def verify_stage_bundle(
     if base.dataset.corpus_release_path is not None:
         from klab.workers.bundles import verify_portable_corpus_binding
 
-        verify_portable_corpus_binding(base, assets)
+        verify_portable_corpus_binding(base, assets, proofs=proofs)
     if not data.train_tokens or not len(data.validation):
         raise ValueError("staged data is empty")
-    if purpose == "training":
-        bundle = _read_sealed(root / "bundle.json")
-        if bundle.get("status") != "complete" or bundle.get("through") not in {
-            "validate",
-            "smoke",
-            "warmup",
-        }:
-            raise ValueError("stage bundle has not completed asset validation")
-        _verify_inventory(
-            root,
-            bundle.get("artifacts"),
-            memo=proof_memo,
-            published_manifest="bundle.json",
-            manifest_sha256=bundle["sha256"],
-            proof_store=proof_store,
-            verification_mode=verification_mode,
-        )
-        if bundle.get("inputs_sha256") != inputs["sha256"]:
-            raise ValueError("stage bundle input identity mismatch")
-    else:
-        bundle = {"sha256": inputs["sha256"], "pilot_reports": [], "stages": []}
+    return VerifiedStageBundle({**bundle, "assets_root": str(assets)}, data, proofs)
+
+
+def verify_stage_bundle(
+    root: Path,
+    config: RunConfig,
+    *,
+    purpose: str = "training",
+    allow_runtime_drift: bool = False,
+    proof_store: ProofStore | None = None,
+    verification_mode: Literal["cold", "verified_reuse"] = "cold",
+    _proofs: dict[str, VerifiedFile] | None = None,
+    _seals: dict[str, VerifiedFile] | None = None,
+) -> dict[str, Any]:
+    """Verify a stage and return the serializable bundle metadata."""
+    verified = load_verified_stage_bundle(
+        root,
+        config,
+        purpose=purpose,
+        allow_runtime_drift=allow_runtime_drift,
+        proof_store=proof_store,
+        verification_mode=verification_mode,
+        _seals=_seals,
+    )
     if _proofs is not None:
-        _proofs.update(proofs)
-    return {**bundle, "assets_root": str(root / "assets")}
+        _proofs.update(verified.proofs)
+    return verified.manifest
 
 
 def _copy_tree(
@@ -608,66 +649,6 @@ def _copy_tree(
     return proofs
 
 
-def _link_stage_assets(
-    work: Path,
-    proofs: dict[str, VerifiedFile],
-    *,
-    copy_observations: list[dict[str, object]] | None = None,
-    observer: BottleneckObserver | None = None,
-) -> tuple[dict[str, VerifiedFile], dict[str, VerifiedFile]]:
-    """Link only freshly copied, stage-owned private assets, never canonical input."""
-    source, destination = work / "prepared" / "assets", work / "assets"
-    if work.stat().st_uid != os.getuid() or work.stat().st_mode & 0o077:
-        raise ValueError("stage linking requires a private owned staging directory")
-    destination.mkdir()
-    result, refreshed = {}, {}
-    for path in sorted(source.rglob("*")):
-        target = destination / path.relative_to(source)
-        if path.is_symlink():
-            raise ValueError("symlink in private stage assets")
-        if path.is_dir():
-            target.mkdir()
-            continue
-        name = path.relative_to(source).as_posix()
-        proof = proofs.get(name) or verify_file(path)
-        before = _fingerprint(path)
-        if (
-            not _owned_file(proof)
-            or proof.path != path.resolve()
-            or proof.fingerprint != before
-        ):
-            raise ValueError("private stage source seal changed before linking")
-        with (
-            observer.phase("stage_private_asset_link", host_kind="copy_bound")
-            if observer is not None
-            else nullcontext()
-        ):
-            try:
-                os.link(path, target)
-            except OSError:
-                copied = owned_copy(path, target, proof=proof)
-                result[name], refreshed[name] = copied.proof, proof
-                mechanism = copied.mechanism
-            else:
-                after = _fingerprint(path)
-                if after[:5] != before[:5] or _fingerprint(target) != after:
-                    raise ValueError("private stage asset changed while linking")
-                # Linking changes ctime. Authenticate this intentional transition;
-                # a changed fingerprint alone is never sufficient authority.
-                linked = verify_file(target, expected_sha256=proof.sha256)
-                if _fingerprint(path) != after:
-                    raise ValueError(
-                        "private stage source changed during link authentication"
-                    )
-                refreshed[name] = _written_file(path, linked.sha256, linked.size_bytes)
-                result[name], mechanism = linked, "stage_private_hardlink"
-        if copy_observations is not None:
-            copy_observations.append(
-                {"mechanism": mechanism, "logical_bytes": result[name].size_bytes}
-            )
-    return result, refreshed
-
-
 def stage_mixture_dependencies(
     data: PreparedData, assets: Path, mode: Literal["whole", "selected"]
 ) -> dict[str, VerifiedFile]:
@@ -706,6 +687,8 @@ def materialize_prepared_inputs(
     observer: BottleneckObserver | None = None,
     copy_observations: list[dict[str, object]] | None = None,
     portable_mixture: Literal["whole", "selected"] | None = None,
+    _publish_receipts: bool = True,
+    _prepared_seals: dict[str, VerifiedFile] | None = None,
 ) -> Path:
     """Publish immutable, engine-neutral training inputs without probing a runtime.
 
@@ -726,9 +709,14 @@ def materialize_prepared_inputs(
     if destination.exists():
         raise FileExistsError(f"prepared input destination exists: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix=f".{destination.name}.", dir=destination.parent
-    ) as temporary:
+    with (
+        verification_settings(
+            proof_store=proof_store, verification_mode=verification_mode
+        ),
+        tempfile.TemporaryDirectory(
+            prefix=f".{destination.name}.", dir=destination.parent
+        ) as temporary,
+    ):
         work = Path(temporary)
         assets = work / "assets"
         copied: dict[str, VerifiedFile] = {}
@@ -769,11 +757,19 @@ def materialize_prepared_inputs(
                     )
                 )
             if config.dataset.corpus_release_path is not None:
-                from klab.workers.bundles import _copy_portable_corpus
+                from klab.workers.bundles import copy_portable_corpus
 
                 # Pilots consume these inputs before dispatch, and must not reopen
                 # controller-local export configs to authenticate the tokenizer.
-                _copy_portable_corpus(config, assets)
+                copied.update(
+                    copy_portable_corpus(
+                        config,
+                        assets,
+                        proofs=copied,
+                        proof_store=proof_store,
+                        verification_mode=verification_mode,
+                    )
+                )
             copied.update(
                 {
                     f"data/{name}": proof
@@ -807,6 +803,7 @@ def materialize_prepared_inputs(
                     proof_store=proof_store,
                     verification_mode=verification_mode,
                     _proofs=verified,
+                    _seals=_prepared_seals,
                 )
             copied.update(
                 _copy_tree(
@@ -836,8 +833,16 @@ def materialize_prepared_inputs(
             )
         _publish_prepared_directory(work, destination)
         _fsync_directory(destination.parent)
-        if _proofs is not None:
-            _proofs.update(_relocate_proofs(destination / "assets", copied))
+        if _proofs is not None or (
+            _publish_receipts
+            and proof_store is not None
+            and verification_mode == "verified_reuse"
+        ):
+            published = _relocate_proofs(destination / "assets", copied)
+            if _proofs is not None:
+                _proofs.update(published)
+            if _publish_receipts:
+                _record_file_proofs(published, proof_store, verification_mode)
     return destination
 
 
@@ -849,6 +854,8 @@ _NOT_PREPARED: tuple[tuple[str, ...], ...] = (
     ("logging",),
     ("evaluation", "every_steps"),
     ("evaluation", "every_tokens"),
+    ("training", "max_steps"),
+    ("optimizer", "decay_steps"),
     ("runtime", "memory"),
     ("runtime", "parallel"),
     ("runtime", "secondary_device_indices"),
@@ -936,7 +943,6 @@ def _verified_prepared_inputs(
         memo={
             (proof.path, proof.fingerprint): proof for proof in (_seals or {}).values()
         },
-        manifest_sha256=inputs["sha256"],
         proof_store=proof_store,
         verification_mode=verification_mode,
     )
@@ -953,7 +959,7 @@ def _verified_prepared_inputs(
     if config.dataset.corpus_release_path is not None:
         from klab.workers.bundles import verify_portable_corpus_binding
 
-        verify_portable_corpus_binding(config, assets)
+        verify_portable_corpus_binding(config, assets, proofs=proofs)
     if not data.train_tokens or not len(data.validation):
         raise ValueError("prepared data is empty")
     if _proofs is not None:
@@ -990,29 +996,8 @@ def find_prepared_inputs(
 
 def record_prepared_inputs(work_dir: Path, config: RunConfig, output: Path) -> None:
     """Remember the prepared bundle a finished stage holds for the next stage."""
-    root = output / "prepared"
-    if (root / "inputs.json").is_file():
-        _atomic_json(_prepared_pointer(work_dir, config), {"path": str(root)})
-
-
-def _precheck_inputs(
-    config: RunConfig,
-    proof_store: ProofStore | None,
-    verification_mode: Literal["cold", "verified_reuse"],
-) -> None:
-    """Refuse what receipts and cached completions can refuse in seconds, before preparing."""
-    if config.dataset.source == "local_token_mixture":
-        from klab.corpus.mixture import verify_mixture
-
-        verify_mixture(
-            config.dataset.mixture_declaration_path, config.dataset.mixture_output_path
-        )
-    if config.dataset.source == "snapshot" or config.tokenizer.origin is not None:
-        from klab.data.tokenizer import verify_run_tokenizer
-
-        verify_run_tokenizer(
-            config, proof_store=proof_store, verification_mode=verification_mode
-        )
+    if (output / "inputs.json").is_file():
+        _atomic_json(_prepared_pointer(work_dir, config), {"path": str(output)})
 
 
 def _run_pilot(
@@ -1113,6 +1098,7 @@ def stage(
     verification_mode: Literal["cold", "verified_reuse"] = "cold",
     copy_observations: list[dict[str, object]] | None = None,
     observer: BottleneckObserver | None = None,
+    _prepared_seals: dict[str, VerifiedFile] | None = None,
 ) -> Path:
     require_model_runtime_allowed()
     if through not in _LEVELS:
@@ -1166,6 +1152,7 @@ def stage(
                     prepared_root,
                     config,
                     _proofs=prepared_proofs,
+                    _seals=_prepared_seals,
                     proof_store=proof_store,
                     verification_mode=verification_mode,
                 )
@@ -1194,26 +1181,32 @@ def stage(
                 if observer is not None
                 else nullcontext()
             ):
-                _verify_inventory(
-                    output,
-                    bundle.get("artifacts"),
-                    published_manifest="bundle.json",
-                    manifest_sha256=bundle["sha256"],
-                    proof_store=proof_store,
-                    verification_mode=verification_mode,
-                )
-            if through != "inspect":
-                verify_stage_bundle(
-                    output,
-                    config,
-                    allow_runtime_drift=allow_runtime_drift,
-                    proof_store=proof_store,
-                    verification_mode=verification_mode,
-                )
-                if config.tokenizer.path.exists() and sha256_file(
-                    config.tokenizer.path
-                ) != sha256_file(output / "assets" / "tokenizer.json"):
-                    raise FileExistsError("requested tokenizer changed since staging")
+                if through == "inspect":
+                    _verify_inventory(
+                        output,
+                        bundle.get("artifacts"),
+                        published_manifest="bundle.json",
+                        proof_store=proof_store,
+                        verification_mode=verification_mode,
+                    )
+                else:
+                    verified_assets: dict[str, VerifiedFile] = {}
+                    verify_stage_bundle(
+                        output,
+                        config,
+                        allow_runtime_drift=allow_runtime_drift,
+                        proof_store=proof_store,
+                        verification_mode=verification_mode,
+                        _proofs=verified_assets,
+                    )
+                    if (
+                        config.tokenizer.path.exists()
+                        and sha256_file(config.tokenizer.path)
+                        != verified_assets["tokenizer.json"].sha256
+                    ):
+                        raise FileExistsError(
+                            "requested tokenizer changed since staging"
+                        )
             return output
         with tempfile.TemporaryDirectory(
             prefix=f".{output.name}.", dir=output.parent
@@ -1352,7 +1345,6 @@ def stage(
                         )
                     if prepared_inputs is None:
                         with status.phase("prepare"):
-                            _precheck_inputs(config, proof_store, verification_mode)
                             prepared_root = materialize_prepared_inputs(
                                 config,
                                 work / "prepared",
@@ -1362,17 +1354,17 @@ def stage(
                                 proof_store=proof_store,
                                 verification_mode=verification_mode,
                                 _proofs=prepared_proofs,
+                                _publish_receipts=False,
                                 copy_observations=copy_observations,
                                 observer=observer,
                             )
                     if prepared_inputs is None:
                         prepared_identity = _read_sealed(prepared_root / "inputs.json")
-                        copied_assets, prepared_proofs = _link_stage_assets(
-                            work,
-                            prepared_proofs,
-                            copy_observations=copy_observations,
-                            observer=observer,
-                        )
+                        assets = work / "assets"
+                        _publish_prepared_directory(prepared_root / "assets", assets)
+                        copied_assets = _relocate_proofs(assets, prepared_proofs)
+                        (prepared_root / "inputs.json").unlink()
+                        prepared_root.rmdir()
                     else:
                         copied_assets = _copy_tree(
                             prepared_root / "assets",
@@ -1419,6 +1411,10 @@ def stage(
                         },
                     )
                     inputs_digest = inputs["sha256"]
+                    if _LEVELS[through] >= 3:
+                        _record_file_proofs(
+                            copied_assets, proof_store, verification_mode
+                        )
                     history.finish()
                 for purpose, level, stage_name in (
                     ("smoke", 3, ExperimentStage.SMOKE_TEST),
@@ -1510,6 +1506,9 @@ def stage(
                     pilot_reports=reports,
                 )
                 _seal(work / "stage.json", report)
+                bundle_proofs = {
+                    f"assets/{name}": proof for name, proof in copied_assets.items()
+                }
                 _seal(
                     work / "bundle.json",
                     {
@@ -1522,23 +1521,7 @@ def stage(
                         "stages": report["stages"],
                         "pilot_reports": reports,
                         "runtime_forecast": report["runtime_forecast"],
-                        "artifacts": _inventory(
-                            work,
-                            copied={
-                                **{
-                                    f"assets/{name}": proof
-                                    for name, proof in copied_assets.items()
-                                },
-                                **(
-                                    {
-                                        f"prepared/assets/{name}": proof
-                                        for name, proof in prepared_proofs.items()
-                                    }
-                                    if prepared_inputs is None
-                                    else {}
-                                ),
-                            },
-                        ),
+                        "artifacts": _inventory(work, copied=bundle_proofs),
                     },
                 )
             except BaseException as error:
@@ -1592,4 +1575,10 @@ def stage(
                 )
             _publish_prepared_directory(work, output)
             _fsync_directory(output.parent)
+            if proof_store is not None and verification_mode == "verified_reuse":
+                _record_file_proofs(
+                    _relocate_proofs(output, bundle_proofs),
+                    proof_store,
+                    verification_mode,
+                )
     return output

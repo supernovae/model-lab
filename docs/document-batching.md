@@ -89,8 +89,8 @@ tokens by `targets_per_update`. Derive it from the prepared data:
 ```sh
 klab data prepared-inputs publish packing.yaml --output prepared-packing
 klab config schedule packing.yaml --prepared-inputs prepared-packing --output final.yaml
-klab data prepared-inputs publish final.yaml --output prepared-final
-klab data prepared-inputs verify final.yaml prepared-final
+klab data prepared-inputs verify final.yaml prepared-packing
+klab stage final.yaml --prepared-inputs prepared-packing --output staged-final
 ```
 
 `config schedule` verifies the prepared inputs and writes a new config whose
@@ -98,8 +98,13 @@ klab data prepared-inputs verify final.yaml prepared-final
 groups in the token budget. It keeps the budget, warmup and packing settings,
 updates checkpoint retention boundaries if configured, and refuses a budget
 larger than the prepared data, a budget that ends mid-document, or a horizon that
-conflicts with warmup. Publish the inputs again for the new config, since they
-are bound to it.
+conflicts with warmup. The original prepared bundle is valid for the derived
+schedule. These horizon changes leave the packed bytes intact.
+
+Use the same work root across these commands so they can share signed file
+checks. Schedule derivation still reads the token groups to compute the update
+horizon. Use `--cold-verify` on `config schedule` or `data prepared-inputs verify`
+to start verification from bytes.
 
 For one or more whole passes, use [data budget](datasets.md#prepare)
 against the prepared cache. It uses each pass's actual EOS groups and keeps the

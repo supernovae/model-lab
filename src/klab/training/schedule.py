@@ -1,7 +1,6 @@
-"""Author fresh matched-group schedules from cold-verified prepared inputs.
+"""Author fresh matched-group schedules from verified prepared inputs.
 
-This is config authoring, not checkpoint continuation. The source input bundle
-remains immutable; publish a new bundle with the derived configuration before use.
+The original prepared bundle can be used with its derived schedule.
 """
 
 from __future__ import annotations
@@ -9,12 +8,13 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from klab.config import RunConfig, load_config
 
 if TYPE_CHECKING:
     from klab.data.story_packing import MatchedStoryDataset
+    from klab.verification_proofs import ProofStore
 
 
 def schedule_settings(config: RunConfig, plan: MatchedStoryDataset) -> dict[str, Any]:
@@ -59,8 +59,15 @@ def schedule_settings(config: RunConfig, plan: MatchedStoryDataset) -> dict[str,
     return settings
 
 
-def derive_schedule(source: Path, bundle: Path, output: Path) -> dict[str, Any]:
-    """Cold-verify actual packed bytes and publish a native config derivation."""
+def derive_schedule(
+    source: Path,
+    bundle: Path,
+    output: Path,
+    *,
+    proof_store: ProofStore | None = None,
+    verification_mode: Literal["cold", "verified_reuse"] = "cold",
+) -> dict[str, Any]:
+    """Verify the prepared input and publish a native config derivation."""
     import numpy as np
 
     from klab.data.story_packing import MatchedStoryDataset
@@ -76,7 +83,9 @@ def derive_schedule(source: Path, bundle: Path, output: Path) -> dict[str, Any]:
         raise ValueError(
             "fresh scheduling cannot author a checkpoint-bound group transition"
         )
-    verified = verify_prepared_inputs(bundle, config, verification_mode="cold")
+    verified = verify_prepared_inputs(
+        bundle, config, proof_store=proof_store, verification_mode=verification_mode
+    )
     assets = Path(verified["assets_root"])
     tokenizer = load_tokenizer(assets / "tokenizer.json")
     eos = tokenizer.token_to_id("<eos>")
@@ -116,7 +125,7 @@ def derive_schedule(source: Path, bundle: Path, output: Path) -> dict[str, Any]:
         "final_group_complete_targets": complete_targets - previous_targets,
         "final_group_clipped_targets": complete_targets - config.training.max_tokens,
         "derivation": receipt,
-        "requires_prepared_inputs_publication": True,
+        "requires_prepared_inputs_publication": False,
     }
 
 
@@ -127,8 +136,19 @@ def register_parser(commands: Any) -> None:
     parser.add_argument("config", type=Path)
     parser.add_argument("--prepared-inputs", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--cold-verify", action="store_true")
     parser.set_defaults(handler=run_schedule)
 
 
 def run_schedule(args: argparse.Namespace) -> None:
-    print(json.dumps(derive_schedule(args.config, args.prepared_inputs, args.output)))
+    from klab.verification_proofs import verification_options
+    from klab.workdir import resolve_work_dir
+
+    options = verification_options(
+        resolve_work_dir(getattr(args, "work_dir", None)), cold=args.cold_verify
+    )
+    print(
+        json.dumps(
+            derive_schedule(args.config, args.prepared_inputs, args.output, **options)
+        )
+    )

@@ -499,49 +499,50 @@ def test_stage_wire_version_compatibility(
             _read_sealed(wire)
 
 
-def test_fresh_stage_private_links_preserve_canonical_inputs_and_fallback_identity(
-    tmp_path: Path, monkeypatch
-) -> None:
-    import os
-
-    from klab.training.manifest import sha256_file
+def test_stage_reuses_its_published_arrays_without_rehashing(tmp_path, monkeypatch):
+    from klab.verification_proofs import verification_options
 
     config = _config(tmp_path)
+    options = verification_options(tmp_path)
     original = prepare_data(config, load_tokenizer(config.tokenizer.path))
     source = original.root / "train.npy"
-    before = sha256_file(source)
-    linked = stage(config, tmp_path / "linked", through="validate")
-    private_source = linked / "prepared/assets/data/train.npy"
-    private_stage = linked / "assets/data/train.npy"
-    assert private_source.stat().st_ino == private_stage.stat().st_ino
-    assert private_stage.stat().st_ino != source.stat().st_ino
+    hash_file = manifest_module.sha256_file
+    before = hash_file(source)
+    reads = []
 
-    link = os.link
+    def observe(path, *args, **kwargs):
+        if path.suffix == ".npy" and "assets" in path.parts:
+            reads.append(path)
+        return hash_file(path, *args, **kwargs)
 
-    def no_private_link(source_path, target_path, *args, **kwargs):
-        if "/prepared/assets/" in str(source_path):
-            raise OSError("injected unsupported private hardlink")
-        return link(source_path, target_path, *args, **kwargs)
+    monkeypatch.setattr(manifest_module, "sha256_file", observe)
+    published = stage(config, tmp_path / "stage", through="validate", **options)
+    trained = published / "assets/data/train.npy"
+    assert trained.stat().st_ino != source.stat().st_ino
+    assert trained.stat().st_nlink == 1
+    assert not (published / "prepared").exists()
+    staging_module.verify_prepared_inputs(published, config, **options)
+    staging_module.verify_stage_bundle(published, config, **options)
+    assert stage(config, published, through="validate", **options) == published
+    assert reads == []
 
-    monkeypatch.setattr(os, "link", no_private_link)
-    copied = stage(config, tmp_path / "copied", through="validate")
-    assert (
-        _read_sealed(linked / "inputs.json")["sha256"]
-        == _read_sealed(copied / "inputs.json")["sha256"]
+    # A cold reopen hashes both arrays once even though both manifests name them.
+    stage(
+        config,
+        published,
+        through="validate",
+        **verification_options(tmp_path, cold=True),
     )
-    assert (copied / "prepared/assets/data/train.npy").stat().st_ino != (
-        copied / "assets/data/train.npy"
-    ).stat().st_ino
-    staging_module.verify_stage_bundle(linked, config)
-    staging_module.verify_stage_bundle(copied, config)
-    with private_stage.open("r+b") as handle:
-        handle.seek(-1, os.SEEK_END)
-        byte = handle.read(1)
-        handle.seek(-1, os.SEEK_END)
-        handle.write(bytes([byte[0] ^ 1]))
-    assert sha256_file(source) == before
-    with pytest.raises(ValueError):
-        staging_module.verify_stage_bundle(linked, config)
+    assert sorted(path.name for path in reads) == ["train.npy", "validation.npy"]
+
+    replacement = tmp_path / "altered.npy"
+    content = bytearray(trained.read_bytes())
+    content[-1] ^= 1
+    replacement.write_bytes(content)
+    replacement.replace(trained)
+    assert hash_file(source) == before
+    with pytest.raises(ValueError, match="digest mismatch"):
+        staging_module.verify_stage_bundle(published, config, **options)
 
 
 @pytest.mark.parametrize("operation", ["stage", "materialize"])
@@ -695,7 +696,11 @@ def test_prepared_inputs_follow_only_the_modules_that_decide_them(
     assert staging_module.find_prepared_inputs(work, config) is None
     staging_module.record_prepared_inputs(work, config, first)
     changed = config.model_copy(
-        update={"training": config.training.model_copy(update={"max_steps": 4})}
+        update={
+            "training": config.training.model_copy(
+                update={"max_tokens": config.training.max_tokens + 1}
+            )
+        }
     )
     assert staging_module.find_prepared_inputs(work, changed) is None
 
@@ -712,10 +717,10 @@ def test_prepared_inputs_follow_only_the_modules_that_decide_them(
         }
     )
     assert cadence != config
-    staging_module.verify_prepared_inputs(first / "prepared", cadence)
-    assert staging_module.find_prepared_inputs(work, cadence) == first / "prepared"
+    staging_module.verify_prepared_inputs(first, cadence)
+    assert staging_module.find_prepared_inputs(work, cadence) == first
     with pytest.raises(ValueError, match="configuration differs"):
-        staging_module.verify_prepared_inputs(first / "prepared", changed)
+        staging_module.verify_prepared_inputs(first, changed)
 
     # An unrelated Lab change leaves explicit and automatic reuse alike valid.
     package = Path(staging_module.__file__).parent
@@ -728,7 +733,7 @@ def test_prepared_inputs_follow_only_the_modules_that_decide_them(
     )
     edited.add(package / "memory.py")
     prepared = staging_module.find_prepared_inputs(work, config)
-    assert prepared == first / "prepared"
+    assert prepared == first
     staging_module.verify_prepared_inputs(prepared, config)
 
     def refuse(*args: object, **kwargs: object) -> None:
@@ -747,21 +752,6 @@ def test_prepared_inputs_follow_only_the_modules_that_decide_them(
         staging_module.verify_prepared_inputs(prepared, config)
     with pytest.raises(ValueError, match="source identity differs"):
         staging_module.verify_stage_bundle(second, config)
-
-
-def test_cheap_input_refusal_comes_before_preparation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def refuse(*args: object, **kwargs: object) -> None:
-        raise ValueError("native mixture completion unavailable")
-
-    def prepare(*args: object, **kwargs: object) -> None:
-        raise AssertionError("preparation started before the cheap checks")
-
-    monkeypatch.setattr(staging_module, "_precheck_inputs", refuse)
-    monkeypatch.setattr(staging_module, "materialize_prepared_inputs", prepare)
-    with pytest.raises(ValueError, match="completion unavailable"):
-        stage(_config(tmp_path), tmp_path / "stage", through="validate")
 
 
 def test_stage_status_reports_phase_progress_and_failure(

@@ -288,9 +288,28 @@ def _continuation_assets(
 
 
 def verify_portable_corpus_binding(
-    config: RunConfig, assets: Path
+    config: RunConfig,
+    assets: Path,
+    *,
+    proofs: Mapping[str, VerifiedFile] | None = None,
 ) -> dict[str, object]:
     """Authenticate relocated corpus/tokenizer evidence without source locations."""
+    memo = {(proof.path, proof.fingerprint): proof for proof in (proofs or {}).values()}
+
+    def matches(name: str, expected: object) -> bool:
+        if not isinstance(expected, str):
+            return False
+        try:
+            verify_file(
+                assets / name,
+                expected_sha256=expected,
+                memo=memo,
+                verification_mode="verified_reuse",
+            )
+        except ValueError:
+            return False
+        return True
+
     evidence = strict_json(assets / "corpus" / "binding.json")
     manifest = strict_json(assets / "tokenizer_manifest.json")
     bakeoff = (
@@ -318,9 +337,8 @@ def verify_portable_corpus_binding(
     ):
         raise ValueError("portable corpus dataset differs from requested configuration")
     if (
-        evidence["tokenizer_sha256"] != sha256_file(assets / "tokenizer.json")
-        or evidence["tokenizer_manifest_sha256"]
-        != sha256_file(assets / "tokenizer_manifest.json")
+        not matches("tokenizer.json", evidence["tokenizer_sha256"])
+        or not matches("tokenizer_manifest.json", evidence["tokenizer_manifest_sha256"])
         or manifest.get("sha256") != evidence["tokenizer_sha256"]
         or manifest.get("vocab_size") != config.model.vocab_size
         or (
@@ -356,10 +374,7 @@ def verify_portable_corpus_binding(
     if not isinstance(files, dict) or set(files) != expected:
         raise ValueError("portable corpus evidence inventory is incomplete")
     for name, digest in files.items():
-        if (
-            not isinstance(digest, str)
-            or sha256_file(assets / "corpus" / name) != digest
-        ):
+        if not matches(f"corpus/{name}", digest):
             raise ValueError(f"portable corpus evidence changed: {name}")
     export = strict_json(assets / "corpus" / "export.json")
     release = strict_json(assets / "corpus" / "manifest.json")
@@ -452,22 +467,36 @@ def verify_portable_corpus_binding(
     return evidence
 
 
-def _copy_portable_corpus(config: RunConfig, assets: Path) -> None:
-    from klab.corpus.export import verify_release_export
+def copy_portable_corpus(
+    config: RunConfig,
+    assets: Path,
+    *,
+    proofs: Mapping[str, VerifiedFile] | None = None,
+    proof_store: ProofStore | None = None,
+    verification_mode: Literal["cold", "verified_reuse"] = "cold",
+) -> dict[str, VerifiedFile]:
+    """Copy authenticated control evidence and carry the new owned file seals."""
+    from klab.corpus.export import authenticate_release_export
     from klab.experiments.artifacts import Artifact, verify_artifact
 
-    binding = verify_release_export(config.dataset)
+    authenticated = authenticate_release_export(
+        config.dataset, proof_store=proof_store, verification_mode=verification_mode
+    )
+    binding = authenticated.binding
     tokenizer = config.tokenizer.path
+    tokenizer_sha = sha256_file(tokenizer)
     verify_artifact(
         Artifact(
             kind="tokenizer",
             version=1,
             producer="klab",
             identifier=tokenizer.parent.name,
-            sha256=sha256_file(tokenizer),
+            sha256=tokenizer_sha,
             path=str(tokenizer),
         ),
         tokenizer.parent.parent / "run.yaml",
+        proof_store=proof_store,
+        verification_mode=verification_mode,
     )
     manifest = strict_json(tokenizer.with_name("tokenizer_manifest.json"))
     if (
@@ -477,33 +506,36 @@ def _copy_portable_corpus(config: RunConfig, assets: Path) -> None:
         raise ValueError("selected tokenizer vocabulary differs from model")
     corpus = assets / "corpus"
     corpus.mkdir()
-    release = config.dataset.corpus_release_path
-    export = config.dataset.corpus_export_path
-    assert release is not None and export is not None
-    sources = {
-        name: release / name
-        for name in (
-            "manifest.json",
-            "report.json",
-            "license-report.json",
-            "audit.json",
-        )
-    }
-    sources["export.json"] = export / "export.json"
+    copied = {}
+    with authenticated.release_members() as release:
+        for name in ("report.json", "license-report.json", "audit.json"):
+            copied[name] = owned_copy(
+                release.member(name),
+                corpus / name,
+                expected_sha256=release.manifest["files"][name]["sha256"],
+            ).proof
+        copied["manifest.json"] = owned_copy(
+            release.root / "manifest.json",
+            corpus / "manifest.json",
+            expected_sha256=strict_json(authenticated.sidecar)[
+                "release_manifest_sha256"
+            ],
+        ).proof
+        copied["export.json"] = owned_copy(
+            authenticated.sidecar,
+            corpus / "export.json",
+            expected_sha256=binding["export_sha256"],
+        ).proof
     bakeoff = manifest.get("corpus_forge_bakeoff")
     if bakeoff is not None:
-        sources["tokenizer-selection.json"] = (
-            tokenizer.parent.parent.parent / "report.json"
-        )
-    pinned = {name: sha256_file(source) for name, source in sources.items()}
-    for name, source in sources.items():
-        _copy_tree(source, corpus / name)
-    if pinned["export.json"] != binding["export_sha256"]:
-        raise ValueError("verified corpus export changed before portable copy")
+        copied["tokenizer-selection.json"] = owned_copy(
+            tokenizer.parent.parent.parent / "report.json",
+            corpus / "tokenizer-selection.json",
+        ).proof
     evidence = {
         "format": f"klab-portable-corpus-binding-v{2 if bakeoff is not None else 1}",
         "dataset_sha256": config_sha256(config.dataset.model_dump(mode="json")),
-        "tokenizer_sha256": sha256_file(tokenizer),
+        "tokenizer_sha256": tokenizer_sha,
         "tokenizer_manifest_sha256": sha256_file(
             tokenizer.with_name("tokenizer_manifest.json")
         ),
@@ -511,12 +543,12 @@ def _copy_portable_corpus(config: RunConfig, assets: Path) -> None:
         "tokenizer_bakeoff" if bakeoff is not None else "tokenizer_export": (
             bakeoff if bakeoff is not None else manifest["corpus_export"]
         ),
-        "files": {name: sha256_file(corpus / name) for name in sorted(sources)},
+        "files": {name: proof.sha256 for name, proof in copied.items()},
     }
-    if evidence["files"] != pinned or verify_release_export(config.dataset) != binding:
-        raise ValueError("corpus evidence changed during portable bundle publication")
     (corpus / "binding.json").write_bytes(canonical_json(evidence) + b"\n")
-    verify_portable_corpus_binding(config, assets)
+    seals = {f"corpus/{name}": proof for name, proof in copied.items()}
+    verify_portable_corpus_binding(config, assets, proofs={**(proofs or {}), **seals})
+    return seals
 
 
 def prepare_dispatch_bundle(
@@ -576,6 +608,7 @@ def prepare_dispatch_bundle(
         else None
     )
     evidence = None
+    stage_seals: dict[str, VerifiedFile] = {}
     if stage_bundle is not None:
         verified_stage = verify_stage_bundle(
             stage_bundle,
@@ -583,6 +616,7 @@ def prepare_dispatch_bundle(
             allow_runtime_drift=allow_runtime_drift,
             proof_store=proof_store,
             verification_mode=verification_mode,
+            _proofs=stage_seals,
         )
         evidence = {"stage_bundle_sha256": verified_stage["sha256"]}
     output = output.resolve()
@@ -657,6 +691,8 @@ def prepare_dispatch_bundle(
                 proof_store=proof_store,
                 verification_mode=verification_mode,
                 _proofs=prepared_seals,
+                _prepared_seals=stage_seals,
+                _publish_receipts=False,
                 portable_mixture=portable_mixture,
             )
             _publish_prepared_directory(prepared / "assets", work / "assets")
@@ -669,7 +705,7 @@ def prepare_dispatch_bundle(
         if config.dataset.corpus_release_path is not None:
             assets = work / "assets"
             if (assets / "corpus" / "binding.json").is_file():
-                verify_portable_corpus_binding(config, assets)
+                verify_portable_corpus_binding(config, assets, proofs=prepared_seals)
             elif (
                 parent_details is not None
                 and (parent_details[0] / "corpus" / "binding.json").is_file()
@@ -685,7 +721,15 @@ def prepare_dispatch_bundle(
             else:
                 if (assets / "corpus").exists():
                     raise ValueError("parent corpus evidence lacks a portable binding")
-                _copy_portable_corpus(config, assets)
+                copied_corpus = copy_portable_corpus(
+                    config,
+                    assets,
+                    proof_store=proof_store,
+                    verification_mode=verification_mode,
+                )
+                prepared_seals.update(
+                    {f"assets/{name}": proof for name, proof in copied_corpus.items()}
+                )
         if parent_details is not None:
             run, parent, generation_manifest, _ = parent_details
             continuation = _models().ContinuationSpec.model_validate(

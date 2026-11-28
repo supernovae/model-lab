@@ -226,25 +226,50 @@ work, not the whole job. Progress is emitted as JSON lines on stderr;
 `klab stage` also prints one line a minute to stderr while it prepares data or
 runs the smoke or warmup pilot (`stage warmup running elapsed=300s step=2/50
 in=training`) and keeps the same facts in `.OUTPUT.status.json` beside the
-output, so a watchdog can tell a stuck phase from a slow one. Before preparing,
-it refuses a changed mixture completion or tokenizer in seconds. It reuses the
-prepared inputs a finished stage of the same config left under
-`WORK/stage-prepared/` when they still verify, and otherwise prepares.
-`--prepared-inputs` names a bundle explicitly and is checked the same way.
+output, so a watchdog can tell a stuck phase from a slow one. Preparation
+checks the mixture completion and tokenizer before packing. Lab saves pointers
+under `WORK/stage-prepared/` to published prepared inputs and finished stage
+outputs. It reuses compatible inputs when they still verify and otherwise
+prepares. `--prepared-inputs` names the bundle explicitly.
 A prepared bundle is bound to the settings that decide its bytes, not to the
 whole config: changing when a run checkpoints, logs or evaluates
 (`checkpoint`, `logging`, `evaluation.every_steps`, `evaluation.every_tokens`)
 or how it executes the same update (`runtime.memory`, `runtime.parallel`, the
 secondary devices, the compile switches, `runtime.output_head_chunk_tokens`)
-reuses it. Anything else (data, tokenizer, model, training, seed) prepares again.
+reuses it. The update horizon `training.max_steps` and AdamW horizon
+`optimizer.decay_steps` also reuse it. The token budget, batching settings,
+dataset, tokenizer and seed continue to bind the bundle.
 Pointers under `WORK/stage-prepared/` written before this rule are not found
 once; pass `--prepared-inputs` to reuse such a bundle.
-Prepared inputs and stage bundles bind the source of only the modules that decide
-them (the same scopes as the prepared-data and stage-bundle receipts), not the
-whole tree: merging unrelated Lab changes (memory estimators, engines, the
-command line, documentation) does not force a re-prepare, and editing a packing,
-verification or staging module refuses them with "executable source identity
-differs".
+Prepared inputs and stage bundles each bind the modules in their verifier
+scope. Changes to the memory estimator, command line or documentation keep
+those scopes stable. If the stage verifier identity changes, restage with
+compatible prepared inputs and the requested configuration.
+
+One immutable `assets/` directory in the stage output serves as its prepared
+bundle. Use the stage root itself with `--prepared-inputs`. Fresh staging
+renames its owned assets into place and carries their existing file checks
+forward. A new isolated bundle made from an existing one checks its owned copy.
+The stage, pilots and training can reuse host-local signed file checks for the
+same files under one work root. `--cold-verify` requests a byte check.
+
+### Prepared workflow handoff measurements
+
+Two processes checked the same eight immutable payload files from a retained
+Workshop pretraining stage on NVMe. The prepared-input and stage manifests
+named the same 60.10 GB of payload and carried distinct manifest digests.
+The trials isolated file verification and used the existing host page cache.
+
+| File verification | Previous | Shared file receipts |
+| --- | ---: | ---: |
+| First inventory check | 73.31 s | 74.80 s |
+| Same payload under the stage manifest | 68.84 s | 0.285 s |
+| Logical reads on the second check | 60.13 GB | 0.89 MB |
+| Matching file receipts on the second check | 0 of 8 | 8 of 8 |
+
+Both revisions checked the same digests. Each manifest still has its own
+identity, inventory membership and semantic checks. The timings exclude
+copying owned artifacts, schedule derivation and model execution.
 
 ## Stopping
 
