@@ -47,6 +47,7 @@ from klab.data.local_sources import (
 )
 from klab.data.preparation_chunks import (
     PreparationChunks,
+    PreparedMixtureCheckpoint,
     published_array_proofs,
     record_prepared_publication,
     staged_prepared_publication,
@@ -2379,10 +2380,8 @@ def _prepare_data(
         if streaming
         else None
     )
-    root = (
-        config.dataset.cache_dir
-        / hashlib.sha256(canonical_json(cache_identity)).hexdigest()[:16]
-    )
+    settings_digest = hashlib.sha256(canonical_json(cache_identity)).hexdigest()
+    root = config.dataset.cache_dir / settings_digest[:16]
     if append_from is not None:
         return _prepare_verified_append(
             config,
@@ -2576,7 +2575,46 @@ def _prepare_data(
         raise PermissionError(
             f"prepared-data spill root is not writable: {root.parent}"
         )
-    require_storage([check_storage(root, projected_bytes=projected_data_bytes(config))])
+    mixture_checkpoint = None
+    restored_splits = {}
+    proofs: dict[str, VerifiedFile] = {}
+    train_members = (
+        ("train_supervision.npy", "train.schedule.bin", "train.records.jsonl")
+        if reference_storage
+        else ("train_supervision.npy", "train.npy")
+    )
+    validation_members = ("validation.npy", "validation_supervision.npy")
+    mixture_proof_store = (
+        proof_store
+        if token_mixture is not None and verification_mode == "verified_reuse"
+        else None
+    )
+    if mixture_proof_store is not None:
+        mixture_checkpoint = PreparedMixtureCheckpoint.load(
+            mixture_proof_store, root, settings_digest
+        )
+        if mixture_checkpoint is not None:
+            for split, members in (
+                ("train", train_members),
+                ("validation", validation_members),
+            ):
+                restored = mixture_checkpoint.restore(split, members, hash_file=_sha256)
+                if restored is not None:
+                    split_proofs, stats, logical_array = restored
+                    proofs.update(split_proofs)
+                    restored_splits[split] = (stats, logical_array)
+            mixture_checkpoint.clear_uncommitted(
+                proofs, train_members + validation_members
+            )
+            telemetry.reused_assembly_bytes += sum(
+                proof.size_bytes for proof in proofs.values()
+            )
+    projected_bytes = projected_data_bytes(
+        config,
+        include_train="train" not in restored_splits,
+        include_validation="validation" not in restored_splits,
+    )
+    require_storage([check_storage(root, projected_bytes=projected_bytes)])
     temporary_root = root.with_name(root.name + ".tmp")
     chunks_owner = None
     token_stores = None
@@ -2617,17 +2655,24 @@ def _prepare_data(
             verification_mode=verification_mode,
         )
     elif token_mixture is not None:
-        root.parent.mkdir(parents=True, exist_ok=True)
-        temporary_root = Path(
-            tempfile.mkdtemp(prefix=f".{root.name}-", dir=root.parent)
-        )
+        if mixture_checkpoint is not None:
+            temporary_root = mixture_checkpoint.root
+        else:
+            root.parent.mkdir(parents=True, exist_ok=True)
+            temporary_root = Path(
+                tempfile.mkdtemp(prefix=f".{root.name}-", dir=root.parent)
+            )
+            if mixture_proof_store is not None and not mixture_proof_store.read_only:
+                mixture_checkpoint = PreparedMixtureCheckpoint.start(
+                    mixture_proof_store, root, settings_digest, temporary_root
+                )
     else:
         if temporary_root.exists() or temporary_root.is_symlink():
             raise RuntimeError(
                 f"incomplete prepared-data sibling exists: {temporary_root}"
             )
         temporary_root.mkdir(parents=True, exist_ok=False)
-    proofs: dict[str, VerifiedFile] = {}
+    logical_train = None
     settings = (
         {
             "byte_table_size": config.model.memory_table_size,
@@ -2772,40 +2817,70 @@ def _prepare_data(
             temporary_root / "validation.npy", mmap_mode="r", allow_pickle=False
         )
     elif token_mixture is not None:
-        train, train_supervision, train_stats = collect_token_mixture(
-            config,
-            tokenizer,
-            token_mixture,
-            temporary_root,
-            proofs=proofs,
-            schedule=mixture_schedule,
-            store_train=not reference_storage,
-        )
-        if reference_storage:
-            from klab.owned_copy import owned_copy
-
-            assert mixture_schedule is not None
-            schedule = mixture_schedule.schedule
-            records = schedule.path.with_name("train.records.jsonl")
-            proofs[schedule.path.name] = owned_copy(
-                schedule.path, temporary_root / schedule.path.name, proof=schedule
-            ).proof
-            proofs[records.name] = owned_copy(
-                records,
-                temporary_root / records.name,
-                expected_sha256=token_mixture["train_records_sha256"],
-            ).proof
-        train_byte = None
-        validation, validation_supervision, validation_byte, validation_stats = (
-            _collect(
-                config.dataset,
-                tokenizer,
-                "validation",
-                root=temporary_root,
-                proofs=proofs,
-                **settings,
+        if "train" in restored_splits:
+            train_stats, logical_train = restored_splits["train"]
+            train = (
+                None
+                if reference_storage
+                else np.load(
+                    temporary_root / "train.npy", mmap_mode="r", allow_pickle=False
+                )
             )
-        )
+        else:
+            train, train_supervision, train_stats = collect_token_mixture(
+                config,
+                tokenizer,
+                token_mixture,
+                temporary_root,
+                proofs=proofs,
+                schedule=mixture_schedule,
+                store_train=not reference_storage,
+            )
+            if reference_storage:
+                from klab.owned_copy import owned_copy
+
+                assert mixture_schedule is not None
+                schedule = mixture_schedule.schedule
+                records = schedule.path.with_name("train.records.jsonl")
+                proofs[schedule.path.name] = owned_copy(
+                    schedule.path, temporary_root / schedule.path.name, proof=schedule
+                ).proof
+                proofs[records.name] = owned_copy(
+                    records,
+                    temporary_root / records.name,
+                    expected_sha256=token_mixture["train_records_sha256"],
+                ).proof
+                logical_train = train.metadata()
+            if mixture_checkpoint is not None:
+                mixture_checkpoint.seal(
+                    "train",
+                    {name: proofs[name] for name in train_members},
+                    train_stats,
+                    logical_array=logical_train,
+                )
+        train_byte = None
+        if "validation" in restored_splits:
+            validation_stats, _ = restored_splits["validation"]
+            validation = np.load(
+                temporary_root / "validation.npy", mmap_mode="r", allow_pickle=False
+            )
+        else:
+            validation, validation_supervision, validation_byte, validation_stats = (
+                _collect(
+                    config.dataset,
+                    tokenizer,
+                    "validation",
+                    root=temporary_root,
+                    proofs=proofs,
+                    **settings,
+                )
+            )
+            if mixture_checkpoint is not None:
+                mixture_checkpoint.seal(
+                    "validation",
+                    {name: proofs[name] for name in validation_members},
+                    validation_stats,
+                )
     elif config.dataset.source == "local_preference":
         train, train_supervision, train_byte, train_stats = _collect_pairs(
             config.dataset, tokenizer, "train", config.training.seq_len
@@ -2841,11 +2916,12 @@ def _prepare_data(
                 targets_per_update=1,
                 unpadded_documents=True,
             )
-    elif (
-        len(train) < config.training.seq_len + 1
-        or len(validation) < config.training.seq_len + 1
-    ):
-        raise ValueError("prepared split lacks a full next-token block")
+    else:
+        train_positions = (
+            logical_train["tokens"] if logical_train is not None else len(train)
+        )
+        if min(train_positions, len(validation)) < config.training.seq_len + 1:
+            raise ValueError("prepared split lacks a full next-token block")
     mask_enabled = config.dataset.source in {
         "local_token_mixture",
         "local_preference",
@@ -2960,13 +3036,13 @@ def _prepare_data(
         **attributions[config.dataset.source],
         **({"corpus_export": corpus_export} if corpus_export is not None else {}),
         "tokenizer_sha256": canonical_tokenizer_sha256(tokenizer),
-        "settings_sha256": hashlib.sha256(canonical_json(cache_identity)).hexdigest(),
+        "settings_sha256": settings_digest,
         "source_identity_sha256": source_identity()["sha256"],
         "train": {
             **train_stats,
             **(
-                train.metadata()
-                if reference_storage
+                logical_train
+                if logical_train is not None
                 else metadata(temporary_root / "train.npy")
             ),
         },

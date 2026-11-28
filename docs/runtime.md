@@ -504,6 +504,39 @@ Logical I/O numbers include small receipt and interpreter reads.
 All final SHA-256 digests matched. Fresh timings varied across trials. The
 completed retry read only metadata and verifier code.
 
+#### Mixture split recovery
+
+With receipt reuse enabled, `data prepare` signs training and validation
+output separately for token mixtures in trusted storage. A stop during
+validation reuses completed training files. A stop before manifest
+publication can reuse both splits.
+The receipt binds the full preparation identity, the private staging directory,
+split statistics and the exact file digests. Reference storage also records the
+digest of the logical training array, so a restart can reuse it without scanning
+the schedule to reconstruct the array. Changed file generations are verified
+against the expected digests. The preparation receipt counts the staged bytes
+kept in place under `reused_assembly_bytes`. Storage planning counts the work
+needed for unfinished splits. Only a fully verified bundle can
+be published. A stop within an uncommitted split still repeats that split.
+
+Two NVMe trials per layout used a retained Workshop sample with 327,494 records
+and 334,984,971 target positions, plus 1,024 held-out documents. The schedule
+and source bytes were authenticated separately from the timed packing. One
+process stopped with a partial validation file and the next stopped after
+sealing validation. Both stops used SIGKILL. Separate retry processes used a
+warm host cache and skipped the completed split producers.
+
+| Prepared storage | Fresh training packing, logical reads | Retry packs validation only | Retry publishes both completed splits | Staged bytes reused on final retry |
+| --- | ---: | ---: | ---: | ---: |
+| Contiguous | 1.45 GB | 1.30–1.40 s, 20.13 MB read | 0.17–0.31 s, 16.03 MB read | 1.68 GB |
+| References | 1.78 GB | 1.01–1.14 s, 19.71 MB read | 0.18–0.22 s, 14.63 MB read | 450 MB |
+
+The final retries wrote 24.6 kB at the device and produced matching training
+and validation digests and loss masks. The digest of 4,096 sampled training
+blocks matched the uninterrupted packing in both layouts. This measures the
+cost of split recovery and publication on a retained sample. Full-scale
+interruption inside training packing remains to be measured.
+
 #### Recovery after publication
 
 Streaming preparation commits its cleanup ledger and signed array evidence

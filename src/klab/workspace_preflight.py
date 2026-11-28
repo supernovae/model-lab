@@ -118,7 +118,9 @@ def _train_positions(config: RunConfig) -> int:
     return max(dataset.train_max_tokens, layout["rows"] * layout["row_tokens"]) + 1
 
 
-def projected_data_bytes(config: RunConfig) -> int:
+def projected_data_bytes(
+    config: RunConfig, *, include_train: bool = True, include_validation: bool = True
+) -> int:
     """Planning allowance for prepared arrays, sized by the arrays a config has.
 
     Token IDs are int32, and reference-only training keeps the ranges instead.
@@ -126,13 +128,15 @@ def projected_data_bytes(config: RunConfig) -> int:
     byte-addressed memory. The sum is doubled because staging and the published arrays
     coexist during finalization, then given a quarter of headroom.
     """
-    training_positions = _train_positions(config)
-    targets = training_positions + config.dataset.validation_max_tokens
+    training_positions = _train_positions(config) if include_train else 0
+    validation_positions = (
+        config.dataset.validation_max_tokens if include_validation else 0
+    )
     per_token = 4 + 1
     if config.model.memory == "byte":
         per_token += 4
-    packed_bytes = targets * per_token
-    if config.training.mixture_prepared_storage == "references":
+    packed_bytes = (training_positions + validation_positions) * per_token
+    if include_train and config.training.mixture_prepared_storage == "references":
         path = config.dataset.train_path
         assert path is not None
         members = (path, path.with_name("train.records.jsonl"))
