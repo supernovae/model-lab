@@ -37,8 +37,12 @@ ones; `--lab-dir` selects another lab. A try report includes its
 [held-out leakage](probes.md#held-out-leakage) screen (`leakage`). Lab verifies a record's digest whenever
 it is read, so an edited record is refused everywhere.
 
-A run report shows two things side by side under separate JSON keys:
+A run report shows these side by side under separate JSON keys:
 
+- **`context_extension`:** for a child stage that lengthened its parent's
+  context, the parent's and the run's `max_seq_len`, `rope_base` and
+  `rope_scaling`, and the attention kernel when that changed too
+  ([context length](training.md#context-length)). `null` for any other run.
 - **`evidence`:** the verified checkpoints and their held-out reports, including
   rejected or missing reports, and each checkpoint's
   [exposure](checkpointing.md#what-a-checkpoint-records).

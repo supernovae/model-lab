@@ -79,19 +79,37 @@ def test_run_report_retains_negative_and_rejected_observations(
     work = tmp_path / "absent-work"
     runs = tmp_path / "runs"
     (runs / "run").mkdir(parents=True)
-    (runs / "run" / "manifest.json").write_text("{}")
+    # The run is a child stage that lengthened its parent's context.
+    rope = {"rope_base": 10000.0, "rope_scaling": None}
+    decision = {
+        "kind": "rope_extension",
+        "source": {"max_seq_len": 4096, "attention": rope},
+        "target": {"max_seq_len": 16384, "attention": {**rope, "rope_base": 1e6}},
+        "attention_implementation": {"source": "flex", "target": "sdpa"},
+    }
+    (runs / "run" / "manifest.json").write_text(
+        json.dumps({"resource_decisions": [decision]})
+    )
     words = ["run", "--kind", "run", "--runs-dir", str(runs)]
     _report(monkeypatch, work, *words, "--json")
     payload = json.loads(capsys.readouterr().out)
     assert payload == {
         "format": "klab-run-report-v1",
         "run_id": "run",
+        "context_extension": {
+            "max_seq_len": {"parent": 4096, "run": 16384},
+            "rope_base": {"parent": 10000.0, "run": 1e6},
+            "rope_scaling": {"parent": None, "run": None},
+            "attention_implementation": {"parent": "flex", "run": "sdpa"},
+        },
         "evidence": evidence,
         "triage": triage,
     }
     _report(monkeypatch, work, *words)
     text = capsys.readouterr().out
     for value in (
+        "max_seq_len: 4096 -> 16384",
+        "attention_implementation: flex -> sdpa",
         "-0.25",
         "report hash mismatch",
         "step_2",
