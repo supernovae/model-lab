@@ -8,7 +8,7 @@ module and a registration, not a change to the block or the model.
 | Slot | Config field | Kinds Lab ships |
 | --- | --- | --- |
 | attention | `attention.kind` | `dense`, `sliding_window`, `mla`, `block_sparse`, `local_selected` |
-| feed-forward | `model.ffn` | `dense`, `moe` |
+| feed-forward | `model.ffn` | `dense`, `moe`, `ultramem_v2` |
 | memory | `model.memory` | `none`, `ngram`, `byte` |
 
 ## Choose an architecture by name and size
@@ -108,7 +108,9 @@ declares no params model). The settings live in `attention.params`,
 `model.ffn_params` or `model.memory_params`; they are validated by the
 package's model and stored with its defaults filled in, so a later change of
 default in the package does not silently change an existing config. Built-in
-kinds keep their typed fields and accept no `params`.
+kinds without a `params` schema keep their typed fields and accept no `params`;
+built-in parameterized kinds such as `ffn.ultramem_v2` validate `params` with
+`ConfigDict(extra="forbid")` and fill in defaults the same way.
 
 Keep Torch imports inside `build`. The entry point is loaded only when a config
 names a kind Lab does not ship, and configuration commands should not need

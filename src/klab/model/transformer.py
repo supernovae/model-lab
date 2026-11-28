@@ -163,6 +163,13 @@ class DecoderBlock(nn.Module):
 
 
 def initialize_module(module: nn.Module) -> None:
+    if getattr(module, "_klab_zero_init", False) and hasattr(module, "weight"):
+        nn.init.zeros_(module.weight)
+        return
+    init_hook = getattr(module, "_klab_init", None)
+    if callable(init_hook):
+        init_hook()
+        return
     if isinstance(module, (nn.Linear, nn.Embedding)) and module.weight.requires_grad:
         nn.init.normal_(module.weight, mean=0.0, std=0.02)
     elif isinstance(module, RMSNorm):
@@ -174,10 +181,27 @@ class DenseLM(nn.Module):
         super().__init__()
         self.config = model
         self.embedding = nn.Embedding(model.vocab_size, model.hidden_dim)
-        self.blocks = nn.ModuleList(
-            DecoderBlock(layer_model, layer_attention)
-            for layer_model, layer_attention in model.layer_specs(attention)
+        layer_specs = model.layer_specs(attention)
+        has_ultramem = any(
+            layer_model.ffn == "ultramem_v2" for layer_model, _ in layer_specs
         )
+        if has_ultramem:
+            from klab.model.ultramem_v2 import (
+                bind_shared_ultramem_pools,
+                ultramem_shared_pool_scope,
+            )
+
+            with ultramem_shared_pool_scope():
+                self.blocks = nn.ModuleList(
+                    DecoderBlock(layer_model, layer_attention)
+                    for layer_model, layer_attention in layer_specs
+                )
+            bind_shared_ultramem_pools(self)
+        else:
+            self.blocks = nn.ModuleList(
+                DecoderBlock(layer_model, layer_attention)
+                for layer_model, layer_attention in layer_specs
+            )
         self.norm = RMSNorm(model.hidden_dim, model.rms_norm_eps)
         independent_memory = model.memory == "ngram" and model.memory_independent_init
         memory_rng = torch.get_rng_state() if independent_memory else None

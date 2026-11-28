@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
 
-from klab.component_builders import BUILDERS
+from klab.component_builders import BUILDERS, builtin_params_model
 
 if TYPE_CHECKING:
     from torch import nn
@@ -72,7 +72,12 @@ class Component:
 
 
 BUILTIN: Mapping[tuple[str, str], Component] = {
-    (slot, kind): Component(slot, kind, builder)  # type: ignore[arg-type]
+    (slot, kind): Component(
+        slot,  # type: ignore[arg-type]
+        kind,
+        builder,
+        params=builtin_params_model(slot, kind),
+    )
     for (slot, kind), builder in BUILDERS.items()
 }
 _EXTERNAL: dict[tuple[str, str], Component] = {}
@@ -150,12 +155,22 @@ def normalized_params(slot: Slot, kind: str, params: Any) -> dict[str, Any]:
     if not isinstance(params, Mapping):
         raise ValueError(f"{slot} params must be a mapping")  # noqa: TRY004
     if is_builtin(slot, kind):
-        if params:
-            raise ValueError(
-                f"built-in {slot} kind {kind!r} is configured through its own "
-                "fields and accepts no params"
-            )
-        return {}
+        if slot == "memory" and kind == "none":
+            if params:
+                raise ValueError(
+                    f"built-in {slot} kind {kind!r} is configured through its own "
+                    "fields and accepts no params"
+                )
+            return {}
+        found = BUILTIN[(slot, kind)]
+        if found.params is None:
+            if params:
+                raise ValueError(
+                    f"built-in {slot} kind {kind!r} is configured through its own "
+                    "fields and accepts no params"
+                )
+            return {}
+        return found.params.model_validate(dict(params)).model_dump(mode="json")
     found = component(slot, kind)
     if found.params is None:
         if params:

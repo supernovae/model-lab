@@ -252,7 +252,9 @@ class Bf16GradientBuffers:
         self._filled: set[torch.nn.Parameter] = set()
         self._generator: torch.Generator | None = None
         for parameter in parameters:
-            if parameter.requires_grad:
+            if parameter.requires_grad and not getattr(
+                parameter, "_klab_sparse_row_adagrad", False
+            ):
                 self._buffers[parameter] = torch.zeros_like(
                     parameter, dtype=torch.bfloat16
                 )

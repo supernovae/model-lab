@@ -29,7 +29,17 @@ from klab.training.reduced_precision import (
 )
 
 _EXCLUDED_MUON_SEGMENTS = frozenset(
-    {"router", "norm", "norm1", "norm2", "pool_logits", "coarse_gate", "selector"}
+    {
+        "router",
+        "norm",
+        "norm1",
+        "norm2",
+        "pool_logits",
+        "coarse_gate",
+        "selector",
+        "mem_gate",
+        "pool",
+    }
 )
 _FUSED_QKV_NAMES = frozenset({"qkv", "qkv_proj", "wqkv", "c_attn"})
 _FUSED_GATE_UP_NAMES = frozenset(

@@ -13,6 +13,10 @@
 | `moe/layer_*/maximum_expert_fraction` | Largest per-expert assignment share for a forward. | High concentration can indicate collapse; no automatic remediation exists. |
 | `moe/layer_*/mean_topk_probability` | Mean total routing probability assigned to selected experts. | Shows how much probability mass survives Top-K selection. |
 | `engram/*` | Lookups, distinct buckets, collisions, reuse/utilization, and gate mean. | Addressing and mixing diagnostics; not retrieval accuracy. |
+| `ultramem_v2/layer_*/active_row_fraction` | Fraction of unique virtual PKM value slots accessed in the batch (`unique_slots / total_slots`). | Measures slot coverage for that layer; not retrieval accuracy. |
+| `ultramem_v2/layer_*/top1_slot_share` | Mean highest softmax weight among the selected `top_k` PKM slots per head. | High values near 1 indicate sharp slot concentration. |
+| `ultramem_v2/layer_*/key_entropy` | Mean entropy of the `top_k` softmax slot weights per head. | Tracks routing sharpness alongside `top1_slot_share`. |
+| `ultramem_v2/layer_*/gate_rms` | Root-mean-square magnitude of the SiLU memory gate `silu(x @ W_gate)`. | Monitors memory-branch gating scale during training. |
 | `attention/layer_*/available_tokens` | Causal key positions available across the forward. | Sequence-length dependent baseline for sparse selection. |
 | `attention/layer_*/selected_tokens` | Sparse key positions admitted after block selection. | Compare with available positions for the same run. |
 | `attention/layer_*/selection_ratio` | `selected_tokens / available_tokens`. | Lower means more aggressive key filtering; it does not establish quality. |
@@ -56,7 +60,7 @@ records as the status command.
 
 ## Architecture diagnostics
 
-Architecture diagnostics (`engram/*` and per-layer mixture-of-experts and
+Architecture diagnostics (`engram/*`, `ultramem_v2/*`, and per-layer mixture-of-experts and
 attention values) come from the last nonempty training microbatch before each
 validation, not an average over the update. They show how routing and addressing
 are used, not whether retrieval works. See

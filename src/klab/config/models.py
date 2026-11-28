@@ -523,6 +523,28 @@ class ModelConfig(StrictModel):
                         f"model.layers sets {slot} more than once for one block"
                     )
                 claimed[slot].update(indices)
+        # Validate shared UltraMemV2 pool groups have matching table shapes.
+        shared_ultramem: dict[str, tuple[int, int]] = {}
+        for layer_model, _ in self.layer_specs(AttentionConfig()):
+            if layer_model.ffn != "ultramem_v2":
+                continue
+            from klab.ultramem_v2 import UltraMemV2Params
+
+            um_params = UltraMemV2Params.model_validate(layer_model.ffn_params)
+            group = um_params.shared_pool_group
+            if group is None:
+                continue
+            shape = (
+                um_params.total_slots,
+                um_params.resolved_value_dim(layer_model.hidden_dim),
+            )
+            existing = shared_ultramem.get(group)
+            if existing is not None and existing != shape:
+                raise ValueError(
+                    f"ultramem_v2 shared_pool_group {group!r} requires matching "
+                    "total_slots and value_dim across layers"
+                )
+            shared_ultramem[group] = shape
         if self.memory_block_indices and (
             self.memory_block_index is not None
             or tuple(sorted(set(self.memory_block_indices)))
@@ -1679,11 +1701,22 @@ class RunConfig(StrictModel):
         if self.runtime.engine == "mlx" and self.model.output_head_rank is not None:
             raise ValueError("model.output_head_rank needs the PyTorch engine")
         if self.runtime.engine == "mlx" and (
-            self.model.layers or self.external_components
+            self.model.layers
+            or self.external_components
+            or "ultramem_v2" in self.ffn_kinds
         ):
             raise ValueError(
                 "the MLX engine builds one built-in block for every layer; "
-                "model.layers and kinds from other packages need the PyTorch engine"
+                "model.layers, ultramem_v2, and kinds from other packages need the PyTorch engine"
+            )
+        if (
+            "ultramem_v2" in self.ffn_kinds
+            and self.runtime.secondary_device_indices
+            and not self.runtime.parallel.sharded
+        ):
+            raise ValueError(
+                "ultramem_v2 multi-device training requires sharded memory parallelism "
+                "(runtime.parallel.mode: zero1, zero2, or fsdp), not replicated"
             )
         policy = self.checkpoint.retention
         if policy is not None and (

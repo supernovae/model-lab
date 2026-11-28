@@ -432,7 +432,7 @@ def _check_native_state(
     trainable = {
         name
         for name, spec in expected.items()
-        if spec.trainable and spec.alias_of is None
+        if spec.trainable and spec.alias_of is None and not spec.sparse_row_adagrad
     }
     if (
         any(type(parameter_id) is not int for parameter_id in ids)
@@ -445,6 +445,41 @@ def _check_native_state(
         raise ValueError(
             "optimizer parameter IDs do not cover canonical trainable tensors"
         )
+    sparse_expected = {
+        name: spec
+        for name, spec in expected.items()
+        if spec.sparse_row_adagrad and spec.alias_of is None
+    }
+    sparse_saved = optimizer.get("sparse_adagrad")
+    if sparse_expected:
+        if not isinstance(sparse_saved, dict) or set(sparse_saved) != set(
+            sparse_expected
+        ):
+            raise ValueError(
+                "sparse Adagrad state does not match canonical sparse tables"
+            )
+        for pool_name, spec in sparse_expected.items():
+            entry = sparse_saved[pool_name]
+            if not isinstance(entry, dict) or set(entry) != {"step", "row_sum_sq"}:
+                raise ValueError(f"invalid sparse Adagrad entry: {pool_name}")
+            pool_step = entry["step"]
+            if (
+                type(pool_step) is not int
+                or not 0 <= pool_step <= step
+                or (step == 0 and pool_step != 0)
+            ):
+                raise ValueError(f"sparse Adagrad step out of bounds: {pool_name}")
+            row_sum_sq = entry["row_sum_sq"]
+            if (
+                not isinstance(row_sum_sq, torch.Tensor)
+                or row_sum_sq.dtype != torch.float32
+                or tuple(row_sum_sq.shape) != (spec.shape[0],)
+                or not bool(torch.isfinite(row_sum_sq).all())
+                or bool((row_sum_sq < 0).any())
+            ):
+                raise ValueError(f"invalid sparse Adagrad row_sum_sq: {pool_name}")
+    elif sparse_saved is not None:
+        raise ValueError("unexpected sparse Adagrad state in checkpoint")
     ordinary_state: dict[int, dict[str, object]] = {}
     for parameter_id, values in state.items():
         if not isinstance(values, dict):
@@ -1877,7 +1912,9 @@ def restore_optimizer_state(
     A capturable or fused optimizer keeps its steps on the parameter device, which
     ``load_state_dict`` already arranged; moving them breaks its kernel.
     """
-    optimizer.load_state_dict(state)
+    optimizer.load_state_dict(
+        {"state": state["state"], "param_groups": state["param_groups"]}
+    )
     for group in optimizer.param_groups:
         if group.get("capturable", False) or group.get("fused", False):
             continue

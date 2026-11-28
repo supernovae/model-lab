@@ -122,7 +122,11 @@ def make_optimizer(
         raise ValueError("memory table optimizer policy requires token-ngram tables")
     decay, no_decay, tables, seen = [], [], [], set()
     for parameter in model.parameters():
-        if not parameter.requires_grad or id(parameter) in seen:
+        if (
+            not parameter.requires_grad
+            or getattr(parameter, "_klab_sparse_row_adagrad", False)
+            or id(parameter) in seen
+        ):
             continue
         seen.add(id(parameter))
         if custom_tables and id(parameter) in table_ids:
@@ -194,7 +198,11 @@ def make_muon_adamw(
     seen: set[int] = set()
     stream_index = 0
     for name, parameter in model.named_parameters():
-        if not parameter.requires_grad or id(parameter) in seen:
+        if (
+            not parameter.requires_grad
+            or getattr(parameter, "_klab_sparse_row_adagrad", False)
+            or id(parameter) in seen
+        ):
             continue
         seen.add(id(parameter))
         param_streams[parameter] = stream_index
@@ -450,7 +458,10 @@ def make_adafactor(
     d: float,
 ) -> torch.optim.Adafactor:
     parameters = [
-        parameter for parameter in model.parameters() if parameter.requires_grad
+        parameter
+        for parameter in model.parameters()
+        if parameter.requires_grad
+        and not getattr(parameter, "_klab_sparse_row_adagrad", False)
     ]
     return torch.optim.Adafactor(
         parameters,

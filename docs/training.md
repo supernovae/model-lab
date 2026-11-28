@@ -187,8 +187,10 @@ embeddings, output heads, gates and routers to SR-capable AdamW with separate
 are deterministically assigned across ranks for the optimizer step and synced
 with one `all_gather` per step (`fsdp` is refused for `muon_adamw` and
 `runtime.master_weight_dtype: bf16_sr`). Activation recomputation, the chunked
-output head, tied embeddings and Engram tables work as on one device; the tables
-are sharded with the rest.
+output head, tied embeddings, Engram tables and `ultramem_v2` PKM blocks work as
+on one device; Engram tables are sharded with the rest, while `ultramem_v2`
+value tables use memory parallelism (`rows_per_rank` `bf16` rows per device,
+local sparse row-wise Adagrad, and canonical full-table checkpoints).
 
 On Intel XPU every training process sees only its own card. A process that can
 see several Arc cards also holds its device memory in host RAM, so Lab sets

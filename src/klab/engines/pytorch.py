@@ -41,6 +41,14 @@ from klab.evaluation.positions import PositionLoss
 from klab.memory import DeviceMemorySpill, MemoryMonitor, SpillLimits
 from klab.model.inspection import architecture_metrics
 from klab.model.transformer import DenseLM
+from klab.model.ultramem_v2 import (
+    export_sparse_adagrad_state,
+    has_nonfinite_sparse_grads,
+    load_sparse_adagrad_state,
+    sparse_row_adagrad_pools,
+    step_sparse_row_adagrad,
+    zero_sparse_row_adagrad,
+)
 from klab.runtime import (
     make_grad_scaler,
     precision_context,
@@ -61,6 +69,7 @@ from klab.training.optimizer import (
 from klab.training.pilot_progress import current_pilot_progress, pilot_phase
 from klab.training.reduced_precision import Bf16GradientBuffers, cast_parameters_bf16
 from klab.training.trainable import apply_trainable_parameter_filter
+from klab.ultramem_v2 import ultramem_shard_context
 
 
 def _rng_state(device: torch.device, backend: str) -> dict[str, object]:
@@ -337,7 +346,13 @@ def _named_optimizer_state(
         remapped_group = dict(saved_groups[saved_group_index])
         remapped_group["params"] = list(live_groups[live_group_index]["params"])
         remapped_groups.append(remapped_group)
-    return {"state": remapped_slots, "param_groups": remapped_groups}
+    result: dict[str, object] = {
+        "state": remapped_slots,
+        "param_groups": remapped_groups,
+    }
+    if "sparse_adagrad" in saved_state:
+        result["sparse_adagrad"] = saved_state["sparse_adagrad"]
+    return result
 
 
 def state_dict_aliases(model: torch.nn.Module) -> dict[str, str]:
@@ -373,8 +388,12 @@ def _export_host_array(
 class _PyTorchWeights(WeightSource):
     def __init__(self, model: DenseLM) -> None:
         self._model = model
+        sparse_trainable = {
+            id(pool.values): pool.sparse_trainable
+            for _, pool in sparse_row_adagrad_pools(model)
+        }
         self._trainable = {
-            name: parameter.requires_grad
+            name: sparse_trainable.get(id(parameter), parameter.requires_grad)
             for name, parameter in model.named_parameters(remove_duplicate=False)
         }
         aliases = state_dict_aliases(model)
@@ -576,7 +595,13 @@ class PyTorchEngine:
         runtime = self.runtime if self.runtime is not None else self.validate(config)
         device = torch_device_for(runtime.backend, config.runtime.device_index)
         with pilot_phase("model_initialization"):
-            model = DenseLM(config.model, config.attention).to(device)
+            world_size = (
+                1 + len(config.runtime.secondary_device_indices)
+                if config.runtime.parallel.sharded
+                else 1
+            )
+            with ultramem_shard_context(0, world_size):
+                model = DenseLM(config.model, config.attention).to(device)
             if config.runtime.master_weight_dtype == "bf16_sr":
                 cast_parameters_bf16(model)
         if initial_weights is not None:
@@ -601,6 +626,7 @@ class PyTorchEngine:
                     model,
                     device,
                     self._compiled_output_head_loss,
+                    initial_weights=initial_weights,
                 )
                 model, optimizer = self._shard.model, self._shard.optimizer
             else:
@@ -786,6 +812,7 @@ class PyTorchEngine:
         if self.offload is not None and not self.offload.reset():
             raise RuntimeError("previous update retained offloaded activation storage")
         optimizer.zero_grad(set_to_none=True)
+        zero_sparse_row_adagrad(model)
         if self.gradient_buffers is not None:
             self.gradient_buffers.begin_update(update_index)
         language_sum = torch.zeros((), device=device)
@@ -809,7 +836,11 @@ class PyTorchEngine:
         if self._shard is not None:
             devices_used = min(len(active_pairs), self._shard.world_size)
             merged, replica_timings = self._shard.update(
-                active_pairs, valid_targets, lr, microbatches
+                active_pairs,
+                valid_targets,
+                lr,
+                microbatches,
+                update_index=update_index,
             )
             language_sum = merged["language_sum"]
             aux_sum = merged["aux_sum"]
@@ -1120,23 +1151,33 @@ class PyTorchEngine:
                     foreach=False,
                 )
             gradients_finite = torch.isfinite(norm) if self.scaler is None else None
+            sparse_nonfinite = has_nonfinite_sparse_grads(model)
             # One pre-step boundary checks the accumulated loss and gradients before
             # optimizer mutation. No diagnostic scalar is read per microbatch.
             synchronize(device)
             if not bool(losses_finite):
                 optimizer.zero_grad(set_to_none=True)
+                zero_sparse_row_adagrad(model)
                 raise EngineNonFiniteError("nonfinite training loss")
-            if gradients_finite is not None and not bool(gradients_finite):
+            if (gradients_finite is not None and not bool(gradients_finite)) or (
+                sparse_nonfinite and self.scaler is None
+            ):
                 optimizer.zero_grad(set_to_none=True)
+                zero_sparse_row_adagrad(model)
                 raise EngineNonFiniteError("nonfinite unscaled gradients")
             set_optimizer_learning_rate(optimizer, lr)
             if self.scaler is None:
                 optimizer.step()
+                step_sparse_row_adagrad(model, lr, update_index, config.seed)
             else:
                 old_scale = self.scaler.get_scale()
                 self.scaler.step(optimizer)
                 self.scaler.update()
                 overflow = self.scaler.get_scale() < old_scale
+                if overflow or sparse_nonfinite:
+                    zero_sparse_row_adagrad(model)
+                else:
+                    step_sparse_row_adagrad(model, lr, update_index, config.seed)
         monitor.sample("optimizer")
         if not overflow and self._replicas is not None:
             self._replicas.invalidate()
@@ -1253,8 +1294,12 @@ class PyTorchEngine:
         _, _, model, _, _ = self._ready()
         if self._shard is not None:
             # Gathered whole, on the host, by every rank together.
+            sparse_trainable = {
+                id(pool.values): pool.sparse_trainable
+                for _, pool in sparse_row_adagrad_pools(model)
+            }
             trainable = {
-                name: parameter.requires_grad
+                name: sparse_trainable.get(id(parameter), parameter.requires_grad)
                 for name, parameter in model.named_parameters(remove_duplicate=False)
             }
             return _DetachedWeights(
@@ -1278,6 +1323,10 @@ class PyTorchEngine:
             if self._shard is None
             else self._shard.optimizer_state()
         )
+        if self._shard is None:
+            sparse_state = export_sparse_adagrad_state(model)
+            if sparse_state:
+                optimizer_state["sparse_adagrad"] = sparse_state
         parameter_names = {
             stored_id: names[id(parameter)]
             for stored_group, live_group in zip(
@@ -1308,6 +1357,11 @@ class PyTorchEngine:
             self._shard.restore_optimizer_state(remapped_optimizer_state)
         else:
             restore_optimizer_state(optimizer, remapped_optimizer_state)
+            if "sparse_adagrad" in remapped_optimizer_state:
+                load_sparse_adagrad_state(
+                    model,
+                    remapped_optimizer_state["sparse_adagrad"],  # type: ignore[arg-type]
+                )
         if self.state_offload is not None:
             # Loading places state beside each parameter; return it to the host.
             self.state_offload.to_host()

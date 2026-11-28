@@ -58,6 +58,13 @@ from klab.engines.multi_device import (
     to_host,
 )
 from klab.model.transformer import DenseLM
+from klab.model.ultramem_v2 import (
+    has_nonfinite_sparse_grads,
+    is_sparse_row_adagrad_parameter,
+    sparse_row_adagrad_pools,
+    step_sparse_row_adagrad,
+    zero_sparse_row_adagrad,
+)
 from klab.runtime import release_cached_memory, synchronize, torch_device_for
 from klab.training.optimizer import build_optimizer, set_optimizer_learning_rate
 
@@ -88,8 +95,22 @@ def _route_through_call(module: torch.nn.Module) -> None:
 def shard_model(model: DenseLM, mode: str) -> DenseLM:
     """Wrap ``model`` in place for ``mode`` (``zero1``, ``zero2`` or ``fsdp``)."""
     gather_per_use = mode == "fsdp"
+    sparse_params = {
+        parameter
+        for parameter in model.parameters()
+        if is_sparse_row_adagrad_parameter(parameter)
+    }
     for block in model.blocks:
-        fully_shard(block, reshard_after_forward=gather_per_use)
+        block_ignored = (
+            {p for p in block.parameters() if p in sparse_params}
+            if sparse_params
+            else None
+        )
+        fully_shard(
+            block,
+            reshard_after_forward=gather_per_use,
+            ignored_params=block_ignored or None,
+        )
         _route_through_call(block)
     # Token memory (Engram tables) is gathered and released like a block; the
     # embedding, norm and output head, which the loss reads after the forward,
@@ -97,7 +118,11 @@ def shard_model(model: DenseLM, mode: str) -> DenseLM:
     for memory in (model.memory, *model.extra_memories.values()):
         if memory is not None:
             fully_shard(memory, reshard_after_forward=gather_per_use)
-    fully_shard(model, reshard_after_forward=False)
+    fully_shard(
+        model,
+        reshard_after_forward=False,
+        ignored_params=sparse_params or None,
+    )
     _route_through_call(model)
     for module in model.modules():
         if isinstance(module, FSDPModule):
@@ -202,7 +227,11 @@ def _assign_parameter_owners(
     trainable: list[tuple[str, torch.nn.Parameter]] = []
     seen: set[int] = set()
     for name, parameter in model.named_parameters():
-        if not parameter.requires_grad or id(parameter) in seen:
+        if (
+            not parameter.requires_grad
+            or is_sparse_row_adagrad_parameter(parameter)
+            or id(parameter) in seen
+        ):
             continue
         seen.add(id(parameter))
         trainable.append((name, parameter))
@@ -307,6 +336,7 @@ class ShardedRank:
         lr: float,
         pad_to: int,
         pad_template: Microbatch,
+        update_index: int = 0,
     ) -> dict[str, Any]:
         """ZeRO-1/ZeRO-2 for Muon+AdamW with whole-matrix rank ownership.
 
@@ -322,6 +352,7 @@ class ShardedRank:
 
         config = self.config
         self.optimizer.zero_grad(set_to_none=True)
+        zero_sparse_row_adagrad(self.model)
         param_dtype = (
             self._trainable_named[0][1].dtype
             if self._trainable_named
@@ -418,6 +449,12 @@ class ShardedRank:
 
             finite = out["losses_finite"].to(torch.int32).to(self.device)
             dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+            sparse_finite = torch.tensor(
+                0 if has_nonfinite_sparse_grads(self.model) else 1,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            dist.all_reduce(sparse_finite, op=dist.ReduceOp.MIN)
             local_sq = (
                 sum(g.float().square().sum() for g in owned_grads)
                 if owned_grads
@@ -428,7 +465,7 @@ class ShardedRank:
             synchronize(self.device)
             if not bool(finite):
                 raise EngineNonFiniteError("nonfinite training loss")
-            if not math.isfinite(norm_value):
+            if not math.isfinite(norm_value) or not bool(sparse_finite):
                 raise EngineNonFiniteError("nonfinite unscaled gradients")
 
             clip_coef = config.training.grad_clip_norm / (norm_value + 1e-6)
@@ -438,6 +475,7 @@ class ShardedRank:
 
             set_optimizer_learning_rate(self.optimizer, lr)
             self.optimizer.step()
+            step_sparse_row_adagrad(self.model, lr, update_index, config.seed)
             self.optimizer.zero_grad(set_to_none=True)
 
             # Synchronize all updated weights in one all_gather per step.
@@ -471,6 +509,7 @@ class ShardedRank:
             return out
         except BaseException:
             self.optimizer.zero_grad(set_to_none=True)
+            zero_sparse_row_adagrad(self.model)
             raise
         finally:
             synchronize(self.device)
@@ -482,17 +521,19 @@ class ShardedRank:
         lr: float,
         pad_to: int,
         pad_template: Microbatch,
+        update_index: int = 0,
     ) -> dict[str, Any]:
         """Run this rank's microbatches, then clip and apply the update."""
         if self._whole_param_zero:
             return self._update_whole_param_zero(
-                pairs, valid_targets, lr, pad_to, pad_template
+                pairs, valid_targets, lr, pad_to, pad_template, update_index
             )
         from klab.engines.pytorch import output_projection_cross_entropy
 
         config = self.config
         model = self.model
         self.optimizer.zero_grad(set_to_none=True)
+        zero_sparse_row_adagrad(model)
 
         def before_backward(index: int, count: int) -> None:
             # ZeRO-1 keeps whole gradients and reduces them once, on the last.
@@ -515,8 +556,18 @@ class ShardedRank:
             self.release()
             finite = out["losses_finite"].to(torch.int32).to(self.device)
             dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+            sparse_finite = torch.tensor(
+                0 if has_nonfinite_sparse_grads(model) else 1,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            dist.all_reduce(sparse_finite, op=dist.ReduceOp.MIN)
             norm = torch.nn.utils.clip_grad_norm_(
-                model.parameters(),
+                [
+                    p
+                    for p in model.parameters()
+                    if not is_sparse_row_adagrad_parameter(p)
+                ],
                 config.training.grad_clip_norm,
                 error_if_nonfinite=False,
                 foreach=False,
@@ -530,14 +581,16 @@ class ShardedRank:
             synchronize(self.device)
             if not bool(finite):
                 raise EngineNonFiniteError("nonfinite training loss")
-            if not math.isfinite(norm_value):
+            if not math.isfinite(norm_value) or not bool(sparse_finite):
                 raise EngineNonFiniteError("nonfinite unscaled gradients")
             set_optimizer_learning_rate(self.optimizer, lr)
             self.optimizer.step()
+            step_sparse_row_adagrad(model, lr, update_index, config.seed)
             out["grad_norm"] = norm_value
             return out
         except BaseException:
             self.optimizer.zero_grad(set_to_none=True)
+            zero_sparse_row_adagrad(model)
             raise
         finally:
             model.set_requires_gradient_sync(True)
@@ -562,25 +615,79 @@ class ShardedRank:
     def gather_weights(self) -> dict[str, torch.Tensor]:
         """Whole tensors by name, on rank 0 only; every rank must call."""
         gathered: dict[str, torch.Tensor] = {}
-        if self._whole_param_zero:
-            if self.rank == 0:
-                for name, tensor in self.model.state_dict().items():
-                    if name not in self.aliases:
-                        gathered[name] = (
-                            tensor.detach().to("cpu", copy=True).contiguous()
-                        )
-            return gathered
+        sparse_pools = dict(sparse_row_adagrad_pools(self.model))
         for name, tensor in self.model.state_dict().items():
             if name in self.aliases:
                 continue
-            whole = _full(tensor)
+            if name in sparse_pools:
+                pool = sparse_pools[name]
+                padded = torch.zeros(
+                    (pool.rows_per_rank, pool.value_dim),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                )
+                if pool.local_valid_rows > 0:
+                    padded[: pool.local_valid_rows].copy_(
+                        pool.values.data[1 : 1 + pool.local_valid_rows]
+                    )
+                send_u8 = padded.view(torch.uint8).reshape(-1)
+                recv_u8 = torch.empty(
+                    self.world_size * send_u8.numel(),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                dist.all_gather_into_tensor(recv_u8, send_u8)
+                if self.rank == 0:
+                    gathered[name] = (
+                        recv_u8.view(torch.bfloat16)
+                        .view(self.world_size * pool.rows_per_rank, pool.value_dim)[
+                            : pool.total_slots
+                        ]
+                        .detach()
+                        .to("cpu", copy=True)
+                        .contiguous()
+                    )
+                continue
+            if self._whole_param_zero:
+                if self.rank == 0:
+                    gathered[name] = tensor.detach().to("cpu", copy=True).contiguous()
+            else:
+                whole = _full(tensor)
+                if self.rank == 0:
+                    gathered[name] = whole.detach().to("cpu", copy=True).contiguous()
+        if not self._whole_param_zero:
+            self.release()
+        return gathered
+
+    def _gather_sparse_optimizer_state(self) -> dict[str, dict[str, Any]]:
+        gathered: dict[str, dict[str, Any]] = {}
+        for name, pool in sparse_row_adagrad_pools(self.model):
+            padded = torch.zeros(
+                pool.rows_per_rank, dtype=torch.float32, device=self.device
+            )
+            if pool.local_valid_rows > 0:
+                padded[: pool.local_valid_rows].copy_(
+                    pool.row_sum_sq[: pool.local_valid_rows]
+                )
+            recv = torch.empty(
+                self.world_size * pool.rows_per_rank,
+                dtype=torch.float32,
+                device=self.device,
+            )
+            dist.all_gather_into_tensor(recv, padded)
             if self.rank == 0:
-                gathered[name] = whole.detach().to("cpu", copy=True).contiguous()
-        self.release()
+                gathered[name] = {
+                    "step": int(pool.step_count),
+                    "row_sum_sq": recv[: pool.total_slots]
+                    .detach()
+                    .to("cpu", copy=True)
+                    .contiguous(),
+                }
         return gathered
 
     def gather_optimizer_state(self) -> dict[str, Any] | None:
         """The optimizer's ``state_dict`` with whole tensors, on rank 0 only."""
+        sparse_gathered = self._gather_sparse_optimizer_state()
         state = self.optimizer.state_dict()
         if self._whole_param_zero:
             packed: dict[int, dict[str, Any]] = {}
@@ -594,7 +701,13 @@ class ShardedRank:
                     )
                     for key, value in slots.items()
                 }
-            return {"state": packed, "param_groups": state["param_groups"]}
+            result: dict[str, Any] = {
+                "state": packed,
+                "param_groups": state["param_groups"],
+            }
+            if self.rank == 0 and sparse_gathered:
+                result["sparse_adagrad"] = sparse_gathered
+            return result
         whole: dict[int, dict[str, Any]] = {}
         for index in sorted(state["state"]):
             slots = state["state"][index]
@@ -609,7 +722,25 @@ class ShardedRank:
                 whole[index][key] = value
         if self.rank != 0:
             return None
-        return {"state": whole, "param_groups": state["param_groups"]}
+        result = {"state": whole, "param_groups": state["param_groups"]}
+        if sparse_gathered:
+            result["sparse_adagrad"] = sparse_gathered
+        return result
+
+    def restore_sparse_pool(
+        self, name: str, step: int, row_sum_sq: Any, offset: int
+    ) -> int:
+        """Restore one sparse Adagrad pool shard and return its checksum."""
+        pools = dict(sparse_row_adagrad_pools(self.model))
+        pool = pools[name]
+        shard = _unpack_tensor(row_sum_sq)
+        if tuple(shard.shape) != (pool.local_valid_rows,):
+            raise ValueError(
+                f"sparse Adagrad state for {name!r}: rank {self.rank} received "
+                f"{tuple(shard.shape)}, expected {(pool.local_valid_rows,)}"
+            )
+        pool.load_sparse_state({"step": step, "row_sum_sq": shard})
+        return _checksum(pool.row_sum_sq[: pool.local_valid_rows], offset)
 
     def _owner_of_index(self, index: int) -> int:
         parameter = self._restore_parameters()[index]
@@ -692,6 +823,7 @@ def build_worker_rank(
     store: dist.Store,
     state: dict[str, torch.Tensor],
     *,
+    sparse_state: dict[str, Any] | None = None,
     built: Callable[[], None] = lambda: None,
 ) -> ShardedRank:
     """Build a non-primary rank's model on ``device`` and shard it.
@@ -702,7 +834,19 @@ def build_worker_rank(
     pins a whole second copy of the weights on the device (4.7 GiB a card for a
     1.2B-parameter model, which was the headroom a resume needed).
     """
-    replica = build_replica(config, device, state)
+    unpacked_sparse = (
+        {name: _unpack_tensor(value) for name, value in sparse_state.items()}
+        if sparse_state is not None
+        else None
+    )
+    replica = build_replica(
+        config,
+        device,
+        state,
+        shard_rank=rank,
+        world_size=world_size,
+        sparse_state=unpacked_sparse,
+    )
     built()
     model, compiled_loss = replica.model, replica.compiled_output_head_loss
     del replica
@@ -720,6 +864,7 @@ def _shard_worker_main(
     world_size: int,
     rendezvous_port: int,
     state: dict[str, torch.Tensor],
+    sparse_state: dict[str, Any] | None = None,
 ) -> None:
     """A non-primary rank: build its shard of the model, then obey commands."""
     try:
@@ -735,12 +880,15 @@ def _shard_worker_main(
             world_size,
             store,
             state,
+            sparse_state=sparse_state,
             built=lambda: connection.send(("built", None)),
         )
         # Not ``del``: the spawned process's arguments hold this same dict, and its
         # tensors are the primary's weights in shared memory, a whole host copy that
         # would otherwise stay mapped for the life of the worker.
         state.clear()
+        if sparse_state is not None:
+            sparse_state.clear()
         connection.send(("ready", None))
     except Exception:  # noqa: BLE001 - the primary reports the rank's error
         report_failure(connection)
@@ -763,6 +911,8 @@ def _shard_worker_main(
                 result = worker.gather_optimizer_state()
             elif command == "restore_slot":
                 result = worker.restore_slot(*message[1:])
+            elif command == "restore_sparse":
+                result = worker.restore_sparse_pool(*message[1:])
             elif command == "restore_finish":
                 worker.restore_finish(message[1])
             else:
@@ -782,12 +932,19 @@ class ShardGroup:
         model: DenseLM,
         device: torch.device,
         compiled_output_head_loss: Any = None,
+        initial_weights: Any = None,
     ) -> None:
         indices = config.runtime.secondary_device_indices
         self.world_size = 1 + len(indices)
+        sparse_names = {
+            name
+            for name, parameter in model.named_parameters(remove_duplicate=False)
+            if is_sparse_row_adagrad_parameter(parameter)
+        }
         state = {
             name: tensor.detach().cpu().share_memory_()
             for name, tensor in model.state_dict().items()
+            if name not in sparse_names
         }
         self.replicas: list[ReplicaProcess] = []
         self.rank: ShardedRank | None = None
@@ -803,6 +960,21 @@ class ShardGroup:
                 wait_for_workers=False,
             )
             for rank, device_index in enumerate(indices, start=1):
+                worker_sparse: dict[str, Any] | None = None
+                if initial_weights is not None and sparse_names:
+                    worker_sparse = {}
+                    for name in sorted(sparse_names):
+                        full = initial_weights[name]
+                        total_slots = int(full.shape[0])
+                        rows_per_rank = math.ceil(total_slots / self.world_size)
+                        start = rank * rows_per_rank
+                        end = min(total_slots, start + rows_per_rank)
+                        shard = (
+                            full[start:end]
+                            if isinstance(full, torch.Tensor)
+                            else torch.from_numpy(np.ascontiguousarray(full[start:end]))
+                        )
+                        worker_sparse[name] = _pack_tensor(shard)
                 self.replicas.append(
                     spawn_replica_process(
                         _shard_worker_main,
@@ -814,6 +986,7 @@ class ShardGroup:
                             self.world_size,
                             store.port,
                             state,
+                            worker_sparse,
                         ),
                         backend,
                         device_index,
@@ -888,6 +1061,8 @@ class ShardGroup:
         valid_targets: int,
         lr: float,
         microbatches: list[Microbatch],
+        *,
+        update_index: int = 0,
     ) -> tuple[dict[str, Any], dict[str, float]]:
         """One optimizer update over ``active_pairs``, dealt round-robin to the ranks.
 
@@ -905,9 +1080,18 @@ class ShardGroup:
         started = time.perf_counter()
         local, replies = self.run(
             "update",
-            lambda: self.rank.update(slices[0], valid_targets, lr, pad_to, template),
+            lambda: self.rank.update(
+                slices[0], valid_targets, lr, pad_to, template, update_index
+            ),
             [
-                (slices[index + 1], valid_targets, lr, pad_to, template)
+                (
+                    slices[index + 1],
+                    valid_targets,
+                    lr,
+                    pad_to,
+                    template,
+                    update_index,
+                )
                 for index in range(len(self.replicas))
             ],
         )
@@ -952,7 +1136,55 @@ class ShardGroup:
                 merged[index] = {
                     key: _unpack_tensor(value) for key, value in slots.items()
                 }
-        return {"state": merged, "param_groups": local["param_groups"]}
+        result: dict[str, Any] = {
+            "state": merged,
+            "param_groups": local["param_groups"],
+        }
+        if "sparse_adagrad" in local:
+            result["sparse_adagrad"] = local["sparse_adagrad"]
+        return result
+
+    def _restore_sparse_adagrad(self, sparse_state: dict[str, Any]) -> None:
+        assert self.rank is not None
+        pools = dict(sparse_row_adagrad_pools(self.rank.model))
+        if set(sparse_state) != set(pools):
+            raise ValueError(
+                "saved sparse Adagrad pool names differ from the live model: "
+                f"saved={sorted(sparse_state)}, live={sorted(pools)}"
+            )
+        for name in sorted(sparse_state):
+            entry = sparse_state[name]
+            step = int(entry["step"])
+            full = entry["row_sum_sq"].detach().cpu().contiguous()
+            if full.dtype != torch.float32 or full.ndim != 1:
+                raise ValueError(f"invalid sparse Adagrad row_sum_sq for {name!r}")
+            if not bool(torch.isfinite(full).all()) or bool((full < 0).any()):
+                raise ValueError(
+                    f"checkpoint sparse Adagrad state for {name!r} is invalid"
+                )
+            total_slots = full.shape[0]
+            rows_per_rank = math.ceil(total_slots / self.world_size)
+            slices = []
+            offsets = []
+            for r in range(self.world_size):
+                start = r * rows_per_rank
+                end = min(total_slots, start + rows_per_rank)
+                slices.append(full[start:end])
+                offsets.append(start)
+            mine, theirs = self.run(
+                "restore_sparse",
+                lambda name=name, step=step, piece=slices[0]: (
+                    self.rank.restore_sparse_pool(name, step, piece, 0)
+                ),
+                [
+                    (name, step, _pack_tensor(slices[r]), offsets[r])
+                    for r in range(1, self.world_size)
+                ],
+            )
+            if (sum([mine, *theirs]) & _CHECKSUM_MASK) != _checksum(full):
+                raise ValueError(
+                    f"restored sparse Adagrad state for {name!r} differs from checkpoint"
+                )
 
     def restore_optimizer_state(self, state: dict[str, Any]) -> None:
         """Hand every rank its part of each entry of ``state``; no collective runs.
@@ -1024,6 +1256,8 @@ class ShardGroup:
                 lambda: self.rank.restore_finish(state["param_groups"]),
                 [(state["param_groups"],)] * workers,
             )
+            if "sparse_adagrad" in state:
+                self._restore_sparse_adagrad(state["sparse_adagrad"])
             return
         for index in sorted(state["state"]):
             slots = state["state"][index]
@@ -1082,6 +1316,8 @@ class ShardGroup:
             lambda: self.rank.restore_finish(state["param_groups"]),
             [(state["param_groups"],)] * workers,
         )
+        if "sparse_adagrad" in state:
+            self._restore_sparse_adagrad(state["sparse_adagrad"])
 
     def close(self) -> None:
         stop_replica_processes(self.replicas)

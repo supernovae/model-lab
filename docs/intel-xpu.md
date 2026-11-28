@@ -215,3 +215,11 @@ card) do not fit a 32 GiB card and now say so. Micro-batch 2 is no faster than
 micro-batch 1 here (36.0k against 36.5k tokens per second), so stay at micro-batch
 1 with `zero1`. Larger tables need a mode that shards more than the optimizer
 state (`zero2`, `fsdp`); that is not measured here.
+
+For memory-bound or multi-card Arc Pro B70 runs, Lab also ships four XPU-friendly
+training capabilities documented in their respective guides:
+
+- **FFN-only recomputation with FlexAttention:** `runtime.memory.activation_checkpointing.strategy: ffn_only` wraps only the feed-forward sub-block so `attention.implementation: flex` and `runtime.compile_transformer_blocks: true` combine without triggering `pytorch/pytorch#166926` ([activation recomputation](memory.md#activation-recomputation)).
+- **Pure BF16 master weights with stochastic rounding:** `runtime.master_weight_dtype: bf16_sr` halves resident weight memory (2 bytes/param) under `replicated`, `zero1`, and `zero2` with resume-exact FP32-register updates ([reduced-precision storage](memory.md#reduced-precision-storage)).
+- **Hybrid Muon+AdamW:** `optimizer.name: muon_adamw` runs 5-step BF16 Newton-Schulz Muon on 2D hidden block matrices (splitting fused QKV and SwiGLU gate/up slices) with whole-matrix rank ownership under `zero1` and `zero2` over `xccl` ([sharded training](training.md#shard-the-model-across-the-devices)).
+- **UltraMemV2 Product-Key Memory (`ffn.ultramem_v2`):** static-shape Tucker-core PKM blocks with `bf16` memory-parallel sharding across XPU ranks (`rows_per_rank` rows per card, compact activation collectives, local FP32 sparse row-wise Adagrad, and zero dense gradient or Adam/Muon moment bytes) ([UltraMemV2](architecture.md#ultramemv2-product-key-memory)).
