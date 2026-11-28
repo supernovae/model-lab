@@ -23,11 +23,12 @@ from klab.corpus.export import authenticate_release_export
 from klab.corpus.shards import Single, declare_stage
 from klab.data.datasets import iter_documents
 from klab.data.sources import verify_snapshot
+from klab.data.tokenizer_fit_checkpoint import FitCheckpoint, FittedTokenizer
 from klab.progress import progress_phase
 from klab.result_publication import sync_directory
 from klab.safe_io import rename_noreplace
 from klab.training.manifest import sha256_file
-from klab.verification_proofs import writable_by_others
+from klab.verification_proofs import artifact_fingerprint, writable_by_others
 from klab.workspace_cleanup import workspace_lock
 
 FIT_STAGE = declare_stage(
@@ -38,6 +39,7 @@ FIT_STAGE = declare_stage(
 )
 
 if TYPE_CHECKING:
+    from klab.corpus.export import AuthenticatedExport
     from klab.data.tokenizer_sampling import Selection
     from klab.verification_proofs import ProofStore, VerificationMode
 
@@ -98,10 +100,14 @@ def _atomic_json(path: Path, value: object) -> None:
     temporary.replace(path)
 
 
+def _fit_workspace(output: Path) -> Path:
+    return output.parent.resolve() / f".{output.name}.tokenizer-work"
+
+
 @contextmanager
 def _fit_staging(output: Path) -> Iterator[Path]:
     """Serialize fitting and publication using the lock in a private sibling."""
-    work = output.parent.resolve() / f".{output.name}.tokenizer-work"
+    work = _fit_workspace(output)
     missing = []
     parent = work.parent
     while not parent.exists():
@@ -152,7 +158,10 @@ def _matching_fit(
     config: TokenizerTrainConfig,
     contract: dict,
     selection: Selection | None,
+    checkpoint: FitCheckpoint | None,
 ) -> bool:
+    if checkpoint is not None and checkpoint.load(directory, audited=True) is not None:
+        return True
     tokenizer = directory / "tokenizer.json"
     manifest_path = directory / "tokenizer_manifest.json"
     if directory.is_symlink() or any(
@@ -210,16 +219,40 @@ def _published_fit(
     config: TokenizerTrainConfig,
     contract: dict,
     selection: Selection | None,
+    checkpoint: FitCheckpoint | None,
 ) -> Path | None:
     if not (output.exists() or output.is_symlink()):
         return None
-    if not _matching_fit(output, config, contract, selection):
+    if not _matching_fit(output, config, contract, selection, checkpoint):
         raise FileExistsError(
             f"tokenizer output at {output} has different or unverifiable training provenance; "
             "use a new output directory, or reference the existing tokenizer explicitly"
         )
     sync_directory(output.parent)
     return output / "tokenizer.json"
+
+
+def _reuse_export_fit(
+    output: Path, export: AuthenticatedExport, checkpoint: FitCheckpoint
+) -> Path | None:
+    """Use a complete result for the current frozen export without sampling it again."""
+    if checkpoint.load(output, audited=True) is not None:
+        export.require_unchanged()
+        sync_directory(output.parent)
+        return output / "tokenizer.json"
+    if checkpoint.load(_fit_workspace(output) / "artifact", audited=True) is None:
+        return None
+    with _fit_staging(output) as stage:
+        export.require_unchanged()
+        if checkpoint.load(output, audited=True) is not None:
+            sync_directory(output.parent)
+            return output / "tokenizer.json"
+        if (
+            checkpoint.load(stage, audited=True) is not None
+            and {file.name for file in _staged_members(stage)} == _FIT_FILES
+        ):
+            return _publish_fit(stage, output, reused=True)
+    return None
 
 
 def load_tokenizer(path: Path) -> Tokenizer:
@@ -486,7 +519,6 @@ def _verify_local_fit(
     path, dataset, manifest, digest, *, proof_store, verification_mode
 ):
     from klab.data.verification import verify_file
-    from klab.verification_proofs import artifact_fingerprint
 
     assert dataset.train_path is not None
     proof = verify_file(
@@ -624,6 +656,20 @@ def train_tokenizer(
         raise ValueError(
             "corpus export vocabulary size does not match tokenizer request"
         )
+    checkpoint = None
+    recovery_store = proof_store if verification_mode == "verified_reuse" else None
+    if recovery_store is not None and verified_export is not None:
+        checkpoint = FitCheckpoint(
+            recovery_store,
+            output,
+            {
+                "config": config.model_dump(mode="json"),
+                "export": corpus_export,
+                "generation": verified_export.generation,
+            },
+        )
+        if published := _reuse_export_fit(output, verified_export, checkpoint):
+            return published
     source_manifest_sha256 = _snapshot_digest(config)
     whole_documents = config.dataset.source in {"local_text", "snapshot"}
     stats: dict[str, object] = {}
@@ -692,35 +738,56 @@ def train_tokenizer(
             else {}
         ),
     }
-    if published := _published_fit(output, config, training_contract, selection):
+    if recovery_store is not None and checkpoint is None:
+        checkpoint = FitCheckpoint(
+            recovery_store,
+            output,
+            {"contract": training_contract, "license": config.dataset.license},
+        )
+    if published := _published_fit(
+        output, config, training_contract, selection, checkpoint
+    ):
         return published
     with _fit_staging(output) as stage:
-        if published := _published_fit(output, config, training_contract, selection):
+        if published := _published_fit(
+            output, config, training_contract, selection, checkpoint
+        ):
             return published
+        fitted = None
         if stage.exists() or stage.is_symlink():
             members = _staged_members(stage)
             if {file.name for file in members} == _FIT_FILES and _matching_fit(
-                stage, config, training_contract, selection
+                stage, config, training_contract, selection, checkpoint
             ):
+                if verified_export is not None:
+                    verified_export.require_unchanged()
                 return _publish_fit(stage, output, reused=True)
+            fitted = checkpoint.load(stage) if checkpoint is not None else None
             # The lock protects these known files from other fit attempts.
             for file in members:
-                file.unlink()
-            stage.rmdir()
-        stage.mkdir()
-        _fit_tokenizer(config, stage, training_contract, stats, selection)
-        return _publish_fit(stage, output, reused=False)
+                if fitted is None or file.name != "tokenizer.json":
+                    file.unlink()
+        else:
+            stage.mkdir()
+        _fit_tokenizer(
+            config,
+            stage,
+            training_contract,
+            stats,
+            selection,
+            checkpoint=checkpoint,
+            fitted=fitted,
+        )
+        if verified_export is not None:
+            verified_export.require_unchanged()
+        return _publish_fit(stage, output, reused=fitted is not None)
 
 
-def _fit_tokenizer(
+def _train_bpe(
     config: TokenizerTrainConfig,
-    stage: Path,
-    training_contract: dict,
     stats: dict[str, object],
     selection: Selection | None,
-) -> None:
-    json_path = stage / "tokenizer.json"
-    manifest_path = stage / "tokenizer_manifest.json"
+) -> Tokenizer:
     selected = int(stats["selected"])
     selected_input_bytes = int(stats["bytes"])
     tokenizer = Tokenizer(BPE(unk_token="<unk>"))
@@ -777,22 +844,10 @@ def _fit_tokenizer(
         )
     if [tokenizer.token_to_id(token) for token in SPECIAL_TOKENS] != [0, 1, 2, 3]:
         raise RuntimeError("tokenizer special token IDs are not the required 0..3")
-    sampling_audit = None
-    if config.sampling is not None:
-        from klab.data.tokenizer_sampling import audit
+    return tokenizer
 
-        assert selection is not None
-        sampling_audit = audit(config, tokenizer, selection=selection)
-        if any(
-            group["unknown_tokens"] or group["roundtrip_failures"]
-            for group in sampling_audit["strata"].values()
-        ) or any(
-            not probe["roundtrip"] or probe["unknown_tokens"]
-            for probe in sampling_audit["fixed_probes"].values()
-        ):
-            raise ValueError(
-                "tokenizer audit found unknown tokens or failed exact roundtrip"
-            )
+
+def _write_fitted_tokenizer(tokenizer: Tokenizer, json_path: Path) -> FittedTokenizer:
     with progress_phase(
         "tokenizer_artifact_serialization",
         completed_work=0,
@@ -802,7 +857,8 @@ def _fit_tokenizer(
         tokenizer.save(str(json_path))
         with json_path.open("rb") as artifact:
             os.fsync(artifact.fileno())
-        artifact_bytes = json_path.stat().st_size
+        generation = artifact_fingerprint(json_path)
+        artifact_bytes = generation[0][4]
         progress.update(
             completed_work=artifact_bytes,
             total_work=artifact_bytes,
@@ -819,6 +875,8 @@ def _fit_tokenizer(
         raw_counters={"artifact": "tokenizer.json"},
     ) as progress:
         content_sha256 = sha256_file(json_path)
+        fitted = FittedTokenizer(content_sha256, generation)
+        fitted.require_unchanged(json_path)
         progress.update(
             completed_work=artifact_bytes,
             total_work=artifact_bytes,
@@ -828,6 +886,52 @@ def _fit_tokenizer(
                 "artifact_bytes": artifact_bytes,
             },
         )
+    return fitted
+
+
+def _fit_tokenizer(
+    config: TokenizerTrainConfig,
+    stage: Path,
+    training_contract: dict,
+    stats: dict[str, object],
+    selection: Selection | None,
+    *,
+    checkpoint: FitCheckpoint | None,
+    fitted: FittedTokenizer | None,
+) -> None:
+    json_path = stage / "tokenizer.json"
+    manifest_path = stage / "tokenizer_manifest.json"
+    if fitted is None:
+        tokenizer = _train_bpe(config, stats, selection)
+        fitted = _write_fitted_tokenizer(tokenizer, json_path)
+        if checkpoint is not None:
+            checkpoint.record(stage, fitted)
+    else:
+        with progress_phase(
+            "tokenizer_native_fit_reuse",
+            completed_work=1,
+            total_work=1,
+            unit="trainer_calls",
+        ):
+            tokenizer = load_tokenizer(json_path)
+            fitted.require_unchanged(json_path)
+    sampling_audit = None
+    if config.sampling is not None:
+        from klab.data.tokenizer_sampling import audit
+
+        assert selection is not None
+        sampling_audit = audit(config, tokenizer, selection=selection)
+        if any(
+            group["unknown_tokens"] or group["roundtrip_failures"]
+            for group in sampling_audit["strata"].values()
+        ) or any(
+            not probe["roundtrip"] or probe["unknown_tokens"]
+            for probe in sampling_audit["fixed_probes"].values()
+        ):
+            raise ValueError(
+                "tokenizer audit found unknown tokens or failed exact roundtrip"
+            )
+    fitted.require_unchanged(json_path)
     with progress_phase(
         "tokenizer_manifest_serialization",
         completed_work=0,
@@ -837,7 +941,7 @@ def _fit_tokenizer(
         _atomic_json(
             manifest_path,
             {
-                "sha256": content_sha256,
+                "sha256": fitted.sha256,
                 "training_contract": training_contract,
                 **(
                     {"sampling_audit": sampling_audit}
@@ -849,7 +953,7 @@ def _fit_tokenizer(
                 in {"local_chat", "local_text", "snapshot", "huggingface"}
                 else None,
                 "requested_vocab_size": config.vocab_size,
-                "vocab_size": actual,
+                "vocab_size": tokenizer.get_vocab_size(),
                 "special_ids": {
                     token: tokenizer.token_to_id(token) for token in SPECIAL_TOKENS
                 },
@@ -859,9 +963,9 @@ def _fit_tokenizer(
                 "source": config.dataset.source,
                 "revision": config.dataset.revision,
                 "split": "train",
-                "selected_documents": selected,
+                "selected_documents": stats["selected"],
                 "input_byte_budget_utf8": training_contract["input_byte_budget_utf8"],
-                "selected_input_bytes_utf8": selected_input_bytes,
+                "selected_input_bytes_utf8": stats["bytes"],
                 "content_digest_sha256": stats["digest"],
                 "source_manifest_sha256": training_contract["source_manifest_sha256"],
                 **(
@@ -882,3 +986,5 @@ def _fit_tokenizer(
                 "artifact_bytes": manifest_bytes,
             },
         )
+    if checkpoint is not None:
+        checkpoint.record(stage, fitted, audited=True)

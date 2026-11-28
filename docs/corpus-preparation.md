@@ -4283,7 +4283,7 @@ I/O remain unmeasured.
 | `finalize-family-inventory` | Receipted native merge windows at 64 MiB of combined input, with document and candidate offsets. Completed preparation can reuse the release's authenticated family inventory. | Verify the frozen candidate bundle and committed output prefix. Resume the ordered merge from the saved offsets, or republish the authenticated retained inventory. | See [native family finalization measurements](#native-family-finalization-measurements). |
 | Near-duplicate screen | Verified held-out and sample shingle evidence per range, plus training offsets and accumulators every 200,000 training records by default. | Reuse evidence and rebuild the in-memory tables. Read source ranges with missing or damaged evidence and screen the uncommitted training suffixes. | See [near-duplicate evidence measurements](#near-duplicate-evidence-measurements). The historical 6.7M-document Workshop screen took 1–2 h on one core. [#491](https://github.com/supernovae/model-lab/pull/491) |
 | Seeded tokenizer sample and verification | TRAIN lineage, rank histogram, and candidate range receipts with `--scratch-dir` on `tokenizer train` and `tokenizer verify`. | Reuse completed ranges and scan missing or damaged ranges. Reassemble the sample and read its selected payloads. A run without scratch does its own selection scans. | 13 s at 12 workers on a warm-page-cache synthetic 11.9 GB, 2M-document release with a 32 MiB fit quota. This measures selection. [#499](https://github.com/supernovae/model-lab/pull/499) |
-| Tokenizer fit and bakeoff | Complete staged tokenizer and provenance, published together, or completed bakeoff artifacts. | Verify and publish a matching staged pair without fitting again. A stop before both staged files are complete repeats the native fit. Concurrent fits coordinate on the destination and publication preserves an existing destination. | A 16 MiB synthetic fit took 1.04 s, and its retry after a stop inside BPE spent 1.03 s in the trainer call. See [the fitting measurements](#tokenizer-fit-timings). |
+| Tokenizer fit and bakeoff | Signed fitted tokenizer, then the complete audited artifact pair, or completed bakeoff artifacts. | Repeat an unfinished native fit or audit. A receipt-backed retry reuses an unchanged fitted tokenizer, then publishes the audited pair. Concurrent fits coordinate on the destination and publication preserves an existing destination. | A 16 MiB synthetic fit took 1.04 s, and its retry after a stop inside BPE spent 1.03 s in the trainer call. See [the fitting measurements](#tokenizer-fit-timings). |
 | `materialize-mixture` | Authenticated output prefixes, index event segments and a reusable content token cache. Default commit thresholds are 4,096 candidates, 64 MiB or 30 s. | Verify committed bytes in place, trim the uncommitted tail, restore index state, and continue writing the same files. Reuse unchanged token encodings. | 24.2 s cold and 12.9 s with warm token cache on a synthetic 210M-token mixture. [Build and checkpoint measurements](token-store.md#mixture-speed) |
 | `verify-mixture`, `--reseal`, and `--audit` | Signed completion binds the exact token and record generations. Referenced schedules also verify their segment closure. | Routine verification reuses the signed output check. `--cold` and `--reseal` check output bytes. `--audit` reruns an independent schedule in fresh scratch with token reuse disabled. | See [mixture handoff measurements](#mixture-handoff-measurements). A historical full audit took 94 min. [#521](https://github.com/supernovae/model-lab/pull/521) |
 
@@ -4774,12 +4774,18 @@ per token; it refuses to publish on a failure. No validation or test document is
 used.
 
 The fit writes the tokenizer and manifest in a private sibling workspace and
-publishes them together. A retry at the same output verifies the training
-contract and file digest, and reruns the sample audit on the reused selection.
-A complete staged pair skips BPE. If the stop left only partial staging, the
-retry rebuilds that fit. Keep the sibling workspace while retrying. The command
-preserves an occupied destination and refuses an unverifiable published pair,
-including partial outputs left by older versions.
+publishes them together. Receipt-backed operation seals the fitted tokenizer
+before the sample audit and seals the complete pair after the audit. The local
+receipts bind the verified training contract, implementation and exact file
+generations. A retry verifies its input contract and resumes at the next
+unfinished step. When the audited pair matches its receipt, the retry can
+publish or reopen it directly. For an unchanged authenticated Corpus export,
+that path also skips sample selection and its payload reads. An interruption
+inside the native BPE call still replays that call. On receipt misses, a
+complete pair can pass independent digest and sample audit checks. Keep the
+sibling workspace while retrying.
+The command preserves an occupied destination and refuses an unverifiable
+published pair, including partial outputs left by older versions.
 
 #### Tokenizer fit timings
 
@@ -4811,8 +4817,8 @@ indexed-read change below.
 SIGKILL stopped the trainer after it consumed the input iterator's documents
 and before it returned. The retry fed all 16,766,888 selected bytes again.
 The sample and tokenizer digests matched across runs. Observed peak RSS was
-379 MiB on the baseline and 376 MiB with one selection per attempt. Production
-fit, audit and recovery costs remain unmeasured. [#485](https://github.com/supernovae/model-lab/issues/485)
+379 MiB on the baseline and 376 MiB with one selection per attempt.
+[#485](https://github.com/supernovae/model-lab/issues/485)
 
 In a separate publication test on NVMe, SIGKILL stopped fits on an
 8,192-document synthetic release with a 16 MiB quota and a 2,048-token
@@ -4824,6 +4830,34 @@ published the same tokenizer and manifest bytes as an uninterrupted fit.
 | --- | ---: | ---: | ---: |
 | After writing the tokenizer, before its manifest | 120,508 | 1.787 s | 3.276 s |
 | After syncing both files, before publishing | 124,141 | 0 s | 1.372 s |
+
+##### Retained tokenizer fit and audit recovery
+
+The [retained Workshop release](#retained-release-audit-and-receipt-reuse)
+supplied 158,094 selected training documents and 536,669,666 fit bytes for
+its pinned 32,768-token vocabulary. The fresh CLI run took 520.55 s on
+CPU with NVMe input and scratch. It spent 130.2 s refreshing the export
+receipt once, 277.59 s building and reading the first selection, and
+93.87 s in the native BPE call. Peak RSS was 4.28 GB. Later attempts reused
+the export receipt and the stage receipts in 1.7 GiB of sampling scratch.
+
+| Stop point | Next attempt through its measured boundary | BPE time on that attempt |
+| --- | ---: | ---: |
+| Native BPE had consumed all fit input | 123.96 s through the first audit read | 82.85 s |
+| Audit after the fitted tokenizer was sealed | 50.47 s through the audited staged pair | 0 s |
+| Audited pair sealed before publication | 1.48 s inside the CLI through publication | 0 s |
+
+The native stop left no fitted artifact. Its retry fed the full sample again.
+The audit retry reused the fit and spent 9.12 s in the sample audit. Its
+remaining time was chiefly selection and input checks. The final publication
+read 5.24 MB logically and zero device bytes. It skipped selection, data
+replay, BPE and audit. A separate complete CLI reopen took 2.02 s, compared
+with 51.05 s on the prior implementation with warm sampling receipts.
+The timings are single retained-workload runs under the observed host cache.
+The uninterrupted and recovered tokenizer and manifest were byte-identical.
+The tokenizer SHA-256 was
+`2cfae2b54f7c03bacbba4b101f8bb00cb534791c061c8d8ae3e2b80dd93e95a4`.
+[#485](https://github.com/supernovae/model-lab/issues/485)
 
 #### Indexed reads and sequential scans
 
