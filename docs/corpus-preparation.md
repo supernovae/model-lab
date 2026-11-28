@@ -2505,8 +2505,14 @@ klab --work-dir WORK corpus audit RELEASE --scratch-dir /fast/disk --workers 16
   For published source snapshots that verify files by SHA-256, a receipt-backed
   retry reuses completed file checks of at least 64 MiB at the same path and
   file generation. A complete snapshot receipt still requires the snapshot's
-  declared inventory and adapter checks. Wikimedia verification uses its own
-  replay checks, and an explicit cold check reads the evidence again.
+  declared inventory and adapter checks. The receipt-backed path reuses one
+  decoded manifest for identity and dependency binding, then independently
+  hashes the manifests again and checks their filesystem generations before
+  returning. Release verification retains the declarations and file inventories
+  for replay. It retains retrieval evidence for releases that declare
+  record-admission checks.
+  Wikimedia verification uses its own replay checks, and an explicit cold
+  check reads the evidence again.
 
   When a complete proof is missing, receipt-backed build and release checks
   can reuse independently signed SHA-256 checks of files at least 64 MiB.
@@ -3073,6 +3079,35 @@ These single trials used four workers and the host's existing cache.
 The snapshot identity and rights checks passed through to the same
 boundary. Production row and lineage replay, interruption inside a
 snapshot, freeze and export remain under [#485](https://github.com/supernovae/model-lab/issues/485).
+
+##### Source manifest reuse
+
+The retained release's 33 snapshot manifests total 4.13 GB. The
+largest is 993 MB. The receipt-backed comparison checks those same
+snapshots and their source declarations and rights. It stops before
+span indexing. Each revision first verifies the snapshots with a
+private proof namespace seeded with the same per-file receipts.
+The warm pass uses the snapshot receipts that revision just signed.
+
+The new verifier decodes the primary manifest once when constructing
+its signed proof binding. It independently rehashes the bound manifests
+and checks file generations before returning. This detects an edit
+during reuse even when the filesystem does not expose it through the
+observed timestamps. For ordinary release verification, the decoded
+acquisition details are dropped before moving to the next source.
+The active source manifest still determines peak memory.
+
+| Source check | Wall time before / after | Logical reads before / after | Peak RSS before / after |
+| --- | ---: | ---: | ---: |
+| Publish snapshot receipts | 129.69 / 58.31 s | 46.09 / 17.20 GB | 12.62 / 7.40 GiB |
+| Reuse 33 snapshot receipts | 92.09 / 21.65 s | 37.45 / 8.56 GB | 10.87 / 4.05 GiB |
+
+Both revisions verified the same snapshot identities, file inventories
+and rights. These are single NVMe trials with the host's page cache in
+place. The warm passes attributed zero storage reads to the process.
+Logical reads on the warm path fell from 9.07 to 2.07 times the manifest
+volume. Hosts refresh receipts for the changed verifier domains on
+first use. Per-file SHA-256 receipts remain eligible for reuse.
 
 #### Frozen document assignment verification
 

@@ -1202,6 +1202,7 @@ def test_admission_reuses_verified_snapshot_and_rejects_changed_bytes(
 ) -> None:
     from klab.corpus import acquisition, release_verify
     from klab.corpus.admission_draft import draft_admission_manifest
+    from klab.experiments import artifacts
     from klab.training import manifest
     from klab.verification_proofs import ProofStore
 
@@ -1316,6 +1317,37 @@ def test_admission_reuses_verified_snapshot_and_rejects_changed_bytes(
             project, work, template, document, work / "second.json"
         )
     assert first["sha256"] == second["sha256"]
+    manifest_path = snapshot / "manifest.json"
+    original_manifest = manifest_path.read_bytes()
+    fingerprint = artifacts.artifact_fingerprint
+    snapshot_stamp = fingerprint(snapshot)
+    lookup = proof_store.lookup
+
+    def edit_after_proof_lookup(binding):
+        hit = lookup(binding)
+        if hit:
+            manifest_path.write_bytes(original_manifest[:-1] + b" ")
+        return hit
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(proof_store, "lookup", edit_after_proof_lookup)
+            # Model a filesystem whose stat metadata does not expose this edit.
+            fault.setattr(
+                artifacts,
+                "artifact_fingerprint",
+                lambda path: snapshot_stamp if path == snapshot else fingerprint(path),
+            )
+            with pytest.raises(
+                ValueError, match="artifact changed during verification"
+            ):
+                verify_snapshot(
+                    snapshot,
+                    proof_store=proof_store,
+                    verification_mode="verified_reuse",
+                )
+    finally:
+        manifest_path.write_bytes(original_manifest)
     guide = file_root / "guide.md"
     guide.write_bytes(b"B" + guide.read_bytes()[1:])
     with pytest.raises(ValueError, match="mismatch"):

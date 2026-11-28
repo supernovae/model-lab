@@ -116,24 +116,37 @@ def _verification_operation():
         _verified_releases.reset(token)
 
 
-_snapshot_receipts: ContextVar[dict[Path, dict[str, Any]] | None] = ContextVar(
-    "release_snapshot_receipts", default=None
+_snapshot_receipts: ContextVar[dict[tuple[Path, bool], dict[str, Any]] | None] = (
+    ContextVar("release_snapshot_receipts", default=None)
 )
 
 
 def _verified_snapshot(
-    path: Path, *, proof_store: ProofStore | None, verification_mode: VerificationMode
+    path: Path,
+    *,
+    proof_store: ProofStore | None,
+    verification_mode: VerificationMode,
+    include_retrieval: bool,
 ) -> dict[str, Any]:
     from klab.corpus.acquisition import verify_snapshot
 
     memo = _snapshot_receipts.get()
-    if memo is not None and path in memo:
-        return memo[path]
-    receipt = verify_snapshot(
+    key = path, include_retrieval
+    if memo is not None and key in memo:
+        return memo[key]
+    manifest = verify_snapshot(
         path, proof_store=proof_store, verification_mode=verification_mode
     )
+    # Release replay needs the declaration and file inventory. Drop acquisition
+    # details such as selected-row evidence before verifying the next source.
+    receipt = {
+        name: manifest[name]
+        for name in ("snapshot_sha256", "declaration", "declaration_sha256", "files")
+    }
+    if include_retrieval:
+        receipt["retrieval"] = manifest["retrieval"]
     if memo is not None:
-        memo[path] = receipt
+        memo[key] = receipt
     return receipt
 
 
@@ -479,6 +492,7 @@ def _verify_source_snapshots(
             root.parent.parent / "snapshots" / source["id"] / snapshot_id,
             proof_store=proof_store,
             verification_mode=verification_mode,
+            include_retrieval=identity["release"].get("record_admission") is not None,
         )
         snapshots[source["id"]] = snapshot
         declared_source = SourceDeclaration.model_validate(declaration)
@@ -3242,6 +3256,8 @@ def _verify_build_cold(
             / snapshot["sha256"],
             proof_store=proof_store,
             verification_mode=verification_mode,
+            include_retrieval=manifest["identity"]["release"].get("record_admission")
+            is not None,
         )
         if receipt["snapshot_sha256"] != snapshot["sha256"]:
             raise ValueError("build snapshot identity mismatch")
@@ -3786,6 +3802,10 @@ def _verify_release_cold(
             / snapshot["sha256"],
             proof_store=proof_store,
             verification_mode=verification_mode,
+            include_retrieval=manifest["build_identity"]["release"].get(
+                "record_admission"
+            )
+            is not None,
         )
         if receipt["snapshot_sha256"] != snapshot["sha256"]:
             raise ValueError("release snapshot identity mismatch")

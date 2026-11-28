@@ -6,6 +6,7 @@ import json
 import os
 import re
 import weakref
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
@@ -18,6 +19,7 @@ from klab.config.models import StrictModel
 from klab.experiments.artifact_paths import artifact_path
 from klab.training.manifest import sha256_file
 from klab.verification_proofs import (
+    ArtifactFingerprint,
     ProofStore,
     VerificationMode,
     artifact_binding,
@@ -441,11 +443,6 @@ def snapshot_dependencies(path: Path, manifest_name: str) -> tuple[Path, ...]:
 
 def _dependent_paths(artifact: Artifact, path: Path) -> tuple[Path, ...]:
     """Track external files read by domain verifiers alongside the artifact tree."""
-    if artifact.kind == "source_snapshot":
-        manifest = _json_file(path / "manifest.json")
-        parent = _retained_snapshot_parent(manifest["declaration"])
-        if parent is not None:
-            return (parent,)
     if artifact.kind == "dataset_snapshot":
         # The manifest identity covers sibling split/exclusion/event payloads.
         # Include all of them in memo and persistent proof invalidation.
@@ -481,11 +478,32 @@ def _dependent_paths(artifact: Artifact, path: Path) -> tuple[Path, ...]:
     return ()
 
 
-def _manifest_binding(artifact: Artifact, path: Path) -> str:
+@dataclass(frozen=True)
+class _SourceSnapshot:
+    manifest: dict[str, Any]
+    sha256: str
+    members: ArtifactFingerprint
+
+    @classmethod
+    def read(cls, path: Path) -> _SourceSnapshot:
+        from klab.corpus.bounded_metadata import read_metadata_with_digest
+
+        if not path.is_dir():
+            raise ValueError(f"expected a snapshot directory: {path}")
+        members = artifact_fingerprint(path)
+        manifest, digest = read_metadata_with_digest(path / "manifest.json")
+        if not isinstance(manifest, dict):
+            raise TypeError(f"source snapshot manifest must be an object: {path}")
+        return cls(manifest, digest, members)
+
+
+def _manifest_binding(
+    path: Path, dependencies: tuple[Path, ...], snapshot: _SourceSnapshot | None
+) -> str:
     """Bind manifests and exact typed upstream identities, not an invented DAG."""
     manifests = []
     upstream = []
-    for member in (path, *_dependent_paths(artifact, path)):
+    for member in (path, *dependencies):
         if member.is_file():
             candidates = (
                 [member.with_name("tokenizer_manifest.json")]
@@ -499,8 +517,11 @@ def _manifest_binding(artifact: Artifact, path: Path) -> str:
                 if (member / name).is_file()
             ]
         for candidate in candidates:
-            raw = _json_file(candidate)
-            manifests.append((str(candidate.absolute()), sha256_file(candidate)))
+            if snapshot is not None and candidate == path / "manifest.json":
+                raw, digest = snapshot.manifest, snapshot.sha256
+            else:
+                raw, digest = _json_file(candidate), sha256_file(candidate)
+            manifests.append((str(candidate.absolute()), digest))
             if "release_id" in raw:
                 upstream.append(
                     {
@@ -543,16 +564,24 @@ def _manifest_binding(artifact: Artifact, path: Path) -> str:
 
 
 def _artifact_key(
-    artifact: Artifact, path: Path, dataset: DatasetConfig | None = None
+    artifact: Artifact,
+    path: Path,
+    dataset: DatasetConfig | None = None,
+    snapshot: _SourceSnapshot | None = None,
 ) -> tuple[object, ...]:
+    if snapshot is None:
+        paths = _dependent_paths(artifact, path)
+    else:
+        parent = _retained_snapshot_parent(snapshot.manifest["declaration"])
+        paths = (parent,) if parent is not None else ()
     dependencies = tuple(
         (
             str(dependency.absolute()),
             artifact_fingerprint(_safe_path(str(dependency), path)),
         )
-        for dependency in _dependent_paths(artifact, path)
+        for dependency in paths
     )
-    manifest_binding = _manifest_binding(artifact, path)
+    manifest_binding = _manifest_binding(path, paths, snapshot)
     if (
         artifact.kind == "tokenizer"
         and _json_file(path.with_name("tokenizer_manifest.json")).get("source")
@@ -593,11 +622,37 @@ def _artifact_key(
         artifact.version,
         artifact.identifier,
         artifact.sha256,
-        artifact_fingerprint(path),
+        artifact_fingerprint(path) if snapshot is None else snapshot.members,
         dependencies,
         artifact.state,
         manifest_binding,
     )
+
+
+def verify_source_snapshot_artifact(
+    path: Path,
+    *,
+    proof_store: ProofStore,
+) -> dict[str, Any]:
+    """Authenticate and return the same source manifest used to bind the proof."""
+    resolved = _safe_path(str(path.absolute()), path / "manifest.json")
+    snapshot = _SourceSnapshot.read(resolved)
+    manifest = snapshot.manifest
+    _verify_artifact(
+        Artifact(
+            kind="source_snapshot",
+            version=manifest["schema_version"],
+            producer="klab",
+            identifier=manifest["source_id"],
+            sha256=manifest["snapshot_sha256"],
+            path=str(resolved),
+        ),
+        resolved / "manifest.json",
+        proof_store=proof_store,
+        verification_mode="verified_reuse",
+        _snapshot=snapshot,
+    )
+    return manifest
 
 
 def verify_artifact(
@@ -610,9 +665,33 @@ def verify_artifact(
     verification_mode: VerificationMode = "cold",
 ) -> dict[str, object]:
     """Verify one pinned external identity and return JSON-native identity/availability."""
+    return _verify_artifact(
+        artifact,
+        source,
+        dataset=dataset,
+        memo=memo,
+        proof_store=proof_store,
+        verification_mode=verification_mode,
+    )
+
+
+def _verify_artifact(
+    artifact: Artifact,
+    source: Path,
+    *,
+    dataset: DatasetConfig | None = None,
+    memo: dict[tuple[object, ...], _VerifiedArtifact] | None = None,
+    proof_store: ProofStore | None = None,
+    verification_mode: VerificationMode = "cold",
+    _snapshot: _SourceSnapshot | None = None,
+) -> dict[str, object]:
     validate_mode(verification_mode)
     try:
-        path = _safe_path(artifact.path, source)
+        path = (
+            Path(artifact.path)
+            if _snapshot is not None
+            else _safe_path(artifact.path, source)
+        )
         if artifact.kind in {"corpus_build", "corpus_release", "corpus_export"}:
             # Builds, releases and exports are trusted through their own receipt,
             # which costs a stat walk; a second per-artifact receipt would only
@@ -630,7 +709,12 @@ def verify_artifact(
                 "sha256": artifact.sha256,
                 "path": str(path),
             }
-        key = _artifact_key(artifact, path, dataset)
+        snapshot = (
+            (_snapshot or _SourceSnapshot.read(path))
+            if artifact.kind == "source_snapshot"
+            else None
+        )
+        key = _artifact_key(artifact, path, dataset, snapshot)
         cached = memo.get(key) if memo is not None else None
         if (
             isinstance(cached, _VerifiedArtifact)
@@ -672,7 +756,22 @@ def verify_artifact(
                     proof_store=proof_store,
                     verification_mode=verification_mode,
                 )
-        if _artifact_key(artifact, path, dataset) != key:
+        if snapshot is None:
+            unchanged = _artifact_key(artifact, path, dataset) == key
+        else:
+            # Retain the second byte check even on filesystems with coarse
+            # timestamps. The first pass already parsed the bound metadata.
+            unchanged = (
+                all(
+                    sha256_file(Path(name)) == digest
+                    for name, digest in json.loads(key[8])["manifests"]
+                )
+                and artifact_fingerprint(path) == key[5]
+                and all(
+                    artifact_fingerprint(Path(name)) == stamp for name, stamp in key[6]
+                )
+            )
+        if not unchanged:
             raise ValueError(f"artifact changed during verification: {path}")
     except (
         OSError,
