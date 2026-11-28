@@ -507,8 +507,26 @@ def test_recipe_shaped_corpus_reaches_a_verified_release(
     def reran(*args, **kwargs):
         pytest.fail("a verified row index was rebuilt")
 
+    from klab.corpus.progress import BuildProgress
+
+    start_phase = BuildProgress.start_phase
+
+    def stop_at(name):
+        def start(progress, phase, **kwargs):
+            if phase == name:
+                interrupted()
+            start_phase(progress, phase, **kwargs)
+
+        return start
+
     with verification_settings(scratch_dir=scratch, workers=1):
         with monkeypatch.context() as stop:
+            stop.setattr(BuildProgress, "start_phase", stop_at("span_index_order"))
+            with pytest.raises(InterruptedError):
+                verify_indexes()
+        assert list(scratch.glob("release-indexes/*/span-input/*/span-order.sqlite"))
+        with monkeypatch.context() as stop:
+            stop.setattr(release_module, "_span_rows", reran)
             stop.setattr(release_module, "_document_rows", interrupted)
             with pytest.raises(InterruptedError):
                 verify_indexes()
@@ -527,17 +545,33 @@ def test_recipe_shaped_corpus_reaches_a_verified_release(
         assert verify["method"] == "verify_bytes"
         indexes = {row["id"]: row for row in verify["row_indexes"]}
         assert indexes["documents"]["action"] == "run"
-        assert indexes["spans"]["action"] == "verify_candidate"
-        assert indexes["spans"]["verification_candidate_bytes"] == sum(
+        assert indexes["spans"]["action"] == "reuse_verified"
+        assert indexes["spans"]["verification_candidate_bytes"] == 0
+        assert indexes["spans"]["reused_output_bytes"] == sum(
             index.stat().st_size for index in spans.parent.glob("*.sqlite")
         )
         with monkeypatch.context() as stop:
             stop.setattr(release_module, "_span_rows", reran)
-            stop.setattr(release_module, "_replay_sources", interrupted)
-            with pytest.raises(InterruptedError):
-                verify_indexes()
+            with monkeypatch.context() as fault:
+                fault.setattr(BuildProgress, "start_phase", stop_at("raw_replay_order"))
+                with pytest.raises(InterruptedError):
+                    verify_indexes()
+            assert list(
+                scratch.glob("release-indexes/*/document-decisions/*/result.json")
+            )
             with monkeypatch.context() as retry:
                 retry.setattr(release_module, "_document_rows", reran)
+                retry.setattr(release_module, "_replay_sources", interrupted)
+                completed_phases = {"document_duplicates"}
+
+                def skip_completed_checks(progress, phase, **kwargs):
+                    assert phase not in completed_phases
+                    start_phase(progress, phase, **kwargs)
+
+                retry.setattr(BuildProgress, "start_phase", skip_completed_checks)
+                with pytest.raises(InterruptedError):
+                    verify_indexes()
+                completed_phases.add("raw_replay_order")
                 with pytest.raises(InterruptedError):
                     verify_indexes()
         (index,) = scratch.glob("release-indexes/*/documents/*/documents.sqlite")

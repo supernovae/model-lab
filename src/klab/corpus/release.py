@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 from klab.canonical import canonical_digest, canonical_json
 from klab.corpus import hash_checkpoints
 from klab.corpus.bounded_metadata import metadata_operation, read_metadata
-from klab.corpus.build_stages import RECEIPT, StageStore, run_stage
+from klab.corpus.build_stages import StageStore, run_stage
 from klab.corpus.document_coverage import document_coverage
 from klab.corpus.jsonl_records import iter_rows
 from klab.corpus.measurement_inputs import MeasurementTokenizer
@@ -49,6 +49,7 @@ from klab.corpus.normalized_spans import (
 )
 from klab.corpus.project import NormalizerOptions
 from klab.corpus.quota import require_estimated_supply
+from klab.corpus.release_index_cache import run_index
 from klab.corpus.release_members import (
     DOCUMENT_MEMBERS,
     LM_VIEW_MEMBERS,
@@ -1203,13 +1204,12 @@ def _verified_coverage_ranges(
 ):
     """Retain checked ordinals for one exact generation of the replay inputs."""
     index = Path(database)
-    sealed_index = json.loads(index.with_name(RECEIPT).read_bytes())
     generations = {path: range_file_identity(path) for path, _ in members}
     generations[index] = range_file_identity(index)
     inputs = {
         "scope": scope,
         "producer": verifier_digest("release"),
-        "index": sealed_index["files"][index.name],
+        "index": {"path": str(index), "generation": generations[index]},
         "members": {
             str(path): {"sha256": digest, "generation": generations[path]}
             for path, digest in members
@@ -1422,15 +1422,6 @@ def _view_boundaries(path: Path, *, digest, scope, store, progress=None):
     return offsets, lines
 
 
-def _unique_index(
-    db: sqlite3.Connection, name: str, table: str, columns: str, error: str
-):
-    try:
-        db.execute(f"CREATE UNIQUE INDEX {name} ON {table}({columns})")
-    except sqlite3.IntegrityError as exception:
-        raise ValueError(error) from exception
-
-
 def release_index_workspace(root: Path, scratch: Path) -> Path:
     """Locate row index checkpoints for this verification path."""
     return scratch / "release-indexes" / canonical_digest(str(root.resolve()))
@@ -1440,6 +1431,13 @@ REVIEWED_INDEX_MEMBERS = {
     "reviewed-spans": SPAN_MEMBER,
     "reviewed-documents": DOCUMENTS,
 }
+NATIVE_INDEX_PHASES = (
+    "span-input",
+    "spans",
+    "documents",
+    "document-decisions",
+    "raw-replay-order",
+)
 
 
 @contextmanager
@@ -1480,7 +1478,7 @@ def _release_index_store(root, verification_mode):
                 shutil.rmtree(abandoned)
         store = StageStore(workspace)
         yield store
-        for stage in ("spans", "documents", *REVIEWED_INDEX_MEMBERS):
+        for stage in (*NATIVE_INDEX_PHASES, *REVIEWED_INDEX_MEMBERS):
             store.prune(stage, keep=0)
         for name in ("coverage-ranges", "view-boundaries"):
             checkpoints = workspace / name
@@ -1621,6 +1619,9 @@ def _release_row_indexes(
     progress,
 ):
     """Build or restore the checked indexes used by downstream replay queries."""
+    from klab.corpus.train_selection import train_row_selection
+    from klab.verification_proofs import ProofStore
+
     members = ReleaseMembers(root, receipt)
     parts = span_partitions(root, receipt["files"])
     span_sources = (
@@ -1659,43 +1660,50 @@ def _release_row_indexes(
         ):
             raise ValueError("release row index inputs changed")
 
-    def run(name, inputs, produce):
+    proofs = ProofStore(store.root.parent.parent) if store is not None else None
+
+    def run(name, inputs, produce, *, upstream=(), source_bytes=0):
         if store is None:
             result = {}
             produce(temporary, result)
-            return str(temporary / f"{name}.sqlite"), result
-        store.discard_incomplete(name)
+            return temporary, result
 
         def reused():
             if progress is not None:
-                progress.update(
-                    input_bytes_reused=sum(
-                        receipt["files"][member]["size"] for member in inputs["files"]
-                    )
-                )
-                progress.record(f"reused_release_{name}_index")
+                progress.update(input_bytes_reused=source_bytes)
+                progress.record(f"reused_release_{name.replace('-', '_')}_index")
 
         def checked(directory, result):
             produce(directory, result)
             check_inputs(inputs["files"])
 
-        directory, result = run_stage(store, name, inputs, checked, on_reuse=reused)
-        store.prune(name, keep=1, protect=store.key(inputs))
-        return str(directory / f"{name}.sqlite"), result
+        dependencies = [
+            path for name in inputs["files"] for path in inputs_by_name[name]
+        ]
+        return run_index(
+            store,
+            proofs,
+            name,
+            inputs,
+            [*dependencies, *upstream],
+            checked,
+            on_reuse=reused,
+        )
 
-    def build_spans(directory, result):
+    span_columns = (
+        "file INTEGER, line_start INTEGER, line_end INTEGER, "
+        "byte_start INTEGER, byte_end INTEGER, raw_content_sha BLOB, section_sha BLOB"
+    )
+
+    def read_spans(directory, result):
         files_database = directory / "files.sqlite"
         _write_replay_files(files_database, sources, rights, options)
         # Span input keeps source order; document replay looks up IDs in order.
         # Write the B-tree in ID order once rather than maintaining it through the
         # shuffled input or keeping a second lookup tree over the sealed rows.
-        spool = temporary / "span-order.sqlite"
-        columns = (
-            "file INTEGER, line_start INTEGER, line_end INTEGER, "
-            "byte_start INTEGER, byte_end INTEGER, raw_content_sha BLOB, section_sha BLOB"
-        )
+        spool = directory / "span-order.sqlite"
         with _row_index_writer(spool) as db:
-            db.execute(f"CREATE TABLE spans (id BLOB, {columns})")
+            db.execute(f"CREATE TABLE spans (id BLOB, {span_columns})")
 
             def load(result):
                 rows, size = result
@@ -1712,11 +1720,24 @@ def _release_row_indexes(
                 load,
                 total_bytes=file_bindings["spans.jsonl"]["entry"]["size"],
             )
+
+    def build_spans(directory, result):
+        scanned, _ = run(
+            "span-input",
+            span_inputs,
+            read_spans,
+            source_bytes=file_bindings["spans.jsonl"]["entry"]["size"],
+        )
+        spool = scanned / "span-order.sqlite"
+        files = scanned / "files.sqlite"
+        scan_stamps = {path: range_file_identity(path) for path in (spool, files)}
+        if directory != scanned:
+            shutil.copyfile(files, directory / "files.sqlite")
         if progress is not None:
             progress.start_phase("span_index_order")
         with _row_index_writer(directory / "spans.sqlite") as db:
             db.execute(
-                f"CREATE TABLE spans (id BLOB PRIMARY KEY, {columns}) WITHOUT ROWID"
+                f"CREATE TABLE spans (id BLOB PRIMARY KEY, {span_columns}) WITHOUT ROWID"
             )
             db.execute(
                 "ATTACH DATABASE ? AS spool",
@@ -1729,31 +1750,39 @@ def _release_row_indexes(
                 ).rowcount
             except sqlite3.IntegrityError as error:
                 raise ValueError("duplicate evidence span") from error
-        spool.unlink()
+        if any(
+            range_file_identity(path) != stamp for path, stamp in scan_stamps.items()
+        ):
+            raise ValueError("release span scan changed during verification")
+        if store is None:
+            spool.unlink()
+
+    include_text_bytes = document_inputs.get("include_text_bytes", False)
+    row_selection = (
+        train_row_selection(identity["transforms"])
+        if "train_row_selection" in document_inputs
+        else None
+    )
+    byte_column = ", utf8_bytes INTEGER" if include_text_bytes else ""
+    selection_column = ", selection_reason INTEGER" if row_selection is not None else ""
+    replay_columns = _REPLAY_COLUMNS + selection_column
+    placeholders = ",".join(
+        "?" for _ in range(9 + include_text_bytes + (row_selection is not None))
+    )
+    replay_placeholders = ",".join("?" for _ in range(9 + (row_selection is not None)))
 
     def build_documents(directory, result):
-        from klab.corpus.train_selection import train_row_selection
-
         phase("spans", *spans_paths)
-        span_database, spans = run("spans", span_inputs, build_spans)
-        files_database = str(Path(span_database).with_name("files.sqlite"))
-        include_text_bytes = document_inputs.get("include_text_bytes", False)
-        row_selection = (
-            train_row_selection(identity["transforms"])
-            if "train_row_selection" in document_inputs
-            else None
+        span_directory, spans = run(
+            "spans",
+            span_inputs,
+            build_spans,
+            source_bytes=file_bindings["spans.jsonl"]["entry"]["size"],
         )
-        byte_column = ", utf8_bytes INTEGER" if include_text_bytes else ""
-        selection_column = (
-            ", selection_reason INTEGER" if row_selection is not None else ""
-        )
-        replay_columns = _REPLAY_COLUMNS + selection_column
-        placeholders = ",".join(
-            "?" for _ in range(9 + include_text_bytes + (row_selection is not None))
-        )
-        replay_placeholders = ",".join(
-            "?" for _ in range(9 + (row_selection is not None))
-        )
+        if store is not None:
+            store.prune("span-input", keep=0)
+        span_database = str(span_directory / "spans.sqlite")
+        files_database = str(span_directory / "files.sqlite")
 
         def index_documents(db, evidence, spool):
             db.execute(
@@ -1761,6 +1790,7 @@ def _release_row_indexes(
                 "representative TEXT, dropped TEXT, content_sha256 BLOB, "
                 f"source_family TEXT, modality TEXT, domains TEXT{byte_column}{selection_column})"
             )
+            db.execute("CREATE UNIQUE INDEX docs_id ON docs(id)")
             db.execute(
                 "ATTACH DATABASE ? AS span_files",
                 (Path(files_database).resolve().as_uri() + "?mode=ro",),
@@ -1772,7 +1802,10 @@ def _release_row_indexes(
 
             def load(rows):
                 docs, replay, keys, size = rows
-                db.executemany(f"INSERT INTO docs VALUES ({placeholders})", docs)
+                try:
+                    db.executemany(f"INSERT INTO docs VALUES ({placeholders})", docs)
+                except sqlite3.IntegrityError as error:
+                    raise ValueError("duplicate document identity") from error
                 spool.executemany(
                     f"INSERT INTO replay VALUES ({replay_placeholders})", replay
                 )
@@ -1798,11 +1831,50 @@ def _release_row_indexes(
                 ),
                 load,
                 total_bytes=total,
+                ordered=True,
             )
-            db.commit()
-            _unique_index(db, "docs_id", "docs", "id", "duplicate document identity")
             if db.execute("SELECT COUNT(*) FROM docs").fetchone()[0] != spans["rows"]:
                 raise ValueError("document evidence span inventory mismatch")
+
+        span_stamps = {
+            path: range_file_identity(path)
+            for path in (Path(span_database), Path(files_database))
+        }
+        with (
+            _row_index_writer(
+                directory / "duplicate-keys.sqlite", cache_kib=8192
+            ) as evidence,
+            _row_index_writer(directory / "raw-order.sqlite", cache_kib=8192) as spool,
+            _row_index_writer(directory / "documents.sqlite") as db,
+        ):
+            evidence.execute(
+                "CREATE TABLE duplicate_keys "
+                "(method INTEGER NOT NULL, key BLOB NOT NULL, representative BLOB NOT NULL)"
+            )
+            spool.execute(f"CREATE TABLE replay ({replay_columns})")
+            index_documents(db, evidence, spool)
+        if any(
+            range_file_identity(path) != stamp for path, stamp in span_stamps.items()
+        ):
+            raise ValueError("release span index changed during verification")
+        result["rows"] = spans["rows"]
+
+    phase("documents", documents_path, *spans_paths)
+    document_directory, document_rows = run(
+        "documents",
+        document_inputs,
+        build_documents,
+        source_bytes=sum(item["entry"]["size"] for item in file_bindings.values()),
+    )
+    index_path = document_directory / "documents.sqlite"
+    evidence_path = document_directory / "duplicate-keys.sqlite"
+    spool_path = document_directory / "raw-order.sqlite"
+
+    def check_decisions(_directory, _result):
+        if progress is not None:
+            progress.start_phase("document_duplicates")
+        with closing(_readonly(str(index_path))) as db:
+            db.execute("PRAGMA cache_size=-65536")
             if db.execute(
                 "SELECT COUNT(*) FROM docs AS doc LEFT JOIN docs AS representative "
                 "ON doc.representative=representative.id WHERE representative.id IS NULL "
@@ -1820,27 +1892,9 @@ def _release_row_indexes(
             ).fetchone()[0]:
                 raise ValueError("invalid duplicate representative identity")
 
-        # The evidence is used once. Commit only the checked document index to
-        # the stage so retries neither store nor rehash these grouping inputs.
-        index_path = directory / "documents.sqlite"
-        evidence_path = temporary / "duplicate-keys.sqlite"
-        spool_path = temporary / "raw-order.sqlite"
-        with (
-            _row_index_writer(evidence_path, cache_kib=8192) as evidence,
-            _row_index_writer(spool_path, cache_kib=8192) as spool,
-            _row_index_writer(index_path) as db,
-        ):
-            evidence.execute(
-                "CREATE TABLE duplicate_keys "
-                "(method INTEGER NOT NULL, key BLOB NOT NULL, representative BLOB NOT NULL)"
-            )
-            spool.execute(f"CREATE TABLE replay ({replay_columns})")
-            index_documents(db, evidence, spool)
         with closing(_readonly(str(evidence_path))) as evidence:
             evidence.execute("PRAGMA cache_size=-8192")
             evidence.execute("PRAGMA temp_store=FILE")
-            if progress is not None:
-                progress.start_phase("document_duplicates")
             # Every row already has a valid, non-null representative. Extremes
             # differ exactly when a key connects different representatives.
             if evidence.execute(
@@ -1848,13 +1902,22 @@ def _release_row_indexes(
                 "HAVING MIN(representative)!=MAX(representative) LIMIT 1"
             ).fetchone():
                 raise ValueError("duplicate group representative mismatch")
+
+    run(
+        "document-decisions",
+        document_inputs,
+        check_decisions,
+        upstream=(index_path, evidence_path),
+    )
+    if store is None:
         evidence_path.unlink()
 
+    def order_replay(directory, result):
         # The primary key is also the storage order. Binary document IDs sort
         # the same as their canonical hex form when source positions tie.
         if progress is not None:
             progress.start_phase("raw_replay_order")
-        with _row_index_writer(index_path) as db:
+        with _row_index_writer(directory / "replay.sqlite") as db:
             db.execute(
                 "ATTACH DATABASE ? AS replay_input",
                 (spool_path.resolve().as_uri() + "?mode=ro",),
@@ -1868,15 +1931,32 @@ def _release_row_indexes(
                 "INSERT INTO replay SELECT * FROM replay_input.replay "
                 "ORDER BY file,line_start,document"
             ).rowcount
-            if copied != spans["rows"]:
+            if copied != document_rows["rows"]:
                 raise ValueError("document replay inventory mismatch")
+            db.execute(
+                "ATTACH DATABASE ? AS document_index",
+                (index_path.resolve().as_uri() + "?mode=ro",),
+            )
+            result["groups"] = db.execute(
+                "SELECT files.source,files.path,g.records,g.file FROM files JOIN "
+                "(SELECT file,COUNT(*) AS records FROM replay GROUP BY file) g "
+                "ON files.id=g.file ORDER BY g.records DESC,files.source,files.path"
+            ).fetchall()
         if progress is not None:
             progress.record("ordered_replay_facts")
-        spool_path.unlink()
 
-    phase("documents", documents_path, *spans_paths)
-    database, _ = run("documents", document_inputs, build_documents)
+    replay_directory, replay = run(
+        "raw-replay-order",
+        document_inputs,
+        order_replay,
+        upstream=(index_path, spool_path),
+    )
+    if store is None:
+        spool_path.unlink()
+    database = str(index_path)
+    replay_database = replay_directory / "replay.sqlite"
     check_inputs(file_bindings)
+
     if identity["split"].get("assignment_file") is not None:
         if progress is not None:
             progress.start_phase("document_assignments")
@@ -1885,7 +1965,7 @@ def _release_row_indexes(
             with closing(_readonly(database)) as db:
                 for document_id, split in db.execute("SELECT id, split FROM docs"):
                     assignments.verify_document(document_id, split)
-    return database, checked_inputs
+    return database, str(replay_database), replay["groups"], checked_inputs
 
 
 def _validate_rows_streaming(
@@ -1962,7 +2042,7 @@ def _validate_rows_streaming(
         if progress is not None
         else nullcontext(),
     ):
-        database, checked_inputs = _release_row_indexes(
+        database, replay_database, groups, checked_inputs = _release_row_indexes(
             root,
             receipt,
             identity,
@@ -1981,14 +2061,9 @@ def _validate_rows_streaming(
             db.execute("PRAGMA temp_store=FILE")
             db.execute("PRAGMA cache_size=-65536")
 
-            groups = db.execute(
-                "SELECT files.source,files.path,g.records,g.file FROM files JOIN "
-                "(SELECT file,COUNT(*) AS records FROM replay GROUP BY file) g "
-                "ON files.id=g.file ORDER BY g.records DESC,files.source,files.path"
-            ).fetchall()
             _replay_sources(
                 root,
-                database,
+                replay_database,
                 groups,
                 receipt,
                 sources,

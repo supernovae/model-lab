@@ -2376,15 +2376,18 @@ transform and chat checks read the full record where required. The indexed
 file generations must still match when verification completes.
 
 On the streaming LM path, receipt-backed verification with an owned
-`--scratch-dir` commits the narrow span and document indexes separately.
-The span checkpoint binds the pinned source declarations and file rights.
-The document checkpoint carries the checked facts for raw replay, including
-source file numbers, byte ranges and content and structure digests.
-An interrupted document scan can reuse the completed span index. Once the
-document index commits, restart can skip both input scans and use the
-verified index for raw replay, lineage and view checks. An interruption
-inside an unfinished index still repeats that index. The independent
-`--cold` pass rebuilds both indexes.
+`--scratch-dir` separately commits the checked span rows, their sorted
+lookup, the document rows, the global duplicate decisions, and the ordered
+raw-replay facts. A stop during a sort or global reduction retains the
+checked input to that step. A stop during the span or document scan can
+still repeat the unfinished scan.
+
+A signed checkpoint binds the closed SQLite files to their exact
+filesystem generations, source inputs and verifier. A retry checks that
+receipt before opening the files read-only. It can skip a second byte
+hash and reuse the raw-source group counts computed by the ordering
+pass. The document lookup and the raw-replay lookup live in separate
+scratch files. The independent `--cold` pass rebuilds them from bytes.
 
 Reviewed admission, fractional selection and chat use the same scratch
 workspace for separately sealed span and document range indexes. With an
@@ -2780,7 +2783,7 @@ needs measurement where the table gives historical or fixture evidence.
 | Native disk build, views and publication | Verified span and view append boundaries at 25,000 input rows or 64 MiB, lineage and view measurement checkpoints, and a receipted census. Final publication by rename. | Verify the committed view prefix, reconstruct its digests and render the uncommitted tail. Reuse finished census work for matching inputs. The manifest hashes ancillary outputs and reuses the view checksums. A stop in the final lineage sort or measurement merge may repeat that step. | A 128 MiB tmpfs append fixture took 0.082 s with two commits and 0.071 s for prefix verification. [Native build census measurements](#native-build-census-measurements) cover the report phase. [#579](https://github.com/supernovae/model-lab/pull/579) |
 | Completed-preparation build | Authenticated admission and source renders, reusable row phases, view range checkpoints and a signed receipt before publication. | Reuse authenticated upstream phases after downstream changes. Repeat an unfinished phase. View recovery verifies the committed prefix and resumes from stored span and document cursors. Intact staged views can publish directly, and a renamed build can recover completion from the signed receipt. A partial emission retry can recopy the frozen control inputs. | See [completed-preparation input reuse measurements](#completed-preparation-input-reuse-measurements), [row phase measurements](#completed-preparation-row-phase-measurements) and [view recovery measurements](#completed-preparation-view-recovery-measurements). Production restart cost unmeasured. |
 | Freeze | Native staging rename and build tombstone, then the public release. Inline native freeze records a signed handoff after build verification. Completed preparation seals a retained release against its existing build. | Reuse the complete staged receipt or the unchanged verified build after its first rename. Other resumes can reuse eligible file and replay proofs. | See [staged freeze recovery measurements](#staged-freeze-recovery-measurements). [#501](https://github.com/supernovae/model-lab/pull/501) |
-| Native release verification row indexes | Verified span and document indexes at completion, with explicitly chosen owned scratch in receipt-backed mode. | Reuse the finished document index, or reuse the span index and rebuild the unfinished document pass. Raw replay and downstream tally checks retain their own recovery boundaries. | See [native release row index measurements](#native-release-row-index-measurements). |
+| Native release verification row indexes | Signed checkpoints for span scanning and ordering, document scanning, duplicate decisions and raw replay ordering in explicitly chosen owned scratch. | Reuse completed phases by exact file generation. An interruption during a scan or an SQL reduce or sort repeats that phase. Raw replay and downstream coverage retain their own recovery boundaries. | See [native release row index measurements](#native-release-row-index-measurements). |
 | Streaming LM view verification | Each payload and lineage member has receipted line-boundary scan windows. Paired coverage ranges use both member generations and the sealed document index. | Resume the unfinished boundary scan and coverage ranges. Keep valid offsets for an unchanged member when its counterpart changes. | See [LM stage and view recovery](#lm-stage-and-view-recovery). |
 | Release verification, `audit`, and `sources` | Signed inventory hashes, ordered canonical-stage and raw-replay cursors, completed check receipts, and checked lineage and LM stage ranges in owned scratch. `audit` and `sources` read the published report after verification. | A receipt-backed retry skips eligible completed checks and continues the remaining work. Cold mode starts the checks from bytes. | See [inventory hash recovery measurements](#inventory-hash-recovery-measurements), [stage output verification measurements](#stage-output-verification-measurements), [raw source replay recovery](#raw-source-replay-recovery) and [lineage and LM stage range recovery](#lineage-and-lm-stage-range-recovery). An earlier cold audit took 67.3 s on 13.2 GB synthetic data, and the first receipt-backed audit took 0.94 s. [#500](https://github.com/supernovae/model-lab/pull/500), [#450](https://github.com/supernovae/model-lab/issues/450) |
 | `describe` | Cached measurement runs, per-split link offsets and verified lineage index ranges when a proof store or persistent scratch is available. Release verification has its own receipt. | Resume missing index ranges, link files and measurement ranges. An unfinished index sort or cold release check can repeat. Each chat view is one measurement run. | See [describe lineage index recovery measurements](#describe-lineage-index-recovery-measurements) and [describe link planning recovery measurements](#describe-link-planning-recovery-measurements). An earlier full measurement took 55.1 s for 5M synthetic rows (23 GB), 12 workers, without a tokenizer. [#502](https://github.com/supernovae/model-lab/pull/502) |
@@ -2852,6 +2855,47 @@ The document index seals after duplicate validation and source-order
 sorting. Interrupting inside the document pass or sort
 can still repeat that pass. Raw replay and downstream lineage, freeze
 and export remain under [#485](https://github.com/supernovae/model-lab/issues/485).
+
+##### Signed streaming row index phases
+
+The streaming verifier writes the document ID index during ingestion and
+keeps its checked source-order spool for the final sort. If the sort
+is interrupted, the retry starts from that spool. Completed duplicate
+decisions and raw replay group counts also have their own checkpoints.
+`corpus plan --inspect-verification` reports `reuse_verified` for
+a matching signed phase, with zero bytes scheduled for verification of
+its SQLite output.
+
+The verifier discards the span spool after the sorted lookup is ready.
+It keeps the checked document facts and their spools until the audit
+finishes. Changing a source or the verification code invalidates the
+affected checkpoints. Changing an index generation also invalidates
+downstream coverage ordinals. Existing release manifests require no
+rebuild. Scratch indexes from the previous verifier are rebuilt when
+needed.
+
+On the retained Workshop release, eight workers scanned 20,869,920
+span rows and the same number of document rows. Inputs and scratch
+were on NVMe with the host's existing page cache. These isolated runs
+start at row indexing and stop before raw source replay. In the new
+path a separate attempt received SIGTERM six seconds into replay sorting.
+Its retry skipped input scanning and duplicate decisions, rebuilt the
+unfinished sort in 30.66 s, and produced the same 30,161 ordered source
+groups and group digest as the prior verifier.
+
+| Row index operation | Prior verifier | Signed phases |
+| --- | ---: | ---: |
+| First pass through entry to replay sorting | 333.74 s | 354.05 s |
+| Retry with completed indexes | 6.03 s | 0.40 s |
+| Logical reads for that completed retry | 13.75 GB | 8.14 MB |
+| SQLite scratch retained before raw replay | 12.93 GB | 19.60 GB |
+
+Retaining the checked spools increased scratch use and made the first
+pass to the sort boundary about 20 s longer in these trials. Full
+uninterrupted wall time on the new path was outside this trial. The
+recovery boundary is the completed scan or SQL phase. A stop within a
+scan can still repeat it, and the sort itself starts over after a stop.
+[#485](https://github.com/supernovae/model-lab/issues/485)
 
 ##### Compact span lookup
 
@@ -3413,9 +3457,8 @@ With owned scratch and receipt-backed verification, the streaming LM
 verifier seals each checked lineage or stage-output range. Each checkpoint
 holds eight bytes per verified row for its document-index ordinal.
 The checkpoint binds the input range, the payload digest declared in the
-manifest, its filesystem generation, and the sealed document index digest. If that
-physical index is rebuilt differently, its new digest invalidates the
-ordinals.
+manifest, its filesystem generation, and the exact generation of the
+signed document index. Rebuilding the index invalidates its ordinals.
 
 On retry, the verifier checks cached range digests and merges cached and
 fresh ordinals into the same coverage bitmap. The final check still rejects
