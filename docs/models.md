@@ -105,5 +105,5 @@ limits.
 ## Compare checkpoints
 
 The dashboard's Behaviors page shows each result's probe generations side by
-side with its baseline, along with recall hits and misses. Its Generate page
-continues a prompt from a selected checkpoint. See the [dashboard](dashboard.md).
+side with its baseline, along with recall hits and misses. The Generate tab
+of its Run detail page continues a prompt from a selected checkpoint. See the [dashboard](dashboard.md).
