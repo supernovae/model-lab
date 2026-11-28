@@ -45,6 +45,8 @@ def _edited(monkeypatch: pytest.MonkeyPatch, *relative: str) -> None:
 @pytest.mark.parametrize(
     ("kind", "relevant"),
     [
+        ("source_snapshot", "corpus/retained_subset.py"),
+        ("source_snapshot", "corpus/pdf_text.py"),
         ("native_mixture", "corpus/mixture_index.py"),
         ("tokenizer", "data/tokenizer.py"),
         ("prepared_data", "data/packing.py"),
@@ -74,6 +76,7 @@ def test_model_only_edits_leave_data_receipts_reusable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     keys = (
+        "source_snapshot",
         "tokenizer",
         "native_mixture",
         "prepared_data",
