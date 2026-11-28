@@ -53,6 +53,33 @@ The [long-stage recovery inventory](../corpus-preparation.md#long-steps-and-what
 records the committed units, restart work and measured costs for the current
 Corpus and training paths.
 
+## Design closeout
+
+The implementation tracks for this design have shipped through the existing
+Corpus work area, command line, dashboard and trainer. The table maps the
+design acceptance criteria to their implementation evidence.
+
+| Acceptance area | Shipped evidence |
+| --- | --- |
+| Shared storage, dependency planning, reference publication and retention | Verified release references, protected pruning of detached scratch and a measured native planning canary. [#567](https://github.com/supernovae/model-lab/issues/567) |
+| Bounded execution and verification | The shared runner, narrow build and reviewed audit use receipted boundaries. The retained release exercises byte, lineage, view, freeze and export recovery. [#450](https://github.com/supernovae/model-lab/issues/450), [retained recovery evidence](../corpus-preparation.md#long-steps-and-what-a-failure-costs) |
+| Refinement and typed compilation | Selection consumes typed evidence. The native operators extract relations, compile structured and procedural views, and run explicit user-authorized commands. [#568](https://github.com/supernovae/model-lab/issues/568), [#571](https://github.com/supernovae/model-lab/issues/571), [#572](https://github.com/supernovae/model-lab/issues/572), [#573](https://github.com/supernovae/model-lab/issues/573), [#574](https://github.com/supernovae/model-lab/issues/574) |
+| Token reuse, coherent packing and training compatibility | Both loaders and the packing strategies use the existing trainer. The paired retained benchmark supports the contiguous default. [#569](https://github.com/supernovae/model-lab/issues/569), [#570](https://github.com/supernovae/model-lab/issues/570), [paired loader measurement](../token-store.md#retained-workshop-mixture-comparison) |
+| Inspection and research workflow | The dashboard and CLI show typed and conventional corpus evidence, saved representation comparisons, and verified recipe-to-evaluation links. Workshop has run paired miniature-world and real-domain experiments. [Lab #733](https://github.com/supernovae/model-lab/pull/733), [Workshop #118](https://github.com/supernovae/kybern-workshop/issues/118) |
+
+Production recovery acceptance remains in the
+[tracked recovery batches](../corpus-preparation.md#recovery-acceptance-batches).
+Trainer supervision, optimizer and data-order recovery, and supported
+device-count changes have a separate implementation track.
+[#485](https://github.com/supernovae/model-lab/issues/485),
+[#516](https://github.com/supernovae/model-lab/issues/516)
+
+Workshop owns continued representation comparisons and recipe promotion.
+The paired studies record development results against the foundational recipe.
+The study keeps its final families held back for a candidate that passes
+its gates.
+[Workshop #118](https://github.com/supernovae/kybern-workshop/issues/118)
+
 ## Architectural decisions
 
 - Keep one content-addressed work area under `WORK/store`, immutable source and

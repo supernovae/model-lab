@@ -2772,6 +2772,28 @@ An independent cold audit reads the evidence again. Timings describe the named
 workloads and revisions. The cost of interrupting today's large runs still
 needs measurement where the table gives historical or fixture evidence.
 
+### Recovery acceptance batches
+
+Use the retained Workshop release and its pinned inputs for the production
+evidence in [#485](https://github.com/supernovae/model-lab/issues/485).
+Completed stage measurements below establish which boundaries already have
+evidence and where a new fault run is needed. Three remaining batches group
+the verification work by the inputs and outputs each trial exercises.
+
+| Batch | Remaining validation | Acceptance evidence |
+| --- | --- | --- |
+| Acquisition through release | Exercise representative archive, selected-file and partial-body recovery. Run the outstanding native index, duplicate-group, family split and finalization faults on the retained workload, including remaining unmeasured verification and publication boundaries. Profile the held-out template screen and the biggest replay units. Include slower storage where practical. | State the largest replayed range, group, sort, transfer or publication step. Compare the resumed release and audit outputs with an uninterrupted run and retain the corrupt-checkpoint refusals. |
+| Release through prepared training inputs | Run the ordinary preparation commands on the pinned release and one plain local workload. Interrupt encoding, final assembly and the release-to-prepared handoff. Compare contiguous and referenced preparation and loading on the same schedule. Measure native snapshot replay, pinned tokenizer verification and the replay cost of the native fit call. | Record reused files and ranges, bytes read and rewritten, and identical tokens, masks, selected counts and schedule order. Identify any full fit, source scan or finalization step that still exceeds its intended replay bound. |
+| Prepared inputs through training and results | Verify recovery of model, optimizer, RNG and data-order state in a supported supervised training run. Link the device-layout evidence from [#516](https://github.com/supernovae/model-lab/issues/516). Measure the replay units for warmup, evaluation and probes, post-training objectives and weight export. | Compare uninterrupted and resumed state and outputs at the declared recovery granularity. Record the observed maximum lost work, checkpoint overhead, scratch and retention, and the progress and refusal evidence for each path. |
+
+For each batch, record the pinned workload and revision, carried-forward
+receipts, fault point, fresh and resumed wall time, peak RSS, peak scratch,
+and logical and device I/O. The issue closes after the remaining paths have
+measured replay bounds and verified equivalent outcomes on their supported
+configurations. An indivisible operation with a costly replay remains a
+closeout item until the bound is addressed or explicitly accepted. An
+isolated fixture demonstrates its own workload and recovery boundary.
+
 ### Acquire, build, and publish a release
 
 | Step | Committed unit | Work repeated after a stop | Measured evidence |
