@@ -57,7 +57,13 @@ def test_receipt_keys_ignore_unrelated_modules_and_follow_relevant_ones(
     kind: str, relevant: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     before = authority.verifier_authority(kind, 1)["sha256"]
-    _edited(monkeypatch, "memory.py", "engines/base.py", "cli/main.py")
+    _edited(
+        monkeypatch,
+        "memory.py",
+        "engines/base.py",
+        "cli/main.py",
+        "training/run_reporting.py",
+    )
     assert authority.verifier_authority(kind, 1)["sha256"] == before
     _edited(monkeypatch, relevant)
     assert authority.verifier_authority(kind, 1)["sha256"] != before

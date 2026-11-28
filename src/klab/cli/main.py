@@ -1728,7 +1728,7 @@ def _sweep(args: argparse.Namespace) -> None:
 def _report_run(args: argparse.Namespace) -> None:
     """Keep verified observations and advisory triage separate in one run view."""
     from klab.evaluation.evidence import experiment_evidence
-    from klab.training.manifest import context_extension
+    from klab.training.run_reporting import context_extension
 
     extension = None
     run_id = args.record
