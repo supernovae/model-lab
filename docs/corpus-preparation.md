@@ -2571,6 +2571,9 @@ at the default bounds. The training split adds only its longest document.
 admission by CPU and memory. Training-pass workers fork and share the
 held-out index read-only. Both passes use `--workers` and merge shards in
 file order, so changing worker count preserves the report.
+The comparison pass reports completed shards, covered training documents
+and scored cross-split pairs on standard error. A resumed count includes
+the records covered by accepted checkpoints.
 
 The first pass saves verified ranges of held-out metadata and binary
 shingles, with the sampled training shingles for template analysis.
@@ -2578,11 +2581,25 @@ The training pass commits its accumulators and byte offset every
 `--checkpoint-every` training documents (default 200,000) and at each
 shard's end. Both use `SCRATCH/near-duplicates`. The key binds the
 release, local file generation, implementation, screen options and
-shard plan for training checkpoints. Retry reads healthy evidence shards,
+shard plan for training checkpoints. Each checkpoint also binds its own
+shard number and exact source byte range. A misplaced checkpoint or an
+invalid cursor causes that range to replay. Each commit syncs the file and
+its directory entry before returning. Retry reads healthy evidence shards,
 regenerates missing or damaged ranges, rebuilds the in-memory index and
 template tables, and resumes unfinished training shards. Checkpoint data is
 reclaimed on success by default. Interrupted generations remain available at
 the same key.
+
+The range-binding update changes the screen identity. Rebuild comparison
+checkpoints and retained shingle evidence created before this update.
+When `--retain-evidence` is enabled, later changes confined to the
+comparison checkpoint reader or writer can reuse the first-pass evidence.
+
+Four paired ZFS trials each wrote 64 retained training comparison accumulator
+states serially. Median writer time was 0.529 s with a file sync and rename,
+and 1.014 s with the additional directory sync. This measures checkpoint
+publication alone, with the production comparison run active on the host.
+
 `--max-heldout-documents` (default 1,000,000) and `--max-heldout-shingles`
 (default 200,000,000) bound the index; passing one stops the command with no
 report, because every document is screened or none is.
@@ -4440,6 +4457,39 @@ occupied 341.37 MB logically. Peak coordinator RSS was 526 MB and the
 largest worker peaked at 394 MB. These are per-process peaks. The trials
 measure setup and its bounded repair. A production training-side scan and a
 fault during its comparisons are separate acceptance workloads.
+[#485](https://github.com/supernovae/model-lab/issues/485)
+
+#### Retained release training comparison recovery
+
+The same release ran a complete template-aware screen on `6fd154f4`.
+It covered 20,848,847 training and 21,073 held-out documents, scored
+889,970 proposed pairs and reported 3,183 candidates. Each attempt reused
+all 351 first-pass evidence shards. The trial used NVMe inputs, ZFS scratch,
+16 comparison workers and a checkpoint interval of 16,384 training records.
+
+The fault trial restored 350 comparison checkpoints from the completed
+baseline and started one 536.85 MB range again. SIGKILL stopped that
+range after 32,767 records, with 16,384 committed. The retry replayed
+16,383 records covering 143.27 MB and then finished the rest of the range.
+The separate corruption trial damaged one completed checkpoint. It
+reprocessed that entire range and reused every other comparison checkpoint.
+
+| Comparison attempt | Complete comparison checkpoints reused | Wall time | Logical reads | Device reads |
+| --- | ---: | ---: | ---: | ---: |
+| Full comparison with retained first-pass evidence | 0 / 351 | 449.40 s | 189.02 GB | 186.88 GB |
+| Retry after SIGKILL | 350 / 351 | 22.16 s | 1.15 GB | 204.84 MB |
+| Retry with one corrupted checkpoint | 350 / 351 | 24.83 s | 1.29 GB | 17.84 MB |
+
+The logical read totals include verification and reconstruction of the
+held-out index. The retries used the existing host cache. The saved comparison
+checkpoints occupied 5.95 MB in addition to the first-pass evidence. The
+coordinator peaked at 558 MB RSS and the largest worker peaked at 971 MB.
+All three complete
+reports were byte-identical with SHA-256
+`64eb98ca0c6d944904f0eec8c3f23727eda50ecb6e7fd0791acdd527ee4a15f2`.
+The production fault trial measured the shipped comparison path. The
+range-binding update adds a connected regression that replaces a checkpoint
+with a valid one from another range and confirms full report parity.
 [#485](https://github.com/supernovae/model-lab/issues/485)
 
 ### Prepare data, train, and score
