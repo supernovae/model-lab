@@ -35,6 +35,7 @@ from klab.corpus.release import (
     reviewed_row_index_inputs,
     streaming_verification,
 )
+from klab.corpus.release_index_cache import checked_index
 from klab.corpus.release_members import (
     SHARED_STAGE,
     ReleasePlacement,
@@ -265,21 +266,60 @@ def _retained_row_indexes(
             results.append({"id": stage, "when": "first", **candidate})
         return results
     members = ReleaseMembers(root, manifest)
-    keys = release_row_index_inputs(
-        {name: members.member_paths(name) for name in RELEASE_ROW_INDEX_MEMBERS},
+    member_paths = {
+        name: members.member_paths(name) for name in RELEASE_ROW_INDEX_MEMBERS
+    }
+    span_inputs, document_inputs = release_row_index_inputs(
+        member_paths,
         manifest["files"],
         identity,
         NormalizerOptions.model_validate(identity["release"]["normalizer"]),
         checkpointed=True,
     )
-    return [
-        {
-            "id": stage,
-            "when": "if_document_index_rebuilt" if stage == "spans" else "first",
-            **plan_stage_candidate(store, stage, inputs)[0],
-        }
-        for stage, inputs in zip(("spans", "documents"), keys, strict=True)
-    ]
+    documents = store.directory("documents", store.key(document_inputs))
+    planned = []
+    document_hit = False
+    for stage, inputs, when, upstream in (
+        ("documents", document_inputs, "first", ()),
+        ("spans", span_inputs, "if_document_index_rebuilt", ()),
+        ("span-input", span_inputs, "if_span_index_rebuilt", ()),
+        (
+            "document-decisions",
+            document_inputs,
+            "after_document_index",
+            (documents / "documents.sqlite", documents / "duplicate-keys.sqlite"),
+        ),
+        (
+            "raw-replay-order",
+            document_inputs,
+            "after_document_decisions",
+            (documents / "documents.sqlite", documents / "raw-order.sqlite"),
+        ),
+    ):
+        dependencies = [path for name in inputs["files"] for path in member_paths[name]]
+        key = store.key(inputs)
+        directory, hit = store.directory(stage, key), False
+        if not upstream or document_hit:
+            directory, key, hit = checked_index(
+                store, trust, stage, inputs, [*dependencies, *upstream]
+            )
+        if stage == "documents":
+            document_hit = hit
+        planned.append(
+            {
+                "id": stage,
+                "when": when,
+                "computation_key": key,
+                "action": "reuse_verified" if hit else "run",
+                "verification_candidate_bytes": 0 if hit else None,
+                "reused_output_bytes": sum(
+                    p.stat().st_size for p in directory.glob("*.sqlite")
+                )
+                if hit
+                else 0,
+            }
+        )
+    return planned
 
 
 def _verification_step(
