@@ -633,6 +633,7 @@ def train_tokenizer(
     """Train BPE from a bounded train-only UTF-8 byte prefix."""
     from klab.workspace_preflight import require_storage, tokenizer_storage_checks
 
+    require_storage(tokenizer_storage_checks(config))
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     output = config.output_dir
 
@@ -669,7 +670,6 @@ def train_tokenizer(
         )
         if published := _reuse_export_fit(output, verified_export, checkpoint):
             return published
-    require_storage(tokenizer_storage_checks(config))
     source_manifest_sha256 = _snapshot_digest(config)
     whole_documents = config.dataset.source in {"local_text", "snapshot"}
     stats: dict[str, object] = {}

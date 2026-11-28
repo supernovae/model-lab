@@ -35,11 +35,13 @@ class FitCheckpoint:
 
     def __init__(self, store: ProofStore, output: Path, request: dict) -> None:
         self._store = store
+        destination = str(output.absolute())
         self._path = store.directory / (
-            "tokenizer-fit-" + canonical_digest(str(output.absolute())) + ".json"
+            "tokenizer-fit-" + canonical_digest(destination) + ".json"
         )
         self._identity = canonical_digest(
             {
+                "destination": destination,
                 "request": request,
                 "tokenizers": tokenizers.__version__,
                 "authority": verifier_authority("tokenizer", 1)["sha256"],
@@ -50,12 +52,21 @@ class FitCheckpoint:
         saved = self._store.load(self._path)
         if (
             saved is None
-            or saved["identity"] != self._identity
-            or saved["audited"] != audited
+            or saved.get("identity") != self._identity
+            or saved.get("audited") != audited
+            or not isinstance(saved.get("sha256"), str)
         ):
             return None
+        files = saved.get("files")
+        expected = (
+            {"tokenizer.json", "tokenizer_manifest.json"}
+            if audited
+            else {"tokenizer.json"}
+        )
+        if not isinstance(files, dict) or set(files) != expected:
+            return None
         try:
-            for name, generation in saved["files"].items():
+            for name, generation in files.items():
                 path = directory / name
                 if not self._store.trusted(path) or artifact_fingerprint(path) != tuple(
                     map(tuple, generation)
@@ -65,7 +76,7 @@ class FitCheckpoint:
             return None
         return FittedTokenizer(
             saved["sha256"],
-            tuple(map(tuple, saved["files"]["tokenizer.json"])),
+            tuple(map(tuple, files["tokenizer.json"])),
         )
 
     def record(
