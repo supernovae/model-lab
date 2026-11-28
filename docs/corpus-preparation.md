@@ -2774,7 +2774,7 @@ needs measurement where the table gives historical or fixture evidence.
 | Step | Committed unit | Work repeated after a stop | Measured evidence |
 | --- | --- | --- | --- |
 | Acquisition and transport cache | Published source snapshot, verified transport body or adapter-specific checkpoint. See [recovery by source adapter](#recovery-by-source-adapter). | Adapter-specific work and verification. Indexed Wikimedia retains committed planning groups and selected member groups. A partial pinned transfer restarts its body. | On a 287 MiB Wikimedia shard, a stop after 128 planned members avoided 539.88 MiB of retry decompression. [#592](https://github.com/supernovae/model-lab/pull/592) |
-| Snapshot verification | Signed byte checks of eligible files in published snapshots, then a complete snapshot proof. | Reuse completed eligible file hashes at the same path; restart an incomplete file. An explicit cold check reads the bytes again. | Historical Workshop cold pass, about 15 min for 33 snapshots and 108 GB. See [snapshot hash recovery measurements](#snapshot-hash-recovery-measurements). |
+| Snapshot verification | Signed byte checks of eligible files in published snapshots, then a complete snapshot proof. | Reuse completed file hashes or a signed hash prefix for a large file. An explicit cold check reads the bytes again. | Historical Workshop cold pass, about 15 min for 33 snapshots and 108 GB. See [snapshot hash recovery measurements](#snapshot-hash-recovery-measurements). |
 | Native disk build, normalize | Receipted shard per source file with normalization-specific producer identity. | Verify completed shards and re-normalize unfinished files or shards with changed normalization inputs. | See [native normalization reuse measurements](#native-normalization-reuse-measurements). Historical Workshop normalize took about 25 min for the 6.7M-document workload. [#491](https://github.com/supernovae/model-lab/pull/491) |
 | Native disk build, index and dedup | Verified prepared-file groups and ranges, transactional compact index parts, duplicate-group windows, chain compression and ranked component windows, and final decision journals. Reviewed row admission uses indexed file and row numbers. | Repeat the unfinished index group or range, verify the merged prefix, and append missing parts. Final SQL index creation can repeat. Restore verified binary group links and repeat the unfinished window, which can include an oversized group. Apply a complete decision journal directly. Partial chain compression and ranked reduction can still reconstruct ordinal state. | See [native compact assembly recovery measurements](#native-compact-assembly-recovery-measurements), [chain compression](#native-chain-compression-measurements), [ranked reduction](#native-ranked-reduction-measurements), and [large duplicate groups](#native-large-duplicate-group-measurements). Historical Workshop indexing took about 30 min for roughly 13M rows. [#485](https://github.com/supernovae/model-lab/issues/485), [#450](https://github.com/supernovae/model-lab/issues/450) |
 | Native disk build, views and publication | Verified span and view append boundaries at 25,000 input rows or 64 MiB, lineage and view measurement checkpoints, and a receipted census. Final publication by rename. | Verify the committed view prefix, reconstruct its digests and render the uncommitted tail. Reuse finished census work for matching inputs. The manifest hashes ancillary outputs and reuses the view checksums. A stop in the final lineage sort or measurement merge may repeat that step. | A 128 MiB tmpfs append fixture took 0.082 s with two commits and 0.071 s for prefix verification. [Native build census measurements](#native-build-census-measurements) cover the report phase. [#579](https://github.com/supernovae/model-lab/pull/579) |
@@ -2782,7 +2782,7 @@ needs measurement where the table gives historical or fixture evidence.
 | Freeze | Native staging rename and build tombstone, then the public release. Inline native freeze records a signed handoff after build verification. Completed preparation seals a retained release against its existing build. | Reuse the complete staged receipt or the unchanged verified build after its first rename. Other resumes can reuse eligible file and replay proofs. | See [staged freeze recovery measurements](#staged-freeze-recovery-measurements). [#501](https://github.com/supernovae/model-lab/pull/501) |
 | Native release verification row indexes | Verified span and document indexes at completion, with explicitly chosen owned scratch in receipt-backed mode. | Reuse the finished document index, or reuse the span index and rebuild the unfinished document pass. Raw replay and downstream tally checks retain their own recovery boundaries. | See [native release row index measurements](#native-release-row-index-measurements). |
 | Streaming LM view verification | Each payload and lineage member has receipted line-boundary scan windows. Paired coverage ranges use both member generations and the sealed document index. | Resume the unfinished boundary scan and coverage ranges. Keep valid offsets for an unchanged member when its counterpart changes. | See [LM stage and view recovery](#lm-stage-and-view-recovery). |
-| Release verification, `audit`, and `sources` | Signed checks of eligible inventory files, stage outputs and streaming raw source replay, plus checked lineage and LM stage ranges in owned scratch, followed by the complete release proof. `audit` and `sources` read the corresponding published report after verification. | A receipt-backed retry skips eligible completed checks and continues the remaining work. Cold mode starts the checks from bytes. | See [inventory hash recovery measurements](#inventory-hash-recovery-measurements), [stage output verification measurements](#stage-output-verification-measurements) [raw source replay recovery](#raw-source-replay-recovery) and [lineage and LM stage range recovery](#lineage-and-lm-stage-range-recovery). An earlier cold audit took 67.3 s on 13.2 GB synthetic data, and the first receipt-backed audit took 0.94 s. [#500](https://github.com/supernovae/model-lab/pull/500), [#450](https://github.com/supernovae/model-lab/issues/450) |
+| Release verification, `audit`, and `sources` | Signed inventory file hashes and prefixes, stage output and streaming raw replay receipts, plus checked lineage and LM stage ranges in owned scratch. `audit` and `sources` read the published report after verification. | A receipt-backed retry skips eligible completed checks and continues the remaining work. Cold mode starts the checks from bytes. | See [inventory hash recovery measurements](#inventory-hash-recovery-measurements), [stage output verification measurements](#stage-output-verification-measurements), [raw source replay recovery](#raw-source-replay-recovery) and [lineage and LM stage range recovery](#lineage-and-lm-stage-range-recovery). An earlier cold audit took 67.3 s on 13.2 GB synthetic data, and the first receipt-backed audit took 0.94 s. [#500](https://github.com/supernovae/model-lab/pull/500), [#450](https://github.com/supernovae/model-lab/issues/450) |
 | `describe` | Cached measurement runs, per-split link offsets and verified lineage index ranges when a proof store or persistent scratch is available. Release verification has its own receipt. | Resume missing index ranges, link files and measurement ranges. An unfinished index sort or cold release check can repeat. Each chat view is one measurement run. | See [describe lineage index recovery measurements](#describe-lineage-index-recovery-measurements) and [describe link planning recovery measurements](#describe-link-planning-recovery-measurements). An earlier full measurement took 55.1 s for 5M synthetic rows (23 GB), 12 workers, without a tokenizer. [#502](https://github.com/supernovae/model-lab/pull/502) |
 | Corpus `export` | Signed measurements for document license labels and each LM or chat split. Range checkpoints with persistent scratch. Final export directory and verification receipt. | Reuse completed measurements after interruption or a change to the run config or vocabulary. Persistent scratch also recovers finished ranges inside an unfinished measurement. | See [export verification measurements](#export-verification-measurements), [export license scan measurements](#export-license-scan-measurements) and [chat export split measurements](#chat-export-split-measurements). |
 
@@ -3013,8 +3013,9 @@ Three SIGKILL trials stopped a serial verifier after it signed the largest
 file's check. The two-worker retries took a median of 1.128 s. Each reused
 537 MB of verification and read 688 MB from storage. An explicit cold
 pass read all 1.22 GB. The signed file proof was 1,642 bytes on the fixture.
-These results cover snapshot verification. The historical Workshop workload
-and replay within a single interrupted file are tracked in [#485](https://github.com/supernovae/model-lab/issues/485).
+These results cover snapshot verification before signed prefix recovery.
+Snapshots verified through the file inventory now share the large-file
+recovery path described below.
 
 #### Inventory hash recovery measurements
 
@@ -3031,8 +3032,8 @@ hashing 840 MB. After all four eligible proofs existed, the inventory
 pass took a median of 41 ms and hashed the remaining 35 MB of small
 files. The four signed proofs contained 6,196 bytes. An explicit cold
 pass still hashed every file. These times cover inventory hashing.
-An unfinished file repeats as a whole, so production restart cost
-still depends on the largest in-flight file. [#450](https://github.com/supernovae/model-lab/issues/450)
+At the time of this measurement an unfinished file repeated as a whole.
+[#450](https://github.com/supernovae/model-lab/issues/450)
 
 ##### Retained Workshop inventory recovery
 
@@ -3056,7 +3057,7 @@ four file receipts covering 120.14 GB were durable. They covered the
 release's spans, document lineage, TRAIN view and TRAIN view lineage.
 The retry reused all four. The unfinished 188.23 GB document file had no
 receipt, so the retry hashed it from byte zero, repeating about 105 GB.
-This is the largest individual inventory recovery unit in this release.
+This was the largest file in the inventory.
 The trials wrote only to dedicated scratch and proof paths.
 
 | Inventory attempt | Wall time | CPU time | Process reads | NVMe reads | Verified bytes reused | Peak observed RSS |
@@ -3073,6 +3074,24 @@ The NVMe column uses whole-device read counters.
 The measurement stopped at stage verification. The subsequent
 [stage-output trial](#retained-workshop-stage-recovery) uses the same
 release and inventory receipts. [#485](https://github.com/supernovae/model-lab/issues/485)
+
+##### Recovery inside a file hash
+
+Receipt-backed inventory verification checkpoints every 512 MiB for
+eligible release and snapshot files. The signed checkpoint binds the
+absolute path, file generation, expected SHA-256 and verifier. It stores
+one block-aligned offset and the SHA-256 state. A retry seeks to that
+offset and still compares the final SHA-256 against the manifest. A
+damaged or stale receipt starts the file at byte zero. Completed files
+retain their usual signed verification receipt.
+
+The checkpoint path uses the OpenSSL loaded by Python when its SHA-256
+context API is available and a restore test succeeds. Other providers,
+FIPS mode and ineligible files use the ordinary file hash. `--cold`
+always hashes from byte zero. This changes verifier authority for cached
+checks. Release and snapshot manifests use the same digest and format.
+Raw source row replay and canonical stage verification have their own
+recovery boundaries. [OpenSSL SHA-256 API](https://docs.openssl.org/3.0/man3/SHA256_Init/)
 
 #### Stage output verification measurements
 

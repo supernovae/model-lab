@@ -36,9 +36,9 @@ from klab.data.verification import (
     _owned_file,
     _receipt_from_proofs,
     _relocate_proofs,
-    _verify_file_with_hasher,
     _written_file,
     verify_file,
+    verify_file_with_hasher,
 )
 from klab.memory import (
     calibrated_estimate,
@@ -257,7 +257,7 @@ def _verify_inventory(
             else None
         )
         if active:
-            proofs[name] = _verify_file_with_hasher(
+            proofs[name] = verify_file_with_hasher(
                 path,
                 expected_sha256=item["sha256"],
                 memo=memo,

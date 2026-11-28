@@ -53,10 +53,10 @@ from klab.data.verification import (
     VerifiedPreparedData,
     _receipt_from_proofs,
     _relocate_proofs,
-    _verify_file_with_hasher,
     _written_file,
     required_arrays,
     required_prepared_members,
+    verify_file_with_hasher,
 )
 from klab.host_capacity import run_ordered, sha_work_plan
 from klab.progress import progress_phase
@@ -310,7 +310,7 @@ def _verified_receipt(
     def authenticate(name: str) -> tuple[str, VerifiedFile, float]:
         metadata, _, _ = required[name]
         started = time.monotonic()
-        proof = _verify_file_with_hasher(
+        proof = verify_file_with_hasher(
             root / name,
             expected_sha256=metadata.get("sha256"),
             hash_file=_sha256,

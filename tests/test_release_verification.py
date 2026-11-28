@@ -540,6 +540,89 @@ def test_files_a_receipt_cannot_vouch_for_are_verified_every_time(
     assert "another hard link" in capsys.readouterr().err
 
 
+def test_inventory_hash_resumes_only_an_authenticated_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from klab.corpus import hash_checkpoints, release_verify
+    from klab.training.manifest import sha256_file
+    from klab.verification_proofs import ProofStore
+
+    if hash_checkpoints.checkpoint_backend() is None:
+        pytest.skip("incremental SHA-256 provider unavailable")
+    monkeypatch.setattr(hash_checkpoints, "CHECKPOINT_BYTES", 64)
+    monkeypatch.setattr(release_verify, "INVENTORY_RECEIPT_MIN_BYTES", 0)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "settings"))
+    payload = tmp_path / "member.jsonl"
+    payload.write_bytes(bytes(range(137)))
+    inventory = {payload.name: {"size": 137, "sha256": sha256_file(payload)}}
+    store = ProofStore(tmp_path)
+    published = store.publish
+
+    class Totals:
+        def update(self, *, input_bytes=0, input_bytes_reused=0):
+            self.read += input_bytes
+            self.reused += input_bytes_reused
+
+    totals = Totals()
+
+    def audit(mode="verified_reuse"):
+        totals.read = totals.reused = 0
+        with release_verify.verification_settings(workers=1):
+            release_verify.hash_inventory(
+                tmp_path,
+                inventory,
+                Path.__truediv__,
+                totals,
+                proof_store=store,
+                verification_mode=mode,
+                chunk_size=41,
+            )
+
+    def stop(path, proof, **kwargs):
+        success = published(path, proof, **kwargs)
+        if path.name.startswith("sha256-prefix-"):
+            assert success
+            raise RuntimeError("stop after prefix publication")
+        return success
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "publish", stop)
+        with pytest.raises(RuntimeError, match="prefix publication"):
+            audit()
+    [checkpoint] = store.directory.glob("sha256-prefix-*.json")
+    assert json.loads(checkpoint.read_bytes())["proof"]["offset"] == 64
+
+    audit("cold")
+    assert (totals.read, totals.reused) == (137, 0)
+    audit()
+    assert (totals.read, totals.reused) == (73, 64)
+    audit()
+    assert (totals.read, totals.reused) == (0, 137)
+
+    # A byte-identical replacement invalidates the old inode's receipts.
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(payload.read_bytes())
+    replacement.replace(payload)
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "publish", stop)
+        with pytest.raises(RuntimeError, match="prefix publication"):
+            audit()
+    assert (totals.read, totals.reused) == (64, 0)
+
+    forged = json.loads(checkpoint.read_bytes())
+    forged["proof"]["words"][0] ^= 1
+    checkpoint.write_text(json.dumps(forged))
+    audit()
+    assert (totals.read, totals.reused) == (137, 0)
+
+    # A same-size edit cannot acquire a completed proof.
+    replacement.write_bytes(b"x" + payload.read_bytes()[1:])
+    replacement.replace(payload)
+    with pytest.raises(ValueError, match="tampered artifact"):
+        audit()
+    assert (totals.read, totals.reused) == (137, 0)
+
+
 def test_receipt_survives_changes_to_code_that_does_not_verify() -> None:
     from klab.verifier_authority import NOT_VERIFICATION, local_import_closure
 

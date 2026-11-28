@@ -150,7 +150,7 @@ def verify_file(
     hasher = manifest_module.sha256_file
     if hash_chunk is not None or chunk_size != 1024**2:
         hasher = partial(hasher, chunk_size=chunk_size, hash_chunk=hash_chunk)
-    return _verify_file_with_hasher(
+    return verify_file_with_hasher(
         path,
         expected_sha256=expected_sha256,
         memo=memo,
@@ -161,17 +161,18 @@ def verify_file(
     )
 
 
-def _verify_file_with_hasher(
+def verify_file_with_hasher(
     path: Path,
     *,
     expected_sha256: str | None = None,
     memo: dict[object, VerifiedFile] | None = None,
     hash_file: Callable[[Path], str],
+    bytes_hashed: Callable[[], int] | None = None,
     proof_store: ProofStore | None = None,
     verification_mode: VerificationMode = "cold",
     binding: dict[str, object] | None = None,
 ) -> VerifiedFile:
-    """Internal wrapper for instrumenting the actual file hashing path."""
+    """Verify with an instrumented SHA-256 check and its exact proof binding."""
     validate_mode(verification_mode)
     signed_binding = binding
     if signed_binding is None and expected_sha256 is not None:
@@ -200,7 +201,10 @@ def _verify_file_with_hasher(
         digest = expected_sha256 if hit else hash_file(path)
         if not hit and proof_store is not None and signed_binding is not None:
             if verification_mode == "verified_reuse":
-                proof_store.hashed(signed_binding, fingerprint[3])
+                proof_store.hashed(
+                    signed_binding,
+                    fingerprint[3] if bytes_hashed is None else bytes_hashed(),
+                )
             else:
                 proof_store.cold(signed_binding, bytes_hashed=fingerprint[3])
         if _fingerprint(path) != fingerprint:
