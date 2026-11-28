@@ -27,6 +27,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from functools import partial
+from http.client import IncompleteRead
 from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
@@ -1023,6 +1024,9 @@ def _copy_hf_body(
     resources: _AcquisitionResources | None = None,
     *,
     hash_chunk: Callable[[bytes], None] | None = None,
+    prefix: CheckedCheckpoint[DownloadPrefix] | None = None,
+    on_written: Callable[[int], None] | None = None,
+    resumable: bool = False,
 ) -> tuple[str, int]:
     length = _response_length(response)
     if length is None:
@@ -1030,9 +1034,18 @@ def _copy_hf_body(
     if length is not None and length > limit:
         raise ValueError("HF source exceeds declared max_bytes")
     target.parent.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256()
+    digest = hashlib.sha256() if prefix is None else prefix.value.digest.copy()
     size = 0
-    with target.open("xb") as output:
+    with target.open("xb" if prefix is None else "r+b") as output:
+        if resumable and prefix is None:
+            sync_directory(target.parent)
+        if prefix is not None:
+            if (
+                not prefix.matches(target)
+                or artifact_fingerprint(output.fileno()) != prefix.fingerprint
+            ):
+                raise ValueError("pinned download prefix changed before append")
+            output.seek(prefix.value.size)
         if resources is not None:
             resources.observe()
         while True:
@@ -1053,6 +1066,8 @@ def _copy_hf_body(
             )
             if not chunk:
                 if length is not None and size != length:
+                    if resumable:
+                        raise EOFError("short pinned download body")
                     raise ValueError("short HF source body")
                 break
             if len(chunk) > request_size:
@@ -1070,6 +1085,8 @@ def _copy_hf_body(
             size += len(chunk)
         output.flush()
         os.fsync(output.fileno())
+        if on_written is not None:
+            on_written(output.fileno())
     return digest.hexdigest(), size
 
 
@@ -2576,6 +2593,164 @@ def _acquire_wikimedia(
 _USER_AGENT = {"User-Agent": "KybernModelLab-Corpus-Forge/1"}
 
 
+@dataclass(frozen=True)
+class DownloadPrefix:
+    size: int
+    digest: Any
+
+
+def checked_pinned_download(
+    parts: PinnedBodyParts,
+) -> CheckedCheckpoint[DownloadPrefix] | None:
+    """Hash an interrupted archive or XML download once before deciding its reuse."""
+    if parts.sha1 is not None:
+        return None
+
+    def check(path: Path) -> DownloadPrefix | None:
+        size = parts.staged_file_size(path)
+        if not size or size > parts.max_bytes:
+            return None
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256")
+        return DownloadPrefix(size, digest)
+
+    return check_checkpoint(parts.download, check)
+
+
+def completed_pinned_download(
+    parts: PinnedBodyParts, prefix: CheckedCheckpoint[DownloadPrefix] | None
+) -> CheckedCheckpoint[PinnedBody] | None:
+    if prefix is None or prefix.value.digest.hexdigest() != parts.sha256:
+        return None
+    assert parts.sha256 is not None
+    return CheckedCheckpoint(
+        prefix.path, PinnedBody(parts.sha256, prefix.value.size), prefix.fingerprint
+    )
+
+
+def _download_archive_or_xml(
+    source: SourceDeclaration,
+    parts: PinnedBodyParts,
+    resources: _AcquisitionResources,
+    budget: TransportBudget | None,
+    prefix: CheckedCheckpoint[DownloadPrefix] | None,
+) -> int:
+    target = parts.download
+    if prefix is not None and not prefix.matches(target):
+        raise ValueError("pinned download prefix changed after admission")
+    offset = prefix.value.size if prefix is not None else 0
+    headers = {**_USER_AGENT, "Accept-Encoding": "identity"}
+    if 0 < offset < parts.max_bytes:
+        headers["Range"] = f"bytes={offset}-"
+
+    def open_response() -> Any:
+        if budget is not None:
+            return _open_accounted(source.canonical_uri, headers, budget)[0]
+        request = urllib.request.Request(source.canonical_uri, headers=headers)
+        response = urllib.request.build_opener().open(request, timeout=60)
+        if urlparse(response.url).scheme not in ("http", "https"):
+            response.close()
+            raise ValueError("pinned download redirect has unsafe scheme")
+        return response
+
+    index = None
+    if budget is not None:
+        # The same authorization also covers a server returning the entire body.
+        index = budget.reserve_transfer(
+            source.id, parts.name, parts.max_bytes, allow_verified_retry=True
+        )
+        resources.index = index
+    fingerprint = None
+
+    def written(descriptor: int) -> None:
+        nonlocal fingerprint
+        fingerprint = artifact_fingerprint(descriptor)
+
+    try:
+        try:
+            response = open_response()
+        except HTTPError as error:
+            error.close()
+            if error.code != 416 or "Range" not in headers:
+                raise
+            del headers["Range"]
+            response = open_response()
+        with response:
+            length = _response_length(response)
+            status = getattr(response, "status", None) or getattr(response, "code", 200)
+            if status == 206 and "Range" in headers:
+                match = re.fullmatch(
+                    r"bytes (\d{1,20})-(\d{1,20})/(\d{1,20})",
+                    response.headers.get("Content-Range", ""),
+                )
+                if match is None:
+                    raise EOFError("invalid pinned download Content-Range")
+                first, last, total = map(int, match.groups())
+                if (
+                    first != offset
+                    or last != total - 1
+                    or not offset < total <= parts.max_bytes
+                    or length != total - offset
+                    or response.headers.get("Content-Encoding", "identity").lower()
+                    != "identity"
+                ):
+                    raise EOFError("invalid pinned download range response")
+            elif status == 200:
+                if length is not None and length > parts.max_bytes:
+                    raise ValueError("pinned download exceeds declared max_bytes")
+                if budget is not None and length is None:
+                    raise ValueError("metered pinned download requires Content-Length")
+                parts.staged_file_size(target)
+                target.unlink(missing_ok=True)
+                offset, prefix = 0, None
+            else:
+                raise EOFError(
+                    "pinned download expected a full body or requested suffix"
+                )
+            if length is None:
+                digest, transferred = _copy_stream(
+                    response,
+                    target,
+                    parts.max_bytes,
+                    on_growth=lambda _: resources.observe(),
+                    on_written=written,
+                )
+            else:
+                digest, transferred = _copy_hf_body(
+                    response,
+                    target,
+                    parts.max_bytes - offset,
+                    budget,
+                    index,
+                    resources,
+                    prefix=prefix,
+                    on_written=written,
+                    resumable=True,
+                )
+        if digest != parts.sha256:
+            target.unlink()
+            raise ValueError(f"pinned download SHA-256 mismatch: {parts.name}")
+        size = offset + transferred
+        assert fingerprint is not None
+        parts.promote_body(
+            CheckedCheckpoint(target, PinnedBody(digest, size), fingerprint)
+        )
+    except BaseException as error:
+        if budget is not None:
+            assert index is not None
+            budget.finish_transfer(
+                index,
+                success=False,
+                interrupted=isinstance(error, (OSError, EOFError, IncompleteRead))
+                or not isinstance(error, Exception),
+            )
+        raise
+    if budget is not None:
+        assert index is not None
+        budget.finish_transfer(index, success=True)
+    return size
+
+
 def _fetch_pinned(
     source: SourceDeclaration,
     url: str,
@@ -2589,6 +2764,7 @@ def _fetch_pinned(
     *,
     verify_only: bool = False,
     parts: AcquisitionParts | None = None,
+    prefix: CheckedCheckpoint[DownloadPrefix] | None = None,
 ) -> int:
     """One content-pinned body: from the cache when it verifies, else downloaded.
 
@@ -2606,17 +2782,24 @@ def _fetch_pinned(
             if parts is not None:
                 parts.sync_path(target)
             return served.size
-    size = _download_pinned(
-        source,
-        url,
-        key_name,
-        expected_sha256,
-        limit,
-        target,
-        budget,
-        resources,
-        parts=parts,
-    )
+    if (
+        isinstance(parts, PinnedBodyParts)
+        and parts.sha1 is None
+        and target == parts.body
+    ):
+        size = _download_archive_or_xml(source, parts, resources, budget, prefix)
+    else:
+        size = _download_pinned(
+            source,
+            url,
+            key_name,
+            expected_sha256,
+            limit,
+            target,
+            budget,
+            resources,
+            parts=parts,
+        )
     if cache is not None:
         cache.store(key, target)
     return size
@@ -2682,6 +2865,7 @@ def _resume_pinned_body(
     *,
     admit_body: bool,
     previous: CheckedCheckpoint[PinnedBody] | None,
+    prefix: CheckedCheckpoint[DownloadPrefix] | None,
 ) -> CheckedCheckpoint[PinnedBody]:
     checked = parts.checked_body(previous)
     if checked is None and admit_body:
@@ -2690,7 +2874,12 @@ def _resume_pinned_body(
                 f"pinned body checkpoint changed after admission: {source.id}"
             )
         parts.body.unlink(missing_ok=True)
-        checked = parts.adopt_previous_body(previous)
+        if previous.path == parts.download:
+            with parts.download.open("rb") as download:
+                os.fsync(download.fileno())
+            checked = parts.promote_body(previous)
+        else:
+            checked = parts.adopt_previous_body(previous)
     if checked is None:
         parts.body.unlink(missing_ok=True)
     # The download candidate is written only after the official checksum manifest passes.
@@ -2703,6 +2892,13 @@ def _resume_pinned_body(
         return recovered
     if checked is None and (older := parts.checked_previous_body()) is not None:
         checked = parts.adopt_previous_body(older)
+    if checked is None and parts.sha1 is None:
+        if prefix is None:
+            prefix = checked_pinned_download(parts)
+        if (complete := completed_pinned_download(parts, prefix)) is not None:
+            with parts.download.open("rb") as download:
+                os.fsync(download.fileno())
+            checked = parts.promote_body(complete)
     resources.observe()
     if budget is not None:
         budget.remaining_seconds()
@@ -2732,6 +2928,7 @@ def _resume_pinned_body(
         resources,
         cache,
         parts=parts,
+        prefix=prefix,
     )
     return CheckedCheckpoint(parts.body, PinnedBody(parts.sha256, size), None)
 
@@ -3730,7 +3927,7 @@ def acquire(
     step = None
     step_budget = None
     step_retained = None
-    checked_snapshot = checked_body = None
+    checked_snapshot = checked_body = checked_prefix = None
     active_sources = project.sources
     if source_id is not None:
         from klab.corpus import acquisition_step
@@ -3739,17 +3936,23 @@ def acquire(
             raise ValueError(
                 "source steps cannot use --offline; use --plan for admission"
             )
-        (source, step_budget, step_retained, step, checked_snapshot, checked_body) = (
-            acquisition_step.prepare(
-                project,
-                Path(work_root),
-                source_id,
-                max_new_bytes=max_new_bytes,
-                min_free_bytes=min_free_bytes,
-                proof_store=proof_store,
-                verification_mode=verification_mode,
-                plan_only=plan_only,
-            )
+        (
+            source,
+            step_budget,
+            step_retained,
+            step,
+            checked_snapshot,
+            checked_body,
+            checked_prefix,
+        ) = acquisition_step.prepare(
+            project,
+            Path(work_root),
+            source_id,
+            max_new_bytes=max_new_bytes,
+            min_free_bytes=min_free_bytes,
+            proof_store=proof_store,
+            verification_mode=verification_mode,
+            plan_only=plan_only,
         )
         if plan_only:
             return {"status": "planned", "complete": False, "admission": step}
@@ -3992,6 +4195,7 @@ def acquire(
                         cache,
                         admit_body=planned_pin == "body",
                         previous=checked_body,
+                        prefix=checked_prefix,
                     )
                     if source.kind == "wikimedia_dump":
                         files, retrieval = _acquire_wikimedia(
@@ -4139,7 +4343,14 @@ def acquire(
                     resources.status = (
                         "interrupted"
                         if isinstance(
-                            error, (OSError, EOFError, KeyboardInterrupt, SystemExit)
+                            error,
+                            (
+                                OSError,
+                                EOFError,
+                                IncompleteRead,
+                                KeyboardInterrupt,
+                                SystemExit,
+                            ),
                         )
                         else "failed"
                     )

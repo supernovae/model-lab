@@ -146,7 +146,7 @@ def prepare(
     existing = None
     parent = base / "snapshots" / source.id
     pinned = native.pinned_body_parts(parent, source, budget)
-    checked_snapshot = checked_body = None
+    checked_snapshot = checked_body = checked_prefix = None
     if parent.exists():
         native._safe_snapshot_path(parent.absolute())
         candidates = []
@@ -241,6 +241,11 @@ def prepare(
                 )
             else:
                 checked_body = pinned.checked_body() or pinned.checked_previous_body()
+                if checked_body is None:
+                    checked_prefix = native.checked_pinned_download(pinned)
+                    checked_body = native.completed_pinned_download(
+                        pinned, checked_prefix
+                    )
                 if checked_body is not None:
                     pinned_reuse = "body"
             if pinned_reuse is not None:
@@ -301,8 +306,17 @@ def prepare(
             "hf_checkpoint_reuse": hf_reuse,
             "pdf_checkpoint_reuse": pdf_reuse,
             "pinned_checkpoint_reuse": pinned_reuse,
+            "pinned_partial_bytes": (
+                checked_prefix.value.size
+                if checked_prefix is not None
+                and pinned is not None
+                and checked_prefix.value.size < pinned.max_bytes
+                and pinned_reuse is None
+                else 0
+            ),
             "external_logs_receipts_and_baseline_are_additional": True,
         },
         checked_snapshot,
         checked_body,
+        checked_prefix,
     )

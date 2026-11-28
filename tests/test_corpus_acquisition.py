@@ -1827,6 +1827,86 @@ def test_archive_recovery_checks_staged_body_and_derivation(
     ) * len(body)
 
 
+@pytest.mark.parametrize(
+    "retry", ["suffix", "full", "wrong_range", "changed", "complete"]
+)
+def test_interrupted_archive_transfer_uses_only_verified_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: str
+) -> None:
+    from klab.corpus.acquisition_parts import PinnedBodyParts
+
+    text = b"pinned source text\n"
+    body = _tar_gz([("rfc1.txt", text, None)])
+    project = load_project(_archive_recipe(tmp_path, body, budget=True))
+    work = tmp_path / "work"
+    base = work / "corpora/example"
+    ledger = base / "transport-budget.sqlite"
+    TransportBudget.initialize(ledger, project)
+    step = {"source_id": "one", "max_new_bytes": 1 << 30, "min_free_bytes": 0}
+    midpoint = len(body) // 2
+    requests = []
+
+    class Response(io.BytesIO):
+        url = _RFC_URL
+
+        def __init__(self, content, length, status, content_range=None):
+            super().__init__(content)
+            self.status = status
+            self.headers = {"Content-Length": str(length)}
+            if content_range:
+                self.headers["Content-Range"] = content_range
+
+    class Opener:
+        def open(self, request, timeout):
+            requests.append(request.get_header("Range"))
+            if len(requests) == 1 and retry != "complete":
+                return Response(body[:midpoint], len(body), 200)
+            if retry in {"full", "complete"}:
+                return Response(body, len(body), 200)
+            start = midpoint + (retry == "wrong_range")
+            return Response(
+                body[midpoint:],
+                len(body) - midpoint,
+                206,
+                f"bytes {start}-{len(body) - 1}/{len(body)}",
+            )
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_args: Opener())
+    with monkeypatch.context() as fault:
+        if retry == "complete":
+
+            def stop_before_promotion(*args):
+                raise OSError("stop before promotion")
+
+            fault.setattr(PinnedBodyParts, "promote_body", stop_before_promotion)
+        with pytest.raises((EOFError, OSError)):
+            acquire(project, work, **step)
+    assert not (base / "acquisition.json").exists()
+    (candidate,) = (base / "snapshots/one").glob(".archive-parts-*/input/.download")
+    if retry == "changed":
+        candidate.write_bytes(b"X" + body[1:midpoint])
+
+    plan = acquire(project, work, plan_only=True, **step)["admission"]
+    assert plan["pinned_partial_bytes"] == (0 if retry == "complete" else midpoint)
+    assert plan["pinned_checkpoint_reuse"] == ("body" if retry == "complete" else None)
+    if retry in {"wrong_range", "changed"}:
+        error = EOFError if retry == "wrong_range" else ValueError
+        reason = "range response" if retry == "wrong_range" else "SHA-256 mismatch"
+        with pytest.raises(error, match=reason):
+            acquire(project, work, **step)
+        assert not list((base / "snapshots/one").glob("*/manifest.json"))
+        assert candidate.exists() == (retry == "wrong_range")
+        expected_bytes = midpoint if retry == "wrong_range" else len(body)
+    else:
+        assert acquire(project, work, **step)["status"] == "source_verified"
+        assert _snapshot_payload(acquire(project, work, require_existing=True))[1] == {
+            "rfc1.txt": text
+        }
+        expected_bytes = len(body) + (midpoint if retry == "full" else 0)
+    assert requests == ([None] if retry == "complete" else [None, f"bytes={midpoint}-"])
+    assert TransportBudget(ledger, project).receipt()["source_actual"] == expected_bytes
+
+
 def test_archive_retry_reclaims_body_left_after_snapshot_rename(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

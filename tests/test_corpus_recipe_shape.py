@@ -16,7 +16,7 @@ import os
 import shutil
 from collections import Counter
 from dataclasses import dataclass
-from itertools import groupby
+from itertools import groupby, pairwise
 from pathlib import Path
 
 import pytest
@@ -2108,9 +2108,16 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
         == len(set(order_keys))
         == ordered["sequence_order"]["groups"]
     )
-    assert (
-        ordered["sequence_order"]["source_transitions_after"]
-        < ordered["sequence_order"]["source_transitions_before"]
+    original_sources = (
+        json.loads(line)["source_id"]
+        for line in (mixture / "train.records.jsonl").read_bytes().splitlines()
+    )
+    assert ordered["sequence_order"]["source_transitions_before"] == sum(
+        left != right for left, right in pairwise(original_sources)
+    )
+    assert ordered["sequence_order"]["source_transitions_after"] == sum(
+        left != right
+        for left, right in pairwise(row["source_id"] for row in ordered_rows)
     )
     assert (
         lab.json(
