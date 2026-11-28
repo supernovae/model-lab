@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import tempfile
 from array import array
 from collections import Counter
@@ -23,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from klab.canonical import canonical_digest, canonical_json
 from klab.corpus.bounded_metadata import metadata_operation, read_metadata
-from klab.corpus.build_stages import StageStore, run_stage
+from klab.corpus.build_stages import RECEIPT, StageStore, run_stage
 from klab.corpus.document_coverage import document_coverage
 from klab.corpus.jsonl_records import iter_rows
 from klab.corpus.measurement_inputs import MeasurementTokenizer
@@ -72,7 +73,13 @@ from klab.corpus.release_verify import (
     range_records,
     scratch_root,
 )
-from klab.corpus.shards import chunk_ranges, range_file_identity, run_tasks
+from klab.corpus.shards import (
+    ShardPlan,
+    chunk_ranges,
+    range_file_identity,
+    run_sharded_files,
+    run_tasks,
+)
 from klab.corpus.split_assignments import document_assignments
 from klab.experiments.artifacts import snapshot_dependencies
 from klab.safe_io import symlinked
@@ -1091,15 +1098,85 @@ def _lineage_rows(database: str, lineage: str, start: int, end: int, origins):
         db.close()
 
 
+def _write_coverage_range(check, directory: Path, *task):
+    ids, size = check(*task)
+    if sys.byteorder != "little":
+        ids.byteswap()
+    with (directory / "rows.bin").open("xb") as stream:
+        ids.tofile(stream)
+    return {"records": len(ids), "input_bytes": size}
+
+
+def _verified_coverage_ranges(
+    check, tasks, *, scope, member, member_sha256, total_bytes, database, store
+):
+    """Retain checked ordinals for one exact generation of the replay inputs."""
+    index = Path(database)
+    sealed_index = json.loads(index.with_name(RECEIPT).read_bytes())
+    generations = {path: range_file_identity(path) for path in (member, index)}
+    inputs = {
+        "scope": scope,
+        "producer": verifier_digest("release"),
+        "index": sealed_index["files"][index.name],
+        "member": {
+            "path": str(member),
+            "sha256": member_sha256,
+            "generation": generations[member],
+        },
+    }
+    parent = store.root / "coverage-ranges" / canonical_digest(scope)
+    work = parent / store.key(inputs)
+    if any(path.is_symlink() for path in (parent.parent, parent, work)):
+        raise ValueError("unsafe release coverage checkpoint workspace")
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for candidate in parent.iterdir():
+        if candidate != work and candidate.is_dir() and not candidate.is_symlink():
+            shutil.rmtree(candidate)
+
+    plan = ShardPlan(
+        "release verification", list(tasks), total_bytes, inputs=inputs, store=work
+    )
+    reused: set[Path] = set()
+    with closing(
+        run_sharded_files(
+            plan,
+            partial(_write_coverage_range, check),
+            on_reuse=reused.add,
+            reclaim_incomplete=True,
+        )
+    ) as ranges:
+        for directory, receipt in ranges:
+            payload = directory / "rows.bin"
+            rows = array("q")
+            count, size = receipt["records"], receipt["input_bytes"]
+            if (
+                type(count) is not int
+                or type(size) is not int
+                or not 0 <= count <= size
+                or count * 8 != payload.stat().st_size
+            ):
+                raise ValueError("invalid release coverage checkpoint")
+            with payload.open("rb") as stream:
+                rows.fromfile(stream, count)
+            if sys.byteorder != "little":
+                rows.byteswap()
+            hit = directory in reused
+            reused.discard(directory)
+            yield rows, size, hit
+    if any(range_file_identity(path) != value for path, value in generations.items()):
+        raise ValueError("release coverage inputs changed")
+
+
 def _stage_rows(
     database: str,
     path: str,
     start: int,
     end: int,
-    selected: frozenset[str],
+    selected: tuple[str, ...],
     minimum: int | None = None,
     check_selection: bool = False,
 ):
+    selected = frozenset(selected)
     db = _readonly(database)
     try:
         ids = array("q")
@@ -1251,6 +1328,9 @@ def _release_index_store(root, verification_mode):
         yield store
         for stage in ("spans", "documents", *REVIEWED_INDEX_MEMBERS):
             store.prune(stage, keep=0)
+        coverage = workspace / "coverage-ranges"
+        if coverage.is_dir() and not coverage.is_symlink():
+            shutil.rmtree(coverage)
 
 
 @contextmanager
@@ -1821,19 +1901,48 @@ def _validate_rows_streaming(
                 coverage.add(rows)
                 advance(len(rows), size)
 
+            def verify_coverage(check, tasks, coverage, *, scope, name, member, total):
+                if store is None:
+                    run_tasks(
+                        check, tasks, partial(consume, coverage), total_bytes=total
+                    )
+                    return
+                with closing(
+                    _verified_coverage_ranges(
+                        check,
+                        tasks,
+                        scope=scope,
+                        member=member,
+                        member_sha256=receipt["files"][name]["sha256"],
+                        total_bytes=total,
+                        database=database,
+                        store=store,
+                    )
+                ) as ranges:
+                    for rows, size, reused in ranges:
+                        coverage.add(rows)
+                        if progress is not None:
+                            if reused:
+                                progress.update(input_bytes_reused=size)
+                            else:
+                                advance(len(rows), size)
+
             lineage_path = root / "lineage.jsonl"
             total = phase("lineage", lineage_path)
             with document_coverage(
                 coverage_path, documents, duplicate="duplicate lineage ID"
             ) as coverage:
-                run_tasks(
+                verify_coverage(
                     _lineage_rows,
                     (
                         (database, str(lineage_path), start, end, origins)
                         for start, end in chunk_ranges(lineage_path)
                     ),
-                    partial(consume, coverage),
-                    total_bytes=total,
+                    coverage,
+                    scope="lineage",
+                    name="lineage.jsonl",
+                    member=lineage_path,
+                    total=total,
                 )
                 if coverage.count != documents:
                     raise ValueError("document lineage mismatch")
@@ -1843,14 +1952,15 @@ def _validate_rows_streaming(
                 transform = next(
                     spec for spec in transforms if spec["id"] == stage["id"]
                 )
-                selected = frozenset(transform["inputs"]).intersection(sources)
-                stage_path = members.member(f"stages/{stage['id']}.jsonl")
+                selected = tuple(sorted(set(transform["inputs"]).intersection(sources)))
+                stage_member = f"stages/{stage['id']}.jsonl"
+                stage_path = members.member(stage_member)
                 total = phase(f"stage:{stage['id']}", stage_path)
                 expected = expected_rows(selected or sources)
                 with document_coverage(
                     coverage_path, documents, duplicate="duplicate LM stage identity"
                 ) as coverage:
-                    run_tasks(
+                    verify_coverage(
                         _stage_rows,
                         (
                             (
@@ -1864,8 +1974,11 @@ def _validate_rows_streaming(
                             )
                             for start, end in chunk_ranges(stage_path)
                         ),
-                        partial(consume, coverage),
-                        total_bytes=total,
+                        coverage,
+                        scope=f"stage:{stage['id']}",
+                        name=stage_member,
+                        member=stage_path,
+                        total=total,
                     )
                     if coverage.count != expected:
                         raise ValueError("LM stage omitted selected documents")

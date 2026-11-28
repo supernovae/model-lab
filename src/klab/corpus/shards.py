@@ -416,23 +416,34 @@ def _produce_files(
 
 
 def run_sharded_files(
-    plan: ShardPlan, function: Callable[..., dict[str, Any]], *, ordered: bool = False
+    plan: ShardPlan,
+    function: Callable[..., dict[str, Any]],
+    *,
+    ordered: bool = False,
+    on_reuse: Callable[[Path], None] | None = None,
+    reclaim_incomplete: bool = False,
 ) -> Iterator[tuple[Path, dict[str, Any]]]:
     """Run a worker with a private output directory and yield verified file references.
 
     The plan must bind the producer identity in its inputs. Workers return small
     JSON metadata. File bytes stay in the store and are verified before reuse.
+    Only a caller holding the workspace lease may reclaim incomplete shards.
     """
     if plan.store is None:
         raise ValueError("file-backed shards need a store")
     store = StageStore(plan.store / "files")
+    if reclaim_incomplete:
+        store.discard_incomplete(_FILE_STAGE)
 
     def load(task: tuple) -> tuple[Path, dict[str, Any]] | None:
         inputs = _file_inputs(plan.stage, plan.inputs, task)
         receipt = store.verified(_FILE_STAGE, inputs)
         if receipt is None:
             return None
-        return store.directory(_FILE_STAGE, receipt["key"]), receipt["result"]
+        directory = store.directory(_FILE_STAGE, receipt["key"])
+        if on_reuse is not None:
+            on_reuse(directory)
+        return directory, receipt["result"]
 
     worker = partial(_produce_files, store, plan.stage, plan.inputs, function)
     yield from _run_sharded(plan, worker, load, None, ordered=ordered)

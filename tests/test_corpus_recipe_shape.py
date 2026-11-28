@@ -34,7 +34,7 @@ from recipe_fixtures import (
 )
 
 from klab.canonical import canonical_json
-from klab.corpus import prepared_shards
+from klab.corpus import prepared_shards, shards
 from klab.corpus import release as release_module
 from klab.corpus.release_verify import verification_settings
 from klab.training.manifest import sha256_file
@@ -542,10 +542,36 @@ def test_recipe_shaped_corpus_reaches_a_verified_release(
                     verify_indexes()
         (index,) = scratch.glob("release-indexes/*/documents/*/documents.sqlite")
         index.write_bytes(b"damaged verification index")
-        with monkeypatch.context() as retry:
-            retry.setattr(release_module, "_span_rows", reran)
+        with monkeypatch.context() as checks:
+            checks.setattr(release_module, "_span_rows", reran)
+            checks.setattr(shards, "CHUNK_BYTES", 1)
+            with monkeypatch.context() as fault:
+                fault.setenv("KLAB_FAULT", "release verification:2")
+                with pytest.raises(RuntimeError, match="KLAB_FAULT after shard 2"):
+                    verify_indexes()
+            ranges = sorted(
+                (
+                    json.loads(path.read_bytes())["inputs"]["task"][2],
+                    path.with_name("rows.bin"),
+                )
+                for path in scratch.glob(
+                    "release-indexes/*/coverage-ranges/**/receipt.json"
+                )
+            )
+            (kept, _), (damaged, payload) = ranges
+            payload.write_bytes(b"corrupt coverage checkpoint")
+            checked = []
+            original_lineage = release_module._lineage_rows
+
+            def observe_lineage(database, lineage, start, *args):
+                checked.append(start)
+                return original_lineage(database, lineage, start, *args)
+
+            checks.setattr(release_module, "_lineage_rows", observe_lineage)
             assert verify_indexes() == expected_manifest
+            assert damaged in checked and kept not in checked
     assert not list(scratch.glob("release-indexes/*/*/*/*.sqlite"))
+    assert not list(scratch.glob("release-indexes/*/coverage-ranges"))
 
     # Independently acquire the same pins under another project, then append a source.
     other = tmp_path / "second-corpus"
