@@ -239,6 +239,31 @@ owns its segment closure and full resume carries that same closure and mode.
 For a local parent that used a shared store, choose either portable mode at
 resume. Contiguous configurations use the ordinary submission command.
 
+Lab verifies a private copy against the expected SHA-256 from its declaration
+or a current file seal. If neither is available, Lab hashes the opened source
+to establish the expected digest. The copy's bytes and the source's file
+generation must pass verification before the copy becomes visible.
+When the caller supplies a digest without a file seal, a mismatch is detected
+after the private transfer. The temporary copy is removed on failure.
+
+Three paired local trials per workload compared private copies of a 1.34 GB
+retained training array and 105 MB of mixture records. The array trial on
+NVMe requested source page eviction before each run. The rotational ZFS
+trial used reflinks with the host cache in place. Both implementations
+verified the same SHA-256 for each private copy.
+
+| Workload | Process bytes read before / after | Median elapsed before / after |
+| --- | ---: | ---: |
+| Training array, ext4 NVMe | 4.02 / 2.68 GB | 2.63 / 1.49 s |
+| Training array, rotational ZFS | 2.68 / 1.34 GB | 1.99 / 1.19 s |
+| Mixture records, warm ext4 NVMe | 315 / 210 MB | 0.140 / 0.102 s |
+
+Hash input fell from two copies of the payload to one in every trial. NVMe
+array trials each read 1.34 GB from the device. The first two ZFS pairs had zero
+device reads. In the last pair, device reads were 181 MB before and 952 MB after,
+with times of 2.89 and 5.62 seconds. The production release audit was running
+on the same host during these trials.
+
 Use [offline transfer inspection](token-store.md#offline-transfer-inspection)
 to compare the whole inventory with the selected payload and rebased schedule.
 

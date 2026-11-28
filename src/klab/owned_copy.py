@@ -122,8 +122,9 @@ def owned_copy(
 ) -> CopyResult:
     """Authenticate a private copy, then publish exclusively without linking the source.
 
-    The optional seal must be a current-process, fingerprint-matched VerifiedFile;
-    without it the source is cold-hashed. The destination is always cold-hashed.
+    A current file seal or an expected digest supplies the reference SHA-256.
+    With neither, hash the opened source to establish it. Always hash the
+    private destination and check the source generation before publication.
     Neither the destination nor its parent may be a symlink, and an existing
     destination is never replaced (including a broken symlink).
     """
@@ -155,12 +156,14 @@ def owned_copy(
             ):
                 raise ValueError("source proof is not a current file seal")
             authenticated = proof.sha256
+            if expected_sha256 is not None and authenticated != expected_sha256:
+                raise ValueError("source digest mismatch")
+        elif expected_sha256 is not None:
+            authenticated = expected_sha256
         else:
             authenticated = _hash_fd(incoming)
             if _fingerprint(source) != before:
                 raise ValueError("source changed during authentication")
-        if expected_sha256 is not None and authenticated != expected_sha256:
-            raise ValueError("source digest mismatch")
         os.lseek(incoming, 0, os.SEEK_SET)
         fd, name = tempfile.mkstemp(
             prefix=f".{destination.name}.", dir=destination.parent
@@ -197,16 +200,21 @@ def owned_copy(
                 )
             elif progress is not None and before[3]:
                 progress(before[3])
-            if os.fstat(fd).st_size != before[3]:
+            temporary_fp = _fingerprint(temporary)
+            opened_copy = os.fstat(fd)
+            if (opened_copy.st_dev, opened_copy.st_ino) != temporary_fp[:2]:
+                raise ValueError("private copy path changed during transfer")
+            if opened_copy.st_size != before[3]:
                 raise ValueError("copied file size mismatch")
             if _hash_fd(fd) != authenticated:
                 raise ValueError("copied file digest mismatch")
             if _fingerprint(source) != before:
                 raise ValueError("source changed during copy")
             os.fsync(fd)
+            if _fingerprint(temporary) != temporary_fp:
+                raise ValueError("private copy changed during verification")
             if _fingerprint(source) != before:
                 raise ValueError("source changed before publication")
-            temporary_fp = _fingerprint(temporary)
             # Link only the private copy. Remove the temporary name before
             # sealing: both link and unlink change inode ctime.
             os.link(temporary, destination, follow_symlinks=False)

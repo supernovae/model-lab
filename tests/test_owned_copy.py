@@ -33,11 +33,24 @@ def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def test_private_copy_isolated_and_sealed(source: Path, tmp_path: Path) -> None:
+def test_private_copy_isolated_and_sealed(
+    source: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     original = source.stat()
     expected = _digest(source)
     progress: list[int] = []
     target = tmp_path / "worker-private"
+    hash_file = copy_module._hash_fd
+    hashed_inodes = []
+
+    def count_hash(fd: int) -> str:
+        info = os.fstat(fd)
+        hashed_inodes.append((info.st_dev, info.st_ino))
+        return hash_file(fd)
+
+    monkeypatch.setattr(copy_module, "_hash_fd", count_hash)
     result = copy_module.owned_copy(
         source, target, expected_sha256=expected, progress=progress.append
     )
@@ -47,6 +60,8 @@ def test_private_copy_isolated_and_sealed(source: Path, tmp_path: Path) -> None:
     assert result.proof.sha256 == expected
     assert _owned_file(result.proof)
     assert result.proof.fingerprint == copy_module._fingerprint(target)
+    published = target.stat()
+    assert hashed_inodes == [(published.st_dev, published.st_ino)]
     assert progress == sorted(set(progress))
     assert progress[-1] == original.st_size
     assert (target.stat().st_dev, target.stat().st_ino) != (
@@ -191,20 +206,22 @@ def test_copy_corruption_and_source_change_never_publish(
 ) -> None:
     monkeypatch.delattr(copy_module.os, "copy_file_range", raising=False)
     actual_transfer = copy_module._transfer
+    actual_hash = copy_module._hash_fd
 
-    def corrupt(
-        incoming: int, outgoing: int, length: int, progress: object, reported: int
-    ) -> tuple[str, int]:
-        result = actual_transfer(incoming, outgoing, length, progress, reported)
-        os.pwrite(outgoing, b"X", 0)
+    def mutate_after_hash(fd: int) -> str:
+        result = actual_hash(fd)
+        os.pwrite(fd, b"X", 0)
         return result
 
-    monkeypatch.setattr(copy_module, "_transfer", corrupt)
-
-    with pytest.raises(ValueError, match="digest mismatch"):
-        copy_module.owned_copy(source, tmp_path / "corrupt")
+    with monkeypatch.context() as fault:
+        fault.setattr(copy_module, "_hash_fd", mutate_after_hash)
+        with pytest.raises(
+            ValueError, match="private copy changed during verification"
+        ):
+            copy_module.owned_copy(
+                source, tmp_path / "corrupt", expected_sha256=_digest(source)
+            )
     assert not (tmp_path / "corrupt").exists()
-    monkeypatch.setattr(copy_module, "_transfer", actual_transfer)
 
     def mutate(
         incoming: int, outgoing: int, length: int, progress: object, reported: int
@@ -248,9 +265,10 @@ def test_source_truncation_rejects_partial_buffered_copy(
     assert not (tmp_path / "partial").exists()
 
 
-def test_expected_sha_rejects_wrong_source_before_copy(
+def test_expected_sha_rejects_wrong_source_before_publication(
     source: Path, tmp_path: Path
 ) -> None:
-    with pytest.raises(ValueError, match="source digest mismatch"):
+    with pytest.raises(ValueError, match="copied file digest mismatch"):
         copy_module.owned_copy(source, tmp_path / "wrong", expected_sha256="0" * 64)
     assert not (tmp_path / "wrong").exists()
+    assert not tuple(tmp_path.glob(".wrong.*"))
