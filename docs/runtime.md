@@ -470,11 +470,39 @@ unchanged.
 ### Interrupted preparation
 
 Streaming preparation writes sealed chunks of at most 4,096 records and 16 MiB,
-ending on whole documents. A restart verifies the source, tokenizer and every
-sealed chunk, discards only the unfinished one, and continues from the exact
-record where it stopped without re-encoding earlier ones. A finished train split
-survives an interrupted validation split. Preparation holds a lock, so a live
-producer is never mistaken for a crashed one.
+ending on whole documents. During encoding, a restart verifies the source,
+tokenizer and sealed chunks, discards the uncommitted chunk and resumes without
+re-encoding committed records. Preparation holds a lock that excludes another
+producer for the same input identity.
+
+When receipt reuse is enabled in trusted storage, final assembly records the
+completed source frontier and a durable output position every 2 GiB, at a
+whole-chunk boundary. A retry checks the saved prefix and writes the remaining
+suffix. An unchanged completed array can be reused from its signed file receipt
+without reading its payload. When both source frontiers have been recorded,
+assembly can finish without starting tokenizer workers.
+
+The preparation receipt reports `reused_input_bytes` for raw chunk verification
+reads avoided and `reused_assembly_bytes` for array bytes kept in place. A saved
+partial prefix still costs one read. Explicit cold verification, an untrusted
+staging area and recovery during cleanup of a published directory use independent
+byte checks. Plain local sources still undergo source identity and split checks.
+
+On ext4 over NVMe, a synthetic 3 GiB int32 array used 192 sealed 16 MiB chunks.
+The interrupted writer received SIGTERM after committing 2 GiB. These trials
+isolate chunk verification and assembly from source scans and tokenization.
+Logical I/O numbers include small receipt and interpreter reads.
+
+| Assembly path | Wall time | Logical reads | Logical writes | Peak process RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Previous uninterrupted assembly, median of three | 3.08 s | 3.22 GB | 3.22 GB | 66.5 MiB |
+| Checkpointed uninterrupted assembly, median of three | 2.71 s | 3.23 GB | 3.22 GB | 78.7 MiB |
+| Previous retry from sealed chunks | 4.31 s | 6.44 GB | 3.22 GB | 37.5 MiB |
+| Retry from a durable 2 GiB prefix | 2.40 s | 3.23 GB | 1.07 GB | 52.9 MiB |
+| Retry after array completion | 0.14 s | 2.16 MB | 0 bytes | 46.3 MiB |
+
+All final SHA-256 digests matched. Fresh timings varied across trials. The
+completed retry read only metadata and verifier code.
 
 ### Parallel preparation
 

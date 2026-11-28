@@ -39,6 +39,8 @@ class PreparationTelemetry:
         self.output_tokens = 0
         self.logical_input_bytes = 0
         self.logical_output_bytes = 0
+        self.reused_input_bytes = 0
+        self.reused_assembly_bytes = 0
         self.peak_rss_bytes: int | None = None
         self.tokenizer_rayon_threads: int | None = None
         self.tokenizer_host_work_plan: dict[str, object] | None = None
@@ -92,6 +94,8 @@ class PreparationTelemetry:
             "host_available_ram_bytes": available_ram,
             "logical_input_bytes": self.logical_input_bytes,
             "logical_output_bytes": self.logical_output_bytes,
+            "reused_input_bytes": self.reused_input_bytes,
+            "reused_assembly_bytes": self.reused_assembly_bytes,
             "disk_free_bytes": disk_free,
             "disk_free_inodes": free_inodes,
             **self.durations,

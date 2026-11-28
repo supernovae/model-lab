@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache, partial, wraps
@@ -2603,6 +2603,8 @@ def _prepare_data(
             binding=binding,
             arrays=chunk_arrays,
             telemetry=telemetry,
+            proof_store=proof_store,
+            verification_mode=verification_mode,
         )
     elif token_mixture is not None:
         root.parent.mkdir(parents=True, exist_ok=True)
@@ -2663,31 +2665,37 @@ def _prepare_data(
                 file=sys.stderr,
             )
         results = {}
-        with (
-            chunks_owner,
-            PreparationWorkers(
-                tokenizer,
-                temporary_root,
-                envelope=resource_envelope,
-                parallel_supported=parallel_supported,
-                token_budget=config.dataset.train_max_tokens
-                + config.dataset.validation_max_tokens,
-            ) as workers,
-        ):
-            telemetry.shard_workers = workers.count
-            telemetry.tokenizer_host_work_plan = asdict(workers.plan)
-            telemetry.tokenizer_rayon_threads = sum(
-                e.rayon_threads for e in workers.encoders
-            )
+        workers = None
+        telemetry.shard_workers = 0
+        with chunks_owner, ExitStack() as encoding:
             for split in ("train", "validation"):
                 chunks = chunks_owner.open_split(split)
                 measured = PreparationTelemetry(temporary_root)
                 chunks.telemetry = measured
+                if workers is None and not chunks.ready_for_assembly:
+                    workers = encoding.enter_context(
+                        PreparationWorkers(
+                            tokenizer,
+                            temporary_root,
+                            envelope=resource_envelope,
+                            parallel_supported=parallel_supported,
+                            token_budget=config.dataset.train_max_tokens
+                            + config.dataset.validation_max_tokens,
+                        )
+                    )
+                    telemetry.shard_workers = workers.count
+                    telemetry.tokenizer_host_work_plan = asdict(workers.plan)
+                    telemetry.tokenizer_rayon_threads = sum(
+                        e.rayon_threads for e in workers.encoders
+                    )
                 count = getattr(config.dataset, f"{split}_max_documents")
                 if generic_snapshot is not None:
                     count = min(count, generic_snapshot["splits"][split]["count"])
                 diagnostics = {}
-                if workers.count > 1:
+                if chunks.ready_for_assembly:
+                    split_proofs, stats = chunks.finish()
+                    proofs.update(split_proofs)
+                elif workers is not None and workers.count > 1:
                     eos = tokenizer.token_to_id("<eos>")
                     if eos is None:
                         raise ValueError("tokenizer has no <eos> special token")
@@ -2711,6 +2719,7 @@ def _prepare_data(
                     )
                     proofs.update(shard_proofs)
                 else:
+                    assert workers is not None
                     stats = _collect_streaming(
                         config.dataset,
                         tokenizer,
@@ -2734,6 +2743,8 @@ def _prepare_data(
                     "output_tokens",
                     "logical_input_bytes",
                     "logical_output_bytes",
+                    "reused_input_bytes",
+                    "reused_assembly_bytes",
                 ):
                     setattr(
                         telemetry,
@@ -2742,7 +2753,8 @@ def _prepare_data(
                     )
                 for name, elapsed in measured.durations.items():
                     telemetry.add(name, elapsed)
-            telemetry.workers = workers.snapshot()
+            if workers is not None:
+                telemetry.workers = workers.snapshot()
         train_stats = results["train"]
         validation_stats = results["validation"]
         train = np.load(temporary_root / "train.npy", mmap_mode="r", allow_pickle=False)
