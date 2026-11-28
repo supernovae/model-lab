@@ -59,6 +59,7 @@ from klab.corpus.shards import (
     range_file_identity,
     run_sharded_files,
 )
+from klab.progress import progress_phase
 
 EVIDENCE_STAGE = declare_stage("near-duplicate evidence")
 
@@ -873,8 +874,27 @@ def screen(
     del held, held_fields, held_shingles
 
     _JOB.update(index=index, seen=seen, checkpoint=checkpoint)
-    for state in _run(_stream, len(shards), workers):
-        base.merge(_Tally.from_state(state, max_candidates))
+    progress_step = max(1, (len(shards) + 99) // 100)
+    with (
+        progress_phase(
+            "near_duplicate_comparisons",
+            interval_seconds=None,
+            completed_work=0,
+            total_work=len(shards),
+            unit="shards",
+        ) as progress,
+        closing(_run(_stream, len(shards), workers)) as results,
+    ):
+        for completed, state in enumerate(results, 1):
+            base.merge(_Tally.from_state(state, max_candidates))
+            progress.update(
+                completed_work=completed,
+                raw_counters={
+                    "training_documents_covered": base.trained,
+                    "cross_split_pairs_scored": base.comparisons,
+                },
+                emit=completed % progress_step == 0,
+            )
     if checkpoint is not None:
         for number, (start, end) in enumerate(shards):
             checkpoint.shard(number, start, end).clear()

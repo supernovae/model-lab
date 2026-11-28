@@ -228,6 +228,7 @@ def test_shards_workers_and_a_killed_run_all_give_the_serial_report(
     tmp_path: Path,
     corpus,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     template_aware: bool,
     passage_words: int | None,
 ) -> None:
@@ -301,7 +302,20 @@ def test_shards_workers_and_a_killed_run_all_give_the_serial_report(
 
     monkeypatch.setattr(near_duplicates, "_scan_file", count_scan)
     calls.update(count=0, kill_at=None)
+    capsys.readouterr()
     assert screen_documents(documents, **options, **resumable) == whole
+    if not template_aware:
+        [finished] = [
+            event
+            for line in capsys.readouterr().err.splitlines()
+            if line.startswith("{")
+            and (event := json.loads(line))["phase"] == "near_duplicate_comparisons"
+            and event["event"] == "finished"
+        ]
+        assert finished["completed_work"] == finished["total_work"]
+        assert finished["raw_counters"]["training_documents_covered"] == sum(
+            row["split"] == "train" for row in corpus["rows"]
+        )
     assert scans == [tuple(task[1:3])]
     assert calls["count"] < full_calls
     assert not list(checkpoints.glob("near-duplicates-*.json"))

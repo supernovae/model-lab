@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -41,7 +42,7 @@ class Checkpoint:
         """A missing, damaged or misplaced checkpoint replays only its shard."""
         assert self._bounds is not None
         try:
-            if self.path.is_symlink():
+            if not stat.S_ISREG(self.path.lstat().st_mode):
                 return None
             saved = json.loads(self.path.read_text(encoding="utf-8"))
             body = saved["state"]

@@ -2571,6 +2571,9 @@ at the default bounds. The training split adds only its longest document.
 admission by CPU and memory. Training-pass workers fork and share the
 held-out index read-only. Both passes use `--workers` and merge shards in
 file order, so changing worker count preserves the report.
+The comparison pass reports completed shards, covered training documents
+and scored cross-split pairs on standard error. A resumed count includes
+the records covered by accepted checkpoints.
 
 The first pass saves verified ranges of held-out metadata and binary
 shingles, with the sampled training shingles for template analysis.
