@@ -20,7 +20,7 @@ def test_local_corpus_builds_a_model_with_only_build_commands(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    project = tmp_path / "project"
+    project = tmp_path / "work" / "project"
     shutil.copytree(EXAMPLE, project)
     model = project / "model.yaml"
     config = yaml.safe_load(model.read_text())
@@ -32,6 +32,7 @@ def test_local_corpus_builds_a_model_with_only_build_commands(
     config["checkpoint"]["every_steps"] = 4
     model.write_text(yaml.safe_dump(config, sort_keys=False))
     monkeypatch.setenv("KLAB_WORK_DIR", str(tmp_path / "work"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.chdir(project)
 
     def klab(*args: str) -> str:
@@ -43,7 +44,18 @@ def test_local_corpus_builds_a_model_with_only_build_commands(
     klab("tokenizer", "train", "tokenizer.yaml")
     assert "LIKELY_TO_FIT" in klab("inspect", "model.yaml")
     assert "Memory levers" in klab("inspect", "model.yaml", "--explain")
-    klab("data", "prepare", "model.yaml")
+    prepared = Path(klab("data", "prepare", "model.yaml").strip().splitlines()[-1])
+    receipt = prepared.with_name(prepared.name + ".preparation.json")
+    first_hash_bytes = json.loads(receipt.read_text())["source_hash_bytes"]
+    assert first_hash_bytes > 0
+    assert (
+        Path(klab("data", "prepare", "model.yaml").strip().splitlines()[-1]) == prepared
+    )
+    warm = json.loads(receipt.read_text())
+    assert warm["source_hash_bytes"] == 0
+    assert warm["reused_source_hash_bytes"] == first_hash_bytes
+    klab("data", "prepare", "model.yaml", "--cold-verify")
+    assert json.loads(receipt.read_text())["source_hash_bytes"] == first_hash_bytes
     klab("train", "model.yaml", "--run-id", "first")
     assert (project / "work/runs/first/checkpoints").is_dir()
     text = klab(

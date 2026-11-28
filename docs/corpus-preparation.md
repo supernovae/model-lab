@@ -4334,6 +4334,9 @@ streamed the training split and scored it under the changed threshold.
 | Post-training weight export and quantization | Completed exported artifact or quantization result. | Restart the interrupted export, or repeat conversion and its evaluation from the source checkpoint. | Large-checkpoint replay cost unmeasured. |
 
 The recovery checklist tracks phase and scale gaps. [#485](https://github.com/supernovae/model-lab/issues/485)
+Preparation can reuse exact local file hashes and completed split audits across
+retries. [Local source hashes and split audits](runtime.md#local-source-hashes-and-split-audits)
+
 Related work covers release verification [#450](https://github.com/supernovae/model-lab/issues/450),
 reference releases [#567](https://github.com/supernovae/model-lab/issues/567),
 token schedules [#569](https://github.com/supernovae/model-lab/issues/569),

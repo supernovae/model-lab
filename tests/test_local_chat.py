@@ -1,4 +1,5 @@
 import json
+import os
 
 import numpy as np
 import pytest
@@ -6,6 +7,7 @@ from test_training import config
 
 from klab.data.packing import prepare_data
 from klab.data.tokenizer import load_tokenizer
+from klab.verification_proofs import verification_options
 
 
 def conversation(question, answer):
@@ -22,7 +24,11 @@ def conversation(question, answer):
     )
 
 
-def test_local_chat_content_changes_cache_and_overlap_is_rejected(tmp_path):
+def test_local_chat_content_changes_cache_and_overlap_is_rejected(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    options = verification_options(tmp_path)
     original = config(tmp_path)
     train_path, validation_path = (
         tmp_path / "train.jsonl",
@@ -47,17 +53,20 @@ def test_local_chat_content_changes_cache_and_overlap_is_rejected(tmp_path):
         }
     )
     tokenizer = load_tokenizer(local.tokenizer.path)
-    first = prepare_data(local, tokenizer)
+    first = prepare_data(local, tokenizer, **options)
+    previous = train_path.stat()
     train_path.write_text(
-        conversation("Tell me about the library.", "It is closed this afternoon.") * 8
+        conversation("Tell me about the library.", "It has many books to lend.") * 8
     )
-    second = prepare_data(local, tokenizer)
+    assert train_path.stat().st_size == previous.st_size
+    os.utime(train_path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    second = prepare_data(local, tokenizer, **options)
     assert first.root != second.root
     assert not np.array_equal(first.train, second.train)
     assert first.manifest["license"] == "CC0-1.0"
     validation_path.write_bytes(train_path.read_bytes())
     with pytest.raises(ValueError, match="overlapping conversation"):
-        prepare_data(local, tokenizer)
+        prepare_data(local, tokenizer, **options)
 
 
 def test_tampered_prepared_cache_cannot_be_reused(tmp_path):

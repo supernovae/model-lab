@@ -496,13 +496,15 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
     from dataclasses import replace
     from threading import Barrier
 
-    from klab.data import encoding, packing, preparation_chunks
+    from klab.data import encoding, local_sources, packing, preparation_chunks
     from klab.resource_envelope import ResourceEnvelope
     from klab.verification_proofs import ProofStore, verification_options
 
     # This exercises the chunked path's own failure and resume handling.
     monkeypatch.setattr(packing, "TOKEN_STORE_ENABLED", False)
     monkeypatch.setenv("KLAB_WORK_DIR", str(tmp_path / "work"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    options = verification_options(tmp_path)
 
     run = config(tmp_path)
     paths = {}
@@ -564,6 +566,7 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
                 resource_envelope_version=1, max_workers=2, preparation_shard_workers=2
             ),
             tokenizer_batch_documents=4,
+            **options,
         )
     staged = [
         p
@@ -575,6 +578,13 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
     assert len(list(staged[0].parent.glob("*.receipt.json"))) == 1
     monkeypatch.setattr(preparation_chunks, "_after_sealed_chunk", real_seal)
 
+    def unexpected_source_audit(*args, **kwargs):
+        pytest.fail("completed source audit ran again")
+
+    monkeypatch.setattr(
+        local_sources, "require_isolated_splits", unexpected_source_audit
+    )
+
     encoded = []
     original_encode = PreparationEncoder.encode
 
@@ -584,8 +594,6 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
 
     monkeypatch.setattr(PreparationEncoder, "encode", record_encoding)
     monkeypatch.setattr(preparation_chunks, "_ASSEMBLY_WINDOW", 1)
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    options = verification_options(tmp_path)
     envelope = ResourceEnvelope(
         resource_envelope_version=1, max_workers=1, preparation_shard_workers=1
     )
@@ -606,9 +614,12 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
     assert encoded == [f"train fox {n} café" for n in range(4, 8)]
     monkeypatch.setattr(ProofStore, "publish", publish)
     array_reads = []
+    source_reads = []
     original_open = Path.open
 
     def track_array_reads(self, mode="r", *args, **kwargs):
+        if mode == "rb" and self in paths.values():
+            source_reads.append(self.name)
         if (
             mode == "rb"
             and self.parent in {staged[0].parent, destination}
@@ -640,6 +651,7 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
         prepare_data(run, tokenizer, resource_envelope=envelope, **options)
 
     array_reads.clear()
+    source_reads.clear()
     monkeypatch.setattr(packing, "_publish_prepared_directory", publish_prepared)
 
     def unexpected_worker_start(self):
@@ -659,6 +671,7 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
     with pytest.raises(InterruptedError, match="during published cleanup"):
         prepare_data(run, tokenizer, resource_envelope=envelope, **options)
     assert array_reads == []
+    assert source_reads == []
     monkeypatch.setattr(Path, "unlink", unlink)
 
     survivor = destination / "train-000001.ids.raw"
@@ -706,13 +719,16 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
     cached = prepare_data(run, tokenizer, resource_envelope=envelope, **options)
     assert cached.manifest["manifest_sha256"] == prepared.manifest["manifest_sha256"]
     assert array_reads == []
-    packing.load_prepared_data(
-        destination,
-        byte_enabled=False,
+    assert source_reads == []
+    prepare_data(
+        run,
+        tokenizer,
+        resource_envelope=envelope,
         proof_store=options["proof_store"],
         verification_mode="cold",
     )
     assert sorted(array_reads) == ["train.npy", "validation.npy"]
+    assert sorted(source_reads) == ["train.jsonl", "validation.jsonl"]
 
 
 def test_parallel_token_cap_stops_before_next_record_and_preserves_frontier(
