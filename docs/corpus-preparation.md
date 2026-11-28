@@ -4784,6 +4784,11 @@ that path also skips sample selection and its payload reads. An interruption
 inside the native BPE call still replays that call. On receipt misses, a
 complete pair can pass independent digest and sample audit checks. Keep the
 sibling workspace while retrying.
+Fresh receipt-backed sampled fits on a verified Corpus export derive the
+document and byte bounds from the selection. The BPE input stream records
+the actual sample digest during its single payload pass. Existing artifacts
+without a current fit receipt still pass independent checks before their
+proofs can be reused.
 The command preserves an occupied destination and refuses an unverifiable
 published pair, including partial outputs left by older versions.
 

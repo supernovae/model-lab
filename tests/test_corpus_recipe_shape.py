@@ -1592,10 +1592,20 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
     def refuse_refit(*args, **kwargs):
         pytest.fail("retry refit an already completed tokenizer")
 
+    fit_passes = 0
+    fit_documents = tokenizer_module._bounded_documents
+
+    def count_fit_pass(*args, **kwargs):
+        nonlocal fit_passes
+        fit_passes += 1
+        yield from fit_documents(*args, **kwargs)
+
     with monkeypatch.context() as fault:
         fault.setattr(tokenizer_sampling, "audit", stop_during_audit)
+        fault.setattr(tokenizer_module, "_bounded_documents", count_fit_pass)
         with pytest.raises(InterruptedError, match="stopped during tokenizer audit"):
             lab.run("tokenizer", "train", str(tokenizer_config), *scratch)
+    assert fit_passes == 1
     assert not output.exists()
 
     rename = tokenizer_module.rename_noreplace
@@ -1630,7 +1640,7 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
         fault.setattr(tokenizer_sampling, "select_documents", refuse_resampling)
         lab.run("tokenizer", "train", str(tokenizer_config), *scratch)
         lab.run("tokenizer", "train", str(tokenizer_config), *scratch)
-    clean_output = tmp_path / "clean-tokenizer"
+    clean_output = lab.work / "clean-tokenizer"
     clean_config = tmp_path / "clean-tokenizer.yaml"
     clean_config.write_text(
         yaml.safe_dump({**tokenizer, "output_dir": str(clean_output)})
@@ -1638,6 +1648,10 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
     lab.run("tokenizer", "train", str(clean_config), *scratch, "--cold")
     for name in ("tokenizer.json", "tokenizer_manifest.json"):
         assert (output / name).read_bytes() == (clean_output / name).read_bytes()
+    lab.run("tokenizer", "train", str(clean_config), *scratch)
+    with monkeypatch.context() as warmed:
+        warmed.setattr(tokenizer_sampling, "select_documents", refuse_resampling)
+        lab.run("tokenizer", "train", str(clean_config), *scratch)
     manifest_path = output / "tokenizer_manifest.json"
     original = manifest_path.read_bytes()
     manifest = json.loads(original)

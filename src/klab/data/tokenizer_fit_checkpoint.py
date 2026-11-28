@@ -80,15 +80,17 @@ class FitCheckpoint:
         )
 
     def record(
-        self, directory: Path, fitted: FittedTokenizer, *, audited: bool = False
+        self,
+        directory: Path,
+        fitted: FittedTokenizer,
+        *,
+        manifest_generation: ArtifactFingerprint | None = None,
     ) -> None:
         if self._store.read_only:
             return
         files = {"tokenizer.json": fitted.generation}
-        if audited:
-            files["tokenizer_manifest.json"] = artifact_fingerprint(
-                directory / "tokenizer_manifest.json"
-            )
+        if manifest_generation is not None:
+            files["tokenizer_manifest.json"] = manifest_generation
         if any(not self._store.trusted(directory / name) for name in files):
             _LOG.warning(
                 "tokenizer fit receipt root is outside trusted storage: %s", directory
@@ -107,7 +109,7 @@ class FitCheckpoint:
                 self._path,
                 {
                     "identity": self._identity,
-                    "audited": audited,
+                    "audited": manifest_generation is not None,
                     "sha256": fitted.sha256,
                     "files": files,
                 },
