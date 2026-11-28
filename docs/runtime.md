@@ -547,6 +547,8 @@ checked the prepared files and, for references, the segment dependencies.
 The two layouts produced the same logical token array, supervision mask
 and input and target digest over 4,096 shuffled 512-position blocks.
 A changed byte in a sealed reference mask was rejected before publication.
+Preparation keys include the packing implementation. An existing sealed
+bundle can still be opened directly under its recorded identity.
 
 All manifest and array digests matched. Recording publication evidence added
 roughly 20 KB of logical writes to the fixture's rename and cleanup path.

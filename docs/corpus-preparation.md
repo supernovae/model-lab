@@ -4323,6 +4323,20 @@ took 5.32 s and returned 4.88 GB of logical reads. Using the writer's
 signed digest took 0.027 s, returned 115 KB, and reported zero storage
 reads. The derivation trial excluded release verification.
 
+The same retained release supplied a hard-stop trial after 1,024 of 2,803
+assembled ranges, covering 68.79 GB of source bytes and 1.78 GB of output.
+The trial checked the pinned release manifest and reused the signed document
+inventory byte check. Full release verification ran separately.
+
+Changing one byte near the end of the assembled prefix invalidated the last
+commit. Retry kept 1,023 assembled ranges and reused the saved worker
+segment for the damaged range. It finished in 181.82 s with 128.41 GB of
+logical reads and 117.56 GB of storage reads. The largest planned input
+range was 87.79 MB. The retained worker segments and 4.88 GB inventory
+occupied 9.78 GB together after publication. The retry matched the pinned
+inventory digest and all 20,850,709 kept rows. A separate receipt-backed
+reader retrieved its digest without opening the payload.
+
 #### Near-duplicate evidence measurements
 
 Two cold NVMe pairs used 400,000 synthetic documents, including 8,000
