@@ -21,6 +21,13 @@ The [D1–D12 decision table](https://github.com/supernovae/model-lab/blob/b5302
 
 ## Current implementation
 
+Prepared-input publication, schedule derivation, staging, preflight and
+training share evidence where they consume the same immutable files. A
+schedule-only horizon change reuses compatible prepared inputs. The stage
+input and enclosing manifests retain distinct structural checks and reuse
+the same host-local byte proofs. See the
+[retained workflow handoff measurement](../training.md#prepared-workflow-handoff-measurements).
+
 | Original increment | Evidence on main | Remaining work |
 | --- | --- | --- |
 | 1. Shared shard runner and verification | #494 and #495 landed the range runner. #576 bounds its worker window by CPU and available RAM, limits native threads, and verifies cached JSON and file-backed results within the same window. | Extend bounded scratch admission and receipted reductions to the remaining long passes. |

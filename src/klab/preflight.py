@@ -146,33 +146,40 @@ class Evidence:
 
     @cached_property
     def prepared(self) -> Any:
-        from klab.data.packing import prepare_data
-        from klab.data.tokenizer import load_tokenizer
+        if self.stage_bundle is not None:
+            data = self.verified_stage.prepared
+        else:
+            from klab.data.packing import prepare_data
+            from klab.data.tokenizer import load_tokenizer
 
-        data = prepare_data(
-            self.config,
-            load_tokenizer(self.config.tokenizer.path),
-            require_prepared=True,
-            proof_store=self.proof_store,
-            verification_mode=self.verification_mode,
-        )
+            data = prepare_data(
+                self.config,
+                load_tokenizer(self.config.tokenizer.path),
+                require_prepared=True,
+                proof_store=self.proof_store,
+                verification_mode=self.verification_mode,
+            )
         self.subject["prepared_manifest_sha256"] = data.manifest["manifest_sha256"]
         return data
 
     @cached_property
-    def staged(self) -> dict[str, Any]:
-        from klab.staging import verify_stage_bundle
+    def verified_stage(self) -> Any:
+        from klab.staging import load_verified_stage_bundle
 
         if self.stage_bundle is None:
             raise ValueError("no stage bundle given (--stage-bundle)")
-        staged = verify_stage_bundle(
+        staged = load_verified_stage_bundle(
             self.stage_bundle,
             self.config,
             proof_store=self.proof_store,
             verification_mode=self.verification_mode,
         )
-        self.subject["stage_bundle_sha256"] = staged["sha256"]
+        self.subject["stage_bundle_sha256"] = staged.manifest["sha256"]
         return staged
+
+    @property
+    def staged(self) -> dict[str, Any]:
+        return self.verified_stage.manifest
 
 
 def check_release(ev: Evidence) -> Check:

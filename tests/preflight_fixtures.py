@@ -168,9 +168,14 @@ def build(tmp: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(
         mixture_module, "verify_mixture_dataset", lambda *a, **k: receipt
     )
+
     monkeypatch.setattr(packing, "prepare_data", lambda *a, **k: prepared)
     monkeypatch.setattr(tokenizer, "load_tokenizer", lambda path: None)
-    monkeypatch.setattr(staging, "verify_stage_bundle", lambda *a, **k: staged)
+    monkeypatch.setattr(
+        staging,
+        "load_verified_stage_bundle",
+        lambda *a, **k: staging.VerifiedStageBundle(staged, prepared, {}),
+    )
 
     report_path = tmp / "near-duplicates.json"
     near = {

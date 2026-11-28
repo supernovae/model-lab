@@ -757,10 +757,18 @@ def _data_ngram_table(args: argparse.Namespace) -> None:
 
 
 def _data_prepared_inputs(args: argparse.Namespace) -> None:
-    from klab.staging import materialize_prepared_inputs, verify_prepared_inputs
+    from klab.staging import (
+        materialize_prepared_inputs,
+        record_prepared_inputs,
+        verify_prepared_inputs,
+    )
 
     config = load_config(Path(args.config))
     root = Path(args.output if args.inputs_command == "publish" else args.bundle)
+    options = verification_options(
+        resolve_work_dir(args.work_dir), cold=args.cold_verify
+    )
+    seals = {}
     if args.inputs_command == "publish":
         materialize_prepared_inputs(
             config,
@@ -768,9 +776,12 @@ def _data_prepared_inputs(args: argparse.Namespace) -> None:
             resource_envelope=args.resource_envelope_value,
             tokenizer_batch_documents=args.tokenizer_batch_documents,
             tokenizer_batch_source_bytes=args.tokenizer_batch_source_bytes,
-            verification_mode="cold",
+            _proofs=seals,
+            **options,
         )
-    verified = verify_prepared_inputs(root, config, verification_mode="cold")
+    verified = verify_prepared_inputs(root, config, _seals=seals, **options)
+    if args.inputs_command == "publish":
+        record_prepared_inputs(resolve_work_dir(args.work_dir), config, root.resolve())
     print(json.dumps(_prepared_input_summary(root, config, verified), sort_keys=True))
 
 
@@ -819,15 +830,17 @@ def _stage(args: argparse.Namespace) -> None:
     options = verification_options(work_dir, cold=args.cold_verify)
     config = load_config(Path(args.config))
     prepared = args.prepared_inputs
+    prepared_seals = {}
     if (
         prepared is None
         and args.through != "inspect"
         and not Path(args.output).exists()
     ):
-        prepared = find_prepared_inputs(work_dir, config, **options)
+        prepared = find_prepared_inputs(
+            work_dir, config, _proofs=prepared_seals, **options
+        )
     if args.prepared_inputs is not None:
         from klab.experiments.artifacts import _safe_path
-        from klab.staging import verify_prepared_inputs
 
         output = Path(args.output)
         if output.exists() or output.is_symlink():
@@ -837,7 +850,6 @@ def _stage(args: argparse.Namespace) -> None:
         prepared = _safe_path(
             str(args.prepared_inputs.absolute()), Path(args.config).absolute()
         )
-        verify_prepared_inputs(prepared, config, **options)
 
     policy = (
         load_pilot_deadline_policy(args.pilot_deadline_policy)
@@ -855,9 +867,10 @@ def _stage(args: argparse.Namespace) -> None:
         tokenizer_batch_source_bytes=args.tokenizer_batch_source_bytes,
         pilot_deadline_policy=policy,
         observer=getattr(args, "observer", None),
+        _prepared_seals=prepared_seals,
         **options,
     )
-    if prepared is None and args.through != "inspect":
+    if args.through != "inspect":
         record_prepared_inputs(work_dir, config, output)
     if getattr(args, "observer", None) is not None:
         try:
@@ -2752,7 +2765,7 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     )
     data_ngram.set_defaults(handler=_data_ngram_table)
     prepared_inputs = data_commands.add_parser(
-        "prepared-inputs", help="Publish or cold-verify immutable training inputs"
+        "prepared-inputs", help="Publish or verify immutable training inputs"
     )
     prepared_commands = prepared_inputs.add_subparsers(
         dest="inputs_command", required=True
@@ -2761,11 +2774,13 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     prepared_publish.add_argument("config")
     prepared_publish.add_argument("--output", required=True, type=Path)
     prepared_publish.add_argument("--resource-envelope", type=Path)
+    prepared_publish.add_argument("--cold-verify", action="store_true")
     _tokenizer_batch_arguments(prepared_publish)
     prepared_publish.set_defaults(handler=_data_prepared_inputs)
     prepared_verify = prepared_commands.add_parser("verify")
     prepared_verify.add_argument("config")
     prepared_verify.add_argument("bundle", type=Path)
+    prepared_verify.add_argument("--cold-verify", action="store_true")
     prepared_verify.set_defaults(handler=_data_prepared_inputs)
     from klab.data.preparation_benchmark import (
         register_parser as register_benchmark,

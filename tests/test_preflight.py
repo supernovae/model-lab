@@ -37,7 +37,15 @@ def setup(tmp_path, monkeypatch):
     return fixtures.build(tmp_path, monkeypatch)
 
 
-def test_consistent_artifacts_give_a_sealed_report_the_trainer_accepts(setup, tmp_path):
+def test_consistent_artifacts_give_a_sealed_report_the_trainer_accepts(
+    setup, tmp_path, monkeypatch
+):
+    from klab.data import packing
+
+    def unexpected_preparation(*args, **kwargs):
+        pytest.fail("preflight reopened the upstream prepared cache")
+
+    monkeypatch.setattr(packing, "prepare_data", unexpected_preparation)
     report = _run(setup)
     statuses = _statuses(report)
     # Unmeasured engram tables and an unrecorded recipe are warnings, not failures.

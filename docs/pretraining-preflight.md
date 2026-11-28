@@ -46,6 +46,11 @@ result under [engram memory](engram.md#size-the-tables).
 | `prepared` | the same cache lookup training uses (`--require-prepared`) | prepared arrays built from another mixture or tokenizer |
 | `advisories` | `klab inspect` advisories and a bound engram-sizing result | Engram tables never measured on these tokens (WARN unless the sizing result names this prepared data and these table sizes and its clobbered share is within its criterion) |
 | `warmup` | the stage bundle's warmup pilot | a config that does not fit the card. FAIL if the measured device peak exceeds the card's memory or the bundle holds other prepared data; WARN under 5% free. Records peak, targets/s and the device count |
+
+With `--stage-bundle`, the prepared-data check uses the inputs authenticated
+for that stage. The report binds their prepared manifest and the stage
+bundle. The mixture check still verifies the declared mixture and compares
+its identity with those inputs.
 | `revisions` | Git state of Lab and, with `--recipe`, the recipe | runs from uncommitted or unmerged code: WARN if either tree is dirty, not in `origin/main` (as last fetched), or the recipe is not recorded |
 
 A check that cannot run (a missing input, an unreadable artifact) is a FAIL
