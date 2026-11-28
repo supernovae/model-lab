@@ -3095,6 +3095,22 @@ and format.
 Raw source row replay and canonical stage verification have their own
 recovery boundaries. [OpenSSL SHA-256 API](https://docs.openssl.org/3.0/man3/SHA256_Init/)
 
+The 188.23 GB document inventory above was checked in single-worker
+trials on NVMe. SIGKILL stopped the checkpointed pass at 96 GiB plus
+504 MiB. The retry reread those 504 MiB and verified the remaining
+suffix. Each completed pass checked the same manifest SHA-256.
+
+| Attempt | Wall time | File bytes hashed | File bytes reused | Process storage reads |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary byte scan | 185.34 s | 188.23 GB | 0 GB | 187.38 GB |
+| Fresh checkpointed scan | 175.91 s | 188.23 GB | 0 GB | 150.02 GB |
+| Interrupted scan | 91.49 s | 103.61 GB | 0 GB | 68.83 GB |
+| Retry | 73.46 s | 85.15 GB | 103.08 GB | 72.58 GB |
+| Completed receipt | 0.046 s | 0 GB | 188.23 GB | 0 GB |
+
+The trials used the existing host page cache and measured the file
+hash only. The fresh scans fetched different volumes from storage.
+
 On a 7.91 GB member of a pinned snapshot from the retained release,
 SIGKILL stopped the scan 504 MiB after a signed 2 GiB prefix. The retry
 reused that prefix, hashed 5.76 GB in 6.56 s and matched the pinned SHA-256.
