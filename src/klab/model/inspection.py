@@ -21,6 +21,7 @@ class TensorSpec:
     dtype: str = "float32"
     trainable: bool = True
     alias_of: str | None = None
+    sparse_row_adagrad: bool = False
 
     @property
     def numel(self) -> int:
@@ -57,8 +58,14 @@ def _add(
     *,
     dtype: str = "float32",
     trainable: bool = True,
+    sparse_row_adagrad: bool = False,
 ) -> None:
-    tensors[name] = TensorSpec(shape, dtype=dtype, trainable=trainable)
+    tensors[name] = TensorSpec(
+        shape,
+        dtype=dtype,
+        trainable=trainable,
+        sparse_row_adagrad=sparse_row_adagrad,
+    )
 
 
 def _memory_table_name(name: str) -> bool:
@@ -167,6 +174,7 @@ def _add_feed_forward(
     ffn_prefix: str,
     m: ModelConfig,
     attention: AttentionConfig,
+    shared_ultramem_pools: dict[str, str] | None = None,
 ) -> None:
     from klab.components import is_builtin
 
@@ -181,6 +189,69 @@ def _add_feed_forward(
     elif m.ffn == "dense":
         for projection, shape in swiglu:
             _add(tensors, f"{ffn_prefix}.{projection}.weight", shape)
+    elif m.ffn == "ultramem_v2":
+        from klab.ultramem_v2 import UltraMemV2Params
+
+        params = UltraMemV2Params.model_validate(m.ffn_params)
+        dv = params.resolved_value_dim(d)
+        for projection, shape in swiglu:
+            _add(tensors, f"{ffn_prefix}.{projection}.weight", shape)
+        _add(
+            tensors,
+            f"{ffn_prefix}.query_proj.weight",
+            (params.num_heads * 2 * params.key_dim, d),
+        )
+        _add(tensors, f"{ffn_prefix}.q1_norm.weight", (params.key_dim,))
+        _add(tensors, f"{ffn_prefix}.q2_norm.weight", (params.key_dim,))
+        _add(
+            tensors,
+            f"{ffn_prefix}.keys1",
+            (params.num_heads, params.num_subkeys, params.key_dim),
+        )
+        _add(
+            tensors,
+            f"{ffn_prefix}.keys2",
+            (params.num_heads, params.num_subkeys, params.key_dim),
+        )
+        _add(
+            tensors,
+            f"{ffn_prefix}.tucker_u1",
+            (params.num_heads, params.num_subkeys, params.tucker_rank),
+        )
+        _add(
+            tensors,
+            f"{ffn_prefix}.tucker_u2",
+            (params.num_heads, params.num_subkeys, params.tucker_rank),
+        )
+        _add(
+            tensors,
+            f"{ffn_prefix}.tucker_core",
+            (params.num_heads, params.tucker_rank, params.tucker_rank),
+        )
+        pool_key = f"{ffn_prefix}.pool.values"
+        group = params.shared_pool_group
+        pools = shared_ultramem_pools if shared_ultramem_pools is not None else {}
+        if group is not None and group in pools:
+            tensors[pool_key] = TensorSpec(
+                (params.total_slots, dv),
+                dtype="bfloat16",
+                trainable=True,
+                alias_of=pools[group],
+                sparse_row_adagrad=True,
+            )
+        else:
+            _add(
+                tensors,
+                pool_key,
+                (params.total_slots, dv),
+                dtype="bfloat16",
+                trainable=True,
+                sparse_row_adagrad=True,
+            )
+            if group is not None:
+                pools[group] = pool_key
+        _add(tensors, f"{ffn_prefix}.mem_gate.weight", (d, d))
+        _add(tensors, f"{ffn_prefix}.val_expand.weight", (d, dv))
     else:
         _add(tensors, f"{ffn_prefix}.router.weight", (m.num_experts, d))
         for expert in range(m.num_experts):
@@ -217,12 +288,19 @@ def named_tensor_inventory(
     tensors: dict[str, TensorSpec] = {}
     _add(tensors, "embedding.weight", (v, d))
 
+    shared_ultramem_pools: dict[str, str] = {}
     for index, (layer, layer_attention) in enumerate(m.layer_specs(attention)):
         prefix = f"blocks.{index}"
         _add(tensors, f"{prefix}.norm1.weight", (d,))
         _add(tensors, f"{prefix}.norm2.weight", (d,))
         _add_attention(tensors, f"{prefix}.attention", layer, layer_attention)
-        _add_feed_forward(tensors, f"{prefix}.ffn", layer, layer_attention)
+        _add_feed_forward(
+            tensors,
+            f"{prefix}.ffn",
+            layer,
+            layer_attention,
+            shared_ultramem_pools,
+        )
 
     _add(tensors, "norm.weight", (d,))
     if m.external_memory:
@@ -288,6 +366,7 @@ def named_tensor_inventory(
                 dtype=weight_dtype,
                 trainable=spec.trainable,
                 alias_of=spec.alias_of,
+                sparse_row_adagrad=spec.sparse_row_adagrad,
             )
             for name, spec in tensors.items()
         }
@@ -325,6 +404,7 @@ def named_tensor_inventory(
                 else name in selected
             ),
             alias_of=spec.alias_of,
+            sparse_row_adagrad=spec.sparse_row_adagrad,
         )
         for name, spec in tensors.items()
     }
@@ -359,6 +439,7 @@ def parameter_inventory(config: RunConfig) -> ParameterInventory:
             and ".experts." not in name
             and ".shared_expert." not in name
             and ".router." not in name
+            and not spec.sparse_row_adagrad
         ),
     )
     routed = _sum_specs(tensors, lambda name, spec: ".ffn.experts." in name)
@@ -367,10 +448,15 @@ def parameter_inventory(config: RunConfig) -> ParameterInventory:
     norm = _sum_specs(
         tensors, lambda name, spec: name == "norm.weight" or ".norm" in name
     )
-    table = _sum_specs(
+    engram_table = _sum_specs(
         tensors,
         lambda name, spec: _memory_table_name(name),
     )
+    pkm_table = _sum_specs(
+        tensors,
+        lambda name, spec: spec.sparse_row_adagrad,
+    )
+    table = engram_table + pkm_table
     adapter = _sum_specs(
         tensors,
         lambda name, spec: (
@@ -384,17 +470,27 @@ def parameter_inventory(config: RunConfig) -> ParameterInventory:
     active = total
     if not m.tie_embeddings:
         active -= embedding - m.hidden_dim
+    pkm_active = 0
     for layer, _ in config.layer_specs:
         if layer.ffn == "moe":
             per_expert = 3 * layer.hidden_dim * layer.ffn_dim
             active -= (layer.num_experts - layer.experts_per_token) * per_expert
+        elif layer.ffn == "ultramem_v2":
+            from klab.ultramem_v2 import UltraMemV2Params
+
+            p = UltraMemV2Params.model_validate(layer.ffn_params)
+            pkm_active += p.num_heads * p.top_k * p.resolved_value_dim(layer.hidden_dim)
+    if pkm_table:
+        active -= max(0, pkm_table - pkm_active)
     if m.memory != "none" and not m.external_memory:
         streams = (
             (len(m.memory_ngram_orders) or 1) * m.memory_hash_heads
             if m.memory == "ngram"
             else 1
         )
-        active -= table - streams * m.memory_dim * max(1, len(m.memory_block_sites))
+        active -= engram_table - streams * m.memory_dim * max(
+            1, len(m.memory_block_sites)
+        )
     return ParameterInventory(
         total,
         trainable,
@@ -485,8 +581,18 @@ def inspection_report(config: RunConfig) -> dict[str, int | str]:
     inventory = parameter_inventory(config)
     expert = inventory.routed_expert + inventory.shared_expert
     engram = inventory.memory_table + inventory.memory_adapter
-    weight_bytes = inventory.total * (
-        2 if config.runtime.master_weight_dtype == "bf16_sr" else 4
+    tensors = named_tensor_inventory(
+        config.model,
+        config.attention,
+        trainable_parameters=config.training.trainable_parameters,
+        weight_dtype="bfloat16"
+        if config.runtime.master_weight_dtype == "bf16_sr"
+        else "float32",
+    )
+    weight_bytes = sum(
+        spec.numel * (2 if spec.dtype == "bfloat16" else 4)
+        for spec in tensors.values()
+        if spec.alias_of is None
     )
     optimizer_bytes = optimizer_state_bytes(config, inventory)
     return {

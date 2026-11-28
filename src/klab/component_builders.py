@@ -99,6 +99,12 @@ def _moe_ffn(model, attention, params):
     )
 
 
+def _ultramem_v2_ffn(model, attention, params):
+    from klab.ultramem_v2 import build
+
+    return build(model, attention, params)
+
+
 def _ngram_memory(model, attention, params):
     from klab.model.memory import build_token_memory
 
@@ -122,9 +128,19 @@ BUILDERS: Mapping[tuple[str, str], Builder] = {
     ("attention", "local_selected"): _local_selected_attention,
     ("ffn", "dense"): _dense_ffn,
     ("ffn", "moe"): _moe_ffn,
+    ("ffn", "ultramem_v2"): _ultramem_v2_ffn,
     ("memory", "ngram"): _ngram_memory,
     ("memory", "byte"): _byte_memory,
 }
+
+
+def builtin_params_model(slot: str, kind: str) -> Any:
+    """Return the Pydantic params class for a built-in component, or ``None``."""
+    if (slot, kind) == ("ffn", "ultramem_v2"):
+        from klab.ultramem_v2 import UltraMemV2Params
+
+        return UltraMemV2Params
+    return None
 
 
 def build(
@@ -136,6 +152,12 @@ def build(
 ) -> Any:
     """Construct a built-in kind; kinds from other packages are not known here."""
     builder = BUILDERS.get((slot, kind))
-    if builder is None or params:
+    if builder is None:
         raise ValueError(f"{slot} kind {kind!r} is not one Lab ships")
-    return builder(model, attention, None)
+    params_model = builtin_params_model(slot, kind)
+    if params_model is None:
+        if params:
+            raise ValueError(f"{slot} kind {kind!r} is not one Lab ships")
+        return builder(model, attention, None)
+    parsed = params_model.model_validate(dict(params or {}))
+    return builder(model, attention, parsed)

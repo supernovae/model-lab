@@ -124,6 +124,32 @@ def _capacity_ceiling(
     return None, f"unknown backend {runtime.backend!r} has no capacity policy"
 
 
+def _sparse_pkm_device_bytes(config: RunConfig, devices: int) -> tuple[int, int]:
+    """Per-device weight and sparse row-wise Adagrad bytes for sharded PKM tables.
+
+    Each unique UltraMemV2 table of shape ``[total_slots, value_dim]`` is
+    partitioned evenly across ``devices`` (``rows_per_rank = ceil(total_slots /
+    devices)``) in ``bf16`` with a local FP32 1D ``row_sum_sq`` accumulator of
+    shape ``[rows_per_rank]``, 0 dense gradient bytes, and 0 Adam/Muon moment
+    bytes.
+    """
+    weights = 0
+    optimizer = 0
+    for spec in named_tensor_inventory(
+        config.model,
+        config.attention,
+        trainable_parameters=config.training.trainable_parameters,
+    ).values():
+        if spec.alias_of is not None or not spec.sparse_row_adagrad:
+            continue
+        total_slots, value_dim = spec.shape
+        rows_per_rank = math.ceil(total_slots / devices)
+        weights += rows_per_rank * value_dim * 2
+        if spec.trainable:
+            optimizer += rows_per_rank * 4
+    return weights, optimizer
+
+
 def _adafactor_state_bytes(config: RunConfig) -> int:
     """Exact factor-storage estimate from canonical trainable tensor shapes.
 
@@ -139,6 +165,9 @@ def _adafactor_state_bytes(config: RunConfig) -> int:
     ).values():
         if spec.alias_of is not None or not spec.trainable:
             continue
+        if spec.sparse_row_adagrad:
+            total += spec.shape[0] * 4
+            continue
         if len(spec.shape) >= 2:
             factors = spec.numel // spec.shape[-1] + spec.numel // spec.shape[-2]
         else:
@@ -151,28 +180,31 @@ def optimizer_state_bytes(
     config: RunConfig, inventory: ParameterInventory | None = None
 ) -> int:
     """Return native optimizer-state bytes without counting parameters twice."""
+    del inventory
+    tensors = named_tensor_inventory(
+        config.model,
+        config.attention,
+        trainable_parameters=config.training.trainable_parameters,
+    )
     if config.optimizer.name == "adamw":
-        steps = sum(
-            spec.trainable and spec.alias_of is None
-            for spec in named_tensor_inventory(
-                config.model,
-                config.attention,
-                trainable_parameters=config.training.trainable_parameters,
-            ).values()
-        )
         moment_bytes = 2 if config.optimizer_state_dtype == "bf16" else 4
-        return (
-            inventory or parameter_inventory(config)
-        ).trainable * 2 * moment_bytes + steps * 4
+        total = 0
+        for spec in tensors.values():
+            if spec.alias_of is not None or not spec.trainable:
+                continue
+            if spec.sparse_row_adagrad:
+                total += spec.shape[0] * 4
+            else:
+                total += spec.numel * 2 * moment_bytes + 4
+        return total
     if config.optimizer.name == "muon_adamw":
         moment_bytes = 2 if config.optimizer_state_dtype == "bf16" else 4
         total = 0
-        for name, spec in named_tensor_inventory(
-            config.model,
-            config.attention,
-            trainable_parameters=config.training.trainable_parameters,
-        ).items():
+        for name, spec in tensors.items():
             if spec.alias_of is not None or not spec.trainable:
+                continue
+            if spec.sparse_row_adagrad:
+                total += spec.shape[0] * 4
                 continue
             moments = 1 if is_muon_parameter(name, spec.shape) else 2
             total += spec.numel * moments * moment_bytes + 4
@@ -181,7 +213,7 @@ def optimizer_state_bytes(
 
 
 def _largest_trainable_parameter_bytes(config: RunConfig) -> int:
-    """FP32 bytes of the largest trainable tensor, which is streamed or staged alone."""
+    """FP32 bytes of the largest dense trainable tensor, streamed or staged alone."""
     return max(
         (
             4 * spec.numel
@@ -190,7 +222,7 @@ def _largest_trainable_parameter_bytes(config: RunConfig) -> int:
                 config.attention,
                 trainable_parameters=config.training.trainable_parameters,
             ).values()
-            if spec.trainable and spec.alias_of is None
+            if spec.trainable and spec.alias_of is None and not spec.sparse_row_adagrad
         ),
         default=0,
     )
@@ -310,7 +342,7 @@ def _sharding_groups(config: RunConfig) -> dict[str, tuple[int, int]]:
         config.attention,
         trainable_parameters=config.training.trainable_parameters,
     ).items():
-        if spec.alias_of is not None:
+        if spec.alias_of is not None or spec.sparse_row_adagrad:
             continue
         head, _, rest = name.partition(".")
         key = (
@@ -344,14 +376,34 @@ def sharded_device_bytes(
     n = parallel_devices(config)
     weight_bytes = 2 if config.runtime.master_weight_dtype == "bf16_sr" else 4
     grad_bytes = 2 if config.runtime.gradient_dtype == "bf16" else 4
+    tensors = named_tensor_inventory(
+        config.model,
+        config.attention,
+        trainable_parameters=config.training.trainable_parameters,
+    )
+    sparse_total = sum(
+        spec.numel
+        for spec in tensors.values()
+        if spec.alias_of is None and spec.sparse_row_adagrad
+    )
+    sparse_trainable = sum(
+        spec.numel
+        for spec in tensors.values()
+        if spec.alias_of is None and spec.sparse_row_adagrad and spec.trainable
+    )
+    _, sparse_opt_total = _sparse_pkm_device_bytes(config, 1)
+    sparse_weights_dev, sparse_opt_dev = _sparse_pkm_device_bytes(config, n)
+    dense_total = inventory.total - sparse_total
+    dense_trainable = inventory.trainable - sparse_trainable
+    dense_optimizer_bytes = max(0, optimizer_bytes - sparse_opt_total)
     weights, gradients = (
-        inventory.total * weight_bytes,
-        inventory.trainable * grad_bytes,
+        dense_total * weight_bytes,
+        dense_trainable * grad_bytes,
     )
     shard = {
         "weights": -(-weights // n),
         "gradients": -(-gradients // n),
-        "optimizer": -(-optimizer_bytes // n),
+        "optimizer": -(-dense_optimizer_bytes // n),
     }
     groups = _sharding_groups(config)
     root_w, root_g = groups.get("root", (0, 0))
@@ -361,11 +413,12 @@ def sharded_device_bytes(
     whole_param_zero = config.optimizer.name == "muon_adamw"
     if mode == "zero1":
         return {
-            "weights": weights if whole_param_zero else weights + shard["weights"],
+            "weights": (weights if whole_param_zero else weights + shard["weights"])
+            + sparse_weights_dev,
             "gradients": gradients
             if whole_param_zero
             else gradients + shard["gradients"],
-            "optimizer": shard["optimizer"],
+            "optimizer": shard["optimizer"] + sparse_opt_dev,
             "gather": 0,
         }
     in_flight_gradients = min(
@@ -374,15 +427,16 @@ def sharded_device_bytes(
     )
     if mode == "zero2":
         return {
-            "weights": weights if whole_param_zero else weights + shard["weights"],
+            "weights": (weights if whole_param_zero else weights + shard["weights"])
+            + sparse_weights_dev,
             "gradients": in_flight_gradients,
-            "optimizer": shard["optimizer"],
+            "optimizer": shard["optimizer"] + sparse_opt_dev,
             "gather": 0,
         }
     return {
-        "weights": shard["weights"],
+        "weights": shard["weights"] + sparse_weights_dev,
         "gradients": in_flight_gradients,
-        "optimizer": shard["optimizer"],
+        "optimizer": shard["optimizer"] + sparse_opt_dev,
         "gather": root_w + 2 * widest_w,
     }
 
@@ -409,17 +463,38 @@ def estimate_memory(
     )
     model = config.model
     bf16_master = config.runtime.master_weight_dtype == "bf16_sr"
-    weights = inventory.total * (2 if bf16_master else 4)
+    tensors = named_tensor_inventory(
+        config.model,
+        config.attention,
+        trainable_parameters=config.training.trainable_parameters,
+    )
+    sparse_total = sum(
+        spec.numel
+        for spec in tensors.values()
+        if spec.alias_of is None and spec.sparse_row_adagrad
+    )
+    sparse_trainable = sum(
+        spec.numel
+        for spec in tensors.values()
+        if spec.alias_of is None and spec.sparse_row_adagrad and spec.trainable
+    )
+    sparse_weights_full, sparse_opt_full = _sparse_pkm_device_bytes(config, 1)
+    weights = (inventory.total - sparse_total) * (
+        2 if bf16_master else 4
+    ) + sparse_weights_full
     buffers = registered_runtime_buffers_bytes(config)
     bf16_gradients = config.runtime.gradient_dtype == "bf16"
-    gradients = inventory.trainable * (2 if bf16_gradients else 4)
+    gradients = (inventory.trainable - sparse_trainable) * (2 if bf16_gradients else 4)
     optimizer = optimizer_state_bytes(config, inventory)
     largest = _largest_trainable_parameter_bytes(config)
     offloaded_optimizer = 0
     if config.optimizer.state_offload:
-        # The full state waits in host memory; one bucket is on the device.
-        offloaded_optimizer = optimizer
-        optimizer = offloaded_state_device_bytes(optimizer, largest)
+        # Dense state waits in host memory; sparse row_sum_sq stays on device.
+        dense_optimizer = max(0, optimizer - sparse_opt_full)
+        offloaded_optimizer = dense_optimizer
+        optimizer = (
+            offloaded_state_device_bytes(dense_optimizer, largest) + sparse_opt_full
+        )
     gather = 0
     if config.runtime.parallel.sharded:
         per_device = sharded_device_bytes(
@@ -444,6 +519,12 @@ def estimate_memory(
         if layer.ffn == "moe":
             direct = layer.experts_per_token + int(layer.shared_expert)
             ffn_act = b * t * (4 * (3 * f * direct + 2 * layer.num_experts))
+        elif layer.ffn == "ultramem_v2":
+            from klab.ultramem_v2 import UltraMemV2Params
+
+            p = UltraMemV2Params.model_validate(layer.ffn_params)
+            dv = p.resolved_value_dim(d)
+            ffn_act = b * t * (4 * (3 * f + 2 * d + 2 * dv + p.num_heads * p.top_k * 2))
         else:
             ffn_act = b * t * (4 * 3 * f)
         attention_side_activations.append(attn_act)
@@ -576,6 +657,13 @@ def estimate_memory(
             "activation checkpointing strategy ffn_only recomputes only the "
             "feed-forward sub-block; attention activations and working tensors "
             "remain retained across all layers"
+        )
+    if "ultramem_v2" in config.ffn_kinds:
+        assumptions.append(
+            "ultramem_v2 value tables are sharded across devices in bf16 "
+            "(rows_per_rank * value_dim * 2 bytes/device) with local FP32 sparse "
+            "row-wise Adagrad (rows_per_rank * 4 bytes/device) and 0 dense "
+            "gradient or main-optimizer moment bytes"
         )
     if config.runtime.memory.activation_offload.enabled:
         assumptions.append(

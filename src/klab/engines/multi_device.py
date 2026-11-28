@@ -55,7 +55,9 @@ class SecondaryReplica:
     def __post_init__(self) -> None:
         if not self.trainable_params:
             self.trainable_params = tuple(
-                p for p in self.model.parameters() if p.requires_grad
+                p
+                for p in self.model.parameters()
+                if p.requires_grad and not getattr(p, "_klab_sparse_row_adagrad", False)
             )
 
 
@@ -295,13 +297,21 @@ def compile_training_kernels(
 
 
 def build_replica(
-    config: RunConfig, device: torch.device, state: dict[str, torch.Tensor]
+    config: RunConfig,
+    device: torch.device,
+    state: dict[str, torch.Tensor],
+    *,
+    shard_rank: int = 0,
+    world_size: int = 1,
+    sparse_state: dict[str, torch.Tensor] | None = None,
 ) -> SecondaryReplica:
     """Build the replica the primary's model would be on ``device``."""
     from klab.engines.pytorch import apply_recomputation_strategy, cap_allocator
     from klab.memory import SpillLimits
+    from klab.model.ultramem_v2 import sparse_row_adagrad_pools
     from klab.training.reduced_precision import cast_parameters_bf16
     from klab.training.trainable import apply_trainable_parameter_filter
+    from klab.ultramem_v2 import ultramem_shard_context
 
     # The same limit as the primary: without it this rank's caching allocator grows
     # until the card is over-committed, which an Arc card answers by spilling to host
@@ -309,11 +319,31 @@ def build_replica(
     cap_allocator(device, SpillLimits.from_config(config))
     # Built on the device: the weights are overwritten from ``state`` anyway,
     # and a host copy per replica is memory the host does not have to spare.
-    with device:
+    with device, ultramem_shard_context(shard_rank, world_size):
         model = DenseLM(config.model, config.attention)
     if config.runtime.master_weight_dtype == "bf16_sr":
         cast_parameters_bf16(model)
-    model.load_state_dict(state)
+    merged_state = dict(state)
+    if sparse_state is not None:
+        merged_state.update(sparse_state)
+        model.load_state_dict(merged_state)
+    elif sparse_row_adagrad_pools(model):
+        sparse_keys = {
+            name
+            for name, parameter in model.named_parameters(remove_duplicate=False)
+            if getattr(parameter, "_klab_sparse_row_adagrad", False)
+        }
+        incompatible = model.load_state_dict(merged_state, strict=False)
+        if (
+            incompatible.unexpected_keys
+            or set(incompatible.missing_keys) != sparse_keys
+        ):
+            raise RuntimeError(
+                "replica state mismatch: "
+                f"missing={incompatible.missing_keys}, unexpected={incompatible.unexpected_keys}"
+            )
+    else:
+        model.load_state_dict(merged_state)
     apply_trainable_parameter_filter(model, config)
     apply_recomputation_strategy(model, config)
     compiled_loss = compile_training_kernels(model, config, device)

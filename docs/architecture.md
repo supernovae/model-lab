@@ -125,7 +125,29 @@ also what attention kinds without a cache do.
 
 ## Feed-forward
 
-`model.ffn` selects the feed-forward for every block: `dense` (SwiGLU) or `moe`.
+`model.ffn` selects the feed-forward for every block: `dense` (SwiGLU), `moe`,
+or `ultramem_v2` (and `model.layers` can place `ultramem_v2` on chosen blocks
+such as `[4, 8, 12, 16, 20, 24]`).
+
+### UltraMemV2 Product-Key Memory
+
+`ultramem_v2` runs a parallel SwiGLU + gated Tucker-core Product-Key Memory
+branch: `SwiGLU(x) + silu(x @ W_gate) * W_val_expand(PKM(x))` with pre-RMSNorm
+and zero-initialized `val_expand` so fresh init or `--promote` starts on the
+identity residual path. Queries split into two RMSNorm'd sub-queries (`key_dim`
+width across `num_heads`), score `num_subkeys` sub-keys per half (`num_subkeys²`
+virtual slots), add a learnable `[tucker_rank, tucker_rank]` Tucker core over
+the top-`m` outer sum, and select static-shape `top_k` slots for `torch.compile`
+compatibility. Multiple layers can share one value pool via
+`shared_pool_group`.
+
+Value tables are stored in `bf16` and partitioned evenly across devices
+(`rows_per_rank = ceil(total_slots / W)` with a zero sentinel at row `0`) for
+memory parallelism under `zero1`, `zero2`, and `fsdp`, communicating only
+compact `[B, T, value_dim]` activations and updating active rows locally with
+sparse row-wise Adagrad (`row_sum_sq` in FP32 + deterministic `bf16` stochastic
+rounding, 0 dense gradient or Adam/Muon moment bytes). Each block logs
+`ultramem_v2/layer_N/{active_row_fraction,top1_slot_share,key_entropy,gate_rms}`.
 
 ### Mixture of experts
 

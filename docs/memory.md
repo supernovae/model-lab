@@ -11,6 +11,10 @@ trade memory for time.
 - **Resident weights:** every parameter, including inactive experts and frozen
   memory tables. Tied embeddings count once. Four bytes per parameter in FP32,
   or two bytes per parameter with `runtime.master_weight_dtype: bf16_sr`.
+  Sharded `ultramem_v2` PKM value tables always count `rows_per_rank * value_dim * 2`
+  bytes per device in `bf16`, with zero dense gradient bytes and
+  `rows_per_rank * 4` bytes per device for local FP32 sparse row-wise Adagrad
+  (`row_sum_sq`).
 - **Runtime buffers:** RoPE caches and token-memory maps.
 - **Gradients:** FP32 for trainable parameters, or bf16 with `runtime.gradient_dtype: bf16`.
 - **Optimizer state:** AdamW's two moments (FP32, or bf16 with `optimizer.state_dtype: bf16`), Muon+AdamW's single momentum buffer on 2D hidden linear matrices plus AdamW's two moments on the rest, or Adafactor's factors (below).
