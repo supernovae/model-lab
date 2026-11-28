@@ -324,8 +324,11 @@ training:
 A promoted child may change only `attention.rope_base`,
 `attention.rope_scaling` and `model.max_seq_len`, which may not shrink, from
 its parent's architecture; RoPE has no weights, so every tensor loads
-unchanged. The run's manifest records the change as a `rope_extension`
-decision under `resource_decisions`. A full-state resume still requires the
+unchanged. With dense attention it may also change `attention.implementation`:
+every kernel computes the same function, and long recomputed rows need `sdpa`
+where the parent may have pretrained with `flex`. The run's manifest records
+the change as a `rope_extension` decision under `resource_decisions`, with the
+previous and requested kernel under `attention_implementation`. A full-state resume still requires the
 same architecture.
 
 Which schedule works best for a model is an experiment. Run each as a `klab
