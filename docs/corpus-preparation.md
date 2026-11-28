@@ -4784,6 +4784,11 @@ that path also skips sample selection and its payload reads. An interruption
 inside the native BPE call still replays that call. On receipt misses, a
 complete pair can pass independent digest and sample audit checks. Keep the
 sibling workspace while retrying.
+Fresh receipt-backed sampled fits on a verified Corpus export derive the
+document and byte bounds from the selection. The BPE input stream records
+the actual sample digest during its single payload pass. Existing artifacts
+without a current fit receipt still pass independent checks before their
+proofs can be reused.
 The command preserves an occupied destination and refuses an unverifiable
 published pair, including partial outputs left by older versions.
 
@@ -4869,6 +4874,24 @@ Release source replay, disk-backed build assembly, view lineage measurement,
 and admission inspection also use exact byte ranges for indexed lookups.
 Keep sequential scans buffered, including candidate selection and mixture
 exposure replay.
+
+On the retained Workshop tokenizer workload, a fresh authenticated fit
+used the existing selection receipts for 158,094 documents and 536.67 MB
+of UTF-8 fit text. The two CPU runs on NVMe used the host cache as
+observed. Each indexed read returned exactly the requested bytes. The
+indexed ranges include JSON escaping and metadata, so their total bytes
+exceed the size of the extracted text.
+
+| Fresh fit with the selection receipts available | Indexed bytes requested and returned for fit | Process logical reads | Wall time | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Pre-read and trainer replay on `e99947ce` | 2.626 GB | 5.456 GB | 142.77 s | 4.20 GB |
+| Trainer pass collects provenance | 1.313 GB | 4.143 GB | 138.08 s | 4.21 GB |
+
+The independent sample audit read another 96.71 MB of indexed data on
+each run. Both produced byte-identical tokenizer and manifest files.
+The read reduction measures logical bytes with no device reads in either
+trial. A separate receipt-backed reopen spent 1.63 s inside the CLI and
+issued zero indexed reads. [#485](https://github.com/supernovae/model-lab/issues/485)
 
 On a 143 MiB synthetic JSONL file on NVMe, replaying an existing selection of
 8,192 rows requested 17.8 MiB. Five runs per condition on Linux and Python

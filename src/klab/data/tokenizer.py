@@ -7,8 +7,9 @@ import json
 import os
 import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -156,7 +157,7 @@ def _staged_members(stage: Path) -> set[Path]:
 def _matching_fit(
     directory: Path,
     config: TokenizerTrainConfig,
-    contract: dict,
+    expected_contract: Callable[[], dict],
     selection: Selection | None,
     checkpoint: FitCheckpoint | None,
 ) -> bool:
@@ -168,32 +169,41 @@ def _matching_fit(
         file.is_symlink() or not file.is_file() for file in (tokenizer, manifest_path)
     ):
         return False
+    manifest_generation = artifact_fingerprint(manifest_path)
+    generation = artifact_fingerprint(tokenizer)
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except UnicodeError, json.JSONDecodeError:
         return False
-    if (
-        not isinstance(manifest, dict)
-        or manifest.get("training_contract") != contract
-        or any(
-            manifest.get(key) != contract.get(key)
-            for key in (
-                "source",
-                "revision",
-                "vocab_size",
-                "corpus_export",
-                "source_manifest_sha256",
-            )
+    if not isinstance(manifest, dict) or sha256_file(tokenizer) != manifest.get(
+        "sha256"
+    ):
+        return False
+    contract = expected_contract()
+    if manifest.get("training_contract") != contract or any(
+        manifest.get(key) != contract.get(key)
+        for key in (
+            "source",
+            "revision",
+            "vocab_size",
+            "corpus_export",
+            "source_manifest_sha256",
         )
-        or sha256_file(tokenizer) != manifest.get("sha256")
     ):
         return False
     if selection is not None:
         from klab.data.tokenizer_sampling import audit
 
-        return audit(
+        if audit(
             config, load_tokenizer(tokenizer), selection=selection
-        ) == manifest.get("sampling_audit")
+        ) != manifest.get("sampling_audit"):
+            return False
+    fitted = FittedTokenizer(manifest["sha256"], generation)
+    fitted.require_unchanged(tokenizer)
+    if artifact_fingerprint(manifest_path) != manifest_generation:
+        return False
+    if checkpoint is not None and manifest.get("license") == _fit_license(config):
+        checkpoint.record(directory, fitted, manifest_generation=manifest_generation)
     return True
 
 
@@ -217,17 +227,20 @@ def _publish_fit(stage: Path, output: Path, *, reused: bool) -> Path:
 def _published_fit(
     output: Path,
     config: TokenizerTrainConfig,
-    contract: dict,
+    expected_contract: Callable[[], dict],
     selection: Selection | None,
     checkpoint: FitCheckpoint | None,
+    verified_export: AuthenticatedExport | None,
 ) -> Path | None:
     if not (output.exists() or output.is_symlink()):
         return None
-    if not _matching_fit(output, config, contract, selection, checkpoint):
+    if not _matching_fit(output, config, expected_contract, selection, checkpoint):
         raise FileExistsError(
             f"tokenizer output at {output} has different or unverifiable training provenance; "
             "use a new output directory, or reference the existing tokenizer explicitly"
         )
+    if verified_export is not None:
+        verified_export.require_unchanged()
     sync_directory(output.parent)
     return output / "tokenizer.json"
 
@@ -624,6 +637,59 @@ def _snapshot_digest(config: TokenizerTrainConfig) -> str | None:
     return hashlib.sha256(config.dataset.source_manifest_path.read_bytes()).hexdigest()
 
 
+def _fit_license(config: TokenizerTrainConfig) -> str | None:
+    if config.dataset.source in {"local_chat", "local_text", "snapshot", "huggingface"}:
+        return config.dataset.license
+    return None
+
+
+def _training_contract(
+    config: TokenizerTrainConfig,
+    stats: dict[str, object],
+    *,
+    corpus_export: dict[str, object] | None,
+    source_manifest_sha256: str | None,
+) -> dict:
+    return {
+        "vocab_size": config.vocab_size,
+        "min_frequency": config.min_frequency,
+        "source": config.dataset.source,
+        "revision": config.dataset.revision,
+        "input_byte_budget_utf8": (
+            config.sampling.max_fit_bytes
+            if config.sampling is not None
+            else config.dataset.train_max_tokens
+        ),
+        "selected_input_bytes_utf8": stats["bytes"],
+        "max_documents": config.max_documents,
+        "stop_reason": stats["stop_reason"],
+        "acquired_documents": stats["acquired"],
+        "content_digest_sha256": stats["digest"],
+        "source_manifest_sha256": source_manifest_sha256,
+        **({"corpus_export": corpus_export} if corpus_export is not None else {}),
+        **(
+            {"chat_special_tokens": list(config.template.special_tokens)}
+            if config.template.special_tokens
+            else {}
+        ),
+        **(
+            {
+                "sampling": config.sampling.model_dump(mode="json"),
+                "sampling_result": stats["sampling"],
+            }
+            if config.sampling is not None
+            else {}
+        ),
+    }
+
+
+def _sample_size(selection: Selection) -> tuple[int, int]:
+    return (
+        sum(len(rows) for rows in selection.fit.values()),
+        sum(row.size for rows in selection.fit.values() for row in rows),
+    )
+
+
 def train_tokenizer(
     config: TokenizerTrainConfig,
     *,
@@ -637,11 +703,6 @@ def train_tokenizer(
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     output = config.output_dir
 
-    input_byte_budget = (
-        config.sampling.max_fit_bytes
-        if config.sampling is not None
-        else config.dataset.train_max_tokens
-    )
     verified_export = (
         authenticate_release_export(
             config.dataset,
@@ -672,8 +733,27 @@ def train_tokenizer(
             return published
     source_manifest_sha256 = _snapshot_digest(config)
     whole_documents = config.dataset.source in {"local_text", "snapshot"}
-    stats: dict[str, object] = {}
+    stats: dict[str, object] | None = None
     selection = None
+    contract_from_stats = partial(
+        _training_contract,
+        config,
+        corpus_export=corpus_export,
+        source_manifest_sha256=source_manifest_sha256,
+    )
+
+    def expected_contract() -> dict:
+        nonlocal stats
+        if stats is None:
+            stats = {}
+            for _ in _bounded_documents(
+                config, stats, whole_documents=whole_documents, selection=selection
+            ):
+                pass
+            if not stats["selected"]:
+                raise ValueError("tokenizer training selected no non-empty documents")
+        return contract_from_stats(stats)
+
     source_started = time.monotonic()
     with progress_phase(
         "tokenizer_dataset_initialization_and_source_iteration",
@@ -691,73 +771,50 @@ def train_tokenizer(
             assert verified_export is not None
             with verified_export.release_members() as release:
                 selection = select_documents(config, release)
-        for _ in _bounded_documents(
-            config, stats, whole_documents=whole_documents, selection=selection
-        ):
-            pass
-        selected = int(stats["selected"])
-        selected_input_bytes = int(stats["bytes"])
-        acquired = int(stats["acquired"])
+        if selection is not None and checkpoint is not None:
+            selected, planned_bytes = _sample_size(selection)
+            acquired = selection.train_documents
+            read_bytes = 0
+        else:
+            expected_contract()
+            assert stats is not None
+            selected = int(stats["selected"])
+            planned_bytes = read_bytes = int(stats["bytes"])
+            acquired = int(stats["acquired"])
         progress.update(
             completed_work=acquired,
             unit="documents",
             raw_counters={
                 "documents_acquired": acquired,
                 "documents_retained": selected,
-                "source_bytes": selected_input_bytes,
-                "source_bytes_per_second": selected_input_bytes
+                "selected_fit_bytes": planned_bytes,
+                "source_bytes": read_bytes,
+                "source_bytes_per_second": read_bytes
                 / max(time.monotonic() - source_started, 1e-9),
             },
         )
     if not selected:
         raise ValueError("tokenizer training selected no non-empty documents")
-    training_contract = {
-        "vocab_size": config.vocab_size,
-        "min_frequency": config.min_frequency,
-        "source": config.dataset.source,
-        "revision": config.dataset.revision,
-        "input_byte_budget_utf8": input_byte_budget,
-        "selected_input_bytes_utf8": selected_input_bytes,
-        "max_documents": config.max_documents,
-        "stop_reason": stats["stop_reason"],
-        "acquired_documents": acquired,
-        "content_digest_sha256": stats["digest"],
-        "source_manifest_sha256": source_manifest_sha256,
-        **({"corpus_export": corpus_export} if corpus_export is not None else {}),
-        **(
-            {"chat_special_tokens": list(config.template.special_tokens)}
-            if config.template.special_tokens
-            else {}
-        ),
-        **(
-            {
-                "sampling": config.sampling.model_dump(mode="json"),
-                "sampling_result": stats["sampling"],
-            }
-            if config.sampling is not None
-            else {}
-        ),
-    }
     if recovery_store is not None and checkpoint is None:
         checkpoint = FitCheckpoint(
             recovery_store,
             output,
-            {"contract": training_contract, "license": config.dataset.license},
+            {"contract": expected_contract(), "license": config.dataset.license},
         )
     if published := _published_fit(
-        output, config, training_contract, selection, checkpoint
+        output, config, expected_contract, selection, checkpoint, verified_export
     ):
         return published
     with _fit_staging(output) as stage:
         if published := _published_fit(
-            output, config, training_contract, selection, checkpoint
+            output, config, expected_contract, selection, checkpoint, verified_export
         ):
             return published
         fitted = None
         if stage.exists() or stage.is_symlink():
             members = _staged_members(stage)
             if {file.name for file in members} == _FIT_FILES and _matching_fit(
-                stage, config, training_contract, selection, checkpoint
+                stage, config, expected_contract, selection, checkpoint
             ):
                 if verified_export is not None:
                     verified_export.require_unchanged()
@@ -769,10 +826,12 @@ def train_tokenizer(
                     file.unlink()
         else:
             stage.mkdir()
+        if fitted is not None:
+            expected_contract()
         _fit_tokenizer(
             config,
             stage,
-            training_contract,
+            contract_from_stats,
             stats,
             selection,
             checkpoint=checkpoint,
@@ -785,11 +844,15 @@ def train_tokenizer(
 
 def _train_bpe(
     config: TokenizerTrainConfig,
-    stats: dict[str, object],
+    stats: dict[str, object] | None,
     selection: Selection | None,
-) -> Tokenizer:
-    selected = int(stats["selected"])
-    selected_input_bytes = int(stats["bytes"])
+) -> tuple[Tokenizer, dict[str, object]]:
+    if stats is None:
+        assert selection is not None
+        selected, selected_input_bytes = _sample_size(selection)
+    else:
+        selected = int(stats["selected"])
+        selected_input_bytes = int(stats["bytes"])
     tokenizer = Tokenizer(BPE(unk_token="<unk>"))
     tokenizer.pre_tokenizer = ByteLevel(add_prefix_space=False)
     tokenizer.decoder = ByteLevelDecoder()
@@ -822,7 +885,11 @@ def _train_bpe(
             trainer=trainer,
             length=selected,
         )
-        if replay_stats != stats:
+        if (
+            (stats is not None and replay_stats != stats)
+            or replay_stats["selected"] != selected
+            or replay_stats["bytes"] != selected_input_bytes
+        ):
             raise ValueError(
                 "tokenizer training source changed between prefix verification and BPE fit"
             )
@@ -844,7 +911,7 @@ def _train_bpe(
         )
     if [tokenizer.token_to_id(token) for token in SPECIAL_TOKENS] != [0, 1, 2, 3]:
         raise RuntimeError("tokenizer special token IDs are not the required 0..3")
-    return tokenizer
+    return tokenizer, replay_stats
 
 
 def _write_fitted_tokenizer(tokenizer: Tokenizer, json_path: Path) -> FittedTokenizer:
@@ -892,8 +959,8 @@ def _write_fitted_tokenizer(tokenizer: Tokenizer, json_path: Path) -> FittedToke
 def _fit_tokenizer(
     config: TokenizerTrainConfig,
     stage: Path,
-    training_contract: dict,
-    stats: dict[str, object],
+    contract_from_stats: Callable[[dict[str, object]], dict],
+    stats: dict[str, object] | None,
     selection: Selection | None,
     *,
     checkpoint: FitCheckpoint | None,
@@ -902,7 +969,7 @@ def _fit_tokenizer(
     json_path = stage / "tokenizer.json"
     manifest_path = stage / "tokenizer_manifest.json"
     if fitted is None:
-        tokenizer = _train_bpe(config, stats, selection)
+        tokenizer, stats = _train_bpe(config, stats, selection)
         fitted = _write_fitted_tokenizer(tokenizer, json_path)
         if checkpoint is not None:
             checkpoint.record(stage, fitted)
@@ -915,6 +982,8 @@ def _fit_tokenizer(
         ):
             tokenizer = load_tokenizer(json_path)
             fitted.require_unchanged(json_path)
+    assert stats is not None
+    training_contract = contract_from_stats(stats)
     sampling_audit = None
     if config.sampling is not None:
         from klab.data.tokenizer_sampling import audit
@@ -948,10 +1017,7 @@ def _fit_tokenizer(
                     if sampling_audit is not None
                     else {}
                 ),
-                "license": config.dataset.license
-                if config.dataset.source
-                in {"local_chat", "local_text", "snapshot", "huggingface"}
-                else None,
+                "license": _fit_license(config),
                 "requested_vocab_size": config.vocab_size,
                 "vocab_size": tokenizer.get_vocab_size(),
                 "special_ids": {
@@ -987,4 +1053,6 @@ def _fit_tokenizer(
             },
         )
     if checkpoint is not None:
-        checkpoint.record(stage, fitted, audited=True)
+        checkpoint.record(
+            stage, fitted, manifest_generation=artifact_fingerprint(manifest_path)
+        )
