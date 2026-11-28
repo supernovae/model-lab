@@ -274,6 +274,98 @@ def test_raw_replay_authenticates_bytes_outside_document_spans(
         verify_release(corpus / "releases" / release.name)
 
 
+def test_raw_replay_resumes_a_verified_cursor_and_reuses_snapshot_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import sqlite3
+
+    from klab.corpus import hash_checkpoints, release_verify
+    from klab.corpus.project import NormalizerOptions
+    from klab.verification_proofs import ProofStore
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "settings"))
+    monkeypatch.setattr(hash_checkpoints, "CHECKPOINT_BYTES", 64)
+    monkeypatch.setattr(release_verify, "INVENTORY_RECEIPT_MIN_BYTES", 0)
+    path = tmp_path / "source.jsonl"
+    texts = [f"Kept row {i} " + "a" * 96 for i in range(5)]
+    kept = [canonical_json({"text": text}) + b"\n" for text in texts]
+    # The physical line count differs from the JSONL ordinal. The trailing
+    # records establish the distinction between byte and semantic evidence.
+    tail = canonical_json({"text": "untouched tail"}) + b"\n"
+    raw = b"\n".join(kept) + tail * 20
+    first_end = len(kept[0])
+    path.write_bytes(raw)
+    expected = hashlib.sha256(raw).hexdigest()
+    store = ProofStore(tmp_path)
+    release_verify.hash_inventory(
+        tmp_path,
+        {path.name: {"size": len(raw), "sha256": expected}},
+        Path.__truediv__,
+        proof_store=store,
+        verification_mode="verified_reuse",
+    )
+    generation = release_verify.inventory_hash_generation(path, expected, store)
+    assert generation is not None
+    database = tmp_path / "documents.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "CREATE TABLE replay(file INTEGER,line_start INTEGER,line_end INTEGER,"
+            "byte_start INTEGER,byte_end INTEGER,raw_content_sha256 BLOB,"
+            "content_sha256 BLOB,structure_sha256 BLOB,document BLOB,"
+            "PRIMARY KEY(file,line_start,document)) WITHOUT ROWID"
+        )
+        for index, text in enumerate(texts, 1):
+            digest = hashlib.sha256(text.encode()).digest()
+            db.execute(
+                "INSERT INTO replay VALUES (1,?,?,NULL,NULL,?,?,NULL,?)",
+                (index, index, digest, digest, bytes([index])),
+            )
+    args = (
+        str(database),
+        1,
+        "source",
+        path.name,
+        path,
+        expected,
+        "text",
+        NormalizerOptions(
+            structure_cleaning=False,
+            front_matter_extra_keys={},
+            gutenberg_boilerplate=(),
+        ),
+    )
+
+    def replay():
+        checkpoint = hash_checkpoints.SemanticCheckpoint(
+            store, path, "raw-replay", expected
+        )
+        return release_module._raw_group(
+            *args, checkpoint=checkpoint, byte_generation=generation
+        )
+
+    commit = hash_checkpoints.SemanticCheckpoint.commit
+
+    def stop(journal, state):
+        commit(journal, state)
+        assert state["rows"] == 1 and state["offset"] == first_end
+        raise RuntimeError("stop after one checked raw row")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(hash_checkpoints.SemanticCheckpoint, "commit", stop)
+        with pytest.raises(RuntimeError, match="checked raw row"):
+            replay()
+    assert release_module._raw_group(*args)[2:] == (5, len(raw), 0)
+    assert replay()[2:] == (5, len(raw), first_end + len(tail) * 20)
+
+    # A stale byte proof cannot authorize a changed tail.
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(raw[:-2] + b"X\n")
+    replacement.replace(path)
+    with pytest.raises(ValueError, match="changed after inventory verification"):
+        replay()
+
+
 @pytest.mark.parametrize("name", FORGERIES)
 def test_resealed_forgery_is_refused_with_its_cause(
     release: Path, execution: str, name: str
@@ -369,6 +461,7 @@ def test_one_verification_serves_every_later_command(
     monkeypatch: pytest.MonkeyPatch,
     capsys,
 ) -> None:
+    from klab.corpus import hash_checkpoints
     from klab.verification_proofs import verification_options
 
     monkeypatch.setattr(release_module, "INVENTORY_RECEIPT_MIN_BYTES", 0)
@@ -384,6 +477,39 @@ def test_one_verification_serves_every_later_command(
 
     monkeypatch.setattr(release_module, "_verify_stage_output", observe_stage)
     with verification_settings(echo=sys.stderr, **verification_options(receipts)):
+        if hash_checkpoints.checkpoint_backend() is not None:
+            monkeypatch.setattr(hash_checkpoints, "CHECKPOINT_BYTES", 64)
+            monkeypatch.setattr(shards, "CHUNK_BYTES", 96)
+            commit = hash_checkpoints.SemanticCheckpoint.commit
+            planned = []
+            saved_offsets = []
+            chunk_ranges = release_module.chunk_ranges
+
+            def observe_ranges(path, *, start=0):
+                if path.parent.name == "stages":
+                    planned.append(start)
+                return chunk_ranges(path, start=start)
+
+            monkeypatch.setattr(release_module, "chunk_ranges", observe_ranges)
+
+            def stop_after_canonical_prefix(journal, state):
+                if journal.scope[0] == "canonical-stage":
+                    commit(journal, state)
+                    saved_offsets.append(state["offset"])
+                    raise RuntimeError("stopped in canonical stage verification")
+                commit(journal, state)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(
+                    hash_checkpoints.SemanticCheckpoint,
+                    "commit",
+                    stop_after_canonical_prefix,
+                )
+                with pytest.raises(RuntimeError, match="canonical stage verification"):
+                    audit(release)
+            stage_reads.clear()
+            capsys.readouterr()
+
         with monkeypatch.context() as fault:
             fault.setattr(release_module, "_verified_snapshot", stop_before_snapshots)
             with pytest.raises(RuntimeError, match="stopped before snapshot checks"):
@@ -393,17 +519,23 @@ def test_one_verification_serves_every_later_command(
         assert finished
 
         first = audit(release)
+        if hash_checkpoints.checkpoint_backend() is not None:
+            (saved,) = saved_offsets
+            assert saved > 0 and saved in planned
         assert stage_reads == finished
-        assert len(cold_runs) == 2 and len(_release_receipts(receipts)) == 1
+        interrupted = 1 if hash_checkpoints.checkpoint_backend() is not None else 0
+        assert (
+            len(cold_runs) == 2 + interrupted and len(_release_receipts(receipts)) == 1
+        )
         capsys.readouterr()
         assert sources(release) and sample(release) and describe(release)
         assert audit(release) == first
-    assert len(cold_runs) == 2, "later commands must verify by receipt"
+    assert len(cold_runs) == 2 + interrupted, "later commands must verify by receipt"
     assert capsys.readouterr().err.count("verified by receipt") == 4
     with verification_settings(**verification_options(receipts, cold=True)):
         audit(release)
     assert stage_reads == finished + finished
-    assert len(cold_runs) == 3, "--cold ignores receipts"
+    assert len(cold_runs) == 3 + interrupted, "--cold ignores receipts"
 
 
 def test_interrupted_source_replay_reuses_only_unchanged_checks(

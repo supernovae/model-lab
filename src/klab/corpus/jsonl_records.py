@@ -14,7 +14,11 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
+
+if TYPE_CHECKING:
+    from klab.corpus.hash_checkpoints import SemanticCheckpoint
+    from klab.verification_proofs import ArtifactFingerprint
 
 
 @dataclass(frozen=True)
@@ -43,11 +47,16 @@ def iter_lf_lines(
 
 
 def iter_jsonl_records(
-    stream: BinaryIO, *, source: str, max_record_bytes: int | None = None
+    stream: BinaryIO,
+    *,
+    source: str,
+    max_record_bytes: int | None = None,
+    line_offset: int = 0,
 ) -> Iterator[JSONLRecord]:
     """Decode UTF-8 strictly and parse one JSON value per nonblank LF record."""
     offset = 0
     for physical_line, raw in iter_lf_lines(stream, max_record_bytes=max_record_bytes):
+        physical_line += line_offset
         start = offset
         offset += len(raw)
         if not raw.strip():
@@ -120,49 +129,112 @@ def records_from_path(
 class _ReplayLines:
     """Hash the first visit to each byte of a line-oriented replay."""
 
-    def __init__(self, stream: BinaryIO):
+    def __init__(self, stream: BinaryIO, checkpoint, state, digest):
         self.stream = stream
-        self.digest = hashlib.sha256()
-        self.position = 0
-        self.hashed_through = 0
+        self.digest = digest
+        self.journal = checkpoint
+        self.state = state
+        self.origin = state.get("offset", 0)
+        self.origin_line = state.get("physical_line", 0)
+        self.hashed_through = self.origin
+        self.completed = (0, 0)
+        self.rewind()
 
     def rewind(self) -> None:
-        self.stream.seek(0)
-        self.position = 0
+        self.stream.seek(self.origin)
+        self.position = self.origin
+        self.physical_line = self.origin_line
 
     def readline(self) -> bytes:
         raw = self.stream.readline()
         start = self.position
         self.position += len(raw)
-        if start == self.hashed_through:
-            self.digest.update(raw)
-            self.hashed_through = self.position
-        elif self.position > self.hashed_through:
-            self.digest.update(raw[self.hashed_through - start :])
+        self.physical_line += bool(raw)
+        if self.position > self.hashed_through:
+            if self.digest is not None:
+                self.digest.update(
+                    raw
+                    if start == self.hashed_through
+                    else raw[self.hashed_through - start :]
+                )
             self.hashed_through = self.position
         return raw
 
     def __iter__(self) -> Iterator[bytes]:
         return iter(self.readline, b"")
 
-    def finish(self) -> str:
+    def save(self, next_line: int, rows: int, source_line: int) -> None:
+        self.journal.commit(
+            {
+                "offset": self.position,
+                "physical_line": self.physical_line,
+                "source_line": source_line,
+                "next_line": next_line,
+                "rows": rows,
+                "hash": self.digest.checkpoint() if self.digest is not None else None,
+            }
+        )
+
+    def finish(self, rows: int, source_line: int) -> str | None:
+        if self.digest is None:
+            return None
+        from klab.corpus import hash_checkpoints
+
         if self.position != self.hashed_through:
             self.stream.seek(self.hashed_through)
+            self.position = self.hashed_through
+        boundary = self.origin + hash_checkpoints.CHECKPOINT_BYTES
         while block := self.stream.read(1024**2):
             self.digest.update(block)
+            self.position += len(block)
+            if (
+                self.journal is not None
+                and self.journal.writable
+                and self.position >= boundary
+            ):
+                self.save(0, rows, source_line)
+                boundary = self.position + hash_checkpoints.CHECKPOINT_BYTES
         return self.digest.hexdigest()
 
 
 @contextmanager
-def verified_line_replay(path: Path, *, expected_sha256: str) -> Iterator[_ReplayLines]:
-    """Replay lines with optional rewinds, authenticating even an unread tail."""
+def verified_line_replay(
+    path: Path,
+    *,
+    expected_sha256: str,
+    checkpoint: SemanticCheckpoint | None = None,
+    byte_generation: ArtifactFingerprint | None = None,
+) -> Iterator[_ReplayLines]:
+    """Replay lines under a generation-matched byte proof or an independent hash."""
     from klab.verification_proofs import artifact_fingerprint
 
     with path.open("rb") as stream:
         before = artifact_fingerprint(stream.fileno())
-        reader = _ReplayLines(stream)
+        if byte_generation is not None and byte_generation != before:
+            raise ValueError(f"source changed after inventory verification: {path}")
+        state = checkpoint.open(stream) if checkpoint is not None else {}
+        if state and (
+            not 0 < state["offset"] <= before[0][4]
+            or min(
+                state["physical_line"],
+                state["source_line"],
+                state["rows"],
+                state["next_line"],
+            )
+            < 0
+            or (byte_generation is None and state["hash"]["size"] != state["offset"])
+        ):
+            raise ValueError("invalid raw replay checkpoint")
+        digest = None
+        if byte_generation is None:
+            digest = (
+                hashlib.sha256()
+                if checkpoint is None
+                else checkpoint.sha256(state.get("hash"))
+            )
+        reader = _ReplayLines(stream, checkpoint, state, digest)
         yield reader
-        if reader.finish() != expected_sha256:
+        if digest is not None and reader.finish(*reader.completed) != expected_sha256:
             raise ValueError(f"source replay SHA-256 mismatch: {path}")
         if (
             artifact_fingerprint(stream.fileno()) != before
