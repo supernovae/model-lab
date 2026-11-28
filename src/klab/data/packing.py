@@ -40,7 +40,7 @@ from klab.data.encoding import (
     PreparationEncoder,
     validate_tokenizer_batch_limits,
 )
-from klab.data.preparation_chunks import PreparationChunks
+from klab.data.preparation_chunks import PreparationChunks, published_array_proofs
 from klab.data.preparation_telemetry import PreparationTelemetry
 from klab.data.preparation_workers import (
     PreparationWorkers,
@@ -314,6 +314,15 @@ def _verified_receipt(
         return _receipt_from_proofs(root, manifest, receipt.proofs)
     if verification != "deep":
         raise ValueError(f"unknown prepared verification mode: {verification}")
+
+    if verification_mode == "verified_reuse" and manifest.get("source") in {
+        "local_text",
+        "snapshot",
+    }:
+        proof_store = (
+            published_array_proofs(root, manifest.get("manifest_sha256"), proof_store)
+            or proof_store
+        )
 
     def authenticate(name: str) -> tuple[str, VerifiedFile, float]:
         metadata, _, _ = required[name]
@@ -2465,12 +2474,15 @@ def _prepare_data(
             binding=binding,
         )
         if (root / "staging.json").exists() or (root / "staging.json").is_symlink():
+            telemetry.shard_workers = 0
             recovered_receipt = PreparationChunks.recover_published(
                 root,
                 cache_identity=cache_identity,
                 binding=binding,
                 arrays=chunk_arrays,
                 telemetry=telemetry,
+                proof_store=proof_store,
+                verification_mode=verification_mode,
             )
     if manifest_path.is_file():
         with (
@@ -3015,6 +3027,11 @@ def _prepare_data(
             queue_depth=0,
         )
     finalize_started = time.monotonic()
+    cleanup = (
+        chunks_owner.prepare_publication(root, manifest, proofs)
+        if chunks_owner is not None
+        else None
+    )
     _publish_prepared_directory(temporary_root, root)
     directory_fd = os.open(root.parent, os.O_RDONLY)
     try:
@@ -3022,8 +3039,10 @@ def _prepare_data(
     finally:
         os.close(directory_fd)
     telemetry.add("finalize_fsync_seconds", time.monotonic() - finalize_started)
+    relocated = _relocate_proofs(root, proofs)
     if chunks_owner is not None:
-        chunks_owner.cleanup_published(root)
+        assert cleanup is not None
+        chunks_owner.cleanup_published(root, cleanup)
     with (
         progress_phase(
             "data_cache_validation",
@@ -3042,7 +3061,7 @@ def _prepare_data(
             else nullcontext()
         ),
     ):
-        sealed = _receipt_from_proofs(root, manifest, _relocate_proofs(root, proofs))
+        sealed = _receipt_from_proofs(root, manifest, relocated)
         prepared = load_prepared_data(
             root,
             byte_enabled=byte_enabled,

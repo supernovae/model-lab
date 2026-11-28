@@ -602,6 +602,7 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
         prepare_data(run, tokenizer, resource_envelope=envelope, **options)
     with (staged[0].parent / "train.tmp.npy").open("ab") as stream:
         stream.write(b"uncommitted tail")
+    destination = staged[0].parent.with_suffix("")
     assert encoded == [f"train fox {n} café" for n in range(4, 8)]
     monkeypatch.setattr(ProofStore, "publish", publish)
     array_reads = []
@@ -610,7 +611,7 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
     def track_array_reads(self, mode="r", *args, **kwargs):
         if (
             mode == "rb"
-            and self.parent == staged[0].parent
+            and self.parent in {staged[0].parent, destination}
             and (self.suffix == ".raw" or self.name in {"train.npy", "validation.npy"})
         ):
             array_reads.append(self.name)
@@ -640,8 +641,40 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
 
     array_reads.clear()
     monkeypatch.setattr(packing, "_publish_prepared_directory", publish_prepared)
-    prepared = prepare_data(run, tokenizer, resource_envelope=envelope, **options)
+
+    def unexpected_worker_start(self):
+        pytest.fail("completed splits started tokenizer workers")
+
+    monkeypatch.setattr(
+        packing.PreparationWorkers, "__enter__", unexpected_worker_start
+    )
+    unlink = Path.unlink
+
+    def stop_during_cleanup(self, *args, **kwargs):
+        unlink(self, *args, **kwargs)
+        if self == destination / "train-000000.ids.raw":
+            raise InterruptedError("fixture interrupt during published cleanup")
+
+    monkeypatch.setattr(Path, "unlink", stop_during_cleanup)
+    with pytest.raises(InterruptedError, match="during published cleanup"):
+        prepare_data(run, tokenizer, resource_envelope=envelope, **options)
     assert array_reads == []
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+    survivor = destination / "train-000001.ids.raw"
+    original = survivor.read_bytes()
+    before = survivor.stat()
+    survivor.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    os.utime(survivor, ns=(before.st_atime_ns, before.st_mtime_ns))
+    with pytest.raises(ValueError, match="prepared file digest mismatch"):
+        prepare_data(run, tokenizer, resource_envelope=envelope, **options)
+    assert (destination / "staging.json").exists()
+    assert survivor.exists()
+    survivor.write_bytes(original)
+
+    array_reads.clear()
+    prepared = prepare_data(run, tokenizer, resource_envelope=envelope, **options)
+    assert array_reads == [survivor.name]
     for split in ("train", "validation"):
         expected = [
             token
@@ -658,7 +691,6 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
         prepared.root.with_name(prepared.root.name + ".preparation.json").read_text()
     )
     assert receipt["shard_workers"] == 0
-    assert set(receipt["shards"]) == {"train", "validation"}
     assert receipt["reused_input_bytes"] > 0
     assert receipt["reused_assembly_bytes"] == sum(
         path.stat().st_size for path in prepared.root.glob("*.npy")
@@ -668,6 +700,19 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
         + [f"validation fox {n} café" for n in range(8)]
     )
     assert not list(prepared.root.glob("work-*"))
+    assert not (prepared.root / "staging.json").exists()
+
+    array_reads.clear()
+    cached = prepare_data(run, tokenizer, resource_envelope=envelope, **options)
+    assert cached.manifest["manifest_sha256"] == prepared.manifest["manifest_sha256"]
+    assert array_reads == []
+    packing.load_prepared_data(
+        destination,
+        byte_enabled=False,
+        proof_store=options["proof_store"],
+        verification_mode="cold",
+    )
+    assert sorted(array_reads) == ["train.npy", "validation.npy"]
 
 
 def test_parallel_token_cap_stops_before_next_record_and_preserves_frontier(

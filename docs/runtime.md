@@ -484,9 +484,9 @@ assembly can finish without starting tokenizer workers.
 
 The preparation receipt reports `reused_input_bytes` for raw chunk verification
 reads avoided and `reused_assembly_bytes` for array bytes kept in place. A saved
-partial prefix still costs one read. Explicit cold verification, an untrusted
-staging area and recovery during cleanup of a published directory use independent
-byte checks. Plain local sources still undergo source identity and split checks.
+partial prefix still costs one read. Explicit cold verification and an untrusted
+staging area use independent byte checks. Plain local sources still undergo
+source identity and split checks.
 
 On ext4 over NVMe, a synthetic 3 GiB int32 array used 192 sealed 16 MiB chunks.
 The interrupted writer received SIGTERM after committing 2 GiB. These trials
@@ -503,6 +503,33 @@ Logical I/O numbers include small receipt and interpreter reads.
 
 All final SHA-256 digests matched. Fresh timings varied across trials. The
 completed retry read only metadata and verifier code.
+
+#### Recovery after publication
+
+Streaming preparation commits its cleanup ledger and signed array evidence
+before renaming the prepared directory. After a stop during cleanup, a trusted
+retry checks each surviving generation. It hashes changed members before
+removing owned scratch and retains explicit cold verification of all survivors.
+The same signed array evidence is available to the first loader after cleanup,
+with the usual manifest, inventory and array checks.
+
+An ext4/NVMe fixture produced 2 GiB of arrays and stopped during cleanup after
+eight 16 MiB raw chunks had been removed. Each recovery and subsequent load
+ran in a new process. Timings exclude source identity checks and tokenization.
+
+| Path | Wall time | Logical reads |
+| --- | ---: | ---: |
+| Prior cleanup retry | 2.01 s | 4.16 GB |
+| Receipt-backed cleanup retry | 0.10 s | 1.33 MB |
+| Explicitly cold cleanup retry | 2.10 s | 4.16 GB |
+| First load after prior cleanup | 1.01 s | 2.15 GB |
+| First load with publication evidence | 0.12 s | 2.33 MB |
+
+All manifest and array digests matched. Recording publication evidence added
+roughly 20 KB of logical writes to the fixture's rename and cleanup path.
+The automatic cache key and prepared-input and stage bundle executable
+identities advance with this change. Regenerate those bundles when moving
+to the new revision.
 
 ### Parallel preparation
 
