@@ -48,11 +48,11 @@ import numpy as np
 from klab.canonical import canonical_digest, canonical_json
 from klab.corpus.build_stages import implementation_digests
 from klab.corpus.normalized_documents import (
+    DocumentText,
     document_chunks,
-    document_range,
     source_generations,
 )
-from klab.corpus.release_verify import verification_settings
+from klab.corpus.release_verify import range_records, verification_settings
 from klab.corpus.shards import (
     ShardPlan,
     declare_stage,
@@ -635,21 +635,22 @@ def _sampled(document_id: str, stride: int) -> bool:
     return int.from_bytes(digest, "big") % stride == 0
 
 
-def _scan_rows(
-    rows, sample_stride: int | None, add_held, add_sample, passage_words=None
-):
-    """Read one shard into its held-out shingle evidence and training sample."""
+def _needs_evidence(row: dict[str, Any], sample_stride: int | None) -> bool:
+    split = row["split"]
+    if split not in _SPLITS:
+        raise ValueError("near-duplicate invalid document split")
+    return split != "train" or (
+        sample_stride is not None and _sampled(row["document_id"], sample_stride)
+    )
+
+
+def _scan_rows(rows, add_held, add_sample, passage_words=None):
+    """Extract shingles from held-out documents and the selected training sample."""
     shingler = _Shingler()
     tally = _Tally(0)  # This pass records coverage and proposes no candidates.
     sampled: Counter[str] = Counter()
     for _, row in rows:
-        if row["split"] not in _SPLITS:
-            raise ValueError("near-duplicate invalid document split")
         train = row["split"] == "train"
-        if train and not (
-            sample_stride is not None and _sampled(row["document_id"], sample_stride)
-        ):
-            continue
         units = (row,) if passage_words is None else _passages(row, passage_words)
         for unit in units:
             shingles = shingler(unit["text"])
@@ -667,8 +668,7 @@ def _scan(shard: int) -> dict[str, Any]:
     held: list[tuple[dict[str, Any] | str, np.ndarray]] = []
     sample: dict[str, list[np.ndarray]] = defaultdict(list)
     result = _scan_rows(
-        _JOB["read"](*_JOB["shards"][shard]),
-        _JOB["sample_stride"],
+        _JOB["scan_read"](*_JOB["shards"][shard]),
         lambda fields, shingles: held.append((fields, shingles)),
         lambda source, shingles: sample[source].append(shingles),
         _JOB["options"].passage_words,
@@ -710,8 +710,7 @@ def _scan_file(staging, path, start, end, sample_stride, passage_words=None):
             _write_evidence(stream, fields, shingles)
 
         return _scan_rows(
-            _document_rows(Path(path), start, end),
-            sample_stride,
+            _evidence_rows(Path(path), start, end, sample_stride),
             emit,
             emit,
             passage_words,
@@ -807,6 +806,8 @@ def screen(
     workers: int = 1,
     checkpoint: Checkpoint | None = None,
     _evidence: ShardPlan | None = None,
+    _scan_read: Callable[[int, int, int | None], Iterable[tuple[int, dict[str, Any]]]]
+    | None = None,
 ) -> dict[str, Any]:
     """Screen every normalized document, including excluded or duplicate records.
 
@@ -871,10 +872,17 @@ def screen(
     sample_stride = boilerplate_sample_stride if template_aware else None
     sampled: Counter[str] = Counter()
     seen: set[str] = set()
+
+    def scan_read(start, end):
+        if _scan_read is not None:
+            yield from _scan_read(start, end, sample_stride)
+            return
+        for position, row in read(start, end):
+            if _needs_evidence(row, sample_stride):
+                yield position, row
+
     _JOB.clear()
-    _JOB.update(
-        read=read, shards=list(shards), options=options, sample_stride=sample_stride
-    )
+    _JOB.update(read=read, scan_read=scan_read, shards=list(shards), options=options)
     held: list[tuple[dict[str, Any], np.ndarray]] = []
     total_shingles = 0
     with closing(
@@ -1043,10 +1051,25 @@ def _line_ranges(path: Path, shard_bytes: int) -> list[tuple[int, int]]:
 
 
 def _document_rows(
-    path: Path, start: int, end: int
+    path: Path, start: int, end: int, include: Callable[[dict[str, Any]], bool]
 ) -> Iterable[tuple[int, dict[str, Any]]]:
-    for row, offset, length in document_range(path, start, end):
-        yield offset + length, row
+    """Select from row metadata before reading referenced text."""
+    with DocumentText(path) as text:
+        selected = (
+            (row, offset, length)
+            for row, offset, length in range_records(path, start, end)
+            if include(row)
+        )
+        for row, offset, length in text.records(selected):
+            yield offset + length, row
+
+
+def _evidence_rows(
+    path: Path, start: int, end: int, sample_stride: int | None
+) -> Iterable[tuple[int, dict[str, Any]]]:
+    return _document_rows(
+        path, start, end, lambda row: _needs_evidence(row, sample_stride)
+    )
 
 
 def screen_documents(
@@ -1089,10 +1112,18 @@ def screen_documents(
     }
 
     def read(start: int, end: int):
-        return _document_rows(documents, start, end)
+        return _document_rows(
+            documents, start, end, lambda row: row["split"] == "train"
+        )
 
     if checkpoint_dir is None:
-        report = screen(read, shards, workers=workers, **options)
+
+        def read_evidence(start: int, end: int, sample_stride: int | None):
+            return _evidence_rows(documents, start, end, sample_stride)
+
+        report = screen(
+            read, shards, workers=workers, _scan_read=read_evidence, **options
+        )
     else:
         evidence_inputs = {
             "file": observed,

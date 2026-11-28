@@ -1796,7 +1796,7 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
                     "mixture_output_path": str(mixture),
                     "train_path": receipt["train_schedule_path"],
                     "validation_path": str(validation),
-                    "cache_dir": str(tmp_path / "prepared"),
+                    "cache_dir": str(lab.work / "prepared"),
                     "train_max_documents": receipt["records"],
                     "train_max_tokens": sum(receipt["actual_target_tokens"].values()),
                     "validation_max_documents": bound["validation_max_documents"],
@@ -1827,7 +1827,43 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
         },
     )
     lab.run("inspect", str(run_config))
-    prepared_dir = Path(lab.run("data", "prepare", str(run_config)))
+    from klab.data import packing
+
+    publish = packing._publish_prepared_directory
+
+    def interrupt_before_rename(source, destination):
+        raise InterruptedError("stopped before prepared mixture publication")
+
+    def interrupt_after_rename(source, destination):
+        publish(source, destination)
+        raise InterruptedError("stopped after prepared mixture publication")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(packing, "_publish_prepared_directory", interrupt_before_rename)
+        with pytest.raises(InterruptedError):
+            lab.run("data", "prepare", str(run_config))
+
+    prepared_root = lab.work / "prepared"
+    sha256 = packing._sha256
+
+    def verify_other_file(path):
+        if Path(path).is_relative_to(prepared_root):
+            pytest.fail(f"rehashed a prepared mixture member: {path}")
+        return sha256(path)
+
+    def unexpected_pack(*args, **kwargs):
+        pytest.fail("repacked a published mixture")
+
+    with monkeypatch.context() as retry:
+        retry.setattr(packing, "_sha256", verify_other_file)
+        retry.setattr(packing, "collect_token_mixture", unexpected_pack)
+        with retry.context() as fault:
+            fault.setattr(
+                packing, "_publish_prepared_directory", interrupt_after_rename
+            )
+            with pytest.raises(InterruptedError):
+                lab.run("data", "prepare", str(run_config))
+        prepared_dir = Path(lab.run("data", "prepare", str(run_config)))
     assert prepared_dir.is_dir()
     assert not (prepared_dir / "train.npy").exists()
     bundle = tmp_path / "prepared-inputs"
@@ -2512,6 +2548,7 @@ def test_document_overlay_reuses_normalized_text_through_release_consumers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     from klab.corpus import normalized_documents
+    from klab.corpus.near_duplicates import screen_documents
     from klab.corpus.normalized_documents import DOCUMENT_REFERENCES, TEXT_REFERENCE
     from klab.corpus.normalized_spans import span_partitions
     from klab.token_encode_worker import read_texts
@@ -2570,6 +2607,25 @@ def test_document_overlay_reuses_normalized_text_through_release_consumers(
             str(projected / "documents.jsonl"), [r[1] for r in request]
         ) == [r[2] for r in request]
     assert reads == [(start, width + second_width), (later_start, later_width)]
+
+    screen_options = {
+        "identity": "overlay-equivalence",
+        "template_aware": True,
+        "boilerplate_sample_stride": 2,
+        "boilerplate_sketch_bits": 12,
+    }
+    inline_screen = screen_documents(inline / "documents.jsonl", **screen_options)
+    reads.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(normalized_documents, "read_file_range", record_read)
+        projected_screen = screen_documents(
+            projected / "documents.jsonl",
+            checkpoint_dir=tmp_path / "overlay-screen",
+            **screen_options,
+        )
+    assert projected_screen == inline_screen
+    assert len(expected) <= len(reads) < 2 * len(expected)
+
     for split in ("train", "validation", "test"):
         assert (projected / "lm" / f"{split}.jsonl").read_bytes() == (
             inline / "lm" / f"{split}.jsonl"
