@@ -220,6 +220,37 @@ class DenseLM(nn.Module):
         )
         if memory_rng is not None:
             torch.set_rng_state(memory_rng)
+        if model.memory == "ngram" and model.memory_storage == "tiered_nvme":
+            from klab.model.engram_nvme import (
+                TieredNVMeEngramStore,
+                current_engram_runtime,
+            )
+
+            runtime = current_engram_runtime() or {}
+            store = runtime.get("tiered_store")
+            if store is None and not runtime.get("tiered_worker_only", False):
+                assert model.memory_nvme_dir is not None
+                store = TieredNVMeEngramStore(
+                    model.memory_nvme_dir,
+                    model.memory_table_sizes,
+                    model.memory_dim,
+                    storage_dtype=model.memory_storage_dtype,
+                    hot_cache_gib=model.memory_hot_cache_gib,
+                    io_mode=model.memory_io_mode,
+                    lr_multiplier=float(runtime.get("lr_multiplier", 5.0)),
+                    weight_decay=float(runtime.get("weight_decay", 0.0)),
+                    init_seed=model.memory_hash_seed,
+                    sizing_path=model.memory_hot_cache_sizing_path,
+                )
+            self._tiered_nvme_engram_store = store
+            if store is not None:
+                if self.memory is not None and hasattr(self.memory, "_tiered_store"):
+                    self.memory._tiered_store = store
+                for extra in self.extra_memories.values():
+                    if hasattr(extra, "_tiered_store"):
+                        extra._tiered_store = store
+        else:
+            self._tiered_nvme_engram_store = None
         rank = model.output_head_rank
         # A factored head projects to the rank first; ``output`` then maps
         # rank -> vocabulary, so every loss path keeps using output.weight.

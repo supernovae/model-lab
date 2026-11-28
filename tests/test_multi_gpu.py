@@ -395,6 +395,9 @@ def test_pytorch_engine_multi_device_microbatch_parallel_equivalence(
                 assert torch.allclose(param_s, param_m, atol=1e-6, rtol=1e-5), (
                     f"step {step} parameter {name_s} mismatch"
                 )
+                if getattr(param_s, "_klab_sparse_row_adagrad", False):
+                    assert param_s.grad is None and param_m.grad is None
+                    continue
                 assert param_s.grad is not None and param_m.grad is not None
                 assert torch.allclose(
                     param_s.grad, param_m.grad, atol=1e-6, rtol=1e-5
@@ -709,7 +712,11 @@ def test_a_process_is_confined_to_its_own_xpu_before_enumeration(
 def _weights(engine: PyTorchEngine) -> dict[str, torch.Tensor]:
     source = engine.export_weights()
     weights = {
-        tensor.name: torch.from_numpy(tensor.array.copy())
+        tensor.name: (
+            tensor.array.clone()
+            if isinstance(tensor.array, torch.Tensor)
+            else torch.from_numpy(tensor.array.copy())
+        )
         for tensor in source.tensors()
     }
     return {
@@ -791,9 +798,14 @@ def _assert_sharded_matches_one_device(
         # while training continues; a sharded engine must support that too.
         expected_weights = _weights(engine)
         for tensor in engine.export_weights().detached().tensors():
-            assert torch.equal(
-                torch.from_numpy(tensor.array.copy()), expected_weights[tensor.name]
-            ), f"{mode} detached weight {tensor.name}"
+            actual_tensor = (
+                tensor.array
+                if isinstance(tensor.array, torch.Tensor)
+                else torch.from_numpy(tensor.array.copy())
+            )
+            assert torch.equal(actual_tensor, expected_weights[tensor.name]), (
+                f"{mode} detached weight {tensor.name}"
+            )
         held_out, _ = _make_microbatches(7, count=2)
         assert engine.evaluate(held_out).loss_sum == pytest.approx(
             reference.evaluate(held_out).loss_sum, rel=1e-5
@@ -1032,7 +1044,11 @@ def test_a_worker_rank_does_not_keep_the_unsharded_weights(
 
     def recording_build(*args: object, **kwargs: object) -> object:
         replica = real(*args, **kwargs)  # type: ignore[arg-type]
-        originals.extend(weakref.ref(p) for p in replica.model.parameters())
+        originals.extend(
+            weakref.ref(p)
+            for p in replica.model.parameters()
+            if not getattr(p, "_klab_sparse_row_adagrad", False)
+        )
         return replica
 
     monkeypatch.setattr(sharded, "build_replica", recording_build)

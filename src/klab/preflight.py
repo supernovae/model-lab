@@ -541,14 +541,22 @@ def check_advisories(ev: Evidence) -> Check:
     sizing = _engram_sizing(ev, notes)
     for code in sizing["resolves"]:
         notes.pop(code, None)
-    evidence = {
+    tiered = _tiered_nvme_check(ev)
+    evidence: dict[str, Any] = {
         "advisories": [
             {"code": code, "message": note["message"]} for code, note in notes.items()
         ],
         "engram_sizing": sizing["evidence"],
     }
-    if sizing["problems"]:
-        return Check("advisories", WARN, "; ".join(sizing["problems"]), evidence)
+    if tiered is not None:
+        evidence["tiered_nvme"] = tiered["evidence"]
+        if tiered["failures"]:
+            return Check("advisories", FAIL, "; ".join(tiered["failures"]), evidence)
+    warnings = list(sizing["problems"])
+    if tiered is not None:
+        warnings.extend(tiered["warnings"])
+    if warnings:
+        return Check("advisories", WARN, "; ".join(warnings), evidence)
     if notes:
         return Check(
             "advisories",
@@ -557,6 +565,89 @@ def check_advisories(ev: Evidence) -> Check:
             evidence,
         )
     return Check("advisories", PASS, "no inspect advisories outstanding", evidence)
+
+
+def _nearest_existing_dir(path: Path) -> Path:
+    current = path.resolve()
+    while not current.exists() and current != current.parent:
+        current = current.parent
+    return current
+
+
+def _tiered_nvme_check(ev: Evidence) -> dict[str, Any] | None:
+    import os
+    import shutil
+
+    from klab import host_capacity
+    from klab.memory import _tiered_nvme_engram_bytes
+
+    model = ev.config.model
+    if model.memory != "ngram" or model.memory_storage != "tiered_nvme":
+        return None
+    assert model.memory_nvme_dir is not None
+    nvme_bytes, host_cache_bytes = _tiered_nvme_engram_bytes(ev.config)
+    probe_dir = _nearest_existing_dir(model.memory_nvme_dir)
+    disk_free = shutil.disk_usage(probe_dir).free
+    host_mem = host_capacity.measure_memory()
+    writable = os.access(probe_dir, os.W_OK)
+    failures: list[str] = []
+    warnings: list[str] = []
+    if not writable:
+        failures.append(f"memory_nvme_dir parent is not writable: {probe_dir}")
+    if disk_free < nvme_bytes:
+        failures.append(
+            f"memory_nvme_dir has {disk_free / 1024**3:.1f} GiB free, needs at least "
+            f"{nvme_bytes / 1024**3:.1f} GiB for tiered_nvme tables"
+        )
+    elif disk_free < int(nvme_bytes * 1.2):
+        warnings.append(
+            f"memory_nvme_dir has {disk_free / 1024**3:.1f} GiB free for "
+            f"{nvme_bytes / 1024**3:.1f} GiB tiered_nvme tables (<20% checkpoint headroom)"
+        )
+    if host_cache_bytes > host_mem.total:
+        failures.append(
+            f"tiered_nvme hot cache + bitmap ({host_cache_bytes / 1024**3:.1f} GiB) "
+            f"exceeds total host RAM ({host_mem.total / 1024**3:.1f} GiB)"
+        )
+    elif host_cache_bytes > host_mem.available:
+        warnings.append(
+            f"tiered_nvme hot cache + bitmap ({host_cache_bytes / 1024**3:.1f} GiB) "
+            f"exceeds currently available host RAM ({host_mem.available / 1024**3:.1f} GiB)"
+        )
+    sizing_path = model.memory_hot_cache_sizing_path
+    if sizing_path is not None:
+        try:
+            sizing = _load_json(sizing_path)
+            body = {k: v for k, v in sizing.items() if k != "sha256"}
+            if sizing.get("sha256") != canonical_digest(body):
+                warnings.append(
+                    "memory_hot_cache_sizing_path is not sealed or was edited"
+                )
+            elif sizing.get("setup", {}).get("configured_sizes") != list(
+                model.memory_table_sizes
+            ):
+                warnings.append(
+                    "memory_hot_cache_sizing_path table sizes differ from config"
+                )
+        except (OSError, ValueError, TypeError) as error:
+            warnings.append(f"memory_hot_cache_sizing_path unreadable: {error}")
+    return {
+        "failures": failures,
+        "warnings": warnings,
+        "evidence": {
+            "memory_nvme_dir": str(model.memory_nvme_dir),
+            "memory_storage_dtype": model.memory_storage_dtype,
+            "memory_io_mode": model.memory_io_mode,
+            "nvme_required_bytes": nvme_bytes,
+            "nvme_free_bytes": disk_free,
+            "host_cache_and_bitmap_bytes": host_cache_bytes,
+            "host_total_bytes": host_mem.total,
+            "host_available_bytes": host_mem.available,
+            "hot_cache_sizing_path": (
+                str(sizing_path) if sizing_path is not None else None
+            ),
+        },
+    }
 
 
 def _engram_sizing(ev: Evidence, notes: dict[str, Any]) -> dict[str, Any]:
@@ -589,11 +680,20 @@ def _engram_sizing(ev: Evidence, notes: dict[str, Any]) -> dict[str, Any]:
         for order in site["orders"]
         if "configured" in order
     )
+    hot_coverages = [
+        float(head["hot_rows_coverage"])
+        for site in sizing["sites"]
+        for order in site["orders"]
+        if "configured" in order
+        for head in order["configured"].get("heads", ())
+        if "hot_rows_coverage" in head
+    ]
     result["evidence"] = {
         "sha256": sizing.get("sha256"),
         "sample_tokens": sizing["sample_tokens"],
         "worst_clobbered_all_heads": worst,
         "max_clobbered_all_heads": limit,
+        **({"min_hot_rows_coverage": min(hot_coverages)} if hot_coverages else {}),
     }
     if not problems:
         result["resolves"].append("memory_tables_never_measured")

@@ -6,7 +6,7 @@ from __future__ import annotations
 import random
 import re
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from typing import Any
 
@@ -39,6 +39,14 @@ from klab.engines.output_head import (
 from klab.engines.sharded import ShardGroup
 from klab.evaluation.positions import PositionLoss
 from klab.memory import DeviceMemorySpill, MemoryMonitor, SpillLimits
+from klab.model.engram_nvme import (
+    EngramLookaheadPrefetcher,
+    PortPrefetchBundle,
+    engram_prefetch_context,
+    engram_runtime_context,
+    sparse_device_engram_tables,
+    tiered_nvme_store_of,
+)
 from klab.model.inspection import architecture_metrics
 from klab.model.transformer import DenseLM
 from klab.model.ultramem_v2 import (
@@ -392,6 +400,12 @@ class _PyTorchWeights(WeightSource):
             id(pool.values): pool.sparse_trainable
             for _, pool in sparse_row_adagrad_pools(model)
         }
+        sparse_trainable.update(
+            {
+                id(table.weight): table.sparse_trainable
+                for _, table in sparse_device_engram_tables(model)
+            }
+        )
         self._trainable = {
             name: sparse_trainable.get(id(parameter), parameter.requires_grad)
             for name, parameter in model.named_parameters(remove_duplicate=False)
@@ -474,6 +488,7 @@ def evaluate_batches(
     *,
     objective: TrainingObjective | None = None,
     frozen: Frozen | None = None,
+    prefetch_bundles: Sequence[dict[str, PortPrefetchBundle]] | None = None,
 ) -> EvaluationResult:
     """Held-out loss of ``model`` over ``batches``, leaving its mode as it was.
 
@@ -482,10 +497,28 @@ def evaluate_batches(
     """
     was_training = model.training
     total_loss, total_targets, count = 0.0, 0, 0
+    batch_list = list(batches)
+    tiered_store = tiered_nvme_store_of(model)
+    prefetcher = (
+        EngramLookaheadPrefetcher(
+            model,
+            tiered_store,
+            [b.inputs for b in batch_list],
+            pin_memory=(device.type in {"cuda", "xpu"}),
+            lookahead=config.model.memory_prefetch_lookahead,
+        )
+        if prefetch_bundles is None and tiered_store is not None and batch_list
+        else None
+    )
     try:
         model.eval()
         with torch.no_grad(), precision_context(config, device):
-            for batch in batches:
+            for batch_idx, batch in enumerate(batch_list):
+                bundle = (
+                    prefetch_bundles[batch_idx]
+                    if prefetch_bundles is not None
+                    else (prefetcher.get(batch_idx) if prefetcher is not None else None)
+                )
                 x = torch.from_numpy(batch.inputs).to(device)
                 y = torch.from_numpy(batch.targets).to(device)
                 addresses = (
@@ -509,42 +542,52 @@ def evaluate_batches(
                             "not single targets"
                         )
                     targets_in_batch = int(np.count_nonzero(batch.targets != -100))
-                    total_loss += float(
-                        objective.evaluation_loss(
-                            model,
-                            ObjectiveBatch(x, y, targets_in_batch, x.shape[0]),
-                            frozen,
+                    with (
+                        engram_prefetch_context(bundle)
+                        if bundle is not None
+                        else nullcontext()
+                    ):
+                        total_loss += float(
+                            objective.evaluation_loss(
+                                model,
+                                ObjectiveBatch(x, y, targets_in_batch, x.shape[0]),
+                                frozen,
+                            )
                         )
-                    )
                     total_targets += targets_in_batch
                     count += 1
                     continue
-                if config.runtime.output_head_chunk_tokens is not None:
-                    hidden, _ = model.forward_with_aux(
-                        x, byte_addresses=addresses, return_hidden=True
-                    )
-                    head = (
-                        chunked_output_head_cross_entropy
-                        if positions is None
-                        else chunked_output_head_token_losses
-                    )
-                    loss = head(
-                        hidden,
-                        y,
-                        model.output.weight,
-                        config.runtime.output_head_chunk_tokens,
-                        lambda: precision_context(config, device),
-                    )
-                else:
-                    logits = model.forward_with_aux(x, byte_addresses=addresses)[0]
-                    if observer is not None:
-                        observer(logits, y)
-                    loss = functional.cross_entropy(
-                        logits.float().flatten(0, 1),
-                        y.flatten(),
-                        ignore_index=-100,
-                        reduction="sum" if positions is None else "none",
-                    )
+                with (
+                    engram_prefetch_context(bundle)
+                    if bundle is not None
+                    else nullcontext()
+                ):
+                    if config.runtime.output_head_chunk_tokens is not None:
+                        hidden, _ = model.forward_with_aux(
+                            x, byte_addresses=addresses, return_hidden=True
+                        )
+                        head = (
+                            chunked_output_head_cross_entropy
+                            if positions is None
+                            else chunked_output_head_token_losses
+                        )
+                        loss = head(
+                            hidden,
+                            y,
+                            model.output.weight,
+                            config.runtime.output_head_chunk_tokens,
+                            lambda: precision_context(config, device),
+                        )
+                    else:
+                        logits = model.forward_with_aux(x, byte_addresses=addresses)[0]
+                        if observer is not None:
+                            observer(logits, y)
+                        loss = functional.cross_entropy(
+                            logits.float().flatten(0, 1),
+                            y.flatten(),
+                            ignore_index=-100,
+                            reduction="sum" if positions is None else "none",
+                        )
                 if positions is not None:
                     positions.add(loss.view_as(y), y)
                     loss = loss.sum()
@@ -552,6 +595,8 @@ def evaluate_batches(
                 total_targets += int(np.count_nonzero(batch.targets != -100))
                 count += 1
     finally:
+        if prefetcher is not None:
+            prefetcher.close()
         model.train(was_training)
     return EvaluationResult(total_loss, total_targets, count)
 
@@ -600,7 +645,14 @@ class PyTorchEngine:
                 if config.runtime.parallel.sharded
                 else 1
             )
-            with ultramem_shard_context(0, world_size):
+            with (
+                ultramem_shard_context(0, world_size),
+                engram_runtime_context(
+                    sparse_row_adagrad=config.uses_sparse_engram,
+                    lr_multiplier=config.effective_memory_table_lr_multiplier,
+                    weight_decay=config.effective_memory_table_weight_decay,
+                ),
+            ):
                 model = DenseLM(config.model, config.attention).to(device)
             if config.runtime.master_weight_dtype == "bf16_sr":
                 cast_parameters_bf16(model)
@@ -975,144 +1027,173 @@ class PyTorchEngine:
                     subject=f"update_{update_index}_backward_dispatches",
                 )
         else:
-            for batch, chunk_valid in zip(microbatches, chunk_counts, strict=True):
-                if not chunk_valid and batch.position_mask is None:
-                    continue
-                executed_microbatches += 1
-                x, y = (
-                    torch.from_numpy(batch.inputs).to(device),
-                    torch.from_numpy(batch.targets).to(device),
+            tiered_store = tiered_nvme_store_of(model)
+            serial_batches = [
+                (batch, chunk_valid)
+                for batch, chunk_valid in zip(microbatches, chunk_counts, strict=True)
+                if chunk_valid or batch.position_mask is not None
+            ]
+            prefetcher = (
+                EngramLookaheadPrefetcher(
+                    model,
+                    tiered_store,
+                    [b.inputs for b, _ in serial_batches],
+                    pin_memory=(device.type in {"cuda", "xpu"}),
+                    lookahead=config.model.memory_prefetch_lookahead,
                 )
-                addresses = (
-                    None
-                    if batch.byte_addresses is None
-                    else torch.from_numpy(batch.byte_addresses).to(device)
-                )
-                position_mask, position_count = microbatch_position_mask(
-                    batch, device, chunk_valid
-                )
-                valid_target_mask = y != -100
-                if self.objective is not None:
-                    # The objective owns the forward: it may reshape the batch
-                    # or compare against a frozen model.
-                    auxiliary_terms: list[torch.Tensor] = []
+                if tiered_store is not None and serial_batches
+                else None
+            )
+            try:
+                for mb_idx, (batch, chunk_valid) in enumerate(serial_batches):
+                    bundle = prefetcher.get(mb_idx) if prefetcher is not None else None
+                    executed_microbatches += 1
+                    x, y = (
+                        torch.from_numpy(batch.inputs).to(device),
+                        torch.from_numpy(batch.targets).to(device),
+                    )
+                    addresses = (
+                        None
+                        if batch.byte_addresses is None
+                        else torch.from_numpy(batch.byte_addresses).to(device)
+                    )
+                    position_mask, position_count = microbatch_position_mask(
+                        batch, device, chunk_valid
+                    )
+                    valid_target_mask = y != -100
+                    if self.objective is not None:
+                        # The objective owns the forward: it may reshape the batch
+                        # or compare against a frozen model.
+                        auxiliary_terms: list[torch.Tensor] = []
 
-                    def objective_forward(
-                        ids: torch.Tensor,
-                        targets: torch.Tensor = y,
-                        terms: list[torch.Tensor] = auxiliary_terms,
-                    ) -> torch.Tensor:
+                        def objective_forward(
+                            ids: torch.Tensor,
+                            targets: torch.Tensor = y,
+                            terms: list[torch.Tensor] = auxiliary_terms,
+                            current_bundle: Any = bundle,
+                        ) -> torch.Tensor:
+                            with (
+                                engram_prefetch_context(current_bundle)
+                                if current_bundle is not None
+                                else nullcontext(),
+                                self.offload.hooks()
+                                if self.offload is not None
+                                else nullcontext(),
+                                precision_context(config, device),
+                            ):
+                                output, term = model.forward_with_aux(
+                                    ids,
+                                    valid_target_mask=(targets != -100).view(ids.shape)
+                                    if targets.numel() == ids.numel()
+                                    else None,
+                                    activation_checkpointing=config.runtime.memory.activation_checkpointing.enabled,
+                                    diagnostics=config.logging.architecture_diagnostics,
+                                )
+                            terms.append(term.float())
+                            return output
+
+                        objective_loss = self.objective.loss(
+                            objective_forward,
+                            ObjectiveBatch(x, y, valid_targets, update_rows),
+                            self.frozen,
+                        )
+                        if not auxiliary_terms:
+                            raise RuntimeError(
+                                "training objective never ran the model being trained"
+                            )
+                        ce_sum = objective_loss.total.float()
+                        auxiliary = torch.stack(auxiliary_terms).sum()
+                        for name, value in objective_loss.metrics.items():
+                            objective_sums[name] = (
+                                objective_sums.get(name, 0.0)
+                                + value.detach().float() * chunk_valid
+                            )
+                        diagnostics = architecture_metrics(model)
+                        monitor.sample("forward")
+                    else:
                         with (
+                            engram_prefetch_context(bundle)
+                            if bundle is not None
+                            else nullcontext(),
                             self.offload.hooks()
                             if self.offload is not None
                             else nullcontext(),
                             precision_context(config, device),
                         ):
-                            output, term = model.forward_with_aux(
-                                ids,
-                                valid_target_mask=(targets != -100).view(ids.shape)
-                                if targets.numel() == ids.numel()
-                                else None,
+                            logits, auxiliary = model.forward_with_aux(
+                                x,
+                                byte_addresses=addresses,
+                                valid_target_mask=valid_target_mask,
                                 activation_checkpointing=config.runtime.memory.activation_checkpointing.enabled,
                                 diagnostics=config.logging.architecture_diagnostics,
+                                return_hidden=config.runtime.compile_output_head_loss
+                                or head_chunk is not None,
+                                position_mask=position_mask,
                             )
-                        terms.append(term.float())
-                        return output
-
-                    objective_loss = self.objective.loss(
-                        objective_forward,
-                        ObjectiveBatch(x, y, valid_targets, update_rows),
-                        self.frozen,
+                        diagnostics = architecture_metrics(model)
+                        monitor.sample("forward")
+                        if config.runtime.compile_output_head_loss:
+                            ce_sum = self._compiled_output_head_loss(
+                                logits, y, model.output.weight
+                            )
+                        elif head_chunk is not None:
+                            ce_sum = chunked_output_head_cross_entropy(
+                                logits,
+                                y,
+                                model.output.weight,
+                                head_chunk,
+                                lambda: precision_context(config, device),
+                            )
+                        else:
+                            ce_sum = functional.cross_entropy(
+                                logits.float().flatten(0, 1),
+                                y.flatten(),
+                                ignore_index=-100,
+                                reduction="sum",
+                            )
+                    auxiliary = auxiliary.float()
+                    losses_finite = (
+                        losses_finite
+                        & torch.isfinite(ce_sum)
+                        & torch.isfinite(auxiliary)
                     )
-                    if not auxiliary_terms:
-                        raise RuntimeError(
-                            "training objective never ran the model being trained"
-                        )
-                    ce_sum = objective_loss.total.float()
-                    auxiliary = torch.stack(auxiliary_terms).sum()
-                    for name, value in objective_loss.metrics.items():
-                        objective_sums[name] = (
-                            objective_sums.get(name, 0.0)
-                            + value.detach().float() * chunk_valid
-                        )
-                    diagnostics = architecture_metrics(model)
-                    monitor.sample("forward")
-                else:
-                    with (
-                        self.offload.hooks()
-                        if self.offload is not None
-                        else nullcontext(),
-                        precision_context(config, device),
-                    ):
-                        logits, auxiliary = model.forward_with_aux(
-                            x,
-                            byte_addresses=addresses,
-                            valid_target_mask=valid_target_mask,
-                            activation_checkpointing=config.runtime.memory.activation_checkpointing.enabled,
-                            diagnostics=config.logging.architecture_diagnostics,
-                            return_hidden=config.runtime.compile_output_head_loss
-                            or head_chunk is not None,
-                            position_mask=position_mask,
-                        )
-                    diagnostics = architecture_metrics(model)
-                    monitor.sample("forward")
-                    if config.runtime.compile_output_head_loss:
-                        ce_sum = self._compiled_output_head_loss(
-                            logits, y, model.output.weight
-                        )
-                    elif head_chunk is not None:
-                        ce_sum = chunked_output_head_cross_entropy(
-                            logits,
-                            y,
-                            model.output.weight,
-                            head_chunk,
-                            lambda: precision_context(config, device),
-                        )
-                    else:
-                        ce_sum = functional.cross_entropy(
-                            logits.float().flatten(0, 1),
-                            y.flatten(),
-                            ignore_index=-100,
-                            reduction="sum",
-                        )
-                auxiliary = auxiliary.float()
-                losses_finite = (
-                    losses_finite & torch.isfinite(ce_sum) & torch.isfinite(auxiliary)
-                )
-                backward_loss = (ce_sum + auxiliary * chunk_valid) / valid_targets
-                if self.scaler is not None:
-                    backward_loss = self.scaler.scale(backward_loss)
-                torch.autograd.backward(
-                    backward_loss,
-                    inputs=[
-                        parameter
-                        for parameter in model.parameters()
-                        if parameter.requires_grad
-                    ],
-                )
-                monitor.sample("backward")
-                if pilot_progress is not None:
-                    # Dispatch completion is not GPU synchronization or a committed update.
-                    pilot_progress.emit(
-                        "progress",
-                        "optimizer_update",
-                        current_step=update_index,
-                        counter="items",
-                        value=executed_microbatches,
-                        total=len(microbatches),
-                        subject=f"update_{update_index}_backward_dispatches",
+                    backward_loss = (ce_sum + auxiliary * chunk_valid) / valid_targets
+                    if self.scaler is not None:
+                        backward_loss = self.scaler.scale(backward_loss)
+                    torch.autograd.backward(
+                        backward_loss,
+                        inputs=[
+                            parameter
+                            for parameter in model.parameters()
+                            if parameter.requires_grad
+                        ],
                     )
-                recomputed += model.recomputed_block_call_ratio
-                language_sum = language_sum + ce_sum.detach()
-                aux_sum = aux_sum + auxiliary.detach() * chunk_valid
-                accumulate_microbatch_diagnostics(
-                    diagnostic_sums,
-                    diagnostic_weights,
-                    diagnostics,
-                    batch,
-                    chunk_valid,
-                    position_count,
-                )
+                    monitor.sample("backward")
+                    if pilot_progress is not None:
+                        # Dispatch completion is not GPU synchronization or a committed update.
+                        pilot_progress.emit(
+                            "progress",
+                            "optimizer_update",
+                            current_step=update_index,
+                            counter="items",
+                            value=executed_microbatches,
+                            total=len(microbatches),
+                            subject=f"update_{update_index}_backward_dispatches",
+                        )
+                    recomputed += model.recomputed_block_call_ratio
+                    language_sum = language_sum + ce_sum.detach()
+                    aux_sum = aux_sum + auxiliary.detach() * chunk_valid
+                    accumulate_microbatch_diagnostics(
+                        diagnostic_sums,
+                        diagnostic_weights,
+                        diagnostics,
+                        batch,
+                        chunk_valid,
+                        position_count,
+                    )
+            finally:
+                if prefetcher is not None:
+                    prefetcher.close()
         overflow = False
         if self._shard is not None:
             # The ranks already clipped, checked and applied the update.
@@ -1242,6 +1323,9 @@ class PyTorchEngine:
             metrics["optimizer/loss_scale"] = self.scaler.get_scale()
         if self.offload is not None:
             metrics.update(self.offload.metrics.as_metrics(elapsed))
+        tiered_store = tiered_nvme_store_of(model)
+        if tiered_store is not None:
+            metrics.update(tiered_store.telemetry())
         return UpdateResult(
             "APPLIED",
             float(language_sum),
@@ -1298,6 +1382,12 @@ class PyTorchEngine:
                 id(pool.values): pool.sparse_trainable
                 for _, pool in sparse_row_adagrad_pools(model)
             }
+            sparse_trainable.update(
+                {
+                    id(table.weight): table.sparse_trainable
+                    for _, table in sparse_device_engram_tables(model)
+                }
+            )
             trainable = {
                 name: sparse_trainable.get(id(parameter), parameter.requires_grad)
                 for name, parameter in model.named_parameters(remove_duplicate=False)
@@ -1389,7 +1479,28 @@ class PyTorchEngine:
     def unavailable_memory_reasons(self) -> dict[str, str]:
         return {} if self.monitor is None else self.monitor.unavailable_reasons
 
+    def snapshot_tiered_engram(self, destination: Any) -> dict[str, Any] | None:
+        """Write an incremental NVMe snapshot for ``tiered_nvme`` Engram tables."""
+        if self.model is None:
+            return None
+        store = tiered_nvme_store_of(self.model)
+        if store is None:
+            return None
+        return store.snapshot_checkpoint(destination)
+
+    def restore_tiered_engram(self, source: Any) -> None:
+        """Restore ``tiered_nvme`` Engram tables from an authenticated NVMe snapshot."""
+        _, _, model, _, _ = self._ready()
+        store = tiered_nvme_store_of(model)
+        if store is None:
+            raise ValueError("tiered_nvme snapshot provided for non-tiered model")
+        store.restore_checkpoint(source)
+
     def close(self) -> None:
+        if self.model is not None:
+            store = tiered_nvme_store_of(self.model)
+            if store is not None:
+                store.close()
         if self._replicas is not None:
             self._replicas.close()
             self._replicas = None

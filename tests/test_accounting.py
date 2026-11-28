@@ -296,7 +296,20 @@ def test_context_memory_inventory_matches_model(kernel: int) -> None:
         report["total"] - report["active_per_token"]
         == sum(size - 1 for size in model.memory_table_sizes) * model.memory_dim
     )
-    assert report["optimizer_state_bytes"] >= report["trainable"] * 8
+    # Default n-gram Engram uses sparse row-wise Adagrad (1 FP32 scalar per row
+    # instead of 2 FP32 AdamW moments per table parameter).
+    assert report["memory_table_optimizer"] == "sparse_row_adagrad"
+    assert report["optimizer_state_bytes"] < report["trainable"] * 8
+    dense_opt_config = config.model_copy(
+        update={
+            "optimizer": config.optimizer.model_copy(
+                update={"memory_table_optimizer": "adamw"}
+            )
+        }
+    )
+    dense_report = inspection_report(dense_opt_config)
+    assert dense_report["memory_table_optimizer"] == "adamw"
+    assert dense_report["optimizer_state_bytes"] >= dense_report["trainable"] * 8
 
 
 # Diagonal: the conv kernel and the port count are independent branches.

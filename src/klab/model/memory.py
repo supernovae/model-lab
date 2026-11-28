@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import Tensor, nn
@@ -78,6 +78,33 @@ def _diagnostics(
             value_norm=((values.norm(dim=-1) * weights).sum() / denominator).detach(),
             hidden_norm=((hidden.norm(dim=-1) * weights).sum() / denominator).detach(),
         )
+    if table_size > 65_536:
+        flat = addresses.flatten()
+        lookup_count = torch.full(
+            (), flat.numel(), dtype=torch.long, device=addresses.device
+        )
+        if flat.numel() > 0:
+            _, unique_counts = torch.unique(flat, return_counts=True)
+            unique = torch.tensor(
+                unique_counts.numel(), dtype=torch.long, device=addresses.device
+            )
+            max_count = unique_counts.max().float()
+        else:
+            unique = torch.zeros((), dtype=torch.long, device=addresses.device)
+            max_count = torch.zeros((), dtype=torch.float32, device=addresses.device)
+        collisions = lookup_count - unique
+        denominator = lookup_count.clamp_min(1)
+        return MemoryDiagnostics(
+            lookup_count=lookup_count.detach(),
+            unique_addresses=unique.detach(),
+            collision_count=collisions.detach(),
+            bucket_reuse_rate=(collisions.float() / denominator).detach(),
+            table_utilization=(unique.float() / table_size).detach(),
+            maximum_address_fraction=(max_count / denominator).detach(),
+            gate_mean=gate.mean().detach(),
+            value_norm=values.norm(dim=-1).mean().detach(),
+            hidden_norm=hidden.norm(dim=-1).mean().detach(),
+        )
     counts = torch.bincount(addresses.flatten(), minlength=table_size)
     lookup_count = torch.full(
         (), addresses.numel(), dtype=torch.long, device=addresses.device
@@ -139,12 +166,22 @@ class TokenNgramMemory(nn.Module):
         layer_id: int = 0,
         padding_token_id: int = 0,
         gate_transform: str = "identity",
+        *,
+        sparse_row_adagrad: bool = False,
+        sparse_lr_multiplier: float = 5.0,
+        sparse_weight_decay: float = 0.0,
+        tiered_nvme: bool = False,
+        port_key: str = "memory",
     ) -> None:
         super().__init__()
         self.table_size = table_size
         self.ngram_size = ngram_size
         self.ngram_orders = ngram_orders or (ngram_size,)
         self.hash_heads = hash_heads
+        self.value_dim = value_dim
+        self.port_key = port_key
+        self.tiered_nvme = tiered_nvme
+        self.sparse_row_adagrad = sparse_row_adagrad
         self.padding_id = (
             token_mapping[padding_token_id]
             if token_mapping is not None
@@ -182,10 +219,37 @@ class TokenNgramMemory(nn.Module):
             else None
         )
         self.conv_norm = RMSNorm(hidden_dim, norm_eps) if conv_kernel_size else None
-        self.table = nn.Embedding(table_size, value_dim)
-        self.extra_tables = nn.ModuleList(
-            nn.Embedding(size, value_dim) for size in self.table_sizes[1:]
-        )
+        self._tiered_store: Any = None
+        self._tiered_stream_offset: int = 0
+        self._tiered_grad_sink: Any = None
+        if tiered_nvme:
+            # Zero GPU/RAM table allocation: weights live in the shared
+            # TieredNVMeEngramStore (bounded Zipfian Hot Cache + O_DIRECT NVMe).
+            self.table = None  # type: ignore[assignment]
+            self.extra_tables = nn.ModuleList()
+        elif sparse_row_adagrad:
+            from klab.model.engram_nvme import SparseDeviceEngramTable
+
+            self.table = SparseDeviceEngramTable(  # type: ignore[assignment]
+                table_size,
+                value_dim,
+                lr_multiplier=sparse_lr_multiplier,
+                weight_decay=sparse_weight_decay,
+            )
+            self.extra_tables = nn.ModuleList(
+                SparseDeviceEngramTable(
+                    size,
+                    value_dim,
+                    lr_multiplier=sparse_lr_multiplier,
+                    weight_decay=sparse_weight_decay,
+                )
+                for size in self.table_sizes[1:]
+            )
+        else:
+            self.table = nn.Embedding(table_size, value_dim)
+            self.extra_tables = nn.ModuleList(
+                nn.Embedding(size, value_dim) for size in self.table_sizes[1:]
+            )
         concatenated_dim = value_dim * len(self.ngram_orders) * hash_heads
         self.output = nn.Linear(concatenated_dim, hidden_dim, bias=False)
         self.key = nn.Linear(concatenated_dim, hidden_dim, bias=False)
@@ -232,6 +296,71 @@ class TokenNgramMemory(nn.Module):
             for head in range(self.hash_heads)
         ]
 
+    def _tiered_lookup(
+        self, hidden: Tensor, addresses: list[Tensor]
+    ) -> tuple[Tensor, list[Tensor]]:
+        from klab.model.engram_nvme import (
+            _TieredLookupAutograd,
+            current_engram_prefetch,
+        )
+
+        bundle = current_engram_prefetch(self.port_key)
+        device = hidden.device
+        if bundle is not None:
+            # Async H2D transfer of compact unique [U, D] vectors + inverse map
+            unique_dev = bundle.unique_vectors.to(device, non_blocking=True)
+            inv_dev = bundle.inverse_maps.to(device, non_blocking=True)
+            unique_gids_cpu = bundle.unique_global_ids
+        else:
+            if self._tiered_store is None:
+                raise RuntimeError(
+                    "tiered_nvme Engram lookup requires an active store or prefetched bundle"
+                )
+            import numpy as np
+
+            global_parts = [
+                addr.detach().cpu().numpy().astype(np.int64, copy=False)
+                + self._tiered_store.stream_offsets[self._tiered_stream_offset + idx]
+                for idx, addr in enumerate(addresses)
+            ]
+            stacked = np.stack(global_parts, axis=0)
+            unique_gids, inverse = np.unique(stacked.reshape(-1), return_inverse=True)
+            unique_cpu = self._tiered_store.fetch_unique_rows(
+                unique_gids, pin_memory=(device.type in {"cuda", "xpu"})
+            )
+            unique_dev = unique_cpu.to(device, non_blocking=True)
+            inv_dev = torch.from_numpy(
+                inverse.astype(np.int64).reshape(
+                    len(addresses), hidden.shape[0], hidden.shape[1]
+                )
+            ).to(device, non_blocking=True)
+            unique_gids_cpu = torch.from_numpy(unique_gids.astype(np.int64))
+
+        sink = (
+            self._tiered_grad_sink
+            if self._tiered_grad_sink is not None
+            else (
+                self._tiered_store.record_sparse_grad
+                if self._tiered_store is not None
+                else None
+            )
+        )
+        if torch.is_grad_enabled() and sink is not None:
+            unique_dev = unique_dev.detach().requires_grad_(True)
+            concatenated = _TieredLookupAutograd.apply(
+                unique_dev, inv_dev, unique_gids_cpu, sink
+            )
+        else:
+            gathered = F.embedding(inv_dev, unique_dev)
+            concatenated = gathered.permute(1, 2, 0, 3).reshape(
+                hidden.shape[0],
+                hidden.shape[1],
+                len(addresses) * self.value_dim,
+            )
+        concatenated = concatenated.to(hidden.dtype)
+        retrieved = list(torch.split(concatenated, self.value_dim, dim=-1))
+        return concatenated, retrieved
+
     def _apply_addresses(
         self,
         hidden: Tensor,
@@ -239,11 +368,16 @@ class TokenNgramMemory(nn.Module):
         history: Tensor | None = None,
         position_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
-        tables = (self.table, *self.extra_tables)
-        retrieved = [
-            table(address) for table, address in zip(tables, addresses, strict=True)
-        ]
-        concatenated = torch.cat(retrieved, dim=-1)
+        if self.tiered_nvme:
+            concatenated, retrieved = self._tiered_lookup(hidden, addresses)
+        else:
+            tables = (self.table, *self.extra_tables)
+            retrieved = [
+                table(address) for table, address in zip(tables, addresses, strict=True)
+            ]
+            concatenated = torch.cat(retrieved, dim=-1)
+            if concatenated.dtype != hidden.dtype:
+                concatenated = concatenated.to(hidden.dtype)
         values = self.output(concatenated)
         gate = torch.sigmoid(self.gate(hidden, self.key(concatenated)))
         stream_diagnostics = tuple(
@@ -356,6 +490,8 @@ def build_token_memory(
     model: ModelConfig, block_index: int | None = None
 ) -> TokenNgramMemory:
     """Construct token memory from its complete architecture-bound settings."""
+    from klab.model.engram_nvme import current_engram_runtime
+
     sites = model.memory_block_sites
     block_index = sites[0] if block_index is None and sites else block_index
     if block_index is not None and block_index not in sites:
@@ -363,7 +499,11 @@ def build_token_memory(
     port = sites.index(block_index) if sites else 0
     streams = (len(model.memory_ngram_orders) or 1) * model.memory_hash_heads
     sizes = model.memory_table_sizes[port * streams : (port + 1) * streams]
-    return TokenNgramMemory(
+    runtime = current_engram_runtime() or {}
+    tiered = model.memory_storage == "tiered_nvme"
+    sparse_device = bool(runtime.get("sparse_row_adagrad", False)) and not tiered
+    port_key = "memory" if port == 0 else f"extra_memories.{block_index}"
+    memory = TokenNgramMemory(
         model.hidden_dim,
         sizes[0] if sizes else model.memory_table_size,
         model.memory_ngram_size,
@@ -381,7 +521,16 @@ def build_token_memory(
         layer_id=block_index or 0,
         padding_token_id=model.memory_padding_token_id,
         gate_transform=model.memory_gate_transform,
+        sparse_row_adagrad=sparse_device,
+        sparse_lr_multiplier=float(runtime.get("lr_multiplier", 5.0)),
+        sparse_weight_decay=float(runtime.get("weight_decay", 0.0)),
+        tiered_nvme=tiered,
+        port_key=port_key,
     )
+    if tiered:
+        memory._tiered_store = runtime.get("tiered_store")
+        memory._tiered_stream_offset = port * streams
+    return memory
 
 
 class ByteAddressMemory(nn.Module):

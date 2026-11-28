@@ -26,6 +26,7 @@ from klab.engines.base import EngineOutOfMemory
 from klab.model.attention.local_selected import CHUNK_CELLS
 from klab.model.inspection import (
     ParameterInventory,
+    _memory_table_name,
     named_tensor_inventory,
     parameter_inventory,
 )
@@ -58,6 +59,12 @@ class MemoryEstimate:
     # Optimizer state kept in host memory by ``optimizer.state_offload``; it is
     # not part of ``peak_bytes``.
     host_optimizer_bytes: int = 0
+    # Bounded host RAM Zipfian Hot Cache + bitmap owned by Rank 0 when
+    # ``model.memory_storage == "tiered_nvme"``; not part of ``peak_bytes``.
+    host_engram_cache_bytes: int = 0
+    # Total NVMe backing storage (weights + FP32 row-wise Adagrad state) when
+    # ``model.memory_storage == "tiered_nvme"``; not part of ``peak_bytes``.
+    nvme_engram_bytes: int = 0
     # ``runtime.parallel``: the figures above are per device, and under ``fsdp``
     # ``gather_transient_bytes`` is the parameters gathered at once on top of
     # the resident shard.
@@ -124,30 +131,70 @@ def _capacity_ceiling(
     return None, f"unknown backend {runtime.backend!r} has no capacity policy"
 
 
-def _sparse_pkm_device_bytes(config: RunConfig, devices: int) -> tuple[int, int]:
-    """Per-device weight and sparse row-wise Adagrad bytes for sharded PKM tables.
+def _sparse_table_device_bytes(config: RunConfig, devices: int) -> tuple[int, int]:
+    """Per-device weight and sparse row-wise Adagrad bytes for on-device sparse tables.
 
-    Each unique UltraMemV2 table of shape ``[total_slots, value_dim]`` is
-    partitioned evenly across ``devices`` (``rows_per_rank = ceil(total_slots /
-    devices)``) in ``bf16`` with a local FP32 1D ``row_sum_sq`` accumulator of
-    shape ``[rows_per_rank]``, 0 dense gradient bytes, and 0 Adam/Muon moment
-    bytes.
+    - UltraMemV2 PKM tables are sharded evenly across ``devices`` in ``bf16``
+      with local FP32 1D ``row_sum_sq`` (0 dense grad / Adam moment bytes).
+    - On-device sparse Engram tables (``memory_storage: device`` with
+      ``sparse_row_adagrad``) are replicated in ``bf16`` with 1 FP32 scalar per
+      row (0 dense grad / Adam moment bytes).
+    - ``tiered_nvme`` Engram tables live off-device in NVMe + Rank 0's bounded
+      Zipfian Hot Cache and charge 0 device weight and 0 device optimizer bytes.
     """
     weights = 0
     optimizer = 0
+    for name, spec in named_tensor_inventory(
+        config.model,
+        config.attention,
+        trainable_parameters=config.training.trainable_parameters,
+        sparse_engram=config.uses_sparse_engram,
+    ).items():
+        if spec.alias_of is not None or not spec.sparse_row_adagrad:
+            continue
+        if spec.offloaded_storage == "tiered_nvme":
+            continue
+        rows, dim = spec.shape
+        if _memory_table_name(name):
+            weights += rows * dim * 2
+            if spec.trainable:
+                optimizer += rows * 4
+        else:
+            rows_per_rank = math.ceil(rows / devices)
+            weights += rows_per_rank * dim * 2
+            if spec.trainable:
+                optimizer += rows_per_rank * 4
+    return weights, optimizer
+
+
+def _tiered_nvme_engram_bytes(config: RunConfig) -> tuple[int, int]:
+    """Return ``(nvme_total_bytes, host_cache_and_bitmap_bytes)`` for ``tiered_nvme``."""
+    if config.model.memory != "ngram" or config.model.memory_storage != "tiered_nvme":
+        return 0, 0
+    nvme_weights = 0
+    nvme_adagrad = 0
+    total_rows = 0
+    fp8 = config.model.memory_storage_dtype == "fp8_e4m3_rowscale"
     for spec in named_tensor_inventory(
         config.model,
         config.attention,
         trainable_parameters=config.training.trainable_parameters,
+        sparse_engram=config.uses_sparse_engram,
     ).values():
-        if spec.alias_of is not None or not spec.sparse_row_adagrad:
+        if spec.alias_of is not None or spec.offloaded_storage != "tiered_nvme":
             continue
-        total_slots, value_dim = spec.shape
-        rows_per_rank = math.ceil(total_slots / devices)
-        weights += rows_per_rank * value_dim * 2
+        rows, dim = spec.shape
+        total_rows += rows
+        nvme_weights += rows * (dim + 2 if fp8 else dim * 2)
         if spec.trainable:
-            optimizer += rows_per_rank * 4
-    return weights, optimizer
+            nvme_adagrad += rows * 4
+    if total_rows == 0:
+        return 0, 0
+    nvme_total = nvme_weights + nvme_adagrad
+    bitmap_bytes = (total_rows + 7) // 8
+    budget_bytes = int(config.model.memory_hot_cache_gib * (1024**3))
+    host_cache = min(nvme_total, budget_bytes) + bitmap_bytes
+    return nvme_total, host_cache
 
 
 def _adafactor_state_bytes(config: RunConfig) -> int:
@@ -162,6 +209,7 @@ def _adafactor_state_bytes(config: RunConfig) -> int:
         config.model,
         config.attention,
         trainable_parameters=config.training.trainable_parameters,
+        sparse_engram=config.uses_sparse_engram,
     ).values():
         if spec.alias_of is not None or not spec.trainable:
             continue
@@ -185,6 +233,7 @@ def optimizer_state_bytes(
         config.model,
         config.attention,
         trainable_parameters=config.training.trainable_parameters,
+        sparse_engram=config.uses_sparse_engram,
     )
     if config.optimizer.name == "adamw":
         moment_bytes = 2 if config.optimizer_state_dtype == "bf16" else 4
@@ -221,6 +270,7 @@ def _largest_trainable_parameter_bytes(config: RunConfig) -> int:
                 config.model,
                 config.attention,
                 trainable_parameters=config.training.trainable_parameters,
+                sparse_engram=config.uses_sparse_engram,
             ).values()
             if spec.trainable and spec.alias_of is None and not spec.sparse_row_adagrad
         ),
@@ -341,6 +391,7 @@ def _sharding_groups(config: RunConfig) -> dict[str, tuple[int, int]]:
         config.model,
         config.attention,
         trainable_parameters=config.training.trainable_parameters,
+        sparse_engram=config.uses_sparse_engram,
     ).items():
         if spec.alias_of is not None or spec.sparse_row_adagrad:
             continue
@@ -380,6 +431,7 @@ def sharded_device_bytes(
         config.model,
         config.attention,
         trainable_parameters=config.training.trainable_parameters,
+        sparse_engram=config.uses_sparse_engram,
     )
     sparse_total = sum(
         spec.numel
@@ -391,11 +443,15 @@ def sharded_device_bytes(
         for spec in tensors.values()
         if spec.alias_of is None and spec.sparse_row_adagrad and spec.trainable
     )
-    _, sparse_opt_total = _sparse_pkm_device_bytes(config, 1)
-    sparse_weights_dev, sparse_opt_dev = _sparse_pkm_device_bytes(config, n)
+    sparse_opt_all = sum(
+        spec.shape[0] * 4
+        for spec in tensors.values()
+        if spec.alias_of is None and spec.sparse_row_adagrad and spec.trainable
+    )
+    sparse_weights_dev, sparse_opt_dev = _sparse_table_device_bytes(config, n)
     dense_total = inventory.total - sparse_total
     dense_trainable = inventory.trainable - sparse_trainable
-    dense_optimizer_bytes = max(0, optimizer_bytes - sparse_opt_total)
+    dense_optimizer_bytes = max(0, optimizer_bytes - sparse_opt_all)
     weights, gradients = (
         dense_total * weight_bytes,
         dense_trainable * grad_bytes,
@@ -467,6 +523,7 @@ def estimate_memory(
         config.model,
         config.attention,
         trainable_parameters=config.training.trainable_parameters,
+        sparse_engram=config.uses_sparse_engram,
     )
     sparse_total = sum(
         spec.numel
@@ -478,19 +535,26 @@ def estimate_memory(
         for spec in tensors.values()
         if spec.alias_of is None and spec.sparse_row_adagrad and spec.trainable
     )
-    sparse_weights_full, sparse_opt_full = _sparse_pkm_device_bytes(config, 1)
+    sparse_opt_all = sum(
+        spec.shape[0] * 4
+        for spec in tensors.values()
+        if spec.alias_of is None and spec.sparse_row_adagrad and spec.trainable
+    )
+    sparse_weights_full, sparse_opt_full = _sparse_table_device_bytes(config, 1)
+    nvme_engram_bytes, host_engram_cache_bytes = _tiered_nvme_engram_bytes(config)
     weights = (inventory.total - sparse_total) * (
         2 if bf16_master else 4
     ) + sparse_weights_full
     buffers = registered_runtime_buffers_bytes(config)
     bf16_gradients = config.runtime.gradient_dtype == "bf16"
     gradients = (inventory.trainable - sparse_trainable) * (2 if bf16_gradients else 4)
-    optimizer = optimizer_state_bytes(config, inventory)
+    total_optimizer_state = optimizer_state_bytes(config, inventory)
+    dense_optimizer = max(0, total_optimizer_state - sparse_opt_all)
+    optimizer = dense_optimizer + sparse_opt_full
     largest = _largest_trainable_parameter_bytes(config)
     offloaded_optimizer = 0
     if config.optimizer.state_offload:
-        # Dense state waits in host memory; sparse row_sum_sq stays on device.
-        dense_optimizer = max(0, optimizer - sparse_opt_full)
+        # Dense state waits in host memory; on-device sparse row_sum_sq stays on device.
         offloaded_optimizer = dense_optimizer
         optimizer = (
             offloaded_state_device_bytes(dense_optimizer, largest) + sparse_opt_full
@@ -498,7 +562,7 @@ def estimate_memory(
     gather = 0
     if config.runtime.parallel.sharded:
         per_device = sharded_device_bytes(
-            config, inventory, optimizer, config.runtime.parallel.mode
+            config, inventory, total_optimizer_state, config.runtime.parallel.mode
         )
         weights, gradients, optimizer, gather = (
             per_device["weights"],
@@ -665,6 +729,20 @@ def estimate_memory(
             "row-wise Adagrad (rows_per_rank * 4 bytes/device) and 0 dense "
             "gradient or main-optimizer moment bytes"
         )
+    if config.model.memory == "ngram" and config.model.memory_storage == "tiered_nvme":
+        assumptions.append(
+            f"engram tiered_nvme stores tables on NVMe ({config.model.memory_storage_dtype}, "
+            f"{config.model.memory_io_mode}, {nvme_engram_bytes / 1024**3:.2f} GiB total) "
+            f"with a single Rank-0 Zipfian hot cache bounded to "
+            f"{host_engram_cache_bytes / 1024**3:.2f} GiB host RAM "
+            f"(budget {config.model.memory_hot_cache_gib:g} GiB + init bitmap), "
+            "0 device table/gradient/moment bytes, and incremental NVMe checkpointing"
+        )
+    elif config.uses_sparse_engram:
+        assumptions.append(
+            "engram device tables use sparse row-wise Adagrad in bf16 (2 bytes/weight, "
+            "4 bytes/row FP32 accumulator, 0 dense gradient or Adam moment bytes)"
+        )
     if config.runtime.memory.activation_offload.enabled:
         assumptions.append(
             "activation offload is unsupported here and receives no estimated saving"
@@ -711,6 +789,8 @@ def estimate_memory(
         headroom,
         tuple(assumptions),
         host_optimizer_bytes=offloaded_optimizer,
+        host_engram_cache_bytes=host_engram_cache_bytes,
+        nvme_engram_bytes=nvme_engram_bytes,
         parallel_mode=config.runtime.parallel.mode,
         devices=parallel_devices(config),
         gather_transient_bytes=gather,
@@ -722,7 +802,11 @@ def validate_offload_headroom(
 ) -> dict[str, object] | None:
     """Check incremental host allocations before creating a run or a large model."""
     activations = config.runtime.memory.activation_offload.enabled
-    if not activations and not estimate.host_optimizer_bytes:
+    if (
+        not activations
+        and not estimate.host_optimizer_bytes
+        and not estimate.host_engram_cache_bytes
+    ):
         return None
     try:
         memory = host_capacity.measure_memory()
@@ -730,16 +814,27 @@ def validate_offload_headroom(
     except (OSError, psutil.Error) as error:
         raise MemoryError("offload requires readable host memory counters") from error
     staged = (
-        estimate.activations_bytes + estimate.attention_working_bytes
-        if activations
-        else 0
-    ) + estimate.host_optimizer_bytes
+        (
+            estimate.activations_bytes + estimate.attention_working_bytes
+            if activations
+            else 0
+        )
+        + estimate.host_optimizer_bytes
+        + estimate.host_engram_cache_bytes
+    )
     # Allow both CPU snapshots and serialization buffers, without claiming that
     # all checkpoint implementations materialize this upper bound simultaneously.
-    checkpoint = 2 * (
-        estimate.resident_weights_bytes
-        + estimate.runtime_buffers_bytes
-        + max(estimate.optimizer_bytes, estimate.host_optimizer_bytes)
+    # Tiered NVMe Engram checkpoints stream directly on NVMe in <=32 MiB chunks
+    # without copying the backing store into host RAM.
+    nvme_stream_buffer = 32 * _MIB if estimate.nvme_engram_bytes else 0
+    checkpoint = (
+        2
+        * (
+            estimate.resident_weights_bytes
+            + estimate.runtime_buffers_bytes
+            + max(estimate.optimizer_bytes, estimate.host_optimizer_bytes)
+        )
+        + nvme_stream_buffer
     )
     host_increment = math.ceil(1.15 * (staged + checkpoint))
     unified = runtime.backend in {"mps", "metal"}

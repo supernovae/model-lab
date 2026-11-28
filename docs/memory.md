@@ -14,7 +14,14 @@ trade memory for time.
   Sharded `ultramem_v2` PKM value tables always count `rows_per_rank * value_dim * 2`
   bytes per device in `bf16`, with zero dense gradient bytes and
   `rows_per_rank * 4` bytes per device for local FP32 sparse row-wise Adagrad
-  (`row_sum_sq`).
+  (`row_sum_sq`). On-device sparse Engram tables (`memory_storage: device` with
+  default `sparse_row_adagrad`) count `rows * memory_dim * 2` bytes in `bf16`
+  plus `rows * 4` bytes for FP32 `row_sum_sq` and zero dense gradient or
+  AdamW/Muon moment bytes. Offloaded `memory_storage: tiered_nvme` Engram tables
+  charge zero device weight, gradient, or optimizer bytes and instead report
+  `nvme_engram_bytes` on disk and `host_engram_cache_bytes` (capped at
+  `memory_hot_cache_gib` plus the 1-bit-per-row init bitmap on Rank 0) in host
+  RAM.
 - **Runtime buffers:** RoPE caches and token-memory maps.
 - **Gradients:** FP32 for trainable parameters, or bf16 with `runtime.gradient_dtype: bf16`.
 - **Optimizer state:** AdamW's two moments (FP32, or bf16 with `optimizer.state_dtype: bf16`), Muon+AdamW's single momentum buffer on 2D hidden linear matrices plus AdamW's two moments on the rest, or Adafactor's factors (below).

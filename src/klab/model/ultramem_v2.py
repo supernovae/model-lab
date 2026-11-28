@@ -885,44 +885,96 @@ def bind_shared_ultramem_pools(model: nn.Module) -> None:
 
 
 def zero_sparse_row_adagrad(model: nn.Module) -> None:
+    from klab.model.engram_nvme import (
+        sparse_device_engram_tables,
+        tiered_nvme_store_of,
+    )
+
     for _, pool in sparse_row_adagrad_pools(model):
         pool.zero_sparse_grad()
+    for _, table in sparse_device_engram_tables(model):
+        table.zero_sparse_grad()
+    store = tiered_nvme_store_of(model)
+    if store is not None:
+        store.zero_sparse_grad()
 
 
 def has_nonfinite_sparse_grads(model: nn.Module) -> bool:
-    return any(
-        pool.has_nonfinite_sparse_grad() for _, pool in sparse_row_adagrad_pools(model)
+    from klab.model.engram_nvme import (
+        sparse_device_engram_tables,
+        tiered_nvme_store_of,
     )
+
+    if any(
+        pool.has_nonfinite_sparse_grad() for _, pool in sparse_row_adagrad_pools(model)
+    ):
+        return True
+    if any(
+        table.has_nonfinite_sparse_grad()
+        for _, table in sparse_device_engram_tables(model)
+    ):
+        return True
+    store = tiered_nvme_store_of(model)
+    return store is not None and store.has_nonfinite_sparse_grad()
 
 
 def step_sparse_row_adagrad(
-    model: nn.Module, lr: float, update_index: int, seed: int
+    model: nn.Module,
+    lr: float,
+    update_index: int,
+    seed: int,
+    *,
+    distributed: bool = False,
 ) -> tuple[str, ...]:
-    """Step all unique sparse row-wise Adagrad pools and return updated names."""
+    """Step all unique sparse row-wise Adagrad pools, Engram tables, and NVMe stores."""
+    from klab.model.engram_nvme import (
+        sparse_device_engram_tables,
+        tiered_nvme_store_of,
+    )
+
     updated: list[str] = []
-    for stream_id, (name, pool) in enumerate(sparse_row_adagrad_pools(model)):
+    stream_id = 0
+    for name, pool in sparse_row_adagrad_pools(model):
         if pool.step_sparse_adagrad(lr, update_index, seed, stream_id):
             updated.append(name)
+        stream_id += 1
+    for name, table in sparse_device_engram_tables(model):
+        if table.step_sparse_adagrad(
+            lr, update_index, seed, stream_id, distributed=distributed
+        ):
+            updated.append(name)
+        stream_id += 1
+    store = tiered_nvme_store_of(model)
+    if store is not None and store.step_sparse_adagrad(lr, update_index, seed) > 0:
+        updated.append("memory.tiered_nvme")
     return tuple(updated)
 
 
 def export_sparse_adagrad_state(model: nn.Module) -> dict[str, dict[str, Any]]:
     """Export canonical sparse Adagrad state keyed by parameter name."""
-    return {
+    from klab.model.engram_nvme import sparse_device_engram_tables
+
+    state = {
         name: pool.export_sparse_state()
         for name, pool in sparse_row_adagrad_pools(model)
     }
+    for name, table in sparse_device_engram_tables(model):
+        state[name] = table.export_sparse_state()
+    return state
 
 
 def load_sparse_adagrad_state(
     model: nn.Module, state: Mapping[str, Mapping[str, Any]]
 ) -> None:
     """Restore sparse Adagrad state by canonical parameter name."""
-    pools = dict(sparse_row_adagrad_pools(model))
-    if set(state) != set(pools):
+    from klab.model.engram_nvme import sparse_device_engram_tables
+
+    targets: dict[str, Any] = dict(sparse_row_adagrad_pools(model))
+    targets.update(dict(sparse_device_engram_tables(model)))
+    if set(state) != set(targets):
         raise ValueError(
             "saved sparse Adagrad pool names differ from the live model: "
-            f"saved={sorted(state)}, live={sorted(pools)}"
+            f"saved={sorted(state)}, live={sorted(targets)}"
         )
-    for name, pool in pools.items():
-        pool.load_sparse_state(state[name])
+    for name, target in targets.items():
+        target.load_sparse_state(state[name])
