@@ -580,7 +580,7 @@ def _span_rows(
                 raise ValueError("document raw byte range mismatch")
             rows.append(
                 (
-                    span["record_id"],
+                    _compact_digest(span["record_id"]),
                     file_id,
                     start_line,
                     end_line,
@@ -658,7 +658,7 @@ def _document_rows(
             span = db.execute(
                 "SELECT file, line_start, line_end, byte_start, byte_end, raw_content_sha, "
                 "section_sha FROM spans WHERE id=?",
-                (doc["document_id"],),
+                (_compact_digest(doc["document_id"]),),
             ).fetchone()
             if span is None:
                 raise ValueError("document evidence span inventory mismatch")
@@ -1451,11 +1451,16 @@ def _release_row_indexes(
     def build_spans(directory, result):
         files_database = directory / "files.sqlite"
         _write_replay_files(files_database, sources, rights, options)
-        with _row_index_writer(directory / "spans.sqlite") as db:
-            db.execute(
-                "CREATE TABLE spans (id TEXT, file INTEGER, line_start INTEGER, line_end INTEGER,"
-                "byte_start INTEGER, byte_end INTEGER, raw_content_sha BLOB, section_sha BLOB)"
-            )
+        # Span input keeps source order; document replay looks up IDs in order.
+        # Write the B-tree in ID order once rather than maintaining it through the
+        # shuffled input or keeping a second lookup tree over the sealed rows.
+        spool = temporary / "span-order.sqlite"
+        columns = (
+            "file INTEGER, line_start INTEGER, line_end INTEGER, "
+            "byte_start INTEGER, byte_end INTEGER, raw_content_sha BLOB, section_sha BLOB"
+        )
+        with _row_index_writer(spool) as db:
+            db.execute(f"CREATE TABLE spans (id BLOB, {columns})")
 
             def load(result):
                 rows, size = result
@@ -1472,8 +1477,24 @@ def _release_row_indexes(
                 load,
                 total_bytes=file_bindings["spans.jsonl"]["entry"]["size"],
             )
-            _unique_index(db, "spans_id", "spans", "id", "duplicate evidence span")
-            result["rows"] = db.execute("SELECT COUNT(*) FROM spans").fetchone()[0]
+        if progress is not None:
+            progress.start_phase("span_index_order")
+        with _row_index_writer(directory / "spans.sqlite") as db:
+            db.execute(
+                f"CREATE TABLE spans (id BLOB PRIMARY KEY, {columns}) WITHOUT ROWID"
+            )
+            db.execute(
+                "ATTACH DATABASE ? AS spool",
+                (spool.resolve().as_uri() + "?mode=ro",),
+            )
+            db.execute("PRAGMA spool.cache_size=-8192")
+            try:
+                result["rows"] = db.execute(
+                    "INSERT INTO spans SELECT * FROM spool.spans ORDER BY id"
+                ).rowcount
+            except sqlite3.IntegrityError as error:
+                raise ValueError("duplicate evidence span") from error
+        spool.unlink()
 
     def build_documents(directory, result):
         from klab.corpus.train_selection import train_row_selection
