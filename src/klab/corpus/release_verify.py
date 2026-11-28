@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
@@ -24,10 +25,13 @@ from klab.corpus.progress import BuildProgress, recent_progress
 from klab.training import manifest as file_manifest
 
 if TYPE_CHECKING:
+    from klab.corpus.view_checkpoints import ViewCheckpoints
     from klab.verification_proofs import ProofStore, VerificationMode
 
 INVENTORY_RECEIPT_MIN_BYTES = 64 * 1024**2
 _HASH_CHUNK_BYTES = 8 * 1024**2
+_LINE_SCAN_BYTES = 16 * 1024**2
+_LINE_CHECKPOINT_BYTES = 256 * 1024**2
 
 
 def default_workers() -> int:
@@ -277,12 +281,64 @@ def range_records(path: Path, start: int, end: int) -> Iterator[tuple[Any, int, 
                 ) from error
 
 
-def line_boundaries(path: Path, every: int) -> tuple[list[int], int]:
+def line_boundaries(
+    path: Path,
+    every: int,
+    *,
+    checkpoints: ViewCheckpoints | None = None,
+    progress: BuildProgress | None = None,
+) -> tuple[list[int], int]:
     """Byte offsets of every `every`-th line start, and the file's line count."""
-    starts, lines, position, target = [0], 0, 0, every
-    last = b"\n"
+    from klab.verification_proofs import artifact_fingerprint
+
+    generation = artifact_fingerprint(path) if checkpoints is not None else None
+    state = checkpoints.restore() if checkpoints is not None else {}
+    starts = state.get("starts", [0])
+    lines = state.get("newlines", 0)
+    position = state.get("position", 0)
+    terminated = state.get("terminated", True)
+    if state and (
+        type(position) is not int
+        or type(lines) is not int
+        or position <= 0
+        or not 0 <= lines <= position <= path.stat().st_size
+        or type(terminated) is not bool
+        or not isinstance(starts, list)
+        or len(starts) != 1 + lines // every
+        or starts[0] != 0
+        or any(type(value) is not int or not 0 <= value <= position for value in starts)
+        or any(a >= b for a, b in pairwise(starts))
+    ):
+        raise ValueError("invalid release view boundary checkpoint")
+    target = (lines // every + 1) * every
+    committed = position
+    if progress is not None and position:
+        progress.update(input_bytes_reused=position)
+
     with path.open("rb") as stream:
-        while block := stream.read(16 * 1024**2):
+
+        def publish():
+            if checkpoints is not None:
+                if (
+                    artifact_fingerprint(path) != generation
+                    or artifact_fingerprint(stream.fileno()) != generation
+                ):
+                    raise ValueError("release view changed during boundary scan")
+                checkpoints.commit(
+                    {
+                        "position": position,
+                        "newlines": lines,
+                        "starts": starts,
+                        "terminated": terminated,
+                    }
+                )
+            if progress is not None:
+                progress.update(input_bytes=position - committed)
+            return position
+
+        if position:
+            stream.seek(position)
+        while block := stream.read(_LINE_SCAN_BYTES):
             newlines = block.count(b"\n")
             index, consumed = -1, 0
             while target - lines <= newlines:
@@ -294,8 +350,15 @@ def line_boundaries(path: Path, every: int) -> tuple[list[int], int]:
                 target += every
             lines += newlines
             position += len(block)
-            last = block[-1:]
-    if last != b"\n":
+            terminated = block.endswith(b"\n")
+            if (
+                checkpoints is not None
+                and position - committed >= _LINE_CHECKPOINT_BYTES
+            ):
+                committed = publish()
+        if position != committed:
+            publish()
+    if not terminated:
         lines += 1
     if starts[-1] >= position:
         starts.pop()
