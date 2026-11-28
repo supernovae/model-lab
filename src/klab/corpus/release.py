@@ -18,7 +18,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache, partial
-from itertools import zip_longest
+from itertools import pairwise, zip_longest
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -81,6 +81,7 @@ from klab.corpus.shards import (
     run_tasks,
 )
 from klab.corpus.split_assignments import document_assignments
+from klab.corpus.view_checkpoints import ViewCheckpoints
 from klab.experiments.artifacts import snapshot_dependencies
 from klab.safe_io import symlinked
 from klab.training.manifest import sha256_file
@@ -1108,20 +1109,20 @@ def _write_coverage_range(check, directory: Path, *task):
 
 
 def _verified_coverage_ranges(
-    check, tasks, *, scope, member, member_sha256, total_bytes, database, store
+    check, tasks, *, scope, members, total_bytes, database, store
 ):
     """Retain checked ordinals for one exact generation of the replay inputs."""
     index = Path(database)
     sealed_index = json.loads(index.with_name(RECEIPT).read_bytes())
-    generations = {path: range_file_identity(path) for path in (member, index)}
+    generations = {path: range_file_identity(path) for path, _ in members}
+    generations[index] = range_file_identity(index)
     inputs = {
         "scope": scope,
         "producer": verifier_digest("release"),
         "index": sealed_index["files"][index.name],
-        "member": {
-            "path": str(member),
-            "sha256": member_sha256,
-            "generation": generations[member],
+        "members": {
+            str(path): {"sha256": digest, "generation": generations[path]}
+            for path, digest in members
         },
     }
     parent = store.root / "coverage-ranges" / canonical_digest(scope)
@@ -1218,10 +1219,11 @@ def _view_rows(
     view_start: int,
     link_start: int,
     count: int,
-    eligible_sources: frozenset[str],
+    eligible_sources: tuple[str, ...],
     minimum: int | None = None,
     check_selection: bool = False,
 ):
+    eligible_sources = frozenset(eligible_sources)
     db = _readonly(database)
     try:
         ids, size = array("q"), 0
@@ -1231,7 +1233,7 @@ def _view_rows(
             refs.seek(link_start)
             for _ in range(count):
                 payload, link = payloads.readline(), refs.readline()
-                size += len(payload)
+                size += len(payload) + len(link)
                 row, ref = json.loads(payload), json.loads(link)
                 if (
                     set(row) != {"text"}
@@ -1266,6 +1268,68 @@ def _view_rows(
         return ids, size
     finally:
         db.close()
+
+
+def _view_boundaries(path: Path, *, digest, scope, store, progress=None):
+    """Find or restore chunk offsets for one verified view member."""
+    if store is None:
+        return line_boundaries(path, VIEW_LINES, progress=progress)
+
+    generation = range_file_identity(path)
+    size = generation[2]
+    root = store.root / "view-boundaries"
+    workspace = root / canonical_digest(scope)
+    partial_path = workspace / "partial"
+    if any(candidate.is_symlink() for candidate in (root, workspace, partial_path)):
+        raise ValueError("unsafe release view boundary workspace")
+    boundaries = StageStore(workspace)
+    inputs = {
+        "member": str(path),
+        "generation": generation,
+        "sha256": digest,
+        "every": VIEW_LINES,
+        "producer": verifier_digest("release"),
+    }
+
+    def write(directory, _):
+        partial_path.mkdir(mode=0o700, exist_ok=True)
+        offsets, lines = line_boundaries(
+            path,
+            VIEW_LINES,
+            checkpoints=ViewCheckpoints(partial_path, boundaries.key(inputs)),
+            progress=progress,
+        )
+        if range_file_identity(path) != generation:
+            raise ValueError("release view changed during boundary scan")
+        (directory / "boundaries.json").write_bytes(canonical_json((offsets, lines)))
+
+    boundaries.discard_incomplete("boundaries")
+    directory, _ = run_stage(
+        boundaries,
+        "boundaries",
+        inputs,
+        write,
+        on_reuse=lambda: (
+            progress.update(input_bytes_reused=size) if progress is not None else None
+        ),
+    )
+    boundaries.prune("boundaries", keep=1, protect=boundaries.key(inputs))
+    if partial_path.is_dir():
+        shutil.rmtree(partial_path)
+    offsets, lines = json.loads((directory / "boundaries.json").read_bytes())
+    if (
+        type(lines) is not int
+        or not 0 <= lines <= size
+        or not isinstance(offsets, list)
+        or len(offsets) != (lines + VIEW_LINES - 1) // VIEW_LINES
+        or (offsets and offsets[0] != 0)
+        or any(type(value) is not int or not 0 <= value < size for value in offsets)
+        or any(a >= b for a, b in pairwise(offsets))
+    ):
+        raise ValueError("invalid release view boundaries")
+    if range_file_identity(path) != generation:
+        raise ValueError("release view changed during boundary scan")
+    return offsets, lines
 
 
 def _unique_index(
@@ -1328,9 +1392,10 @@ def _release_index_store(root, verification_mode):
         yield store
         for stage in ("spans", "documents", *REVIEWED_INDEX_MEMBERS):
             store.prune(stage, keep=0)
-        coverage = workspace / "coverage-ranges"
-        if coverage.is_dir() and not coverage.is_symlink():
-            shutil.rmtree(coverage)
+        for name in ("coverage-ranges", "view-boundaries"):
+            checkpoints = workspace / name
+            if checkpoints.is_dir() and not checkpoints.is_symlink():
+                shutil.rmtree(checkpoints)
 
 
 @contextmanager
@@ -1901,7 +1966,7 @@ def _validate_rows_streaming(
                 coverage.add(rows)
                 advance(len(rows), size)
 
-            def verify_coverage(check, tasks, coverage, *, scope, name, member, total):
+            def verify_coverage(check, tasks, coverage, *, scope, members, total):
                 if store is None:
                     run_tasks(
                         check, tasks, partial(consume, coverage), total_bytes=total
@@ -1912,8 +1977,10 @@ def _validate_rows_streaming(
                         check,
                         tasks,
                         scope=scope,
-                        member=member,
-                        member_sha256=receipt["files"][name]["sha256"],
+                        members=tuple(
+                            (path, receipt["files"][name]["sha256"])
+                            for name, path in members
+                        ),
                         total_bytes=total,
                         database=database,
                         store=store,
@@ -1940,8 +2007,7 @@ def _validate_rows_streaming(
                     ),
                     coverage,
                     scope="lineage",
-                    name="lineage.jsonl",
-                    member=lineage_path,
+                    members=(("lineage.jsonl", lineage_path),),
                     total=total,
                 )
                 if coverage.count != documents:
@@ -1976,8 +2042,7 @@ def _validate_rows_streaming(
                         ),
                         coverage,
                         scope=f"stage:{stage['id']}",
-                        name=stage_member,
-                        member=stage_path,
+                        members=((stage_member, stage_path),),
                         total=total,
                     )
                     if coverage.count != expected:
@@ -1992,11 +2057,13 @@ def _validate_rows_streaming(
             )
             shapes = release.get("include_shapes")
             wanted_origins = release.get("include_origins")
-            eligible_sources = frozenset(
-                source
-                for source in allowed_sources
-                if (shapes is None or "raw_document" in shapes)
-                and (wanted_origins is None or origins[source] in wanted_origins)
+            eligible_sources = tuple(
+                sorted(
+                    source
+                    for source in allowed_sources
+                    if (shapes is None or "raw_document" in shapes)
+                    and (wanted_origins is None or origins[source] in wanted_origins)
+                )
             )
             if minimum is not None or row_selection is not None:
                 available = Counter()
@@ -2028,16 +2095,24 @@ def _validate_rows_streaming(
                 coverage_path, documents, duplicate="duplicate LM view identity"
             ) as coverage:
                 for split in ("train", "validation", "test"):
-                    view, links = (
-                        members.member(f"lm/{split}.jsonl"),
-                        members.member(f"lm/{split}.lineage.jsonl"),
+                    names = (f"lm/{split}.jsonl", f"lm/{split}.lineage.jsonl")
+                    bindings = tuple((name, members.member(name)) for name in names)
+                    (_, view), (_, links) = bindings
+                    phase(f"view:{split}:boundaries", view, links)
+                    (view_starts, view_lines), (link_starts, link_lines) = (
+                        _view_boundaries(
+                            path,
+                            digest=receipt["files"][name]["sha256"],
+                            scope=name,
+                            store=store,
+                            progress=progress,
+                        )
+                        for name, path in bindings
                     )
-                    total = phase(f"view:{split}", view, links)
-                    view_starts, view_lines = line_boundaries(view, VIEW_LINES)
-                    link_starts, link_lines = line_boundaries(links, VIEW_LINES)
                     if view_lines != link_lines:
                         raise ValueError("LM lineage count mismatch")
-                    run_tasks(
+                    total = phase(f"view:{split}", view, links)
+                    verify_coverage(
                         _view_rows,
                         (
                             (
@@ -2056,8 +2131,10 @@ def _validate_rows_streaming(
                                 zip(view_starts, link_starts, strict=True)
                             )
                         ),
-                        partial(consume, coverage),
-                        total_bytes=total,
+                        coverage,
+                        scope=f"view:{split}",
+                        members=bindings,
+                        total=total,
                     )
                     for name in (f"chat/{split}.jsonl", f"chat/{split}.lineage.jsonl"):
                         if (root / name).stat().st_size:

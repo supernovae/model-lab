@@ -34,7 +34,7 @@ from recipe_fixtures import (
 )
 
 from klab.canonical import canonical_json
-from klab.corpus import prepared_shards, shards
+from klab.corpus import prepared_shards, release_verify, shards
 from klab.corpus import release as release_module
 from klab.corpus.release_verify import verification_settings
 from klab.training.manifest import sha256_file
@@ -568,10 +568,91 @@ def test_recipe_shaped_corpus_reaches_a_verified_release(
                 return original_lineage(database, lineage, start, *args)
 
             checks.setattr(release_module, "_lineage_rows", observe_lineage)
-            assert verify_indexes() == expected_manifest
+            checks.setattr(release_module, "VIEW_LINES", 1)
+            checks.setattr(release_verify, "_LINE_SCAN_BYTES", 64)
+            checks.setattr(release_verify, "_LINE_CHECKPOINT_BYTES", 128)
+            train = release / "lm/train.jsonl"
+            train_links = release / "lm/train.lineage.jsonl"
+            commit_boundary = release_module.ViewCheckpoints.commit
+            completed_prefix = []
+
+            def stop_in_boundaries(journal, state):
+                commit_boundary(journal, state)
+                completed_prefix.append(state["position"])
+                raise InterruptedError("stop after a boundary checkpoint")
+
+            with monkeypatch.context() as fault:
+                fault.setattr(
+                    release_module.ViewCheckpoints, "commit", stop_in_boundaries
+                )
+                with pytest.raises(
+                    InterruptedError, match="after a boundary checkpoint"
+                ):
+                    verify_indexes()
+            (prefix_size,) = completed_prefix
+            assert 0 < prefix_size < train.stat().st_size
+
+            original_view = release_module._view_rows
+            checked_views = []
+
+            def stop_in_train(database, split, view, links, offset, *args):
+                if checked_views:
+                    raise InterruptedError("stop after one durable view range")
+                result = original_view(database, split, view, links, offset, *args)
+                checked_views.append(offset)
+                return result
+
+            with monkeypatch.context() as fault:
+                fault.setattr(release_module, "_view_rows", stop_in_train)
+                with pytest.raises(InterruptedError, match="durable view range"):
+                    verify_indexes()
             assert damaged in checked and kept not in checked
+            (first_offset,) = checked_views
+            (journal,) = scratch.glob("verify-*.progress.jsonl")
+            by_phase = {
+                row["phase"]: row["input_bytes_reused"]
+                for line in journal.read_text().splitlines()
+                if (row := json.loads(line))["event"] == "phase"
+            }
+            assert (
+                by_phase["view:train"] - by_phase["view:train:boundaries"]
+                == prefix_size
+            )
+            scanned = []
+            original_boundaries = release_module.line_boundaries
+
+            def observe_boundaries(path, every, **kwargs):
+                scanned.append(path)
+                return original_boundaries(path, every, **kwargs)
+
+            def stop_at_validation(database, split, view, links, offset, *args):
+                if split == "validation":
+                    raise InterruptedError("stop after the training view")
+                assert offset != first_offset
+                return original_view(database, split, view, links, offset, *args)
+
+            checks.setattr(release_module, "line_boundaries", observe_boundaries)
+            with monkeypatch.context() as fault:
+                fault.setattr(release_module, "_view_rows", stop_at_validation)
+                with pytest.raises(InterruptedError, match="after the training view"):
+                    verify_indexes()
+            assert train not in scanned and train_links not in scanned
+
+            def observe_views(database, split, view, links, offset, *args):
+                if split == "train":
+                    checked_views.append(offset)
+                return original_view(database, split, view, links, offset, *args)
+
+            train_links.write_bytes(train_links.read_bytes())
+            checks.setattr(release_module, "_view_rows", observe_views)
+            checked_views.clear()
+            scanned.clear()
+            assert verify_indexes() == expected_manifest
+            assert train not in scanned and train_links in scanned
+            assert first_offset in checked_views
     assert not list(scratch.glob("release-indexes/*/*/*/*.sqlite"))
     assert not list(scratch.glob("release-indexes/*/coverage-ranges"))
+    assert not list(scratch.glob("release-indexes/*/view-boundaries"))
 
     # Independently acquire the same pins under another project, then append a source.
     other = tmp_path / "second-corpus"
