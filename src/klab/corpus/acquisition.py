@@ -48,6 +48,12 @@ from klab.corpus.acquisition_parts import (
     prune_staging_generation,
     reclaim_disposable_staging,
 )
+from klab.corpus.archive_checkpoints import (
+    BYTES_PER_CHECKPOINT,
+    MEMBERS_PER_CHECKPOINT,
+    ArchiveCheckpoints,
+    archive_checkpoint_limit,
+)
 from klab.corpus.bounded_metadata import read_metadata
 from klab.corpus.build_stages import StageStore, run_stage
 from klab.corpus.project import (
@@ -95,8 +101,6 @@ if TYPE_CHECKING:
     from klab.verification_proofs import ProofStore, VerificationMode
 
 ADAPTER_VERSION = "corpus-acquisition-v1"
-_ARCHIVE_RECEIPT_BYTES = 64 * 1024**2
-_ARCHIVE_RECEIPT_MEMBERS = 128
 _WIKIMEDIA_DECODE_STAGE = declare_stage("wikimedia member decode")
 _WIKIMEDIA_PARSE_STAGE = declare_stage("wikimedia member parse")
 
@@ -2930,7 +2934,9 @@ def _resume_pinned_body(
         parts=parts,
         prefix=prefix,
     )
-    return CheckedCheckpoint(parts.body, PinnedBody(parts.sha256, size), None)
+    return CheckedCheckpoint(
+        parts.body, PinnedBody(parts.sha256, size), artifact_fingerprint(parts.body)
+    )
 
 
 class _CountedStream:
@@ -2971,7 +2977,8 @@ def _acquire_archive(
     body: Path,
     archive_bytes: int,
     resources: _AcquisitionResources,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    checkpoints: ArchiveCheckpoints,
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, CheckedCheckpoint]]:
     import tarfile
     import zipfile
     import zlib
@@ -2979,13 +2986,20 @@ def _acquire_archive(
     spec = source.acquisition
     assert isinstance(spec, ArchiveAcquisition)
     inventory: list[dict[str, Any]] = []
+    checks: dict[str, CheckedCheckpoint] = {}
     names: set[str] = set()
     parents: set[str] = set()
     scanned = 0
     selected_bytes = 0
+    written_bytes = written_inodes = written_members = reused_bytes = reused_members = 0
     checkpoint_bytes = 0
     checkpoint_members = 0
     starting_bytes, starting_inodes = resources.observe()
+    checkpoints.require_body()
+    files_root = staging / "files"
+    if symlinked(files_root):
+        raise ValueError("unsafe archive output directory")
+    files_root = files_root.resolve(strict=True)
 
     def selected(member: str) -> bool:
         return any(
@@ -3002,6 +3016,8 @@ def _acquire_archive(
             raise ValueError("archive selection exceeds max_members")
         if size > spec.max_member_bytes:
             raise ValueError(f"archive member exceeds max_member_bytes: {member}")
+        if size > spec.max_bytes - selected_bytes:
+            raise ValueError("source exceeds declared max_bytes")
         names.add(member)
         parents.update(ancestors)
         return min(spec.max_member_bytes, spec.max_bytes - selected_bytes)
@@ -3010,26 +3026,60 @@ def _acquire_archive(
         nonlocal checkpoint_bytes, checkpoint_members
         # The pinned body and staging root stay in place during extraction.
         # Each opened output adds one file and its previously unseen parents.
-        written_bytes = selected_bytes + member_bytes
-        resources.record_peak(
-            starting_bytes + written_bytes, starting_inodes + len(names) + len(parents)
-        )
+        total = written_bytes + member_bytes
+        resources.record_peak(starting_bytes + total, starting_inodes + written_inodes)
         resources.check_storage()
         if (
-            written_bytes - checkpoint_bytes >= _ARCHIVE_RECEIPT_BYTES
-            or len(names) - checkpoint_members >= _ARCHIVE_RECEIPT_MEMBERS
+            total - checkpoint_bytes >= BYTES_PER_CHECKPOINT
+            or written_members - checkpoint_members >= MEMBERS_PER_CHECKPOINT
         ):
             resources.persist()
-            checkpoint_bytes = written_bytes
-            checkpoint_members = len(names)
+            checkpoint_bytes = total
+            checkpoint_members = written_members
 
-    def copy(stream: Any, member: str, limit: int) -> None:
-        nonlocal selected_bytes
-        digest, size = _copy_stream(
-            stream, staging / "files" / member, limit, on_growth=record_growth
+    def materialize(open_member: Callable, member: str, size: int, limit: int) -> None:
+        nonlocal selected_bytes, written_bytes, written_inodes, written_members
+        nonlocal starting_bytes, starting_inodes, reused_bytes, reused_members
+        path = files_root / member
+        existing_size = checkpoints.parts.staged_file_size(path)
+        checked = (
+            checkpoints.reuse(path, member, size) if existing_size is not None else None
         )
+        if checked is None:
+            if existing_size is not None:
+                path.unlink()
+                starting_bytes -= existing_size
+                starting_inodes -= 1
+            written_members += 1
+            written_inodes += 1 + sum(
+                not directory.is_dir()
+                for directory in path.parents
+                if directory.is_relative_to(files_root)
+            )
+            fingerprint = None
+
+            def written(descriptor: int) -> None:
+                nonlocal fingerprint
+                fingerprint = artifact_fingerprint(descriptor)
+
+            with open_member() as stream:
+                digest, copied = _copy_stream(
+                    stream, path, limit, on_growth=record_growth, on_written=written
+                )
+            if copied != size:
+                raise ValueError(f"archive member size mismatch: {member}")
+            written_bytes += copied
+            assert fingerprint is not None
+            checked = CheckedCheckpoint(
+                path, {"path": member, "sha256": digest, "size": copied}, fingerprint
+            )
+        else:
+            reused_members += 1
+            reused_bytes += size
         selected_bytes += size
-        inventory.append({"path": member, "sha256": digest, "size": size})
+        inventory.append(checked.value)
+        checks[member] = checked
+        checkpoints.append(checked)
 
     try:
         if spec.format == "zip":
@@ -3052,8 +3102,9 @@ def _acquire_archive(
                         raise ValueError(
                             "archive expanded bytes exceed max_expanded_bytes"
                         )
-                    with archive.open(info) as stream:
-                        copy(stream, member, limit)
+                    materialize(
+                        partial(archive.open, info), member, info.file_size, limit
+                    )
         else:
             with body.open("rb") as raw:
                 stream = gzip.GzipFile(fileobj=raw) if spec.format == "tar.gz" else raw
@@ -3069,10 +3120,9 @@ def _acquire_archive(
                                 f"archive member is not a plain regular file: {member}"
                             )
                         limit = admit(member, info.size)
-                        extracted = archive.extractfile(info)
-                        assert extracted is not None
-                        with extracted:
-                            copy(extracted, member, limit)
+                        materialize(
+                            partial(archive.extractfile, info), member, info.size, limit
+                        )
     except (
         tarfile.TarError,
         zipfile.BadZipFile,
@@ -3081,15 +3131,22 @@ def _acquire_archive(
     ) as error:
         raise ValueError(f"invalid {spec.format} archive: {error}") from error
     resources.observe()
+    checkpoints.require_body()
     if not inventory:
         raise ValueError("archive include patterns selected no files")
-    return sorted(inventory, key=lambda item: item["path"]), {
-        "archive_sha256": spec.expected_sha256,
-        "archive_bytes": archive_bytes,
-        "format": spec.format,
-        "scanned_members": scanned,
-        "resources": resources.receipt(),
-    }
+    return (
+        sorted(inventory, key=lambda item: item["path"]),
+        {
+            "archive_sha256": spec.expected_sha256,
+            "archive_bytes": archive_bytes,
+            "format": spec.format,
+            "scanned_members": scanned,
+            "reused_members": reused_members,
+            "reused_member_bytes": reused_bytes,
+            "resources": resources.receipt(),
+        },
+        checks,
+    )
 
 
 def _verify_archive_files(source: SourceDeclaration, manifest: dict[str, Any]) -> None:
@@ -3457,13 +3514,14 @@ def verify_snapshot(
     proof_store: ProofStore | None = None,
     verification_mode: VerificationMode = "cold",
     _domain_cold: bool = False,
+    _written_members: dict[str, CheckedCheckpoint] | None = None,
 ) -> dict[str, Any]:
     """Authenticate a snapshot; trusted receipts are optional for published roots."""
     path = Path(path)
     publish = proof_store is not None and verification_mode == "verified_reuse"
     if (
         not _staged
-        and (checks := _retained_checks.get()) is not None
+        and (checks := _snapshot_checks.get()) is not None
         and (checked := checks.get(path.absolute())) is not None
         # Give newly published copies to the regular receipt writer once.
         and (not publish or _domain_cold or not checked.value.staged)
@@ -3481,6 +3539,7 @@ def verify_snapshot(
         _staged=_staged,
         proof_store=None if _staged else proof_store,
         verification_mode=verification_mode,
+        written_members=_written_members if _staged else None,
     )
 
 
@@ -3529,6 +3588,7 @@ def _verify_snapshot_cold(
     _staged: bool = False,
     proof_store: ProofStore | None = None,
     verification_mode: VerificationMode = "cold",
+    written_members: dict[str, CheckedCheckpoint] | None = None,
 ) -> dict[str, Any]:
     path = Path(path)
     try:
@@ -3577,6 +3637,15 @@ def _verify_snapshot_cold(
                 if resolve_file(directory, name).stat().st_size != entry["size"]:
                     raise ValueError(f"snapshot byte mismatch: {name}")
             _verify_wikimedia_receipt(path, source, manifest)
+        elif written_members is not None:
+            if source.kind != "archive" or written_members.keys() != inventory.keys():
+                raise ValueError("staged archive member inventory mismatch")
+            for name, entry in inventory.items():
+                checked = written_members[name]
+                if checked.value != dict(entry) or not checked.matches(
+                    resolve_file(resolved_directory, name)
+                ):
+                    raise ValueError(f"snapshot byte mismatch: {name}")
         else:
             hash_inventory(
                 resolved_directory,
@@ -3652,41 +3721,43 @@ def _retained_origin(work_root: Path, effect: Any) -> Path:
 
 
 @dataclass(frozen=True)
-class _RetainedSnapshot:
+class _CheckedSnapshot:
     manifest: dict[str, Any]
     manifest_sha256: str
     staged: bool
 
 
-_retained_checks: ContextVar[
-    dict[Path, CheckedCheckpoint[_RetainedSnapshot]] | None
-] = ContextVar("retained_acquisition_checks", default=None)
+_snapshot_checks: ContextVar[dict[Path, CheckedCheckpoint[_CheckedSnapshot]] | None] = (
+    ContextVar("acquisition_snapshot_checks", default=None)
+)
 
 
 @contextmanager
-def _retained_handoff() -> Iterator[None]:
-    token = _retained_checks.set({})
+def _snapshot_handoff() -> Iterator[None]:
+    token = _snapshot_checks.set({})
     try:
         yield
     finally:
-        _retained_checks.reset(token)
+        _snapshot_checks.reset(token)
 
 
-def _capture_retained_snapshot(
+def _capture_snapshot(
     path: Path,
     *,
     staged: bool = False,
     proof_store: ProofStore | None = None,
     verification_mode: VerificationMode = "cold",
-) -> CheckedCheckpoint[_RetainedSnapshot]:
-    def verify(candidate: Path) -> _RetainedSnapshot:
+    written_members: dict[str, CheckedCheckpoint] | None = None,
+) -> CheckedCheckpoint[_CheckedSnapshot]:
+    def verify(candidate: Path) -> _CheckedSnapshot:
         manifest = verify_snapshot(
             candidate,
             _staged=staged,
             proof_store=proof_store,
             verification_mode=verification_mode,
+            _written_members=written_members,
         )
-        return _RetainedSnapshot(
+        return _CheckedSnapshot(
             manifest, sha256_file(candidate / "manifest.json"), staged=staged
         )
 
@@ -3709,9 +3780,9 @@ def _verify_retained(
         raise ValueError("reuse-only origin must be another immutable project")
     origin = _retained_origin(work_root, effect)
     try:
-        checks = _retained_checks.get() if remember else None
+        checks = _snapshot_checks.get() if remember else None
         if checks is not None:
-            checked = _capture_retained_snapshot(
+            checked = _capture_snapshot(
                 origin, proof_store=proof_store, verification_mode=verification_mode
             )
             checks[origin] = checked
@@ -3884,7 +3955,7 @@ def prune_acquisition_staging(
     }
 
 
-@_retained_handoff()
+@_snapshot_handoff()
 def acquire(
     project: Project,
     work_root: Path | str,
@@ -4025,7 +4096,7 @@ def acquire(
         effect = effects[source.id] if effects is not None else None
         if effect is not None and effect.effect == "reuse_only":
             origin, manifest = retained[source.id]
-            checks = _retained_checks.get()
+            checks = _snapshot_checks.get()
             assert checks is not None
             origin_sha256 = checks[origin].value.manifest_sha256
             destination = (
@@ -4041,7 +4112,7 @@ def acquire(
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with acquisition_staging(destination.parent, None) as staging:
                     shutil.copytree(origin, staging, dirs_exist_ok=True, symlinks=True)
-                    checked = _capture_retained_snapshot(staging, staged=True)
+                    checked = _capture_snapshot(staging, staged=True)
                     if checked.value.manifest_sha256 != origin_sha256:
                         raise ValueError("retained snapshot copy differs from origin")
                     for member in sorted(staging.rglob("*"), reverse=True):
@@ -4056,7 +4127,7 @@ def acquire(
                     if checked.matches(destination, renamed=True):
                         copied = checked.after_rename(destination)
             if copied is None:
-                copied = _capture_retained_snapshot(
+                copied = _capture_snapshot(
                     destination,
                     proof_store=proof_store,
                     verification_mode=verification_mode,
@@ -4155,6 +4226,8 @@ def acquire(
             resources = None
             try:
                 sealed = None
+                archive_members = None
+                archive_publication = None
                 planned_pin = step["pinned_checkpoint_reuse"] if step else None
                 if pinned is not None:
                     if budget is not None:
@@ -4170,7 +4243,7 @@ def acquire(
                             raise ValueError(
                                 f"pinned derivation changed after admission: {source.id}"
                             )
-                        pinned.reset_derivation()
+                        pinned.reset_derivation(keep_members=source.kind == "archive")
                 (staging / "files").mkdir(exist_ok=True)
                 if pinned is not None or source.kind in PINNED_FILE_KINDS:
                     resources = _AcquisitionResources(
@@ -4209,13 +4282,37 @@ def acquire(
                             wikimedia_parse_bytes,
                             wikimedia_checkpoint_members,
                         )
-                    else:
-                        derive = (
-                            _acquire_archive
-                            if source.kind == "archive"
-                            else _acquire_mediawiki
+                    elif source.kind == "archive":
+                        checkpoint_limit = archive_checkpoint_limit(
+                            source.acquisition.max_members, source.acquisition.max_bytes
                         )
-                        files, retrieval = derive(
+                        if budget is not None and not budget.observes_storage:
+                            projected = budget.projected_disk_bytes(source_id=source.id)
+                            headroom = min(
+                                budget.spec.max_disk_bytes - projected,
+                                shutil.disk_usage(pinned.root).free
+                                - projected
+                                + pinned.max_bytes,
+                            )
+                            # A replacement may briefly hold both signed receipts.
+                            checkpoint_limit = min(
+                                checkpoint_limit, max(0, headroom) // 2
+                            )
+                        checkpoints = ArchiveCheckpoints(
+                            pinned,
+                            body,
+                            checkpoint_limit,
+                        )
+                        files, retrieval, archive_members = _acquire_archive(
+                            source,
+                            staging,
+                            pinned.body,
+                            body.value.size,
+                            resources,
+                            checkpoints,
+                        )
+                    else:
+                        files, retrieval = _acquire_mediawiki(
                             source, staging, pinned.body, body.value.size, resources
                         )
                 elif source.kind == "local":
@@ -4263,6 +4360,16 @@ def acquire(
                 publication_check = sealed
                 if sealed is not None:
                     identity = sealed.value["snapshot_sha256"]
+                    if source.kind == "archive" and step is None:
+                        archive_publication = CheckedCheckpoint(
+                            sealed.path,
+                            _CheckedSnapshot(
+                                sealed.value,
+                                sha256_file(staging / "manifest.json"),
+                                staged=True,
+                            ),
+                            sealed.fingerprint,
+                        )
                 else:
                     adapter = _adapter(source)
                     identity_fields = {
@@ -4292,11 +4399,19 @@ def acquire(
                     write_canonical_json(staging / "manifest.json", manifest)
                     if pinned is not None:
                         _sync_snapshot_directories(staging)
-                        publication_check = check_checkpoint(
-                            staging, lambda path: verify_snapshot(path, _staged=True)
-                        )
-                        assert publication_check is not None
-                        staged = publication_check.value
+                        if archive_members is not None:
+                            archive_publication = _capture_snapshot(
+                                staging, staged=True, written_members=archive_members
+                            )
+                            staged = archive_publication.value.manifest
+                            publication_check = archive_publication
+                        else:
+                            publication_check = check_checkpoint(
+                                staging,
+                                lambda path: verify_snapshot(path, _staged=True),
+                            )
+                            assert publication_check is not None
+                            staged = publication_check.value
                     else:
                         staged = verify_snapshot(staging, _staged=True)
                     if staged["snapshot_sha256"] != identity:
@@ -4322,6 +4437,12 @@ def acquire(
                             destination,
                             proof_store=proof_store,
                             verification_mode=verification_mode,
+                        )
+                    elif archive_publication is not None and step is None:
+                        checks = _snapshot_checks.get()
+                        assert checks is not None
+                        checks[destination.absolute()] = (
+                            archive_publication.after_rename(destination.absolute())
                         )
                 entries[source.id] = {
                     "declaration_sha256": declared_digest,

@@ -149,7 +149,15 @@ candidate lock against both the origins and the copies before publication.
 - **Retry an archive or wiki dump.** Use the same source declaration and
   any existing transport ledger to resume from the private checkpoint beside
   the snapshots. A finished derivation is verified and published from staging.
-  If only the body verifies, extraction starts again from that local body.
+  If only the body verifies, extraction resumes from that local body.
+  Archives retain signed groups of completed members, closing a group after
+  128 members or 64 MiB of completed output. A retry reuses unchanged files
+  from those groups and rewrites damaged or uncommitted members. Tar streams
+  still need to advance through earlier members. ZIP can skip reading the
+  compressed data of reused members. Groups without a valid local signature
+  are rebuilt from the pinned body. Acquisition carries the checked member
+  digests through lock publication. An independent cold audit reads the
+  published output files.
   Archive and MediaWiki downloads can continue a partial body with an HTTP
   byte range. Lab reads the retained prefix once into the running hash,
   validates the response's byte range, and verifies the full SHA-256 pin
@@ -226,7 +234,7 @@ the ledger.
 | Hugging Face with `include` | The Hub client's download cache can supply files at the pinned revision. | Resolve the file set through the Hub client, validate selected rows and copy the selected files again. |
 | Hugging Face retained subset | The verified local parent snapshot. | Replay the bounded selection from the parent. Cold verification also checks the derivative against its parent. |
 | PDF documents | Verified originals and receipted extracted text. | Transfer or extract unfinished and damaged documents as needed. Cold verification also re-extracts the published text. |
-| Tar, compressed tar or ZIP archive | A staged download prefix, complete body, or verified staged derivation. The optional transport cache can supply a missing body. | Request the remaining bytes from a range-capable server. An unfinished derivation repeats selection and extraction. A finished derivation is verified and published. |
+| Tar, compressed tar or ZIP archive | A staged download prefix, complete body, signed member groups, or verified staged derivation. The optional transport cache can supply a missing body. | Request the remaining bytes from a range-capable server. Scan the archive and extract damaged or uncommitted members. Tar streams advance through the earlier input. A finished derivation is verified and published. |
 | MediaWiki dump | A staged download prefix, complete body, or verified staged derivation. The optional transport cache can supply a missing body. | Request the remaining bytes from a range-capable server. An unfinished derivation replays the XML stream from the start. A finished derivation is verified and published. |
 | Wikimedia dump | A verified staged body or derivation. With `multistream_index`, verified range groups, the complete range plan and member outputs also survive a stop. | An indexed retry rechecks the pins and decodes unfinished range groups or extraction members as needed. Other unfinished derivations replay the XML stream from the start. Without a verified staged body or cache entry, acquisition fetches the checksum manifest and dump. |
 | Deterministic or recorded-response generator | Acquisition records the declared generator identity without producing documents. | Recreate the metadata-only snapshot if it was unfinished. Generation follows the build workflow. |

@@ -368,7 +368,7 @@ def benchmark(
                 raise Interrupted("replay benchmark")
             return result
 
-        stop_after = "doc-128.txt" if kind == "archive" else "doc-032.txt"
+        stop_after = "doc-129.txt" if kind == "archive" else "doc-032.txt"
         selected_bytes = 0
 
         def interrupt_body(response, *args, **options):
@@ -591,6 +591,12 @@ def benchmark(
                         ),
                         "interrupted_body_bytes": interrupted_body_bytes,
                         "interrupted_selected_bytes": interrupted_selected_bytes,
+                        "reused_archive_members": manifest["retrieval"].get(
+                            "reused_members"
+                        ),
+                        "reused_archive_bytes": manifest["retrieval"].get(
+                            "reused_member_bytes"
+                        ),
                         "payload_inventory_sha256": digest,
                         "snapshot_sha256": entry["snapshot_sha256"],
                         "peak_staging_bytes": peak,
