@@ -1556,6 +1556,7 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
             lab.run("tokenizer", "train", str(tokenizer_config), *scratch)
     capsys.readouterr()
     from klab.data import tokenizer as tokenizer_module
+    from klab.data import tokenizer_sampling
 
     progress_phase = tokenizer_module.progress_phase
 
@@ -1585,12 +1586,15 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
 
     output = Path(tokenizer["output_dir"])
 
-    def stop_before_manifest(path, value):
-        raise RuntimeError("stopped before tokenizer manifest")
+    def stop_during_audit(*args, **kwargs):
+        raise InterruptedError("stopped during tokenizer audit")
+
+    def refuse_refit(*args, **kwargs):
+        pytest.fail("retry refit an already completed tokenizer")
 
     with monkeypatch.context() as fault:
-        fault.setattr(tokenizer_module, "_atomic_json", stop_before_manifest)
-        with pytest.raises(RuntimeError, match="stopped before tokenizer manifest"):
+        fault.setattr(tokenizer_sampling, "audit", stop_during_audit)
+        with pytest.raises(InterruptedError, match="stopped during tokenizer audit"):
             lab.run("tokenizer", "train", str(tokenizer_config), *scratch)
     assert not output.exists()
 
@@ -1602,6 +1606,7 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
         rename(source, destination)
 
     with monkeypatch.context() as fault:
+        fault.setattr(tokenizer_module, "BpeTrainer", refuse_refit)
         fault.setattr(tokenizer_module, "rename_noreplace", occupy_output_at_commit)
         with pytest.raises(FileExistsError):
             lab.run("tokenizer", "train", str(tokenizer_config), *scratch)
@@ -1610,18 +1615,21 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
     (output / "keep").unlink()
     output.rmdir()
 
-    def refuse_refit(*args, **kwargs):
-        pytest.fail("retry refit an already complete staged tokenizer")
+    def refuse_reaudit(*args, **kwargs):
+        pytest.fail("retry audited an already complete staged tokenizer")
+
+    def refuse_resampling(*args, **kwargs):
+        pytest.fail(
+            "retry resampled the frozen export for an already audited tokenizer"
+        )
 
     capsys.readouterr()
     with monkeypatch.context() as fault:
         fault.setattr(tokenizer_module, "BpeTrainer", refuse_refit)
+        fault.setattr(tokenizer_sampling, "audit", refuse_reaudit)
+        fault.setattr(tokenizer_sampling, "select_documents", refuse_resampling)
         lab.run("tokenizer", "train", str(tokenizer_config), *scratch)
-    assert lab.stderr.count("tokenizer sampling: rank histogram:") == 2
-    assert any(
-        "tokenizer sampling: candidates:" in line and "reused 1/" in line
-        for line in lab.stderr.splitlines()
-    )
+        lab.run("tokenizer", "train", str(tokenizer_config), *scratch)
     clean_output = tmp_path / "clean-tokenizer"
     clean_config = tmp_path / "clean-tokenizer.yaml"
     clean_config.write_text(
@@ -1630,6 +1638,16 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
     lab.run("tokenizer", "train", str(clean_config), *scratch, "--cold")
     for name in ("tokenizer.json", "tokenizer_manifest.json"):
         assert (output / name).read_bytes() == (clean_output / name).read_bytes()
+    manifest_path = output / "tokenizer_manifest.json"
+    original = manifest_path.read_bytes()
+    manifest = json.loads(original)
+    manifest["sha256"] = "0" * 64
+    try:
+        manifest_path.write_text(json.dumps(manifest))
+        with pytest.raises(FileExistsError):
+            lab.run("tokenizer", "train", str(tokenizer_config), *scratch)
+    finally:
+        manifest_path.write_bytes(original)
     verify = ("tokenizer", "verify", str(export / "run.yaml"), "--json")
     cold = lab.json(*verify)
     assert lab.json(*verify, *scratch) == cold
