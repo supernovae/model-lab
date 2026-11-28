@@ -275,6 +275,21 @@ class MetadataStore:
         max_header_bytes=4 * 1024**2,
         max_record_bytes=8 * 1024**2,
     ):
+        return self.load_with_digest(
+            path,
+            max_input_bytes=max_input_bytes,
+            max_header_bytes=max_header_bytes,
+            max_record_bytes=max_record_bytes,
+        )[0]
+
+    def load_with_digest(
+        self,
+        path: Path,
+        *,
+        max_input_bytes: int,
+        max_header_bytes=4 * 1024**2,
+        max_record_bytes=8 * 1024**2,
+    ):
         """Parse JSON strictly; spill allowlisted inventory arrays without rewriting input."""
         for value in (max_input_bytes, max_header_bytes, max_record_bytes):
             if type(value) is not int or value <= 0:
@@ -308,7 +323,7 @@ class MetadataStore:
                 stable(stream)
                 if digest == cached[1] and _materialization_present(cached[2]):
                     self._loaded.move_to_end(key)
-                    return _metadata_view(cached[2])
+                    return _metadata_view(cached[2]), digest
                 stream.seek(0)
             if cached is not None:
                 self._loaded_header_bytes -= self._loaded.pop(key)[3]
@@ -319,6 +334,7 @@ class MetadataStore:
             )
             value = reader.read()
             stable(stream)
+            digest = hashed.digest.hexdigest()
             if reader.header <= _REUSED_HEADER_BYTES:
                 while self._loaded and (
                     len(self._loaded) >= _REUSED_INPUTS
@@ -328,7 +344,7 @@ class MetadataStore:
                     self._loaded_header_bytes -= previous[3]
                 self._loaded[key] = (
                     stamp,
-                    hashed.digest.hexdigest(),
+                    digest,
                     value,
                     reader.header,
                     self.next_identifier
@@ -336,8 +352,8 @@ class MetadataStore:
                     else None,
                 )
                 self._loaded_header_bytes += reader.header
-                return _metadata_view(value)
-            return value
+                return _metadata_view(value), digest
+            return value, digest
 
 
 def _spill_path(path):
@@ -591,6 +607,20 @@ def read_metadata(path: Path):
         else max(1, path.stat().st_size)
     )
     return store.load(path, max_input_bytes=limit)
+
+
+def read_metadata_with_digest(path: Path):
+    """Return the parsed metadata and SHA-256 of the exact bytes parsed."""
+    store = _ACTIVE_STORE.get()
+    if store is None:
+        raw = path.read_bytes()
+        return json.loads(raw), hashlib.sha256(raw).hexdigest()
+    limit = (
+        _MAX_INPUT_BYTES
+        if store.max_database_bytes is not None
+        else max(1, path.stat().st_size)
+    )
+    return store.load_with_digest(path, max_input_bytes=limit)
 
 
 def read_inventory_metadata(path: Path):

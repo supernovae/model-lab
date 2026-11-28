@@ -3233,23 +3233,9 @@ def verify_snapshot(
         and proof_store is not None
         and verification_mode == "verified_reuse"
     ):
-        from klab.experiments.artifacts import Artifact, verify_artifact
+        from klab.experiments.artifacts import verify_source_snapshot_artifact
 
-        manifest = read_metadata(path / "manifest.json")
-        verify_artifact(
-            Artifact(
-                kind="source_snapshot",
-                version=manifest["schema_version"],
-                producer="klab",
-                identifier=manifest["source_id"],
-                sha256=manifest["snapshot_sha256"],
-                path=str(path),
-            ),
-            path / "manifest.json",
-            proof_store=proof_store,
-            verification_mode=verification_mode,
-        )
-        return manifest
+        return verify_source_snapshot_artifact(path, proof_store=proof_store)
     return _verify_snapshot_cold(
         path,
         _staged=_staged,
