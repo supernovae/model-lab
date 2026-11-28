@@ -93,6 +93,8 @@ if TYPE_CHECKING:
     from klab.verification_proofs import ProofStore, VerificationMode
 
 ADAPTER_VERSION = "corpus-acquisition-v1"
+_ARCHIVE_RECEIPT_BYTES = 64 * 1024**2
+_ARCHIVE_RECEIPT_MEMBERS = 128
 _WIKIMEDIA_DECODE_STAGE = declare_stage("wikimedia member decode")
 _WIKIMEDIA_PARSE_STAGE = declare_stage("wikimedia member parse")
 
@@ -100,9 +102,9 @@ _WIKIMEDIA_PARSE_STAGE = declare_stage("wikimedia member parse")
 class _AcquisitionResources:
     """Logical file bytes and inode entries in this source's private staging tree.
 
-    Observe at every growth boundary before deletion. Expanded bytes are bytes
-    returned by the JSONL decompressor, including a rejected overlong line;
-    Parquet has no equivalent stream reading and reports unavailable explicitly.
+    Track growth before files are removed. Expanded bytes are bytes returned
+    by the decompressor, including rejected data. Parquet has no equivalent
+    stream reading and reports unavailable explicitly.
     """
 
     def __init__(
@@ -162,9 +164,12 @@ class _AcquisitionResources:
             self.status = "complete"
             self.persist()
 
-    def observe(self) -> None:
+    def check_storage(self) -> None:
         if self.budget is not None and self.budget.observes_storage:
             self.budget.check_disk(self.root, 0)
+
+    def observe(self) -> tuple[int, int]:
+        self.check_storage()
         try:
             root_info = self.root.lstat()
         except OSError as error:
@@ -181,9 +186,13 @@ class _AcquisitionResources:
                 inodes += 1
                 if stat.S_ISREG(info.st_mode):
                     sizes += info.st_size
+        self.record_peak(sizes, inodes)
+        self.persist()
+        return sizes, inodes
+
+    def record_peak(self, sizes: int, inodes: int) -> None:
         self.peak_bytes = max(self.peak_bytes, sizes)
         self.peak_inodes = max(self.peak_inodes, inodes)
-        self.persist()
 
     @staticmethod
     def _unavailable(error: OSError) -> None:
@@ -276,19 +285,19 @@ def _copy_stream(
     source: Any,
     target: Path,
     remaining: int,
-    resources: _AcquisitionResources | None = None,
     *,
     exact: bool = False,
     hash_chunk: Callable[[bytes], None] | None = None,
     on_written: Callable[[int], None] | None = None,
+    on_growth: Callable[[int], object] | None = None,
 ) -> tuple[str, int]:
     target.parent.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
     size = 0
     limit = remaining if exact else remaining + 1
     with target.open("xb") as output:
-        if resources is not None:
-            resources.observe()
+        if on_growth is not None:
+            on_growth(size)
         while size < limit and (chunk := source.read(min(1024 * 1024, limit - size))):
             size += len(chunk)
             if size > remaining:
@@ -297,9 +306,9 @@ def _copy_stream(
             if hash_chunk is not None:
                 hash_chunk(chunk)
             output.write(chunk)
-            if resources is not None:
+            if on_growth is not None:
                 output.flush()
-                resources.observe()
+                on_growth(size)
         if exact and size != remaining:
             raise ValueError("source ended before declared size")
         output.flush()
@@ -2079,9 +2088,9 @@ def _download_wikimedia(
             response,
             compressed,
             spec.max_compressed_bytes,
-            resources,
             hash_chunk=source_sha1.update,
             on_written=record_copy,
+            on_growth=lambda _: resources.observe(),
         )
     resources.observe()
     if spec.expected_sha256 and digest != spec.expected_sha256.lower():
@@ -2629,7 +2638,9 @@ def _download_pinned(
         with urllib.request.build_opener().open(request, timeout=60) as response:
             if urlparse(response.url).scheme not in ("http", "https"):
                 raise ValueError("pinned download redirect has unsafe scheme")
-            digest, size = _copy_stream(response, target, limit, resources)
+            digest, size = _copy_stream(
+                response, target, limit, on_growth=lambda _: resources.observe()
+            )
         if digest != expected_sha256:
             raise ValueError(f"pinned download SHA-256 mismatch: {key}")
         if parts is not None:
@@ -2773,6 +2784,10 @@ def _acquire_archive(
     names: set[str] = set()
     parents: set[str] = set()
     scanned = 0
+    selected_bytes = 0
+    checkpoint_bytes = 0
+    checkpoint_members = 0
+    starting_bytes, starting_inodes = resources.observe()
 
     def selected(member: str) -> bool:
         return any(
@@ -2791,14 +2806,31 @@ def _acquire_archive(
             raise ValueError(f"archive member exceeds max_member_bytes: {member}")
         names.add(member)
         parents.update(ancestors)
-        return min(
-            spec.max_member_bytes, spec.max_bytes - sum(i["size"] for i in inventory)
+        return min(spec.max_member_bytes, spec.max_bytes - selected_bytes)
+
+    def record_growth(member_bytes: int) -> None:
+        nonlocal checkpoint_bytes, checkpoint_members
+        # The pinned body and staging root stay in place during extraction.
+        # Each opened output adds one file and its previously unseen parents.
+        written_bytes = selected_bytes + member_bytes
+        resources.record_peak(
+            starting_bytes + written_bytes, starting_inodes + len(names) + len(parents)
         )
+        resources.check_storage()
+        if (
+            written_bytes - checkpoint_bytes >= _ARCHIVE_RECEIPT_BYTES
+            or len(names) - checkpoint_members >= _ARCHIVE_RECEIPT_MEMBERS
+        ):
+            resources.persist()
+            checkpoint_bytes = written_bytes
+            checkpoint_members = len(names)
 
     def copy(stream: Any, member: str, limit: int) -> None:
+        nonlocal selected_bytes
         digest, size = _copy_stream(
-            stream, staging / "files" / member, limit, resources
+            stream, staging / "files" / member, limit, on_growth=record_growth
         )
+        selected_bytes += size
         inventory.append({"path": member, "sha256": digest, "size": size})
 
     try:
@@ -3027,7 +3059,10 @@ def _acquire_pdf(
             if len(text) > spec.max_text_bytes - text_bytes:
                 raise ValueError("PDF extracted text exceeds max_text_bytes")
             digest, written = _copy_stream(
-                io.BytesIO(text), target, len(text), resources
+                io.BytesIO(text),
+                target,
+                len(text),
+                on_growth=lambda _: resources.observe(),
             )
             parts.commit(document, digest, written, pages)
         else:

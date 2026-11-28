@@ -534,6 +534,12 @@ absolute path or `..` refuses the whole archive; a selected member that is a
 symbolic link, hard link, device, sparse or encrypted file is refused, and two
 selected members may not share or nest inside one path. The snapshot records
 each member's path, size and SHA-256 and the archive's digest and size.
+Extraction counts staging bytes and inodes as files grow and checks the
+completed staging tree before publication. During extraction it persists
+diagnostic resource counters when 128 more members have been opened or
+64 MiB more have been written. A hard stop can leave the last periodic
+reading. Completion and handled errors persist the latest counters. The
+observable storage floor is still checked at file creation and after writes.
 `admission-draft` writes one decision per member, as for Git files, and
 `split-inventory` gives each member the family hint `archive-member:SOURCE:PATH`.
 
@@ -2785,7 +2791,7 @@ the verification work by the inputs and outputs each trial exercises.
 
 | Batch | Remaining validation | Acceptance evidence |
 | --- | --- | --- |
-| Acquisition through release | Extend the [measured Git and archive restart trials](design/corpus-workarea.md#interrupted-transfer-and-file-selection) to wider dump ranges and address the profiled archive staging overhead. Run the outstanding native index, duplicate-group, family split and finalization faults on the retained workload, including remaining unmeasured verification and publication boundaries. Profile the held-out template screen and the biggest replay units. Include slower storage where practical. | State the largest replayed range, group, sort, transfer or publication step. Compare the resumed release and audit outputs with an uninterrupted run and retain the corrupt-checkpoint refusals. |
+| Acquisition through release | Extend the [measured Git and archive restart trials](design/corpus-workarea.md#interrupted-transfer-and-file-selection) to wider dump ranges. Run the outstanding native index, duplicate-group, family split and finalization faults on the retained workload, including remaining unmeasured verification and publication boundaries. Profile the held-out template screen and the biggest replay units. Include slower storage where practical. | State the largest replayed range, group, sort, transfer or publication step. Compare the resumed release and audit outputs with an uninterrupted run and retain the corrupt-checkpoint refusals. |
 | Release through prepared training inputs | Run the ordinary preparation commands on the pinned release and one plain local workload. Interrupt encoding, final assembly and the release-to-prepared handoff. Compare contiguous and referenced preparation and loading on the same schedule. Measure native snapshot replay, pinned tokenizer verification and the replay cost of the native fit call. | Record reused files and ranges, bytes read and rewritten, and identical tokens, masks, selected counts and schedule order. Identify any full fit, source scan or finalization step that still exceeds its intended replay bound. |
 | Prepared inputs through training and results | Verify recovery of model, optimizer, RNG and data-order state in a supported supervised training run. Link the device-layout evidence from [#516](https://github.com/supernovae/model-lab/issues/516). Measure the replay units for warmup, evaluation and probes, post-training objectives and weight export. | Compare uninterrupted and resumed state and outputs at the declared recovery granularity. Record the observed maximum lost work, checkpoint overhead, scratch and retention, and the progress and refusal evidence for each path. |
 

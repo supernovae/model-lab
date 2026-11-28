@@ -610,8 +610,8 @@ stops left 861 complete files totaling 4,470,328 bytes before retry.
 Archive retries after the body and selection stops read 44.33 MB and
 42.22 MB logically in the acquiring process, respectively. Both peaked at
 20.41 MB of staged files and below 93 MiB resident on each filesystem.
-The archive copy path observes staging and syncs its resource journal
-repeatedly while extracting files.
+At that revision, the archive copy path observed staging and synced its
+resource journal repeatedly while extracting files.
 A separate instrumented tmpfs run of the same archive spent 12.56 s of
 13.50 s in 3,452 staging observations. Each observation walks the current
 staging tree. Walking the growing tree repeatedly makes the entry visits
@@ -640,6 +640,54 @@ observations.
 uv run --locked --no-sync python tools/benchmark_acquisition_replay.py --interrupt-at mid-body --size-mib 64
 uv run --locked --no-sync python tools/benchmark_acquisition_replay.py --interrupt-at mid-selection --size-mib 64
 ```
+
+#### Streaming archive staging accounting
+
+The archive records staging growth from streamed write lengths and new paths,
+with filesystem checks before extraction and at completion. A running byte
+total enforces the selection cap. Intermediate resource readings are
+persisted by bytes written or members opened, and live free-space floor
+checks remain in the copy path for observational storage. The resource
+receipts describe staging usage. The verified body and complete derivation
+remain the acquisition restart boundaries.
+
+The paired trials repacked the same pinned Kubernetes tree, stopped after
+861 selected files and retried from the verified body. The table gives
+wall time from single before-and-after trials against Lab `e316b428`
+with the host page cache left in place.
+
+| Attempt | NVMe before / after | Rotational ZFS before / after |
+| --- | ---: | ---: |
+| Uninterrupted acquisition | 65.73 / 8.78 s | 91.53 / 18.34 s |
+| Started through the selection stop | 22.61 / 3.56 s | 41.56 / 9.03 s |
+| Retry after the selection stop | 71.56 / 7.95 s | 92.48 / 18.00 s |
+
+On NVMe, acquisition CPU time on retry dropped from 21.35 s to 1.42 s.
+Device writes fell from 35.20 MB to 21.15 MB and logical reads stayed
+near 42.22 MB.
+The retry made three whole-tree observations and 18 resource journal
+writes, down from 3,446 and 3,448. The selected inventory digest, the
+20.41 MB staging peak, 1,918 staging inodes and 19.01 MB of expanded data
+matched across revisions. Within each revision, clean and resumed snapshot
+identities matched.
+A repeat of the damaged-body fault rejected the checkpoint before
+publication. Restoring the pinned body published the clean inventory.
+
+On the 64 MiB synthetic archive, the three-run median after a selection
+stop fell from 0.526 s to 0.290 s and whole-tree observations fell from
+514 to three. The interrupted-body retry fell from 0.541 s to 0.325 s and
+made one request for the pinned body in both revisions. The payload inventory
+and peak staging bytes matched. A separate 72 MiB single-member tmpfs
+trial stopped after writing 65 MiB. The journal retained the 64 MiB
+reading and retry verified the complete member without another request.
+A fresh tmpfs acquisition of 12,000 synthetic 4 KiB members in 120
+directories took 3.40 s and peaked at 98.68 MB of staged files. It made
+52 staging observations, including those while downloading the body.
+
+New snapshots record the updated acquisition implementation digest.
+Existing verified immutable snapshots can still be used. The source snapshot,
+release and export verification authorities rotate; the independent file and
+release inventory hash authorities keep their identities.
 
 #### Wikimedia stream and member recovery
 
