@@ -41,7 +41,7 @@ from klab.corpus.release_members import (
     shared_members,
     shared_payload_receipt_hit,
 )
-from klab.corpus.release_receipt import lookup
+from klab.corpus.release_receipt import lookup, lookup_freeze_handoff
 from klab.corpus.release_verify import (
     current_settings,
     scratch_location,
@@ -289,6 +289,7 @@ def _verification_step(
     scratch: Path,
     *,
     placement_pending: bool,
+    handoff_build: Path | None,
 ) -> dict[str, Any]:
     settings = current_settings()
     kind = step.removeprefix("verify_")
@@ -304,9 +305,6 @@ def _verification_step(
     }
     if observed := verification_scratch_observation(scratch, artifact_id):
         result["prior_scratch_observation"] = observed
-    if placement_pending:
-        return {**result, "method": "after_placement"}
-
     if (
         settings.proof_store is not None
         and settings.verification_mode == "verified_reuse"
@@ -316,15 +314,35 @@ def _verification_step(
         def dependency_paths():
             return list(snapshot_dependencies(root, filename))
 
-        if lookup(
+        if (
+            not placement_pending
+            and lookup(
+                settings.proof_store,
+                kind,
+                root,
+                artifact_id,
+                dependency_paths,
+                skip_index_on_missing=True,
+            ).hit
+        ):
+            return {**result, "method": "receipt", "scratch_bytes": 0}
+        if handoff_build is not None and lookup_freeze_handoff(
             settings.proof_store,
-            kind,
+            handoff_build,
             root,
             artifact_id,
-            dependency_paths,
-            skip_index_on_missing=True,
-        ).hit:
-            return {**result, "method": "receipt", "scratch_bytes": 0}
+            lambda: list(
+                snapshot_dependencies(
+                    root,
+                    "manifest.json"
+                    if (root / "manifest.json").is_file()
+                    else "build.json",
+                )
+            ),
+        ):
+            return {**result, "method": "build_handoff", "scratch_bytes": 0}
+    if placement_pending:
+        return {**result, "method": "after_placement"}
     if (
         settings.scratch_dir is not None
         and settings.verification_mode == "verified_reuse"
@@ -364,6 +382,9 @@ def _inspect_verification(
                 manifest if verify_build else release,
                 scratch,
                 placement_pending=placement_pending,
+                handoff_build=build
+                if step == "verify_staged_release" and not actions
+                else None,
             )
         )
     return {
@@ -509,7 +530,7 @@ def plan_freeze(
                 actions,
             )
             verification["verification_inspection"] = inspection
-            if all(step["method"] == "receipt" for step in inspection["steps"]):
+            if all(step["scratch_bytes"] == 0 for step in inspection["steps"]):
                 scratch_bytes = 0
         return {
             **base,

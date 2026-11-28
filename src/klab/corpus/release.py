@@ -3603,7 +3603,12 @@ def _freeze(
     freeze that stopped part way finds the staging directory on the next run and
     authenticates it before publication.
     """
-    from klab.corpus.release_receipt import fingerprint
+    from klab.corpus.preparation_inputs import local_scope
+    from klab.corpus.release_receipt import (
+        fingerprint,
+        freeze_handoff_index,
+        record_freeze_handoff,
+    )
 
     releases = Path(work_root) / "corpora" / build_dir.parent.parent.name / "releases"
     staging = releases / f".freezing-{build_dir.name}"
@@ -3694,10 +3699,23 @@ def _freeze(
             if projected_spans
             else verify_span_projection(parts, payload["files"][SPAN_MEMBER])
         )
+    handoff = None
+    if (
+        proof_store is not None
+        and not placement.shared
+        and not parts
+        and build_dir.parent == releases.parent / "builds"
+        and local_scope(build) is None
+    ):
+        dependencies = list(snapshot_dependencies(build_dir, "build.json"))
+        handoff = freeze_handoff_index(build_dir, dependencies)
     # A file written between verifying the build and renaming it would be
     # published unverified; the stat index is what notices.
     if fingerprint(build_dir, "build.json") != before:
         raise ValueError("build changed while it was being verified")
+    if handoff is not None:
+        assert proof_store is not None
+        record_freeze_handoff(proof_store, build_dir, release_id, dependencies, handoff)
     releases.mkdir(parents=True, exist_ok=True)
     from klab.safe_io import rename_noreplace
 
@@ -3734,7 +3752,7 @@ def _publish(
     `verified` says the staged files are the ones just verified. A resumed freeze
     needs a check of the staging path itself before publishing.
     """
-    from klab.corpus.release_receipt import stat_index
+    from klab.corpus.release_receipt import lookup_freeze_handoff, stat_index
     from klab.result_publication import sync_directory
     from klab.safe_io import rename_noreplace
 
@@ -3769,14 +3787,15 @@ def _publish(
             raise ValueError("retry the staged release with the same freeze options")
         sync_directory(build_dir)
         manifest_path = staging / "manifest.json"
+        if manifest_path.is_symlink():
+            raise ValueError("symlinked staged release manifest")
         if manifest_path.exists():
             if manifest_path.read_bytes() != sealed:
                 raise ValueError("staged release manifest differs from its build")
         else:
             _write_durably(manifest_path, sealed)
-        if shared_placement:
-            sync_directory(staging)
-            sync_directory(releases)
+        sync_directory(staging)
+        sync_directory(releases)
         shared = (
             publish_shared_members(
                 staging,
@@ -3818,6 +3837,20 @@ def _publish(
         # memo of releases whose paths must still exist when the call returns.
         staged_path = staging.absolute()
         dependencies = list(snapshot_dependencies(staged_path, "manifest.json"))
+
+        def verified_handoff() -> bool:
+            return (
+                not shared_placement
+                and proof_store is not None
+                and lookup_freeze_handoff(
+                    proof_store,
+                    build_dir,
+                    staged_path,
+                    release_id,
+                    lambda: dependencies,
+                )
+            )
+
         _, generation = receipt_first(
             "staged_release",
             staged_path,
@@ -3834,6 +3867,7 @@ def _publish(
                 checked_shared=shared.checked,
             ),
             lambda: None,
+            verified_handoff=verified_handoff,
         )
     for entry in sorted(staging.rglob("*"), reverse=True):
         if entry.is_dir():

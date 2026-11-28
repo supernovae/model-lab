@@ -51,7 +51,13 @@ def verifier_digest(kind: str) -> str:
     screen, the trainer or the command line does not make a release unverified,
     and editing anything that verification runs does.
     """
-    if kind in {"stage_output", "raw_replay", "staged_release", "shared_payload"}:
+    if kind in {
+        "stage_output",
+        "raw_replay",
+        "staged_release",
+        "shared_payload",
+        "freeze_handoff",
+    }:
         return verifier_digest("release")
     from klab.verifier_authority import CHAT_RENDERER_MODULES, SHARED, scoped_modules
 
@@ -69,7 +75,9 @@ def verifier_digest(kind: str) -> str:
     )
 
 
-def stat_index(roots: list[Path], *, strict: bool = True) -> tuple[str, int]:
+def stat_index(
+    roots: list[Path], *, strict: bool = True, freeze_root: bool = False
+) -> tuple[str, int]:
     """Digest and entry count of the stat index of every file under `roots`.
 
     Raises Untrustable for anything that is neither a file nor a directory and,
@@ -77,8 +85,9 @@ def stat_index(roots: list[Path], *, strict: bool = True) -> tuple[str, int]:
     hard link, an entry not owned by this user or one that others may write.
     """
     digest, count, owner = hashlib.sha256(), 0, os.getuid()
-    for root in roots:
-        digest.update(canonical_json(str(root)))
+    for number, root in enumerate(roots):
+        renamed = freeze_root and number == 0
+        digest.update(canonical_json("freeze-payload" if renamed else str(root)))
         pending: list[tuple[Path, str]] = [(root, ".")]
         while pending:
             path, label = pending.pop()
@@ -90,23 +99,24 @@ def stat_index(roots: list[Path], *, strict: bool = True) -> tuple[str, int]:
                 raise Untrustable(f"{path} is not private to this user")
             if strict and not directory and info.st_nlink != 1:
                 raise Untrustable(f"{path} has another hard link")
-            digest.update(
-                canonical_json(
-                    [
-                        label,
-                        info.st_dev,
-                        info.st_ino,
-                        info.st_mode,
-                        info.st_size,
-                        info.st_mtime_ns,
-                        info.st_ctime_ns,
-                    ]
-                )
-            )
+            stamp = [label, info.st_dev, info.st_ino, info.st_mode]
+            # Freeze swaps the control manifests and renames the top directory.
+            # Its inode stays fixed. Descendant and dependency generations stay exact.
+            if not (renamed and label == "."):
+                stamp.extend((info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+            digest.update(canonical_json(stamp))
             count += 1
             if directory:
                 with os.scandir(path) as children:
-                    names = sorted(child.name for child in children)
+                    names = sorted(
+                        child.name
+                        for child in children
+                        if not (
+                            renamed
+                            and label == "."
+                            and child.name in {"build.json", "manifest.json"}
+                        )
+                    )
                 pending.extend(
                     (path / name, name if label == "." else f"{label}/{name}")
                     for name in reversed(names)
@@ -136,6 +146,55 @@ def _say(message: str) -> None:
     echo = current_settings().echo
     if echo is not None:
         print(message, file=echo, flush=True)
+
+
+def freeze_handoff_index(root: Path, dependencies: list[Path]) -> str | None:
+    """Fingerprint the verified inline build across freeze's own metadata changes."""
+    try:
+        return stat_index([root, *dependencies], freeze_root=True)[0]
+    except (OSError, Untrustable) as error:
+        _say(f"freeze handoff: files not receipt-eligible ({error})")
+        return None
+
+
+def record_freeze_handoff(
+    store: ProofStore,
+    build: Path,
+    release_id: str,
+    dependencies: list[Path],
+    index: str,
+) -> None:
+    kind = "freeze_handoff"
+    try:
+        published = store.publish(
+            _receipt_path(store, kind, build, release_id),
+            _payload(kind, build, release_id, dependencies, index),
+        )
+    except OSError as error:
+        _say(f"freeze handoff {release_id[:12]}: no receipt recorded ({error})")
+        return
+    if not published:
+        _say(
+            f"freeze handoff {release_id[:12]}: no receipt recorded (store unavailable)"
+        )
+
+
+def lookup_freeze_handoff(
+    store: ProofStore,
+    build: Path,
+    root: Path,
+    release_id: str,
+    dependencies: Callable[[], list[Path]],
+) -> bool:
+    kind = "freeze_handoff"
+    proof = store.load(_receipt_path(store, kind, build, release_id))
+    if proof is None or proof.get("verifier") != verifier_digest(kind):
+        return False
+    paths = dependencies()
+    index = freeze_handoff_index(root, paths)
+    return index is not None and proof == _payload(
+        kind, build, release_id, paths, index
+    )
 
 
 class Lookup(NamedTuple):
@@ -249,6 +308,8 @@ def receipt_first(
     verification_mode: VerificationMode,
     verify: Callable[[], Any],
     reused: Callable[[], Any],
+    *,
+    verified_handoff: Callable[[], bool] | None = None,
 ) -> tuple[Any, str]:
     """Return `reused()` and the files' fingerprint, running `verify` only without a receipt.
 
@@ -269,11 +330,12 @@ def receipt_first(
         return reused(), found.index[0]
     before = found.index or stat_index([root, *dependencies], strict=False)
     started = time.monotonic()
-    verified = verify()
+    handed_off = reuse and verified_handoff is not None and verified_handoff()
+    verified = reused() if handed_off else verify()
     if proof_store is not None:
         record(proof_store, kind, root, identity, dependencies, index=before)
+    method = "by build handoff" if handed_off else "from the bytes"
     _say(
-        f"{kind} {identity[:12]}: verified from the bytes in "
-        f"{time.monotonic() - started:.0f}s"
+        f"{kind} {identity[:12]}: verified {method} in {time.monotonic() - started:.1f}s"
     )
     return verified, before[0]

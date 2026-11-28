@@ -7,7 +7,7 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,8 +18,10 @@ import yaml
 from klab.canonical import canonical_digest, canonical_json
 from klab.config.loading import load_config, load_tokenizer_config
 from klab.config.models import DatasetConfig, RunConfig, TokenizerTrainConfig
+from klab.corpus.release_receipt import Untrustable, stat_index, verifier_digest
 from klab.corpus.release_verify import current_settings
 from klab.corpus.shards import declare_stage, plan_ranges, run_sharded
+from klab.result_publication import sync_directory
 from klab.safe_io import rename_noreplace, write_canonical_json
 from klab.training.manifest import sha256_file
 
@@ -154,6 +156,77 @@ def split_stats(path: Path, view: str) -> tuple[int, int]:
         count += kept
         size += rendered
     return count, size
+
+
+def _input_measurement(
+    release: ReleaseReader,
+    phase: str,
+    members: list[Path],
+    measure: Callable,
+    proof_store: ProofStore | None,
+    verification_mode: VerificationMode,
+):
+    """Reuse a completed census across export requests for the same inputs."""
+    if proof_store is None:
+        return measure(*members)
+    scope = [
+        "corpus_export_measurement",
+        str(release.root),
+        release.manifest["release_id"],
+        phase,
+    ]
+    path = proof_store.directory / f"export-input-{canonical_digest(scope)}.json"
+    echo = current_settings().echo
+    try:
+        index, _ = stat_index(members)
+    except (OSError, Untrustable) as error:
+        if echo is not None:
+            print(f"export {phase}: no measurement receipt ({error})", file=echo)
+        return measure(*members)
+    binding = {
+        "scope": scope,
+        "verifier": verifier_digest("export"),
+        "index_sha256": index,
+    }
+    if verification_mode == "verified_reuse":
+        saved = proof_store.load(path)
+        if saved is not None and saved.get("binding") == binding:
+            if echo is not None:
+                print(f"export {phase}: reused completed measurement", file=echo)
+            return saved["result"]
+    result = measure(*members)
+    if stat_index(members, strict=False)[0] != index:
+        raise ValueError(f"export {phase} inputs changed during measurement")
+    try:
+        recorded = proof_store.publish(path, {"binding": binding, "result": result})
+    except OSError:
+        recorded = False
+    if not recorded and echo is not None:
+        print(f"export {phase}: measurement receipt unavailable", file=echo)
+    return result
+
+
+def _export_split_stats(release, view, split, proof_store, verification_mode):
+    records, size = _input_measurement(
+        release,
+        f"{view}/{split}",
+        [release.member(f"{view}/{split}.jsonl")],
+        lambda path: split_stats(path, view),
+        proof_store,
+        verification_mode,
+    )
+    return records, size
+
+
+def _export_licenses(release, proof_store, verification_mode):
+    return _input_measurement(
+        release,
+        "document licenses",
+        [release.member("sources.json"), release.member("documents.jsonl")],
+        release_licenses,
+        proof_store,
+        verification_mode,
+    )
 
 
 def _write_yaml(path: Path, value: object) -> None:
@@ -311,10 +384,11 @@ def _publish_export(
         if found.hit:
             reused_index = found.index
     if reused_index is None:
-        counts = [split_stats(path, view) for path in (train, validation)]
-        licenses = release_licenses(
-            release.member("sources.json"), release.member("documents.jsonl")
-        )
+        counts = [
+            _export_split_stats(release, view, split, proof_store, verification_mode)
+            for split in ("train", "validation")
+        ]
+        licenses = _export_licenses(release, proof_store, verification_mode)
     else:
         verified = json.loads(sidecar_path.read_bytes())
         counts = [
@@ -388,7 +462,9 @@ def _publish_export(
             _write_yaml(staging / "run.yaml", run_payload)
             write_canonical_json(staging / "export.json", sidecar, exclusive=True)
             release.require_unchanged()
+            sync_directory(staging)
             rename_noreplace(staging, destination)
+            sync_directory(destination.parent)
 
     expected = {
         sidecar_path: canonical_json(sidecar) + b"\n",
@@ -550,11 +626,17 @@ def _verify_release_export_cold(
         proof_store=proof_store,
         verification_mode=verification_mode,
     ) as release:
-        return _verify_export_members(dataset, release, dataset.corpus_export_path)
+        return _verify_export_members(
+            dataset, release, dataset.corpus_export_path, proof_store, verification_mode
+        )
 
 
 def _verify_export_members(
-    dataset: DatasetConfig, release: ReleaseReader, export_dir: Path
+    dataset: DatasetConfig,
+    release: ReleaseReader,
+    export_dir: Path,
+    proof_store: ProofStore | None,
+    verification_mode: VerificationMode,
 ) -> dict[str, object]:
     manifest = release.manifest
     export_bytes = (export_dir / "export.json").read_bytes()
@@ -592,10 +674,7 @@ def _verify_export_members(
             str(manifest["release_id"]),
             view,
         )
-        or dataset.license
-        != release_licenses(
-            release.member("sources.json"), release.member("documents.jsonl")
-        )
+        or dataset.license != _export_licenses(release, proof_store, verification_mode)
     ):
         raise ValueError("corpus export request or license mismatch")
     config_digests = {}
@@ -624,7 +703,9 @@ def _verify_export_members(
         expected = release.member(f"{view}/{split}.jsonl")
         if path is None or path.resolve() != expected.resolve():
             raise ValueError(f"corpus export {split} split path mismatch")
-        records, rendered_bytes = split_stats(expected, view)
+        records, rendered_bytes = _export_split_stats(
+            release, view, split, proof_store, verification_mode
+        )
         counts.append((records, rendered_bytes))
         count = (
             dataset.train_max_documents
