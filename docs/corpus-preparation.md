@@ -2528,12 +2528,15 @@ klab --work-dir WORK corpus audit RELEASE --scratch-dir /fast/disk --workers 16
   For published source snapshots that verify files by SHA-256, a receipt-backed
   retry reuses completed file checks of at least 64 MiB at the same path and
   file generation. A complete snapshot receipt still requires the snapshot's
-  declared inventory and adapter checks. The receipt-backed path reuses one
-  decoded manifest for identity and dependency binding, then independently
-  hashes the manifests again and checks their filesystem generations before
-  returning. Release verification retains the declarations and file inventories
-  for replay. It retains retrieval evidence for releases that declare
-  record-admission checks.
+  declared inventory and adapter checks. Its verifier scope follows Corpus
+  snapshot dependencies and includes the PDF extraction program and its
+  bounded launcher. Model and optimizer edits can reuse snapshot receipts.
+  The receipt-backed path uses the captured manifest for identity and
+  dependency binding and for comparison with the cold verifier's result on a
+  miss. It then independently hashes the bound manifests and checks their
+  filesystem generations before returning. Release verification retains the
+  declarations and file inventories for replay. It retains retrieval evidence
+  for releases that declare record-admission checks.
   Wikimedia verification uses its own replay checks, and an explicit cold
   check reads the evidence again.
 
@@ -3147,6 +3150,37 @@ pass read all 1.22 GB. The signed file proof was 1,642 bytes on the fixture.
 These results cover snapshot verification before signed prefix recovery.
 Snapshots verified through the file inventory now share the large-file
 recovery path described below.
+
+##### Snapshot receipts across model edits
+
+Two retained Workshop snapshots were copied to private NVMe scratch. One
+contained 3,812 Git documentation files. The other contained one 4.06 GB
+row shard with a 223 MB manifest. Each timed verification used a separate
+process and the bounded metadata store with a 1 GiB database cap. The files
+were already in cache. A trial deleted just the complete snapshot receipt
+from the private proof store, leaving member SHA-256 checkpoints in place.
+The other trial changed the AdamW peak learning-rate validator after a
+snapshot receipt had been recorded.
+
+| Snapshot | Logical reads after model edit, prior vs scoped | Logical reads on receipt miss, prior vs scoped | Peak RSS on receipt miss, prior vs scoped |
+| --- | ---: | ---: | ---: |
+| Git documentation | 35.2 MB vs 4.2 MB | 34.5 MB vs 29.3 MB | 89 MiB vs 86 MiB |
+| 4.06 GB row shard | 1.17 GB vs 447 MB | 1.17 GB vs 674 MB | 771 MiB vs 79 MiB |
+
+Both model-edit trials reused the scoped snapshot receipt. Wall times
+after the edit went from 1.64 s to 0.61 s for Git and from 26.89 s to
+23.28 s for the row shard. The member hash receipt already covered the
+row shard in the prior model-edit trial, so the saving came from avoiding
+the repeated snapshot checks. All trials reported zero device reads. The
+row trials held about 267 MB of named SQLite scratch. Snapshot identities
+matched for every trial. On a receipt miss the row shard took 27.60 s on
+the prior code and 24.67–34.93 s in two trials with the scoped verifier.
+The slower trial ran alongside the local test suite. Both scoped trials
+read the same number of bytes.
+
+The shared verifier-source update refreshes affected receipts on next use.
+The completed-preparation producer key and prepared-cache identity match
+the previous revision, so their existing payloads remain selectable.
 
 #### Inventory hash recovery measurements
 

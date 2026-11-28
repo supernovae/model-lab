@@ -1203,6 +1203,7 @@ def test_admission_reuses_verified_snapshot_and_rejects_changed_bytes(
 ) -> None:
     from klab.corpus import acquisition, release_verify
     from klab.corpus.admission_draft import draft_admission_manifest
+    from klab.corpus.bounded_metadata import metadata_operation
     from klab.experiments import artifacts
     from klab.training import manifest
     from klab.verification_proofs import ProofStore
@@ -1259,7 +1260,21 @@ def test_admission_reuses_verified_snapshot_and_rejects_changed_bytes(
             raise RuntimeError("stopped during snapshot hashes")
         return observe(path, *args, **kwargs)
 
-    with release_verify.verification_settings(workers=1):
+    read_text = Path.read_text
+
+    def bounded_manifest(path, *args, **kwargs):
+        if path == snapshot / "manifest.json":
+            pytest.fail(
+                "snapshot receipt miss read the manifest outside the bounded store"
+            )
+        return read_text(path, *args, **kwargs)
+
+    with (
+        release_verify.verification_settings(workers=1),
+        metadata_operation(work / "metadata-scratch"),
+        monkeypatch.context() as tracking,
+    ):
+        tracking.setattr(Path, "read_text", bounded_manifest)
         with monkeypatch.context() as fault:
             fault.setattr(manifest, "sha256_file", stop_after_one)
             with pytest.raises(RuntimeError, match="stopped during snapshot hashes"):
@@ -1308,11 +1323,23 @@ def test_admission_reuses_verified_snapshot_and_rejects_changed_bytes(
     first = draft_admission_manifest(
         project, work, template, document, work / "first.json"
     )
+    from klab.config import models
+
+    model_source = Path(models.__file__)
+    read_bytes = Path.read_bytes
     with monkeypatch.context() as patch:
+        patch.setattr(
+            Path,
+            "read_bytes",
+            lambda path: (
+                read_bytes(path)
+                + (b"\n# edited model config" if path == model_source else b"")
+            ),
+        )
         patch.setattr(
             acquisition,
             "_verify_snapshot_cold",
-            lambda *args, **kwargs: pytest.fail("verified snapshot was read again"),
+            lambda *args, **kwargs: pytest.fail("model edit repeated snapshot checks"),
         )
         second = draft_admission_manifest(
             project, work, template, document, work / "second.json"

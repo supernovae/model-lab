@@ -18,17 +18,6 @@ from klab.canonical import canonical_digest
 AUTHORITY_SCHEMA = 2
 _COMMON = ("__init__", "verification_proofs", "verifier_authority", "training.manifest")
 _ARTIFACT = ("experiments.artifacts",)
-_CORPUS = (
-    "config.models",
-    "corpus.project",
-    "corpus.provenance",
-    "corpus.rights",
-    "corpus.pipeline",
-    "corpus.large_build",
-    "corpus.release",
-    "corpus.acquisition",
-    "data.conversations",
-)
 
 # These are verifier entry points, not an exhaustive manually maintained graph.
 # Static imports from them and their imported semantic helpers are discovered
@@ -66,7 +55,6 @@ _CLOSURES: dict[str, tuple[str, ...]] = {
         "model.inspection",
         "config.models",
     ),
-    "source_snapshot": _ARTIFACT + _CORPUS,
     "checkpoint": _ARTIFACT
     + (
         "training.checkpoints",
@@ -141,10 +129,6 @@ _OPERATIONAL_EDGES = frozenset({("corpus.tokenizer_bakeoff", "corpus.cli")})
 
 def _excluded_edges(kind: str) -> frozenset[tuple[str, str]]:
     result = _COMMON_EXCLUDED_EDGES | _OPERATIONAL_EDGES
-    if kind == "source_snapshot":
-        # Snapshot verification needs worker identity schemas transitively,
-        # not the package's convenience exports for dispatch and transport.
-        result |= {("workers", "workers.transport")}
     if kind == "file":
         result |= _ARRAY_EXCLUDED_EDGES
     if kind in _ARTIFACT_BRANCHES:
@@ -169,15 +153,11 @@ _EXCLUSION_SIGNATURES: dict[tuple[str, str], str] = {
     (
         "experiments.artifacts",
         "data.sources",
-    ): "27a9d26b825f48657ee046a98ff97dcd694dc5ca33d4e8064221ebbb44b3a06d",
+    ): "baaa1f9b72bdf6870c7c77ed867db75006b0abe6e4d666d8c3e1cbb775e6a625",
     (
         "data.packing",
         "corpus.mixture",
     ): "2880db1ef7eac9b156952464510711cb1709fe38dc865ba48c55e78cb33be155",
-    (
-        "workers",
-        "workers.transport",
-    ): "f9718ddb7cc69bf564b2455a22315ed442d7ee8885208060415a159caaa10084",
     (
         "data.packing",
         "data.tokenizer",
@@ -245,15 +225,15 @@ _EXCLUSION_SIGNATURES: dict[tuple[str, str], str] = {
     (
         "experiments.artifacts",
         "corpus.acquisition",
-    ): "3369670fe918831ba9d99fb4a2d084a9ea9fc55d0469ee862062a7d47c699c48",
+    ): "318799787551f5e3cdabf057d3c4b32fca4b54c343350ee8ce5bf5cbcc7b1075",
     (
         "experiments.artifacts",
         "corpus.export",
-    ): "9b66ea978d6e70a0916337303e2380c80fee858efd7a0fdb03a5c451299d68a1",
+    ): "1a271c7808693bfab77ae37be6bccdbd5e8bf546606a7600c37f18aed6a059b8",
     (
         "experiments.artifacts",
         "corpus.release",
-    ): "d1a440ca462daeea513b392ca8ba5c22b02fc909a312530a843cd5c60d6af15e",
+    ): "34788b9b3fce9da1ad2d612575c4614ec2d78ba2aece3c50704ef696d726c349",
     (
         "experiments.artifacts",
         "data.packing",
@@ -261,15 +241,15 @@ _EXCLUSION_SIGNATURES: dict[tuple[str, str], str] = {
     (
         "experiments.artifacts",
         "data.tokenizer",
-    ): "d4a677814e588009561ea71e58f5e12399f5a2129017877a6175203301b8469f",
+    ): "058092f21e7016a96fee250ddda8712226a5b3144263c377397e1b943b96a129",
     (
         "experiments.artifacts",
         "staging",
-    ): "87f613c76beb38d9252ac36ed7dc49817b461886865981a7dd71e85dd5ef2e28",
+    ): "1ab9ff2a68a3c827f237279bf3afe6eb67b3d8c0cdfc6219cf7d145851070a88",
     (
         "experiments.artifacts",
         "training.checkpoints",
-    ): "2d33655ebbf040bc6d43cf5568a4f9360d86b7448d1658b328a9c97b06fd3ad3",
+    ): "edb496aa967216916cdcd302522bc090d700b859106e00f65d2093b2df1a1d6a",
     (
         "training.manifest",
         "runtime",
@@ -508,6 +488,18 @@ _TOKENIZER_DATA = ("data.tokenizer",)
 # Memory estimators, engines, the command line and documentation are in none of
 # them, so changing those never invalidates a receipt.
 _SCOPES: dict[str, dict[str, tuple[str, ...]]] = {
+    "source_snapshot": {
+        "corpus": ("corpus.acquisition",),
+        "leaves": (
+            *SHARED,
+            "__init__",
+            "experiments.artifacts",
+            "experiments.artifact_paths",
+            "data.verification",
+            "host_capacity",
+            "result_publication",
+        ),
+    },
     "prepared_data": {
         "data": _PREPARED_DATA,
         "leaves": (
@@ -582,12 +574,22 @@ def scoped_modules(
     leaves: tuple[str, ...] = (),
 ) -> dict[str, str]:
     """Digests of the corpus and data import closures plus the shared leaf modules."""
+    corpus_modules = local_import_closure(
+        corpus, within="corpus", exclude=NOT_VERIFICATION
+    )
+    if "corpus.acquisition" in corpus_modules:
+        # PDF snapshot verification runs the extractor with python -m in an
+        # isolated interpreter. Bind that executable and its bounded launcher.
+        corpus_modules.update(
+            local_import_closure(("corpus.pdf_text",), within="corpus")
+        )
+        leaves += ("runtime_env_subprocess",)
     if "config.loading" in leaves:
         # A Corpus config reader depends on the data schema and renderer.
         # Full run validation is applied when reading a generated run config.
         leaves += DATA_CONFIG_MODULES
     return {
-        **local_import_closure(corpus, within="corpus", exclude=NOT_VERIFICATION),
+        **corpus_modules,
         **local_import_closure(data, within="data"),
         **local_import_closure(leaves, within=""),
     }

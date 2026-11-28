@@ -126,6 +126,39 @@ def _check_snapshot_paths(path: Path, manifest: dict[str, Any]) -> None:
         _safe_path(str(path.parent.parent / "snapshots" / source_id / digest), path)
 
 
+def _same_snapshot_metadata(left: dict, right: dict) -> bool:
+    from klab.corpus.bounded_metadata import DiskRows
+
+    # The bounded reader always spills a valid snapshot's file inventory.
+    # With two ordinary manifests, keep the built-in container comparison.
+    if not isinstance(left.get("files"), DiskRows) and not isinstance(
+        right.get("files"), DiskRows
+    ):
+        return left == right
+
+    def equal(first, second) -> bool:
+        if isinstance(first, DiskRows) and isinstance(second, DiskRows):
+            if first.store is second.store and first.identifier == second.identifier:
+                # A cache hit authenticated the same materialized collection.
+                # Comparing its rows individually would decode both views again.
+                return len(first) == len(second)
+            return first == second
+        if isinstance(first, DiskRows) or isinstance(second, DiskRows):
+            return first == second
+        if isinstance(first, dict) and isinstance(second, dict):
+            return first.keys() == second.keys() and all(
+                equal(value, second[key]) for key, value in first.items()
+            )
+        if isinstance(first, list) and isinstance(second, list):
+            return len(first) == len(second) and all(
+                equal(left_row, right_row)
+                for left_row, right_row in zip(first, second, strict=True)
+            )
+        return first == second
+
+    return equal(left, right)
+
+
 def _verify_domain(
     artifact: Artifact,
     path: Path,
@@ -133,6 +166,7 @@ def _verify_domain(
     dataset: DatasetConfig | None = None,
     proof_store: ProofStore | None = None,
     verification_mode: VerificationMode = "cold",
+    snapshot: _SourceSnapshot | None = None,
 ) -> None:
     kind = artifact.kind
     if kind == "dataset_snapshot":
@@ -149,14 +183,17 @@ def _verify_domain(
     elif kind == "source_snapshot":
         from klab.corpus.acquisition import verify_snapshot
 
-        manifest = _require_directory(path, "manifest.json")
+        assert snapshot is not None
         verified = verify_snapshot(
             path,
             proof_store=proof_store,
             verification_mode=verification_mode,
             _domain_cold=True,
         )
-        if manifest != verified or manifest.get("schema_version") != artifact.version:
+        if (
+            not _same_snapshot_metadata(snapshot.manifest, verified)
+            or verified.get("schema_version") != artifact.version
+        ):
             raise ValueError("snapshot manifest/version mismatch")
         _identity(artifact, verified["source_id"], verified["snapshot_sha256"])
     elif kind == "corpus_build":
@@ -739,7 +776,15 @@ def _verify_artifact(
             and proof_store.lookup(binding)
         )
         if not hit:
-            if proof_store is None or verification_mode == "cold":
+            if snapshot is not None:
+                _verify_domain(
+                    artifact,
+                    path,
+                    proof_store=proof_store,
+                    verification_mode=verification_mode,
+                    snapshot=snapshot,
+                )
+            elif proof_store is None or verification_mode == "cold":
                 if (
                     artifact.kind == "tokenizer"
                     and dataset is not None
