@@ -57,14 +57,13 @@ class DecoderBlock(nn.Module):
         self._attention_aux = _offers(self.attention, "forward_with_aux")
         self._ffn_aux = _offers(self.ffn, "forward_with_aux")
 
-    def forward_with_aux(
+    def _attention_subblock(
         self,
         x: Tensor,
         *,
         valid_target_mask: Tensor | None = None,
         diagnostics: Literal["scalar", "full"] = "scalar",
     ) -> tuple[Tensor, Tensor]:
-        auxiliary_loss: Tensor | None = None
         attention_input = self.norm1(x)
         if self._attention_aux:
             attention, auxiliary_loss = self.attention.forward_with_aux(
@@ -74,21 +73,67 @@ class DecoderBlock(nn.Module):
             )
         else:
             attention = self.attention(attention_input)
+            auxiliary_loss = None
         x = x + attention
+        return x, x.new_zeros(()) if auxiliary_loss is None else auxiliary_loss
+
+    def _ffn_subblock(
+        self,
+        x: Tensor,
+        *,
+        valid_target_mask: Tensor | None = None,
+        diagnostics: Literal["scalar", "full"] = "scalar",
+    ) -> tuple[Tensor, Tensor]:
         if self._ffn_aux:
             ffn_output, ffn_loss = self.ffn.forward_with_aux(
                 self.norm2(x),
                 valid_target_mask=valid_target_mask,
                 diagnostics=diagnostics,
             )
-            if ffn_loss is not None:
-                auxiliary_loss = (
-                    ffn_loss if auxiliary_loss is None else auxiliary_loss + ffn_loss
-                )
         else:
             ffn_output = self.ffn(self.norm2(x))
+            ffn_loss = None
+        return ffn_output, x.new_zeros(()) if ffn_loss is None else ffn_loss
+
+    def forward_with_aux(
+        self,
+        x: Tensor,
+        *,
+        valid_target_mask: Tensor | None = None,
+        diagnostics: Literal["scalar", "full"] = "scalar",
+        checkpoint_ffn: bool = False,
+        on_ffn_recompute: Callable[[], None] | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        x, auxiliary_loss = self._attention_subblock(
+            x, valid_target_mask=valid_target_mask, diagnostics=diagnostics
+        )
+        if checkpoint_ffn and self.training and torch.is_grad_enabled():
+
+            def run_ffn(hidden: Tensor) -> tuple[Tensor, Tensor]:
+                if not diagnostic_writes_enabled() and on_ffn_recompute is not None:
+                    on_ffn_recompute()
+                return self._ffn_subblock(
+                    hidden,
+                    valid_target_mask=valid_target_mask,
+                    diagnostics=diagnostics,
+                )
+
+            def checkpoint_context() -> tuple[object, object]:
+                return nullcontext(), suppress_diagnostic_writes()
+
+            ffn_output, ffn_loss = torch.utils.checkpoint.checkpoint(
+                run_ffn,
+                x,
+                use_reentrant=False,
+                preserve_rng_state=True,
+                context_fn=checkpoint_context,
+            )
+        else:
+            ffn_output, ffn_loss = self._ffn_subblock(
+                x, valid_target_mask=valid_target_mask, diagnostics=diagnostics
+            )
         x = x + ffn_output
-        return x, x.new_zeros(()) if auxiliary_loss is None else auxiliary_loss
+        return x, auxiliary_loss + ffn_loss
 
     @property
     def cache_backend(self) -> str | None:
@@ -174,6 +219,9 @@ class DenseLM(nn.Module):
         self._forward_block_calls = 0
         self._cache_owner = object()
         self._recomputed_block_calls = 0
+        self._recomputation_strategy: Literal[
+            "transformer_block", "transformer_block_and_attention", "ffn_only"
+        ] = "transformer_block"
         # Called before every block runs, including its recomputation during
         # backward. Training uses it to stop an update that outgrows the device.
         self.before_block: Callable[[], None] | None = None
@@ -243,6 +291,10 @@ class DenseLM(nn.Module):
         memory_mask: Tensor | None = None,
         valid_target_mask: Tensor | None = None,
         activation_checkpointing: bool = False,
+        activation_checkpointing_strategy: Literal[
+            "transformer_block", "transformer_block_and_attention", "ffn_only"
+        ]
+        | None = None,
         diagnostics: Literal["scalar", "full"] = "scalar",
         return_hidden: bool = False,
         position_mask: Tensor | None = None,
@@ -255,6 +307,11 @@ class DenseLM(nn.Module):
             raise ValueError(f"unknown diagnostics policy: {diagnostics}")
         self._forward_block_calls = 0
         self._recomputed_block_calls = 0
+        strategy = (
+            self._recomputation_strategy
+            if activation_checkpointing_strategy is None
+            else activation_checkpointing_strategy
+        )
         x = self.embedding(input_ids)
         if self.config.memory_injection == "embedding":
             x = self._apply_memory(
@@ -269,32 +326,48 @@ class DenseLM(nn.Module):
             if self.before_block is not None:
                 self.before_block()
             if activation_checkpointing and self.training and torch.is_grad_enabled():
+                if strategy == "ffn_only":
+                    self._forward_block_calls += 1
 
-                def run_block(
-                    hidden: Tensor, current: DecoderBlock = block
-                ) -> tuple[Tensor, Tensor]:
-                    if diagnostic_writes_enabled():
-                        self._forward_block_calls += 1
-                    else:
+                    def on_ffn_recompute() -> None:
                         self._recomputed_block_calls += 1
                         if self.before_block is not None:
                             self.before_block()
-                    return current.forward_with_aux(
-                        hidden,
+
+                    x, block_aux = block.forward_with_aux(
+                        x,
                         valid_target_mask=valid_target_mask,
                         diagnostics=diagnostics,
+                        checkpoint_ffn=True,
+                        on_ffn_recompute=on_ffn_recompute,
                     )
+                else:
 
-                def checkpoint_context() -> tuple[object, object]:
-                    return nullcontext(), suppress_diagnostic_writes()
+                    def run_block(
+                        hidden: Tensor, current: DecoderBlock = block
+                    ) -> tuple[Tensor, Tensor]:
+                        if diagnostic_writes_enabled():
+                            self._forward_block_calls += 1
+                        else:
+                            self._recomputed_block_calls += 1
+                            if self.before_block is not None:
+                                self.before_block()
+                        return current.forward_with_aux(
+                            hidden,
+                            valid_target_mask=valid_target_mask,
+                            diagnostics=diagnostics,
+                        )
 
-                x, block_aux = torch.utils.checkpoint.checkpoint(
-                    run_block,
-                    x,
-                    use_reentrant=False,
-                    preserve_rng_state=True,
-                    context_fn=checkpoint_context,
-                )
+                    def checkpoint_context() -> tuple[object, object]:
+                        return nullcontext(), suppress_diagnostic_writes()
+
+                    x, block_aux = torch.utils.checkpoint.checkpoint(
+                        run_block,
+                        x,
+                        use_reentrant=False,
+                        preserve_rng_state=True,
+                        context_fn=checkpoint_context,
+                    )
             else:
                 self._forward_block_calls += 1
                 x, block_aux = block.forward_with_aux(

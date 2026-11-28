@@ -24,7 +24,12 @@ from safetensors.torch import load_file
 from safetensors.torch import save as serialize_tensors
 
 from klab.canonical import canonical_json
-from klab.config.models import AdamWConfig, CheckpointRetention, RunConfig
+from klab.config.models import (
+    AdamWConfig,
+    CheckpointRetention,
+    MuonAdamWConfig,
+    RunConfig,
+)
 from klab.data.verification import verify_file
 from klab.engines.base import CanonicalTensor, WeightSource
 from klab.model.inspection import TensorSpec, named_tensor_inventory
@@ -45,6 +50,7 @@ from klab.training.mlx_checkpoints import (
 from klab.training.mlx_checkpoints import (
     write_native_state as write_mlx_native_state,
 )
+from klab.training.muon import is_muon_parameter
 from klab.training.optimizer import (
     is_ngram_table_parameter,
     learning_rate_for_step,
@@ -277,6 +283,9 @@ def _check_tensor_inventory(
         config.model,
         config.attention,
         trainable_parameters=config.training.trainable_parameters,
+        weight_dtype="bfloat16"
+        if config.runtime.master_weight_dtype == "bf16_sr"
+        else "float32",
     )
     if set(expected) != set(tensors) | set(aliases):
         raise ValueError("configured tensor inventory mismatch")
@@ -366,7 +375,7 @@ def _check_common_native_state(
             stable_steps=config.training.stable_steps,
             decay_steps=(
                 config.optimizer.decay_steps
-                if isinstance(config.optimizer, AdamWConfig)
+                if isinstance(config.optimizer, (AdamWConfig, MuonAdamWConfig))
                 else None
             ),
         )
@@ -456,8 +465,76 @@ def _check_native_state(
             or group["eps"] != config.optimizer.eps
         ):
             raise ValueError("AdamW hyperparameters differ from configuration")
+        if isinstance(config.optimizer, MuonAdamWConfig):
+            kind = group.get("kind")
+            if kind == "muon":
+                if (
+                    group.get("momentum") != config.optimizer.momentum
+                    or group.get("nesterov") != config.optimizer.nesterov
+                    or group.get("ns_steps") != config.optimizer.ns_steps
+                    or group.get("rms_scale") != config.optimizer.rms_scale
+                ):
+                    raise ValueError("Muon hyperparameters differ from configuration")
+            elif kind == "adamw":
+                if (
+                    tuple(group["betas"]) != config.optimizer.betas
+                    or group["eps"] != config.optimizer.eps
+                ):
+                    raise ValueError(
+                        "Muon+AdamW AdamW hyperparameters differ from configuration"
+                    )
+            else:
+                raise ValueError(f"invalid Muon+AdamW parameter group kind: {kind!r}")
         for parameter_id in group["params"]:
-            shape = expected[names[parameter_id]].shape
+            param_name = names[parameter_id]
+            shape = expected[param_name].shape
+            if isinstance(config.optimizer, MuonAdamWConfig):
+                kind = group["kind"]
+                if kind == "muon":
+                    if not is_muon_parameter(param_name, shape):
+                        raise ValueError(
+                            f"non-Muon parameter {param_name!r} in Muon group"
+                        )
+                    decay = config.optimizer.weight_decay
+                    multiplier = 1.0
+                else:
+                    if is_muon_parameter(param_name, shape):
+                        raise ValueError(
+                            f"Muon parameter {param_name!r} in AdamW group"
+                        )
+                    base_mult = (
+                        1.0
+                        if config.optimizer.adamw_lr is None
+                        else config.optimizer.adamw_lr / config.optimizer.peak
+                    )
+                    decay = (
+                        config.optimizer.adamw_weight_decay if len(shape) >= 2 else 0.0
+                    )
+                    multiplier = base_mult
+                    if config.model.memory == "ngram" and is_ngram_table_parameter(
+                        param_name
+                    ):
+                        multiplier = (
+                            base_mult * config.optimizer.memory_table_lr_multiplier
+                        )
+                        if config.optimizer.memory_table_weight_decay is not None:
+                            decay = config.optimizer.memory_table_weight_decay
+                if not math.isclose(
+                    group.get("lr_multiplier", 1.0),
+                    multiplier,
+                    rel_tol=1e-12,
+                    abs_tol=0.0,
+                ) or not math.isclose(
+                    group["lr"], learning_rate * multiplier, rel_tol=1e-12, abs_tol=0.0
+                ):
+                    raise ValueError(
+                        "optimizer learning rate differs from saved schedule and table policy"
+                    )
+                if group["weight_decay"] != decay:
+                    raise ValueError(
+                        "optimizer weight decay differs from configuration"
+                    )
+                continue
             decay = (
                 config.optimizer.weight_decay
                 if config.optimizer.name != "adamw" or len(shape) >= 2
@@ -467,7 +544,7 @@ def _check_native_state(
             if (
                 isinstance(config.optimizer, AdamWConfig)
                 and config.model.memory == "ngram"
-                and is_ngram_table_parameter(names[parameter_id])
+                and is_ngram_table_parameter(param_name)
             ):
                 multiplier = config.optimizer.memory_table_lr_multiplier
                 if config.optimizer.memory_table_weight_decay is not None:
@@ -482,7 +559,8 @@ def _check_native_state(
             if group["weight_decay"] != decay:
                 raise ValueError("optimizer weight decay differs from configuration")
     for parameter_id, values in ordinary_state.items():
-        shape = expected[names[parameter_id]].shape
+        param_name = names[parameter_id]
+        shape = expected[param_name].shape
         count = values["step"]
         if isinstance(count, torch.Tensor) and count.numel() == 1:
             count = count.item()
@@ -498,6 +576,12 @@ def _check_native_state(
         )
         if config.optimizer.name == "adamw":
             moments = {"exp_avg": shape, "exp_avg_sq": shape}
+        elif config.optimizer.name == "muon_adamw":
+            moments = (
+                {"momentum_buffer": shape}
+                if is_muon_parameter(param_name, shape)
+                else {"exp_avg": shape, "exp_avg_sq": shape}
+            )
         elif len(shape) >= 2:
             moments = {
                 "row_var": (*shape[:-1], 1),
@@ -735,14 +819,24 @@ class CheckpointManager:
                             "weight source yielded an invalid or duplicate tensor"
                         )
                     names.add(item.name)
-                    if (
-                        not isinstance(item.array, np.ndarray)
-                        or not item.array.flags.c_contiguous
+                    if isinstance(item.array, torch.Tensor):
+                        if (
+                            item.array.device.type != "cpu"
+                            or not item.array.is_contiguous()
+                        ):
+                            raise ValueError(
+                                "weight source tensor must be a contiguous CPU tensor"
+                            )
+                        yield item.name, item.array, item.trainable
+                    elif (
+                        isinstance(item.array, np.ndarray)
+                        and item.array.flags.c_contiguous
                     ):
+                        yield item.name, torch.from_numpy(item.array), item.trainable
+                    else:
                         raise ValueError(
                             "weight source tensor must be a contiguous NumPy array"
                         )
-                    yield item.name, torch.from_numpy(item.array), item.trainable
                     del item
 
             canonical = source_tensors()

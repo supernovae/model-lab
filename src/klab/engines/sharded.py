@@ -157,6 +157,74 @@ def _shard_slices(
     return slices
 
 
+def _pack_tensor(tensor: torch.Tensor) -> tuple[np.ndarray, str]:
+    """Serialize a CPU tensor as contiguous NumPy bytes (bfloat16 via uint16)."""
+    host = tensor.detach().cpu().contiguous()
+    if host.dtype == torch.bfloat16:
+        return host.view(torch.uint16).numpy(), "bfloat16"
+    return host.numpy(), str(host.dtype).removeprefix("torch.")
+
+
+def _unpack_tensor(value: Any) -> Any:
+    """Inverse of :func:`_pack_tensor`; also accepts plain NumPy arrays."""
+    if (
+        isinstance(value, tuple)
+        and len(value) == 2
+        and isinstance(value[0], np.ndarray)
+        and isinstance(value[1], str)
+    ):
+        array, dtype_name = value
+        tensor = torch.from_numpy(array.copy())
+        if dtype_name == "bfloat16":
+            return tensor.view(torch.bfloat16)
+        dtype = getattr(torch, dtype_name)
+        return tensor.to(dtype)
+    if isinstance(value, np.ndarray):
+        return torch.from_numpy(value.copy())
+    return value
+
+
+def _assign_parameter_owners(
+    model: DenseLM, world_size: int
+) -> tuple[
+    list[tuple[str, torch.nn.Parameter]],
+    dict[str, int],
+    list[list[tuple[str, torch.nn.Parameter]]],
+    int,
+]:
+    """Deterministically assign whole trainable parameters across ranks.
+
+    Greedy longest-processing-time assignment by parameter element count (ties
+    broken by canonical name) balances both optimizer memory and Muon
+    Newton-Schulz compute across ranks while keeping every 2D matrix intact on
+    its owning rank.
+    """
+    trainable: list[tuple[str, torch.nn.Parameter]] = []
+    seen: set[int] = set()
+    for name, parameter in model.named_parameters():
+        if not parameter.requires_grad or id(parameter) in seen:
+            continue
+        seen.add(id(parameter))
+        trainable.append((name, parameter))
+    loads = [0] * world_size
+    owners: dict[str, int] = {}
+    for name, parameter in sorted(
+        trainable, key=lambda item: (-item[1].numel(), item[0])
+    ):
+        target = min(range(world_size), key=lambda rank: (loads[rank], rank))
+        owners[name] = target
+        loads[target] += parameter.numel()
+    rank_params: list[list[tuple[str, torch.nn.Parameter]]] = [
+        [] for _ in range(world_size)
+    ]
+    for name, parameter in trainable:
+        rank_params[owners[name]].append((name, parameter))
+    bucket_numel = max(
+        (sum(p.numel() for _, p in items) for items in rank_params), default=0
+    )
+    return trainable, owners, rank_params, bucket_numel
+
+
 class ShardedRank:
     """One rank's sharded model and optimizer, and the collectives that drive them."""
 
@@ -176,6 +244,7 @@ class ShardedRank:
         self.rank = rank
         self.world_size = world_size
         self.device = device
+        self._whole_param_zero = config.optimizer.name == "muon_adamw"
         if device.type != "cpu":
             getattr(torch, device.type).set_device(device)
         dist.init_process_group(
@@ -191,20 +260,220 @@ class ShardedRank:
         self.aliases = state_dict_aliases(model)
         # Optimizer-state entries taken by restore_slot, until restore_finish.
         self._restoring: dict[int, dict[str, Any]] = {}
-        self.model = shard_model(model, self.mode)
-        self.optimizer = build_optimizer(self.model, config)
-        self.replica = SecondaryReplica(
-            device,
-            self.model,
-            compiled_output_head_loss=compiled_output_head_loss,
-            sharded=True,
-        )
+        self._trainable_named: list[tuple[str, torch.nn.Parameter]] = []
+        self._owners: dict[str, int] = {}
+        self._rank_params: list[list[tuple[str, torch.nn.Parameter]]] = []
+        self._bucket_numel = 0
+        if self._whole_param_zero:
+            (
+                self._trainable_named,
+                self._owners,
+                self._rank_params,
+                self._bucket_numel,
+            ) = _assign_parameter_owners(model, world_size)
+            owned_params = {parameter for _, parameter in self._rank_params[rank]}
+            self.model = model
+            self.optimizer = build_optimizer(
+                self.model, config, owned_params=owned_params
+            )
+            self.replica = SecondaryReplica(
+                device,
+                self.model,
+                compiled_output_head_loss=compiled_output_head_loss,
+                sharded=False,
+            )
+        else:
+            self.model = shard_model(model, self.mode)
+            self.optimizer = build_optimizer(self.model, config)
+            self.replica = SecondaryReplica(
+                device,
+                self.model,
+                compiled_output_head_loss=compiled_output_head_loss,
+                sharded=True,
+            )
 
     def release(self) -> None:
         """Free parameters a mode keeps gathered between collectives."""
+        if self._whole_param_zero:
+            return
         for module in self.model.modules():
             if isinstance(module, FSDPModule):
                 module.reshard()
+
+    def _update_whole_param_zero(
+        self,
+        pairs: list[tuple[Microbatch, int]],
+        valid_targets: int,
+        lr: float,
+        pad_to: int,
+        pad_template: Microbatch,
+    ) -> dict[str, Any]:
+        """ZeRO-1/ZeRO-2 for Muon+AdamW with whole-matrix rank ownership.
+
+        Each trainable parameter is deterministically owned by one rank so 2D
+        Muon matrices orthogonalize intact without cross-rank splits. Under
+        ``zero2`` each microbatch's gradients reduce directly to their owner
+        rank and non-owned gradients are freed immediately; under ``zero1``
+        gradients accumulate across microbatches and reduce-scatter once.
+        After the optimizer step, updated weights are synchronized with a
+        single ``all_gather_into_tensor`` per step.
+        """
+        from klab.engines.pytorch import output_projection_cross_entropy
+
+        config = self.config
+        self.optimizer.zero_grad(set_to_none=True)
+        param_dtype = (
+            self._trainable_named[0][1].dtype
+            if self._trainable_named
+            else torch.float32
+        )
+        name_to_idx = {name: idx for idx, (name, _) in enumerate(self._trainable_named)}
+        local_has_grad = torch.zeros(
+            len(self._trainable_named), dtype=torch.int32, device=self.device
+        )
+        owned_grad_buf = torch.zeros(
+            self._bucket_numel, dtype=param_dtype, device=self.device
+        )
+
+        def _reduce_microbatch_grads_zero2(
+            _index: int, _count: int, target_buf: torch.Tensor = owned_grad_buf
+        ) -> None:
+            for owner_rank in range(self.world_size):
+                items = self._rank_params[owner_rank]
+                owner_numel = sum(p.numel() for _, p in items)
+                if not owner_numel:
+                    continue
+                flat = torch.zeros(owner_numel, dtype=param_dtype, device=self.device)
+                offset = 0
+                for name, parameter in items:
+                    n = parameter.numel()
+                    if parameter.grad is not None:
+                        local_has_grad[name_to_idx[name]] = 1
+                        flat[offset : offset + n].copy_(
+                            parameter.grad.detach().to(param_dtype).reshape(-1)
+                        )
+                        parameter.grad = None
+                    offset += n
+                dist.reduce(flat, dst=owner_rank, op=dist.ReduceOp.SUM)
+                if owner_rank == self.rank:
+                    target_buf[:owner_numel].add_(flat)
+
+        try:
+            out = execute_replica_microbatches(
+                self.replica,
+                config,
+                pairs,
+                valid_targets,
+                output_projection_cross_entropy,
+                pad_to=pad_to,
+                pad_template=pad_template,
+                after_backward=_reduce_microbatch_grads_zero2
+                if self.mode == "zero2"
+                else None,
+            )
+            if self.mode == "zero1":
+                send_grads = torch.zeros(
+                    self.world_size * self._bucket_numel,
+                    dtype=param_dtype,
+                    device=self.device,
+                )
+                send_view = send_grads.view(self.world_size, self._bucket_numel)
+                for owner_rank in range(self.world_size):
+                    offset = 0
+                    for name, parameter in self._rank_params[owner_rank]:
+                        n = parameter.numel()
+                        if parameter.grad is not None:
+                            local_has_grad[name_to_idx[name]] = 1
+                            send_view[owner_rank, offset : offset + n].copy_(
+                                parameter.grad.detach().to(param_dtype).reshape(-1)
+                            )
+                            parameter.grad = None
+                        offset += n
+                dist.reduce_scatter_tensor(
+                    owned_grad_buf, send_grads, op=dist.ReduceOp.SUM
+                )
+                del send_view, send_grads
+
+            dist.all_reduce(local_has_grad, op=dist.ReduceOp.MAX)
+            has_grad_host = local_has_grad.cpu().tolist()
+            out["gradient_names"] = tuple(
+                name
+                for idx, (name, _) in enumerate(self._trainable_named)
+                if has_grad_host[idx]
+            )
+
+            # Attach reduced gradients only to this rank's owned parameters.
+            owned_grads: list[torch.Tensor] = []
+            offset = 0
+            for name, parameter in self._rank_params[self.rank]:
+                n = parameter.numel()
+                if has_grad_host[name_to_idx[name]]:
+                    grad = (
+                        owned_grad_buf[offset : offset + n].view_as(parameter).clone()
+                    )
+                    parameter.grad = grad
+                    owned_grads.append(grad)
+                offset += n
+            del owned_grad_buf
+
+            finite = out["losses_finite"].to(torch.int32).to(self.device)
+            dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+            local_sq = (
+                sum(g.float().square().sum() for g in owned_grads)
+                if owned_grads
+                else torch.zeros((), device=self.device, dtype=torch.float32)
+            )
+            dist.all_reduce(local_sq, op=dist.ReduceOp.SUM)
+            norm_value = float(local_sq.sqrt())
+            synchronize(self.device)
+            if not bool(finite):
+                raise EngineNonFiniteError("nonfinite training loss")
+            if not math.isfinite(norm_value):
+                raise EngineNonFiniteError("nonfinite unscaled gradients")
+
+            clip_coef = config.training.grad_clip_norm / (norm_value + 1e-6)
+            if clip_coef < 1.0:
+                for grad in owned_grads:
+                    grad.mul_(clip_coef)
+
+            set_optimizer_learning_rate(self.optimizer, lr)
+            self.optimizer.step()
+            self.optimizer.zero_grad(set_to_none=True)
+
+            # Synchronize all updated weights in one all_gather per step.
+            send_weights = torch.zeros(
+                self._bucket_numel, dtype=param_dtype, device=self.device
+            )
+            offset = 0
+            for _, parameter in self._rank_params[self.rank]:
+                n = parameter.numel()
+                send_weights[offset : offset + n].copy_(parameter.detach().reshape(-1))
+                offset += n
+            recv_weights = torch.empty(
+                self.world_size * self._bucket_numel,
+                dtype=param_dtype,
+                device=self.device,
+            )
+            dist.all_gather_into_tensor(recv_weights, send_weights)
+            recv_view = recv_weights.view(self.world_size, self._bucket_numel)
+            with torch.no_grad():
+                for owner_rank in range(self.world_size):
+                    if owner_rank == self.rank:
+                        continue
+                    flat = recv_view[owner_rank]
+                    offset = 0
+                    for _, parameter in self._rank_params[owner_rank]:
+                        n = parameter.numel()
+                        parameter.copy_(flat[offset : offset + n].view_as(parameter))
+                        offset += n
+
+            out["grad_norm"] = norm_value
+            return out
+        except BaseException:
+            self.optimizer.zero_grad(set_to_none=True)
+            raise
+        finally:
+            synchronize(self.device)
 
     def update(
         self,
@@ -215,6 +484,10 @@ class ShardedRank:
         pad_template: Microbatch,
     ) -> dict[str, Any]:
         """Run this rank's microbatches, then clip and apply the update."""
+        if self._whole_param_zero:
+            return self._update_whole_param_zero(
+                pairs, valid_targets, lr, pad_to, pad_template
+            )
         from klab.engines.pytorch import output_projection_cross_entropy
 
         config = self.config
@@ -289,6 +562,14 @@ class ShardedRank:
     def gather_weights(self) -> dict[str, torch.Tensor]:
         """Whole tensors by name, on rank 0 only; every rank must call."""
         gathered: dict[str, torch.Tensor] = {}
+        if self._whole_param_zero:
+            if self.rank == 0:
+                for name, tensor in self.model.state_dict().items():
+                    if name not in self.aliases:
+                        gathered[name] = (
+                            tensor.detach().to("cpu", copy=True).contiguous()
+                        )
+            return gathered
         for name, tensor in self.model.state_dict().items():
             if name in self.aliases:
                 continue
@@ -301,6 +582,19 @@ class ShardedRank:
     def gather_optimizer_state(self) -> dict[str, Any] | None:
         """The optimizer's ``state_dict`` with whole tensors, on rank 0 only."""
         state = self.optimizer.state_dict()
+        if self._whole_param_zero:
+            packed: dict[int, dict[str, Any]] = {}
+            for index in sorted(state["state"]):
+                slots = state["state"][index]
+                packed[index] = {
+                    key: (
+                        _pack_tensor(value)
+                        if isinstance(value, torch.Tensor)
+                        else value
+                    )
+                    for key, value in slots.items()
+                }
+            return {"state": packed, "param_groups": state["param_groups"]}
         whole: dict[int, dict[str, Any]] = {}
         for index in sorted(state["state"]):
             slots = state["state"][index]
@@ -317,6 +611,13 @@ class ShardedRank:
             return None
         return {"state": whole, "param_groups": state["param_groups"]}
 
+    def _owner_of_index(self, index: int) -> int:
+        parameter = self._restore_parameters()[index]
+        for name, candidate in self._trainable_named:
+            if candidate is parameter:
+                return self._owners[name]
+        raise KeyError(f"parameter index {index} has no owner rank")
+
     def restore_slot(
         self, index: int, key: str, value: Any, offset: int | None = None
     ) -> int | None:
@@ -328,10 +629,16 @@ class ShardedRank:
         resident in host memory for the life of the process, which cost a resumed
         1.2B-parameter run about 13 GiB of host memory per rank.
         """
+        if self._whole_param_zero and value is None:
+            return None
         parameter = self._restore_parameters()[index]
-        if isinstance(value, np.ndarray):
-            value = torch.from_numpy(value)
+        value = _unpack_tensor(value)
         checksum = None
+        if self._whole_param_zero and offset is not None:
+            local = value.to(self.device)
+            checksum = _checksum(local, offset)
+            self._restoring.setdefault(index, {})[key] = local
+            return checksum
         if offset is not None:
             assert isinstance(parameter, DTensor)
             expected = tuple(parameter.to_local().shape)
@@ -453,7 +760,7 @@ def _shard_worker_main(
             elif command == "weights":
                 worker.gather_weights()
             elif command == "optimizer":
-                worker.gather_optimizer_state()
+                result = worker.gather_optimizer_state()
             elif command == "restore_slot":
                 result = worker.restore_slot(*message[1:])
             elif command == "restore_finish":
@@ -636,8 +943,16 @@ class ShardGroup:
 
     def optimizer_state(self) -> dict[str, Any]:
         assert self.rank is not None
-        state, _ = self.run("optimizer", self.rank.gather_optimizer_state)
-        return state
+        local, replies = self.run("optimizer", self.rank.gather_optimizer_state)
+        if not self.rank._whole_param_zero:
+            return local
+        merged: dict[int, dict[str, Any]] = {}
+        for part in (local, *replies):
+            for index, slots in part["state"].items():
+                merged[index] = {
+                    key: _unpack_tensor(value) for key, value in slots.items()
+                }
+        return {"state": merged, "param_groups": local["param_groups"]}
 
     def restore_optimizer_state(self, state: dict[str, Any]) -> None:
         """Hand every rank its part of each entry of ``state``; no collective runs.
@@ -650,6 +965,66 @@ class ShardGroup:
         assert self.rank is not None
         workers = len(self.replicas)
         parameters = self.rank._restore_parameters()
+        if self.rank._whole_param_zero:
+            for index in sorted(state["state"]):
+                owner = self.rank._owner_of_index(index)
+                slots = state["state"][index]
+                for key in sorted(slots):
+                    value = slots[key]
+                    if not isinstance(value, torch.Tensor):
+                        self.run(
+                            "restore_slot",
+                            lambda index=index, key=key, value=value, owner=owner: (
+                                self.rank.restore_slot(
+                                    index, key, value if owner == 0 else None
+                                )
+                            ),
+                            [
+                                (index, key, value if owner == rank else None)
+                                for rank in range(1, self.world_size)
+                            ],
+                        )
+                        continue
+                    value = value.detach().cpu()
+                    if value.is_floating_point() and not bool(
+                        torch.isfinite(value).all()
+                    ):
+                        raise ValueError(
+                            f"checkpoint optimizer state {key!r} of parameter {index} "
+                            "is non-finite; it cannot be restored"
+                        )
+                    packed = _pack_tensor(value)
+                    offset = 0 if value.ndim > 0 else None
+                    mine, theirs = self.run(
+                        "restore_slot",
+                        lambda index=index, key=key, value=value, owner=owner, offset=offset: (
+                            self.rank.restore_slot(
+                                index, key, value if owner == 0 else None, offset
+                            )
+                        ),
+                        [
+                            (
+                                index,
+                                key,
+                                packed if owner == rank else None,
+                                offset if owner == rank else None,
+                            )
+                            for rank in range(1, self.world_size)
+                        ],
+                    )
+                    if offset is not None:
+                        received = [c for c in (mine, *theirs) if c is not None]
+                        if len(received) != 1 or received[0] != _checksum(value):
+                            raise ValueError(
+                                f"restored optimizer state {key!r} of parameter {index} differs "
+                                "from the checkpoint: owner state did not arrive intact"
+                            )
+            self.run(
+                "restore_finish",
+                lambda: self.rank.restore_finish(state["param_groups"]),
+                [(state["param_groups"],)] * workers,
+            )
+            return
         for index in sorted(state["state"]):
             slots = state["state"][index]
             for key in sorted(slots):
@@ -674,12 +1049,13 @@ class ShardGroup:
                     # Bytes, not a tensor: pickling a tensor moves its storage into
                     # shared memory, and a step count sent that way would be the
                     # primary's own (the worker would increment it).
+                    packed = _pack_tensor(value)
                     self.run(
                         "restore_slot",
                         lambda index=index, key=key, value=value: (
                             self.rank.restore_slot(index, key, value)
                         ),
-                        [(index, key, value.numpy())] * workers,
+                        [(index, key, packed)] * workers,
                     )
                     continue
                 offsets, start = [], 0
@@ -692,7 +1068,7 @@ class ShardGroup:
                         self.rank.restore_slot(index, key, piece, 0)
                     ),
                     [
-                        (index, key, slices[rank].contiguous().numpy(), offsets[rank])
+                        (index, key, _pack_tensor(slices[rank]), offsets[rank])
                         for rank in range(1, self.world_size)
                     ],
                 )

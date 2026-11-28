@@ -906,9 +906,11 @@ class ActivationCheckpointingConfig(StrictModel):
     enabled: bool = False
     # ``transformer_block_and_attention`` also recomputes local_selected
     # attention one chunk of query blocks at a time inside each block.
-    strategy: Literal["transformer_block", "transformer_block_and_attention"] = (
-        "transformer_block"
-    )
+    # ``ffn_only`` leaves attention outside ``torch.utils.checkpoint`` and
+    # recomputes only the feed-forward sub-block (compatible with flex attention).
+    strategy: Literal[
+        "transformer_block", "transformer_block_and_attention", "ffn_only"
+    ] = "transformer_block"
 
 
 class ActivationOffloadConfig(StrictModel):
@@ -941,11 +943,11 @@ class MemoryConfig(StrictModel):
     )
     activation_offload: ActivationOffloadConfig = ActivationOffloadConfig()
     allowed_sequence_lengths: tuple[int, ...] = ()
-    allowed_optimizers: tuple[Literal["adamw", "adafactor"], ...] = ()
+    allowed_optimizers: tuple[Literal["adamw", "adafactor", "muon_adamw"], ...] = ()
     # Reduced-precision options a proposal may turn on. They change results, so
     # a proposal never uses one the config does not list.
     allowed_low_precision: tuple[
-        Literal["bf16_gradients", "bf16_optimizer_state"], ...
+        Literal["bf16_gradients", "bf16_optimizer_state", "bf16_master_weights"], ...
     ] = Field(default=(), exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
@@ -982,6 +984,12 @@ class RuntimeConfig(StrictModel):
         default=ParallelConfig(), exclude_if=lambda value: not value.sharded
     )
     precision: Literal["auto", "fp32", "bf16", "fp16"] = "fp32"
+    # Dtype of resident and master parameters. ``bf16_sr`` stores parameters in
+    # bfloat16, computes optimizer updates in FP32 registers and writes back
+    # with seeded stochastic rounding so resumed runs remain bit-identical.
+    master_weight_dtype: Literal["fp32", "bf16_sr"] = Field(
+        default="fp32", exclude_if=lambda value: value == "fp32"
+    )
     # Dtype gradients are held in between microbatches. bf16 keeps FP32 master
     # weights, accumulates with stochastic rounding and halves gradient memory.
     gradient_dtype: Literal["fp32", "bf16"] = Field(
@@ -1249,7 +1257,46 @@ class AdafactorConfig(StrictModel):
     state_offload: bool = False
 
 
-OptimizerConfig = Annotated[AdamWConfig | AdafactorConfig, Field(discriminator="name")]
+class MuonAdamWConfig(StrictModel):
+    """Hybrid Muon (2D hidden linear matrices) + SR-capable AdamW (rest)."""
+
+    memory_table_lr_multiplier: float = Field(
+        default=1.0, gt=0, allow_inf_nan=False, exclude_if=lambda value: value == 1.0
+    )
+    memory_table_weight_decay: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False, exclude_if=lambda value: value is None
+    )
+    name: Literal["muon_adamw"] = "muon_adamw"
+    peak: float = Field(default=0.02, gt=0)
+    floor: float = Field(default=0.002, ge=0)
+    warmup_steps: int = Field(default=10, ge=0)
+    decay_steps: int | None = Field(
+        default=None, strict=True, gt=0, exclude_if=lambda value: value is None
+    )
+    weight_decay: float = Field(default=0.0, ge=0)
+    momentum: float = Field(default=0.95, ge=0, lt=1)
+    nesterov: bool = Field(default=True, exclude_if=lambda value: value)
+    ns_steps: int = Field(
+        default=5, strict=True, ge=1, le=20, exclude_if=lambda value: value == 5
+    )
+    rms_scale: float = Field(
+        default=0.2, gt=0, allow_inf_nan=False, exclude_if=lambda value: value == 0.2
+    )
+    adamw_lr: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False, exclude_if=lambda value: value is None
+    )
+    adamw_weight_decay: float = Field(default=0.1, ge=0)
+    betas: tuple[float, float] = (0.9, 0.95)
+    eps: float = Field(default=1e-8, gt=0)
+    state_offload: bool = False
+    state_dtype: Literal["fp32", "bf16"] = Field(
+        default="fp32", exclude_if=lambda value: value == "fp32"
+    )
+
+
+OptimizerConfig = Annotated[
+    AdamWConfig | AdafactorConfig | MuonAdamWConfig, Field(discriminator="name")
+]
 
 
 class FixedValidationPanel(StrictModel):
@@ -1440,8 +1487,8 @@ class RunConfig(StrictModel):
 
     @property
     def optimizer_state_dtype(self) -> Literal["fp32", "bf16"]:
-        """Dtype of the optimizer's moments; only AdamW can narrow them."""
-        if isinstance(self.optimizer, AdamWConfig):
+        """Dtype of the optimizer's moments; AdamW and Muon+AdamW can narrow them."""
+        if isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig)):
             return self.optimizer.state_dtype
         return "fp32"
 
@@ -1621,11 +1668,13 @@ class RunConfig(StrictModel):
             if (
                 attention.implementation == "flex"
                 and self.runtime.memory.activation_checkpointing.enabled
+                and self.runtime.memory.activation_checkpointing.strategy != "ffn_only"
             ):
                 raise ValueError(
                     "flex attention cannot be recomputed (PyTorch fails the "
                     "checkpoint's tensor-metadata check, pytorch/pytorch#166926): "
-                    "turn runtime.memory.activation_checkpointing off"
+                    "turn runtime.memory.activation_checkpointing off or use "
+                    "strategy: ffn_only"
                 )
         if self.runtime.engine == "mlx" and self.model.output_head_rank is not None:
             raise ValueError("model.output_head_rank needs the PyTorch engine")
@@ -1647,7 +1696,7 @@ class RunConfig(StrictModel):
                 "optimizer.warmup_steps must be smaller than training.max_steps"
             )
         if (
-            isinstance(self.optimizer, AdamWConfig)
+            isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig))
             and self.optimizer.decay_steps is not None
         ):
             if not (
@@ -1662,17 +1711,17 @@ class RunConfig(StrictModel):
                 raise ValueError("optimizer.decay_steps is unsupported for MLX")
         if self.training.stable_steps:
             if (
-                not isinstance(self.optimizer, AdamWConfig)
+                not isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig))
                 or self.runtime.engine != "pytorch"
             ):
-                raise ValueError("stable_steps requires PyTorch AdamW")
+                raise ValueError("stable_steps requires PyTorch AdamW or Muon+AdamW")
             horizon = self.optimizer.decay_steps or self.training.max_steps
             if self.optimizer.warmup_steps + self.training.stable_steps >= horizon:
                 raise ValueError(
                     "warmup_steps + stable_steps must be below decay horizon"
                 )
         if (
-            isinstance(self.optimizer, AdamWConfig)
+            isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig))
             and (
                 self.optimizer.memory_table_lr_multiplier != 1.0
                 or self.optimizer.memory_table_weight_decay is not None
@@ -1684,37 +1733,78 @@ class RunConfig(StrictModel):
             )
         if self.optimizer.floor > self.optimizer.peak:
             raise ValueError("optimizer.floor cannot exceed optimizer.peak")
-        if isinstance(self.optimizer, AdamWConfig) and any(
+        if isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig)) and any(
             not 0 <= beta < 1 for beta in self.optimizer.betas
         ):
             raise ValueError("optimizer.betas entries must be in [0, 1)")
+        if isinstance(self.optimizer, MuonAdamWConfig) and (
+            self.runtime.engine != "pytorch"
+            or self.runtime.backend not in {"auto", "cpu", "cuda", "rocm", "xpu"}
+        ):
+            raise ValueError(
+                "optimizer.name=muon_adamw requires PyTorch on cpu, cuda, rocm, or xpu"
+            )
         if self.optimizer.state_offload and self.runtime.engine != "pytorch":
             raise ValueError("optimizer.state_offload requires the PyTorch engine")
         if (
             isinstance(self.optimizer, AdamWConfig)
             and self.optimizer.fused
-            and (self.optimizer.state_offload or self.optimizer.state_dtype != "fp32")
+            and (
+                self.optimizer.state_offload
+                or self.optimizer.state_dtype != "fp32"
+                or self.runtime.master_weight_dtype != "fp32"
+            )
         ):
             raise ValueError(
-                "optimizer.fused needs FP32 optimizer state and no state_offload"
+                "optimizer.fused needs FP32 master weights, FP32 optimizer state "
+                "and no state_offload"
             )
+        if self.runtime.master_weight_dtype != "fp32":
+            if self.runtime.engine != "pytorch":
+                raise ValueError(
+                    "runtime.master_weight_dtype: bf16_sr requires the PyTorch engine"
+                )
+            if not isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig)):
+                raise ValueError(
+                    "runtime.master_weight_dtype: bf16_sr requires AdamW or Muon+AdamW"
+                )
+            if self.runtime.precision == "fp16":
+                raise ValueError(
+                    "runtime.master_weight_dtype: bf16_sr cannot be combined with "
+                    "fp16 loss scaling"
+                )
+            if self.runtime.parallel.mode == "fsdp":
+                raise ValueError(
+                    "runtime.master_weight_dtype: bf16_sr supports replicated, "
+                    "zero1, and zero2 parallel modes (not fsdp)"
+                )
         if self.runtime.parallel.sharded and (
-            not isinstance(self.optimizer, AdamWConfig)
+            not isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig))
             or self.optimizer.state_offload
             or self.evaluation.gradient_bottleneck
         ):
             raise ValueError(
-                "runtime.parallel sharded modes require AdamW without "
+                "runtime.parallel sharded modes require AdamW or Muon+AdamW without "
                 "state_offload (Adafactor's factored state is not elementwise) "
                 "and no evaluation.gradient_bottleneck"
             )
-        if self.runtime.parallel.sharded and (
-            self.runtime.gradient_dtype != "fp32"
-            or self.optimizer_state_dtype != "fp32"
+        if (
+            isinstance(self.optimizer, MuonAdamWConfig)
+            and self.runtime.parallel.mode == "fsdp"
         ):
             raise ValueError(
-                "runtime.parallel sharded modes keep FP32 gradients and optimizer state"
+                "optimizer.name=muon_adamw supports replicated, zero1, and zero2 "
+                "parallel modes (not fsdp)"
             )
+        if self.runtime.parallel.sharded and self.runtime.gradient_dtype != "fp32":
+            raise ValueError(
+                "runtime.parallel sharded modes cannot be combined with gradient_dtype: bf16"
+            )
+        if (
+            self.runtime.parallel.mode == "fsdp"
+            and self.optimizer_state_dtype != "fp32"
+        ):
+            raise ValueError("runtime.parallel.mode=fsdp keeps FP32 optimizer state")
         low_precision = (
             self.runtime.gradient_dtype != "fp32"
             or self.optimizer_state_dtype != "fp32"
@@ -1724,11 +1814,11 @@ class RunConfig(StrictModel):
                 "bf16 gradients and optimizer state require the PyTorch engine"
             )
         if self.runtime.gradient_dtype != "fp32" and (
-            not isinstance(self.optimizer, AdamWConfig)
+            not isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig))
             or self.runtime.precision == "fp16"
         ):
             raise ValueError(
-                "runtime.gradient_dtype: bf16 requires AdamW and no fp16 loss scaling"
+                "runtime.gradient_dtype: bf16 requires AdamW or Muon+AdamW and no fp16 loss scaling"
             )
         if self.runtime.engine == "mlx" and self.runtime.backend != "metal":
             raise ValueError("MLX engine requires runtime.backend=metal")

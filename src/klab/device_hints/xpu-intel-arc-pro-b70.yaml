@@ -11,7 +11,7 @@ measured:
 hints:
 - lever: attention.implementation
   value: flex
-  summary: Compiled flex attention is about twice as fast as the SDPA flash kernel at head_dim 64 (44 against 21 TFLOPS forward and backward). Needs runtime.memory.activation_checkpointing.enabled false.
+  summary: Compiled flex attention is about twice as fast as the SDPA flash kernel at head_dim 64 (44 against 21 TFLOPS forward and backward). Needs runtime.memory.activation_checkpointing.enabled false or strategy ffn_only.
   evidence:
   - {name: sdpa, tokens_per_second: 7601, peak_gib: 24.3}
   - {name: flex, tokens_per_second: 9661, peak_gib: 24.3}

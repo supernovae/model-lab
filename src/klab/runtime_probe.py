@@ -219,13 +219,13 @@ def probe(payload: dict[str, Any]) -> dict[str, Any]:
         raise TypeError("invalid activation offload flag")
     if type(index) is not int or index < 0 or type(checkpointing) is not bool:
         raise ValueError("invalid probe device index or checkpointing flag")
-    if optimizer_name not in {"adamw", "adafactor"}:
+    if optimizer_name not in {"adamw", "adafactor", "muon_adamw"}:
         raise ValueError("unsupported probe optimizer")
     device = _device(backend, index)
     parameter = torch.nn.Parameter(torch.full((4, 4), 0.125, device=device))
     before = parameter.detach().clone()
     optimizer_type = (
-        torch.optim.AdamW if optimizer_name == "adamw" else torch.optim.Adafactor
+        torch.optim.Adafactor if optimizer_name == "adafactor" else torch.optim.AdamW
     )
     optimizer = optimizer_type([parameter], lr=0.01, foreach=False)
     scaler = _scaler(torch, device, precision)

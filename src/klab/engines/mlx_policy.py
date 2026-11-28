@@ -38,12 +38,21 @@ def validate_config(config: RunConfig) -> None:
         raise EngineCapabilityError(
             "MLX supports dense and native block_sparse attention only"
         )
+    if (
+        config.runtime.memory.activation_checkpointing.enabled
+        and config.runtime.memory.activation_checkpointing.strategy == "ffn_only"
+    ):
+        raise EngineCapabilityError(
+            "MLX supports transformer_block activation checkpointing only"
+        )
     if config.runtime.memory.activation_offload.enabled:
         raise EngineCapabilityError("activation offload is unavailable for MLX")
     if config.runtime.precision not in {"fp32", "auto"}:
         raise EngineCapabilityError("MLX precision is currently verified for fp32 only")
     if config.optimizer.name != "adamw":
-        raise EngineCapabilityError("MLX supports AdamW only; Adafactor is unavailable")
+        raise EngineCapabilityError(
+            f"MLX supports AdamW only; {config.optimizer.name} is unavailable"
+        )
     if config.optimizer.state_offload:
         raise EngineCapabilityError("optimizer state offload is unavailable for MLX")
 

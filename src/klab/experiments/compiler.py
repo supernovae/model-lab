@@ -14,7 +14,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from klab.config.loading import _PATH_KEYS
-from klab.config.models import AdamWConfig, RunConfig
+from klab.config.models import AdamWConfig, MuonAdamWConfig, RunConfig
 
 
 def patchable_config(value: object) -> object:
@@ -213,7 +213,7 @@ def flatten_config(
         flattened["effective.target_token_exposures"] = (
             flattened["effective.tokens_per_update"] * training.max_steps
         )
-        if isinstance(config.optimizer, AdamWConfig):
+        if isinstance(config.optimizer, (AdamWConfig, MuonAdamWConfig)):
             flattened["effective.optimizer_schedule_kind"] = (
                 "warmup_cosine_floor_v1"
                 if config.optimizer.decay_steps is not None
