@@ -50,8 +50,8 @@ from klab.dashboard.stores import (
 )
 from klab.evaluation.post_train_triage import read_triage, triage_summary
 from klab.training.checkpoints import CheckpointManager, _safe_member
-from klab.training.manifest import context_extension
 from klab.training.metric_registry import metric_spec
+from klab.training.run_reporting import context_extension
 from klab.workdir import resolve_work_dir
 
 _HELP_PACKAGE = "klab.dashboard"

@@ -2505,7 +2505,9 @@ klab --work-dir WORK corpus audit RELEASE --scratch-dir /fast/disk --workers 16
   file has another hard link or is writable by others. The verifier digest
   includes `corpus.release`, its scoped Corpus imports and shared verification
   and rendering helpers. A change to any of those inputs refreshes the
-  affected receipts on next use.
+  affected receipts on next use. Run-report and dashboard presentation live
+  outside these scopes, so editing their context-extension display can reuse
+  the same Corpus receipts.
   Receipts trust the filesystem's own metadata and the key under your
   configuration directory: they are not protection against an account that can
   write both. `--cold` (also on `acquire` and `build`) ignores receipts, verifies
