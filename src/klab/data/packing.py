@@ -12,11 +12,14 @@ import shutil
 import sys
 import tempfile
 import time
+from bisect import bisect_left
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache, partial, wraps
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -27,6 +30,9 @@ from tokenizers import Tokenizer
 from klab.canonical import canonical_json
 from klab.config.models import DatasetConfig, RunConfig
 from klab.corpus.export import authenticate_release_export
+from klab.corpus.hash_checkpoints import CHECKPOINT_BYTES as MIXTURE_CHECKPOINT_BYTES
+from klab.corpus.hash_checkpoints import checkpoint_backend
+from klab.corpus.view_checkpoints import ViewOutput
 from klab.data.byte_hash import table_address, token_bytes
 from klab.data.conversations import (
     RenderedConversation,
@@ -94,6 +100,7 @@ from klab.workspace_cleanup import mark_prepared_cache, workspace_lock
 if TYPE_CHECKING:
     from klab.bottleneck_observations import BottleneckObserver
     from klab.corpus.export import AuthenticatedExport
+    from klab.corpus.hash_checkpoints import SemanticCheckpoint
     from klab.corpus.mixture_schedule import VerifiedSchedule
     from klab.data.mixture_batches import ReferencedTokenArray
     from klab.data.preparation_chunks import SplitChunks
@@ -827,6 +834,8 @@ def collect_token_mixture(
     proofs: dict[str, VerifiedFile] | None = None,
     schedule: VerifiedSchedule | None = None,
     store_train: bool = True,
+    checkpoint: PreparedMixtureCheckpoint | None = None,
+    telemetry: PreparationTelemetry | None = None,
 ) -> tuple[np.ndarray | _LogicalTokenArray, np.ndarray, dict[str, object]]:
     """Pack exact scheduled targets with BOS and masked block-end padding.
 
@@ -865,30 +874,101 @@ def collect_token_mixture(
     ends = np.cumsum(np.asarray(lengths, dtype=np.int64))
     if schedule is None and dataset.train_path.stat().st_size != 4 * target_count:
         raise ValueError("token mixture target count differs from verified receipt")
-    ids = (
-        _ArraySpool(
-            root / "train.npy", np.dtype(np.int32), positions=padded_targets + 1
+    if checkpoint is not None and _mixture_packing_members(target_count, store_train):
+        frontier = checkpoint.packing_frontier(dataset.train_path)
+    else:
+        frontier = None
+    if schedule is not None and frontier is not None:
+        from klab.corpus.mixture_schedule import open_verified_schedule_member
+
+        source = open_verified_schedule_member(schedule.schedule)
+    elif schedule is None:
+        source = dataset.train_path.open("rb")
+    else:
+        source = nullcontext()
+
+    with source as stream, ExitStack() as arrays:
+        saved = frontier.open(stream) if frontier is not None else {}
+        position = saved.get("targets", 0)
+        record = int(np.searchsorted(ends, position, side="right"))
+        if not 0 <= position <= target_count or (
+            schedule is not None and position and position != ends[record - 1]
+        ):
+            raise ValueError("invalid prepared mixture checkpoint cursor")
+        progress = arrays.enter_context(
+            progress_phase(
+                "data_mixture_packing",
+                completed_work=position,
+                total_work=target_count,
+                unit="targets",
+                raw_counters={"reused_mixture_targets": position},
+            )
         )
-        if store_train
-        else _LogicalTokenArray(padded_targets + 1)
-    )
-    mask = _ArraySpool(
-        root / "train_supervision.npy", np.dtype(bool), positions=padded_targets + 1
-    )
-    ids.append([bos])
-    mask.append([False])
-    token_digest = hashlib.sha256()
-    position = record = 0
-    with (
-        dataset.train_path.open("rb")
-        if schedule is None
-        else closing(schedule.blocks(_MIXTURE_COPY_BYTES, lengths=lengths))
-    ) as stream:
-        blocks = (
-            iter(lambda: stream.read(_MIXTURE_COPY_BYTES), b"")
-            if schedule is None
-            else stream
+        packed = (
+            1 + position + sum(islice(gap_lengths, bisect_left(gap_offsets, position)))
         )
+        restored = saved.get("arrays", {})
+        ids_state = restored.get("ids")
+        mask_state = restored.get("mask")
+        if store_train:
+            ids = _mixture_spool(
+                arrays,
+                root / "train.npy",
+                np.dtype(np.int32),
+                padded_targets + 1,
+                frontier,
+                ids_state,
+                packed,
+                telemetry,
+            )
+        else:
+            ids = _LogicalTokenArray(
+                padded_targets + 1,
+                digest=_packing_digest(frontier, ids_state),
+                saved_size=ids_state["hash"]["size"] if saved else 0,
+                written=packed if saved else 0,
+            )
+        mask = _mixture_spool(
+            arrays,
+            root / "train_supervision.npy",
+            np.dtype(bool),
+            padded_targets + 1,
+            frontier,
+            mask_state,
+            packed,
+            telemetry,
+        )
+        spools = (ids, mask) if store_train else (mask,)
+        if telemetry is not None and saved:
+            telemetry.shards["train"] = {
+                "reused_mixture_targets": position,
+                "mixture_targets_to_pack": target_count - position,
+            }
+        if not saved:
+            ids.append([bos])
+            mask.append([False])
+        token_digest = _packing_digest(frontier, saved.get("input_hash"))
+        if schedule is None:
+            stream.seek(4 * position)
+            blocks = iter(lambda: stream.read(_MIXTURE_COPY_BYTES), b"")
+        else:
+            blocks = arrays.enter_context(
+                closing(
+                    schedule.blocks(
+                        _MIXTURE_COPY_BYTES,
+                        lengths=lengths,
+                        start_record=record,
+                        checkpoint_safe=frontier is not None,
+                    )
+                )
+            )
+        checkpoint_io = (
+            arrays.enter_context(ThreadPoolExecutor(max_workers=1))
+            if frontier is not None and frontier.writable
+            else None
+        )
+        pending_checkpoint = None
+        last_checkpoint = position
         for block in blocks:
             if schedule is None:
                 token_digest.update(block)
@@ -902,18 +982,25 @@ def collect_token_mixture(
             ):
                 raise ValueError("invalid token mixture target row")
             values = np.ascontiguousarray(values, dtype=np.int32)
-            first, stop = np.searchsorted(
-                gap_offsets, [position, position + len(values)], side="left"
-            )
+            first = bisect_left(gap_offsets, position)
+            stop = bisect_left(gap_offsets, position + len(values), lo=first)
             cuts = [
                 (gap_offsets[index] - position, gap_lengths[index])
-                for index in range(int(first), int(stop))
+                for index in range(first, stop)
             ]
             cursor = 0
             for cut, gap in [*cuts, (len(values), 0)]:
                 if cut > cursor:
-                    ids.append_array(values[cursor:cut])
-                    mask.append_array(np.ones(cut - cursor, dtype=bool))
+                    if (
+                        cursor == 0
+                        and cut == len(values)
+                        and isinstance(block, bytes)
+                        and values.dtype == np.dtype("<i4")
+                    ):
+                        ids.append_bytes(block)
+                    else:
+                        ids.append_array(values[cursor:cut])
+                    mask.append_bytes(b"\x01" * (cut - cursor))
                 if gap:
                     # Masked filler; its final EOS is the context a row-start
                     # document is read after, as in a contiguous stream.
@@ -922,20 +1009,50 @@ def collect_token_mixture(
                 cursor = cut
             position += len(values)
             record = last
-    if position != target_count or (
-        schedule is None and token_digest.hexdigest() != receipt["train_tokens_sha256"]
-    ):
-        raise ValueError("token mixture target count differs from verified receipt")
-    remaining_padding = padded_targets - target_count - filler
-    while remaining_padding:
-        count = min(remaining_padding, 65_536)
-        ids.append([pad] * count)
-        mask.append([False] * count)
-        remaining_padding -= count
-    for spool in (ids, mask) if store_train else (mask,):
-        proof = spool.finish()
-        if proofs is not None:
-            proofs[spool.path.name] = proof
+            progress.update(completed_work=position, emit=False)
+            if (
+                checkpoint_io is not None
+                and frontier.writable
+                and position < target_count
+                and 4 * (position - last_checkpoint) >= MIXTURE_CHECKPOINT_BYTES
+            ):
+                if pending_checkpoint is not None:
+                    pending_checkpoint.result()
+                output_state = {"ids": ids.checkpoint(), "mask": mask.checkpoint()}
+                if not last_checkpoint:
+                    sync_directory(root)
+                pending_checkpoint = checkpoint_io.submit(
+                    _commit_mixture_packing,
+                    frontier,
+                    tuple(spool.stream.fileno() for spool in spools),
+                    {
+                        "targets": position,
+                        "arrays": output_state,
+                        "input_hash": {"hash": token_digest.checkpoint()}
+                        if schedule is None
+                        else None,
+                    },
+                )
+                last_checkpoint = position
+        if pending_checkpoint is not None:
+            pending_checkpoint.result()
+        if position != target_count or (
+            schedule is None
+            and token_digest.hexdigest() != receipt["train_tokens_sha256"]
+        ):
+            raise ValueError("token mixture target count differs from verified receipt")
+        if frontier is not None and not frontier.unchanged():
+            raise ValueError("token mixture packing input changed")
+        remaining_padding = padded_targets - target_count - filler
+        while remaining_padding:
+            count = min(remaining_padding, 65_536)
+            ids.append([pad] * count)
+            mask.append([False] * count)
+            remaining_padding -= count
+        for spool in spools:
+            proof = spool.finish()
+            if proofs is not None:
+                proofs[spool.path.name] = proof
     stats = {
         "acquired_documents": records,
         "retained_documents": records,
@@ -955,6 +1072,75 @@ def collect_token_mixture(
     )
 
 
+def _mixture_packing_members(targets: int, store_train: bool) -> tuple[str, ...]:
+    if 4 * targets <= MIXTURE_CHECKPOINT_BYTES or checkpoint_backend() is None:
+        return ()
+    return (
+        ("train.npy", "train_supervision.npy")
+        if store_train
+        else ("train_supervision.npy",)
+    )
+
+
+def _commit_mixture_packing(
+    frontier: SemanticCheckpoint, descriptors: tuple[int, ...], state: dict
+) -> None:
+    # The producer flushed the prefix before submitting it. Further appends
+    # can change its generation but cannot invalidate the durable byte prefix.
+    for descriptor in descriptors:
+        os.fsync(descriptor)
+    frontier.commit(state)
+
+
+class _ResumableDigest:
+    def __init__(self, frontier: SemanticCheckpoint, state: dict | None = None):
+        self.frontier = frontier
+        self.native = frontier.sha256(state)
+
+    def update(self, raw: bytes | memoryview) -> None:
+        # The native backend accepts bytes directly and buffers small writes.
+        self.native.update(bytes(raw) if len(raw) >= 1024**2 else raw)
+
+    def checkpoint(self) -> dict:
+        return self.native.checkpoint()
+
+    def hexdigest(self) -> str:
+        return self.frontier.sha256(self.checkpoint()).hexdigest()
+
+
+def _packing_digest(frontier: SemanticCheckpoint | None, saved: dict | None):
+    if frontier is None:
+        return hashlib.sha256()
+    return _ResumableDigest(frontier, saved["hash"] if saved is not None else None)
+
+
+def _mixture_spool(
+    stack: ExitStack,
+    path: Path,
+    dtype: np.dtype,
+    positions: int,
+    frontier: SemanticCheckpoint | None,
+    saved: dict | None,
+    count: int,
+    telemetry: PreparationTelemetry | None,
+) -> _ArraySpool:
+    if frontier is not None and saved is None:
+        # Only names in the checked, private preparation directory can exist.
+        path.unlink(missing_ok=True)
+        path.with_name(path.stem + ".tmp.npy").unlink(missing_ok=True)
+    spool = _ArraySpool(
+        path,
+        dtype,
+        telemetry if saved is not None else None,
+        positions=positions,
+        digest=_packing_digest(frontier, saved),
+        saved=saved,
+        count=count if saved is not None else 0,
+    )
+    stack.callback(spool.stream.close)
+    return spool
+
+
 def _npy_header(stream, dtype: np.dtype, tokens: int) -> None:
     np.lib.format.write_array_header_1_0(
         stream,
@@ -969,12 +1155,16 @@ def _npy_header(stream, dtype: np.dtype, tokens: int) -> None:
 class _LogicalTokenArray:
     """Compute the exact logical NPY digest without writing token payloads."""
 
-    def __init__(self, positions: int):
+    def __init__(self, positions: int, *, digest=None, saved_size=0, written=0):
         self.positions = positions
-        self.digest = hashlib.sha256()
-        self.size = 0
-        self.written = 0
-        _npy_header(self, np.dtype(np.int32), positions)
+        self.digest = hashlib.sha256() if digest is None else digest
+        self.size = saved_size
+        self.written = written
+        if not saved_size:
+            _npy_header(self, np.dtype(np.int32), positions)
+
+    def checkpoint(self) -> dict:
+        return {"hash": self.digest.checkpoint()}
 
     def write(self, raw: bytes | memoryview) -> int:
         self.digest.update(raw)
@@ -987,6 +1177,10 @@ class _LogicalTokenArray:
     def append_array(self, values: np.ndarray) -> None:
         self.written += len(values)
         self.write(memoryview(values).cast("B"))
+
+    def append_bytes(self, raw: bytes) -> None:
+        self.written += len(raw) // np.dtype(np.int32).itemsize
+        self.write(raw)
 
     def __len__(self) -> int:
         return self.written
@@ -1013,20 +1207,90 @@ class _ArraySpool:
         telemetry: PreparationTelemetry | None = None,
         *,
         positions: int | None = None,
+        digest=None,
+        saved: dict | None = None,
+        count: int = 0,
     ) -> None:
         self.telemetry = telemetry
         self.path = path
         self.dtype = np.dtype(dtype)
         self.temporary = path.with_name(path.stem + ".tmp.npy")
-        self.stream = self.temporary.open("xb")
+        self.stream = (
+            self.temporary.open("xb")
+            if saved is None
+            else self._restore(saved, positions, count)
+        )
         self.positions = positions
         self.writer = (
             HashingWriter(self.stream) if positions is not None else self.stream
         )
-        _npy_header(self.writer, self.dtype, positions if positions is not None else 0)
-        self.header_bytes = self.stream.tell()
+        if digest is not None:
+            self.writer.digest = digest
+        if saved is None:
+            _npy_header(
+                self.writer, self.dtype, positions if positions is not None else 0
+            )
+        self.header_bytes = self.stream.tell() - count * self.dtype.itemsize
         self.buffer: list[int | bool] = []
-        self.count = 0
+        self.count = count
+
+    def _restore(self, saved: dict, positions: int, count: int):
+        source = self.temporary if self.temporary.exists() else self.path
+        if not source.is_file():
+            raise ValueError(f"missing prepared packing checkpoint: {source}")
+        stream = source.open("r+b")
+        try:
+            generation = artifact_fingerprint(stream.fileno())
+            end = saved["hash"]["size"]
+            header = io.BytesIO()
+            _npy_header(header, self.dtype, positions)
+            if (
+                generation != artifact_fingerprint(source)
+                or end != header.tell() + count * self.dtype.itemsize
+                or end > os.fstat(stream.fileno()).st_size
+            ):
+                raise ValueError(f"incomplete prepared packing checkpoint: {source}")
+            if list(generation[0]) != saved["generation"]:
+                started = time.monotonic()
+                output = ViewOutput(stream)
+                candidate = output.validated_prefix(
+                    {"end": end, "prefix_sha256": saved["sha256"]}
+                )
+                if (
+                    candidate is None
+                    or artifact_fingerprint(source) != generation
+                    or artifact_fingerprint(stream.fileno()) != generation
+                ):
+                    raise ValueError(
+                        f"prepared packing checkpoint digest mismatch: {source}"
+                    )
+                if self.telemetry is not None:
+                    self.telemetry.add(
+                        "deep_verification_hash_seconds", time.monotonic() - started
+                    )
+            if source != self.temporary:
+                source.replace(self.temporary)
+            if os.fstat(stream.fileno()).st_size != end:
+                stream.truncate(end)
+            stream.seek(end)
+        except BaseException:
+            stream.close()
+            raise
+        if self.telemetry is not None:
+            self.telemetry.reused_assembly_bytes += end
+        return stream
+
+    def checkpoint(self) -> dict:
+        self.flush()
+        self.stream.flush()
+        generation = artifact_fingerprint(self.stream.fileno())
+        if artifact_fingerprint(self.temporary) != generation:
+            raise ValueError(f"prepared packing checkpoint changed: {self.temporary}")
+        return {
+            "hash": self.writer.digest.checkpoint(),
+            "sha256": self.writer.digest.hexdigest(),
+            "generation": list(generation[0]),
+        }
 
     def __len__(self):
         return self.count
@@ -1055,9 +1319,15 @@ class _ArraySpool:
             raise ValueError(
                 "spool array must have matching contiguous one-dimensional dtype"
             )
+        self.append_bytes(memoryview(values).cast("B"))
+
+    def append_bytes(self, raw: bytes | memoryview) -> None:
+        count, trailing = divmod(len(raw), self.dtype.itemsize)
+        if trailing:
+            raise ValueError("partial prepared array element")
         self.flush()
-        self._write(memoryview(values).cast("B"))
-        self.count += len(values)
+        self._write(raw)
+        self.count += count
 
     def flush(self) -> None:
         if self.buffer:
@@ -2584,6 +2854,7 @@ def _prepare_data(
         else ("train_supervision.npy", "train.npy")
     )
     validation_members = ("validation.npy", "validation_supervision.npy")
+    retained_packing_bytes = 0
     mixture_proof_store = (
         proof_store
         if token_mixture is not None and verification_mode == "verified_reuse"
@@ -2603,8 +2874,16 @@ def _prepare_data(
                     split_proofs, stats, logical_array = restored
                     proofs.update(split_proofs)
                     restored_splits[split] = (stats, logical_array)
-            mixture_checkpoint.clear_uncommitted(
-                proofs, train_members + validation_members
+            retained_packing_bytes = mixture_checkpoint.clear_uncommitted(
+                proofs,
+                train_members + validation_members,
+                packing_members=(
+                    _mixture_packing_members(
+                        config.dataset.train_max_tokens, not reference_storage
+                    )
+                    if "train" not in restored_splits
+                    else ()
+                ),
             )
             telemetry.reused_assembly_bytes += sum(
                 proof.size_bytes for proof in proofs.values()
@@ -2614,7 +2893,13 @@ def _prepare_data(
         include_train="train" not in restored_splits,
         include_validation="validation" not in restored_splits,
     )
-    require_storage([check_storage(root, projected_bytes=projected_bytes)])
+    require_storage(
+        [
+            check_storage(
+                root, projected_bytes=max(0, projected_bytes - retained_packing_bytes)
+            )
+        ]
+    )
     temporary_root = root.with_name(root.name + ".tmp")
     chunks_owner = None
     token_stores = None
@@ -2835,6 +3120,8 @@ def _prepare_data(
                 proofs=proofs,
                 schedule=mixture_schedule,
                 store_train=not reference_storage,
+                checkpoint=mixture_checkpoint,
+                telemetry=telemetry,
             )
             if reference_storage:
                 from klab.owned_copy import owned_copy

@@ -1859,6 +1859,7 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
         },
     )
     lab.run("inspect", str(run_config))
+    from klab.corpus.hash_checkpoints import SemanticCheckpoint
     from klab.data import packing
 
     publish = packing._publish_prepared_directory
@@ -1882,10 +1883,65 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
         publish(source, destination)
         raise InterruptedError("stopped after prepared mixture publication")
 
-    with monkeypatch.context() as fault:
-        fault.setattr(packing, "_collect", interrupt_validation)
-        with pytest.raises(InterruptedError):
-            lab.run("data", "prepare", str(run_config))
+    def stop_in_training_then_validation(config_path, *, append_tail=False):
+        with monkeypatch.context() as fault:
+            fault.setattr(packing, "_collect", interrupt_validation)
+            if packing.checkpoint_backend() is None:
+                with pytest.raises(
+                    InterruptedError, match="during prepared mixture validation"
+                ):
+                    lab.run("data", "prepare", str(config_path))
+                return
+            fault.setattr(packing, "MIXTURE_CHECKPOINT_BYTES", 512)
+            fault.setattr(packing, "_MIXTURE_COPY_BYTES", 512)
+            commit = SemanticCheckpoint.commit
+            mask_path = None
+            completed = 0
+
+            def stop_after_commit(checkpoint, state):
+                nonlocal mask_path, completed
+                commit(checkpoint, state)
+                if completed:
+                    return
+                completed = state["targets"]
+                mask_path = next(prepared_root.glob(".*/train_supervision.tmp.npy"))
+                assert 0 < completed < sum(quotas.values())
+                if append_tail:
+                    with mask_path.open("ab") as stream:
+                        stream.write(b"uncommitted tail")
+                raise InterruptedError("stopped during training packing")
+
+            with fault.context() as stop:
+                stop.setattr(SemanticCheckpoint, "commit", stop_after_commit)
+                with pytest.raises(InterruptedError, match="during training packing"):
+                    lab.run("data", "prepare", str(config_path))
+
+            if append_tail:
+                original = mask_path.read_bytes()
+                mask_path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                with pytest.raises(
+                    ValueError, match="packing checkpoint digest mismatch"
+                ):
+                    lab.run("data", "prepare", str(config_path))
+                mask_path.write_bytes(original)
+
+            collect = packing.collect_token_mixture
+
+            def require_partial_reuse(*args, **kwargs):
+                result = collect(*args, **kwargs)
+                assert (
+                    kwargs["telemetry"].shards["train"]["reused_mixture_targets"]
+                    == completed
+                )
+                return result
+
+            fault.setattr(packing, "collect_token_mixture", require_partial_reuse)
+            with pytest.raises(
+                InterruptedError, match="during prepared mixture validation"
+            ):
+                lab.run("data", "prepare", str(config_path))
+
+    stop_in_training_then_validation(run_config, append_tail=True)
 
     sha256 = packing._sha256
 
@@ -1952,10 +2008,7 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
     )
     inline_run = tmp_path / "inline-pretrain.yaml"
     inline_run.write_text(yaml.safe_dump(inline_config))
-    with monkeypatch.context() as fault:
-        fault.setattr(packing, "_collect", interrupt_validation)
-        with pytest.raises(InterruptedError):
-            lab.run("data", "prepare", str(inline_run))
+    stop_in_training_then_validation(inline_run)
     [staged_mask] = prepared_root.glob(".*/train_supervision.npy")
     original_mask = staged_mask.read_bytes()
     staged_mask.write_bytes(original_mask[:-1] + bytes([original_mask[-1] ^ 1]))

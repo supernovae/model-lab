@@ -23,6 +23,7 @@ from typing import Self
 import numpy as np
 
 from klab.canonical import canonical_digest, canonical_json
+from klab.corpus.hash_checkpoints import SemanticCheckpoint
 from klab.corpus.release_receipt import Untrustable, stat_index
 from klab.corpus.view_checkpoints import ViewOutput
 from klab.data.verification import (
@@ -347,8 +348,12 @@ class PreparedMixtureCheckpoint:
         return proofs, saved["stats"], saved["logical_array"]
 
     def clear_uncommitted(
-        self, proofs: dict[str, VerifiedFile], members: tuple[str, ...]
-    ) -> None:
+        self,
+        proofs: dict[str, VerifiedFile],
+        members: tuple[str, ...],
+        *,
+        packing_members: tuple[str, ...] = (),
+    ) -> int:
         """Discard only uncommitted files inside this signed private directory."""
         scratch = {"manifest.json", *members}
         scratch.update(
@@ -376,8 +381,25 @@ class PreparedMixtureCheckpoint:
                 raise ValueError(
                     f"uncommitted prepared mixture file has external links: {path}"
                 )
-        for path in uncommitted:
-            path.unlink()
+        spools = set(packing_members)
+        spools.update(f"{Path(name).stem}.tmp.npy" for name in packing_members)
+        retained_bytes = 0
+        for path, info in uncommitted.items():
+            if path.name not in spools:
+                path.unlink()
+            else:
+                retained_bytes += min(info.st_size, info.st_blocks * 512)
+        return retained_bytes
+
+    def packing_frontier(self, source: Path) -> SemanticCheckpoint:
+        return SemanticCheckpoint(
+            self._store,
+            source,
+            "prepared-mixture-packing",
+            canonical_digest(
+                [self._state["identity"], str(self.root), self._state["directory"]]
+            ),
+        )
 
     def seal(
         self,

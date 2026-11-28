@@ -516,8 +516,7 @@ digest of the logical training array, so a restart can reuse it without scanning
 the schedule to reconstruct the array. Changed file generations are verified
 against the expected digests. The preparation receipt counts the staged bytes
 kept in place under `reused_assembly_bytes`. Storage planning counts the work
-needed for unfinished splits. Only a fully verified bundle can
-be published. A stop within an uncommitted split still repeats that split.
+needed for unfinished splits. Publication requires a fully verified bundle.
 
 Two NVMe trials per layout used a retained Workshop sample with 327,494 records
 and 334,984,971 target positions, plus 1,024 held-out documents. The schedule
@@ -533,9 +532,65 @@ warm host cache and skipped the completed split producers.
 
 The final retries wrote 24.6 kB at the device and produced matching training
 and validation digests and loss masks. The digest of 4,096 sampled training
-blocks matched the uninterrupted packing in both layouts. This measures the
-cost of split recovery and publication on a retained sample. Full-scale
-interruption inside training packing remains to be measured.
+blocks matched the uninterrupted packing in both layouts.
+
+#### Training-mixture packing recovery
+
+Receipt-backed preparation on a host with the supported OpenSSL SHA-256
+checkpoint backend commits both training layouts in place. It saves progress
+every 512 MiB of logical target IDs at the next packing block boundary, then
+seals the completed split. Packing blocks are at most 64 MiB. One worker
+syncs the staged bytes while packing continues. At most one additional
+window can advance before the pending sync finishes, bounding target replay
+to two windows of up to 576 MiB each. A retry starts at the signed target
+cursor and continues the ordinary SHA-256 of the arrays. Inline input seeks
+to the cursor. A referenced input validates the schedule metadata and opens
+token ranges only for remaining records.
+
+A file at the exact saved generation needs no prefix read. If a later write
+changed the generation, the retry verifies the committed prefix once before
+discarding the uncommitted tail. A missing, truncated or corrupt committed
+prefix is refused. Reference storage resumes the logical ID digest while
+keeping only the mask on disk. Both layouts write their final arrays in
+place and need no second training-sized scratch copy.
+
+`data_mixture_packing` progress reports targets and starts at the restored
+cursor. The preparation receipt records `reused_mixture_targets` under
+`shards.train` when a retry restores a cursor. If source generations change
+or receipt reuse is unavailable, packing starts from the input. Validation
+still commits at the whole split. This change selects a new prepared-cache
+identity under the existing preparation-code fingerprint. The release and
+token mixture remain reusable.
+
+##### Retained packing fault trials
+
+The packing comparison used the same 327,494-record Workshop sample and
+334,984,971 targets as the split recovery trial. Reference and inline inputs
+carried the same exact IDs. Each storage setup used private copies for both
+inputs and outputs. Source and schedule authentication ran before timing.
+Two warm-cache fresh trials per setup compared `70a6814f` and the new path.
+Separate SIGKILL trials stopped just after a receipt was durable or after one
+more block was appended. Retry times include normal metadata parsing,
+remaining packing, validation and publication.
+
+| Storage and layout | Prior vs new fresh median | Prior full-pass logical read / write | Retry after checkpoint | Retry after appended block |
+| --- | ---: | ---: | ---: | ---: |
+| NVMe, references | 3.70 vs 4.11 s | 1.69 GB / 450 MB | 3.00 s, 488 MB / 148 MB | 3.12 s, 790 MB / 148 MB |
+| NVMe, contiguous | 4.16 vs 4.14 s | 1.47 GB / 1.68 GB | 2.66 s, 397 MB / 337 MB | 3.17 s, 1.74 GB / 337 MB |
+| Rotational ZFS, references | 13.19 vs 13.59 s | 1.58 GB / 340 MB | 3.32 s, 377 MB / 38 MB | 3.32 s, 679 MB / 38 MB |
+| Rotational ZFS, contiguous | 7.94 vs 7.96 s | 1.47 GB / 1.68 GB | 3.39 s, 397 MB / 337 MB | 4.27 s, 1.74 GB / 337 MB |
+
+The reference trials reused 301,920,466 targets and the inline trials
+reused 268,435,456. After an appended block, the contiguous retry reads more
+than a fresh build because it verifies a prefix of both output arrays. It
+still avoids writing 1.34 GB of that prefix. Verification took 0.59 s on
+NVMe and 0.88 s on ZFS. Peak process RSS was 547–562 MiB. The counters
+reported at most 12 KiB of device reads per run. Contiguous device writes
+fell from 1.68 GB to 337 MB on both filesystems, and ZFS reference device
+writes fell from 560 MB to 258 MB. Training and validation array and mask
+digests matched across all runs. The four NVMe retries also produced
+identical hashes across 4,096 sampled loader blocks. Media-cold retry and
+larger mixtures remain to be measured.
 
 #### Recovery after publication
 
