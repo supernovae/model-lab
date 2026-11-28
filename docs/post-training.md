@@ -31,7 +31,8 @@ three stages and an export on a laptop CPU in about a minute.
 `training.parent_checkpoint` loads a checkpoint's weights and starts a fresh
 optimizer, schedule and step count. It accepts a run directory (its latest
 checkpoint), a checkpoint generation directory or a `latest.json` pointer, and
-is the config form of `klab train --promote`. The parent must have the same
+is the config form of `klab train --promote`, which accepts the same three
+forms. The parent must have the same
 architecture and tokenizer. The run's manifest records the parent run and
 checkpoint digest.
 

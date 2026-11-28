@@ -191,6 +191,39 @@ def test_warmup_pilots_are_isolated_and_bundle_is_self_contained(
     equal(direct.rng, bundled.rng)
 
 
+def test_a_child_stage_runs_its_pilots_from_the_parent_its_config_names(
+    tmp_path: Path,
+) -> None:
+    parent = _config(tmp_path)
+    train(parent, run_id="parent")
+    settings = parent.model_dump(mode="python")
+    settings["training"]["parent_checkpoint"] = parent.logging.root_dir / "parent"
+    settings["model"]["max_seq_len"] = 64
+    settings["attention"]["rope_base"] = 50000.0
+    child = RunConfig.model_validate(settings)
+
+    bundle_root = stage(child, tmp_path / "stage", through="warmup")
+    bundle = _read_sealed(bundle_root / "bundle.json")
+    for report in bundle["pilot_reports"]:
+        pilot = read_manifest(
+            bundle_root
+            / "pilots"
+            / report["purpose"]
+            / report["run_id"]
+            / "manifest.json"
+        )
+        assert pilot["continuation_kind"] == "PROMOTED"
+        assert pilot["parent_run_id"] == "parent"
+
+    run_id = train(child, run_id="child", stage_bundle=bundle_root)
+    manifest = read_manifest(child.logging.root_dir / run_id / "manifest.json")
+    assert manifest["continuation_kind"] == "PROMOTED"
+    assert [report["purpose"] for report in manifest["pilot_reports"]] == [
+        "smoke",
+        "warmup",
+    ]
+
+
 def test_resource_envelope_rejects_stage_and_train_before_creating_output(
     tmp_path: Path,
 ) -> None:

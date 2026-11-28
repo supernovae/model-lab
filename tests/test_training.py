@@ -604,7 +604,13 @@ def test_a_promoted_child_extends_rope_context_from_its_parent(tmp_path: Path) -
         rope_scaling={"type": "yarn", "original_max_seq_len": 32},
         implementation="sdpa",
     )
-    train(extended, run_id="extended", promote=checkpoint, stop_after_step=1)
+    # --promote takes a run directory as well as a checkpoint pointer.
+    train(
+        extended,
+        run_id="extended",
+        promote=parent.logging.root_dir / "parent",
+        stop_after_step=1,
+    )
     manifest = read_manifest(parent.logging.root_dir / "extended/manifest.json")
     (decision,) = [
         item
