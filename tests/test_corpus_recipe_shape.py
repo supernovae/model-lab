@@ -1830,6 +1830,18 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
     from klab.data import packing
 
     publish = packing._publish_prepared_directory
+    write_json = packing.write_canonical_json
+    prepared_root = lab.work / "prepared"
+
+    def interrupt_validation(config, tokenizer, split, *, root, **kwargs):
+        assert split == "validation"
+        (root / "validation.tmp.npy").write_bytes(b"unfinished")
+        raise InterruptedError("stopped during prepared mixture validation")
+
+    def interrupt_manifest(path, *args, **kwargs):
+        if path.name == "manifest.json" and path.is_relative_to(prepared_root):
+            raise InterruptedError("stopped after preparing both splits")
+        return write_json(path, *args, **kwargs)
 
     def interrupt_before_rename(source, destination):
         raise InterruptedError("stopped before prepared mixture publication")
@@ -1839,11 +1851,10 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
         raise InterruptedError("stopped after prepared mixture publication")
 
     with monkeypatch.context() as fault:
-        fault.setattr(packing, "_publish_prepared_directory", interrupt_before_rename)
+        fault.setattr(packing, "_collect", interrupt_validation)
         with pytest.raises(InterruptedError):
             lab.run("data", "prepare", str(run_config))
 
-    prepared_root = lab.work / "prepared"
     sha256 = packing._sha256
 
     def verify_other_file(path):
@@ -1852,11 +1863,25 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
         return sha256(path)
 
     def unexpected_pack(*args, **kwargs):
-        pytest.fail("repacked a published mixture")
+        pytest.fail("repacked a completed training split")
+
+    def unexpected_validation(*args, **kwargs):
+        pytest.fail("repacked a completed validation split")
 
     with monkeypatch.context() as retry:
         retry.setattr(packing, "_sha256", verify_other_file)
         retry.setattr(packing, "collect_token_mixture", unexpected_pack)
+        with retry.context() as fault:
+            fault.setattr(packing, "write_canonical_json", interrupt_manifest)
+            with pytest.raises(InterruptedError):
+                lab.run("data", "prepare", str(run_config))
+        retry.setattr(packing, "_collect", unexpected_validation)
+        with retry.context() as fault:
+            fault.setattr(
+                packing, "_publish_prepared_directory", interrupt_before_rename
+            )
+            with pytest.raises(InterruptedError):
+                lab.run("data", "prepare", str(run_config))
         with retry.context() as fault:
             fault.setattr(
                 packing, "_publish_prepared_directory", interrupt_after_rename
@@ -1895,7 +1920,19 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
     )
     inline_run = tmp_path / "inline-pretrain.yaml"
     inline_run.write_text(yaml.safe_dump(inline_config))
-    inline_prepared = Path(lab.run("data", "prepare", str(inline_run)))
+    with monkeypatch.context() as fault:
+        fault.setattr(packing, "_collect", interrupt_validation)
+        with pytest.raises(InterruptedError):
+            lab.run("data", "prepare", str(inline_run))
+    [staged_mask] = prepared_root.glob(".*/train_supervision.npy")
+    original_mask = staged_mask.read_bytes()
+    staged_mask.write_bytes(original_mask[:-1] + bytes([original_mask[-1] ^ 1]))
+    with monkeypatch.context() as retry:
+        retry.setattr(packing, "collect_token_mixture", unexpected_pack)
+        with pytest.raises(ValueError, match="prepared file digest mismatch"):
+            lab.run("data", "prepare", str(inline_run))
+        staged_mask.write_bytes(original_mask)
+        inline_prepared = Path(lab.run("data", "prepare", str(inline_run)))
     prepared_manifest = json.loads((prepared_dir / "manifest.json").read_text())
     assert prepared_manifest["train"]["sha256"] == sha256_file(
         inline_prepared / "train.npy"

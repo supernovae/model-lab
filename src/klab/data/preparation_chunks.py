@@ -15,6 +15,7 @@ import os
 import re
 import stat
 import time
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Self
@@ -28,6 +29,7 @@ from klab.data.verification import (
     VerifiedFile,
     VerifiedPreparedData,
     _receipt_from_proofs,
+    _verify_file_with_hasher,
     _written_file,
     required_arrays,
     verify_file,
@@ -97,19 +99,27 @@ def _cleanup_generation(path: Path) -> list[int] | None:
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
-def _publication_receipt(store: ProofStore, path: Path) -> Path:
+def _prepared_receipt(store: ProofStore, path: Path, kind: str) -> Path:
     key = canonical_digest(str(path.resolve()))
-    return store.directory / f"prepared-publication-{key}.json"
+    return store.directory / f"prepared-{kind}-{key}.json"
 
 
 class _PublicationProofs(ProofStore):
     """Expose authenticated publisher generations to the ordinary file verifier."""
 
-    def __init__(self, store: ProofStore, root: Path, arrays: dict) -> None:
+    def __init__(
+        self,
+        store: ProofStore,
+        root: Path,
+        arrays: dict,
+        *,
+        reason: str = "prepared_publication",
+    ) -> None:
         super().__init__(store.root, read_only=True)
         self._store = store
         self._bundle = root.resolve()
         self._arrays = arrays
+        self._reason = reason
 
     def lookup(self, binding: dict[str, object]) -> bool:
         path = Path(binding["path"])
@@ -123,7 +133,7 @@ class _PublicationProofs(ProofStore):
         ):
             self._store.hits += 1
             self._store.record_event(
-                binding, "prepared_publication", bytes_avoided=entry["generation"][3]
+                binding, self._reason, bytes_avoided=entry["generation"][3]
             )
             return True
         return self._store.lookup(binding)
@@ -145,7 +155,7 @@ def published_array_proofs(
     """Find the publisher's signed evidence for this manifest and placement."""
     if store is None or not isinstance(manifest_sha256, str) or not store.trusted(root):
         return None
-    saved = store.load(_publication_receipt(store, root))
+    saved = store.load(_prepared_receipt(store, root, "publication"))
     if (
         saved is None
         or saved.get("manifest_sha256") != manifest_sha256
@@ -159,10 +169,22 @@ def staged_prepared_publication(
     destination: Path, store: ProofStore
 ) -> tuple[Path, str, ProofStore] | None:
     """Find the private, complete mixture publication named by a signed receipt."""
-    saved = store.load(_publication_receipt(store, destination))
+    saved = store.load(_prepared_receipt(store, destination, "publication"))
     if saved is None or not isinstance(saved.get("staging"), str):
         return None
-    staging = Path(saved["staging"])
+    staging = _trusted_staging(destination, store, Path(saved["staging"]))
+    if staging is None:
+        return None
+    return (
+        staging,
+        saved["manifest_sha256"],
+        _PublicationProofs(store, staging, saved["arrays"]),
+    )
+
+
+def _trusted_staging(
+    destination: Path, store: ProofStore, staging: Path
+) -> Path | None:
     if (
         staging.parent != destination.parent.resolve()
         or not staging.name.startswith(f".{destination.name}-")
@@ -173,11 +195,24 @@ def staged_prepared_publication(
         return None
     if not staging.is_dir() or not store.trusted(staging):
         raise ValueError(f"untrusted prepared publication staging path: {staging}")
-    return (
-        staging,
-        saved["manifest_sha256"],
-        _PublicationProofs(store, staging, saved["arrays"]),
-    )
+    return staging
+
+
+def _writer_generations(staging: Path, proofs: dict[str, VerifiedFile]) -> dict:
+    arrays = {}
+    for name, proof in proofs.items():
+        path = staging / name
+        if _cleanup_generation(path) is not None:
+            if (
+                _verified_fingerprint(path) != proof.fingerprint
+                or proof.path != path.resolve()
+            ):
+                raise ValueError(f"prepared file changed before publication: {path}")
+            arrays[name] = {
+                "sha256": proof.sha256,
+                "generation": list(proof.fingerprint),
+            }
+    return arrays
 
 
 def record_prepared_publication(
@@ -197,22 +232,10 @@ def record_prepared_publication(
             "prepared publication receipt root is outside trusted storage: %s", staging
         )
         return
-    arrays = {}
-    for name, proof in proofs.items():
-        path = staging / name
-        if _cleanup_generation(path) is not None:
-            if (
-                _verified_fingerprint(path) != proof.fingerprint
-                or proof.path != path.resolve()
-            ):
-                raise ValueError(f"prepared file changed before publication: {path}")
-            arrays[name] = {
-                "sha256": proof.sha256,
-                "generation": list(proof.fingerprint),
-            }
+    arrays = _writer_generations(staging, proofs)
     try:
         saved = store.publish(
-            _publication_receipt(store, destination),
+            _prepared_receipt(store, destination, "publication"),
             {
                 "marker": cleanup_digest,
                 "manifest_sha256": manifest_sha256,
@@ -229,6 +252,157 @@ def record_prepared_publication(
     else:
         if not saved:
             _LOG.warning("prepared publication receipt store unavailable")
+
+
+class PreparedMixtureCheckpoint:
+    """Sign completed packing splits in the private publication directory."""
+
+    def __init__(self, store: ProofStore, receipt: Path, state: dict) -> None:
+        self._store = store
+        self._receipt = receipt
+        self._state = state
+        self.root = Path(state["staging"])
+
+    @classmethod
+    def load(cls, store: ProofStore, destination: Path, identity: str) -> Self | None:
+        receipt = _prepared_receipt(store, destination, "mixture-checkpoint")
+        state = store.load(receipt)
+        if state is None:
+            return None
+        if state["identity"] != identity:
+            raise ValueError(
+                f"prepared mixture checkpoint identity mismatch: {destination}"
+            )
+        root = _trusted_staging(destination, store, Path(state["staging"]))
+        if root is None:
+            return None
+        info = root.stat()
+        if state["directory"] != [info.st_dev, info.st_ino]:
+            raise ValueError(f"prepared mixture checkpoint directory changed: {root}")
+        return cls(store, receipt, state)
+
+    @classmethod
+    def start(
+        cls, store: ProofStore, destination: Path, identity: str, root: Path
+    ) -> Self | None:
+        if not store.trusted(root):
+            _LOG.warning(
+                "prepared mixture checkpoint root is outside trusted storage: %s", root
+            )
+            return None
+        info = root.stat()
+        checkpoint = cls(
+            store,
+            _prepared_receipt(store, destination, "mixture-checkpoint"),
+            {
+                "identity": identity,
+                "staging": str(root.resolve()),
+                "directory": [info.st_dev, info.st_ino],
+                "splits": {},
+            },
+        )
+        sync_directory(root.parent)
+        checkpoint._save()
+        return checkpoint
+
+    def _save(self) -> None:
+        try:
+            saved = self._store.publish(self._receipt, self._state)
+        except OSError as error:
+            _LOG.warning("prepared mixture checkpoint unavailable (%s)", error)
+        else:
+            if not saved:
+                _LOG.warning("prepared mixture checkpoint store unavailable")
+
+    def restore(
+        self,
+        split: str,
+        members: tuple[str, ...],
+        *,
+        hash_file: Callable[[Path], str],
+    ) -> tuple[dict[str, VerifiedFile], dict, dict | None] | None:
+        saved = self._state["splits"].get(split)
+        if saved is None:
+            return None
+        arrays = saved["arrays"]
+        if set(arrays) != set(members):
+            raise ValueError(f"prepared mixture checkpoint members differ for {split}")
+        store = _PublicationProofs(
+            self._store, self.root, arrays, reason="prepared_mixture_checkpoint"
+        )
+        proofs = {}
+        for name in members:
+            path = self.root / name
+            if not self._store.trusted(path) or _cleanup_generation(path) is None:
+                raise ValueError(
+                    f"missing or unsafe prepared mixture checkpoint member: {path}"
+                )
+            proofs[name] = _verify_file_with_hasher(
+                path,
+                expected_sha256=arrays[name]["sha256"],
+                hash_file=hash_file,
+                proof_store=store,
+                verification_mode="verified_reuse",
+            )
+        return proofs, saved["stats"], saved["logical_array"]
+
+    def clear_uncommitted(
+        self, proofs: dict[str, VerifiedFile], members: tuple[str, ...]
+    ) -> None:
+        """Discard only uncommitted files inside this signed private directory."""
+        scratch = {"manifest.json", *members}
+        scratch.update(
+            f"{Path(name).stem}.tmp.npy" for name in members if name.endswith(".npy")
+        )
+        copies = tuple(f".{name}." for name in members if not name.endswith(".npy"))
+        uncommitted = {}
+        for path in self.root.iterdir():
+            if path.name in proofs:
+                continue
+            info = path.lstat()
+            if (
+                (path.name not in scratch and not path.name.startswith(copies))
+                or not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or writable_by_others(info)
+            ):
+                raise ValueError(f"unsafe uncommitted prepared mixture file: {path}")
+            uncommitted[path] = info
+        # Owned copies briefly link a temporary inode to its final name. Both
+        # names may survive a crash. Every link must be in the scratch inventory.
+        links = Counter((info.st_dev, info.st_ino) for info in uncommitted.values())
+        for path, info in uncommitted.items():
+            if links[info.st_dev, info.st_ino] != info.st_nlink:
+                raise ValueError(
+                    f"uncommitted prepared mixture file has external links: {path}"
+                )
+        for path in uncommitted:
+            path.unlink()
+
+    def seal(
+        self,
+        split: str,
+        proofs: dict[str, VerifiedFile],
+        stats: dict,
+        *,
+        logical_array: dict | None = None,
+    ) -> None:
+        if self._store.read_only:
+            return
+        arrays = _writer_generations(self.root, proofs)
+        if set(arrays) != proofs.keys():
+            _LOG.warning(
+                "prepared mixture checkpoint files are outside trusted storage: %s",
+                self.root,
+            )
+            return
+        sync_directory(self.root)
+        self._state["splits"][split] = {
+            "arrays": arrays,
+            "stats": stats,
+            "logical_array": logical_array,
+        }
+        self._save()
 
 
 class PreparationChunks:
