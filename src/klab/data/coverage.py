@@ -36,8 +36,8 @@ def _bind_config(
     """Match the native packing identity, including live source bindings."""
     identity = manifest["cache_identity"]
     from klab.data.packing import (
-        _local_chat_identity,
         canonical_tokenizer_sha256,
+        local_source_identity,
         packing_identity,
         prepared_dataset_identity,
         prepared_source_matches,
@@ -53,8 +53,8 @@ def _bind_config(
         "dataset": prepared_dataset_identity(config.dataset),
         "packing": packing_identity(config),
         "tokenizer_sha256": canonical_tokenizer_sha256(tokenizer),
-        "local_chat_source": _local_chat_identity(config.dataset),
     }
+    export = None
     snapshot = None
     schedule = None
     if config.dataset.source == "snapshot":
@@ -78,9 +78,11 @@ def _bind_config(
         ):
             raise ValueError("snapshot source paths/provenance differ from config")
     if config.dataset.corpus_release_path is not None:
-        from klab.corpus.export import verify_release_export
+        from klab.corpus.export import authenticate_release_export
 
-        expected["corpus_export"] = verify_release_export(config.dataset)
+        export = authenticate_release_export(config.dataset)
+        expected["corpus_export"] = export.binding
+    expected["local_chat_source"] = local_source_identity(config.dataset, export=export)
     if config.dataset.source == "local_token_mixture":
         from klab.corpus.mixture import verified_mixture_dataset
         from klab.corpus.release_verify import verification_settings
@@ -99,6 +101,8 @@ def _bind_config(
         raise ValueError(
             "prepared dataset/tokenizer/packing/source binding differs from config"
         )
+    if export is not None:
+        export.require_unchanged()
     return snapshot, schedule, tokenizer
 
 

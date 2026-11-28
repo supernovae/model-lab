@@ -4326,7 +4326,7 @@ streamed the training split and scored it under the changed threshold.
 | Step | Committed unit | Work repeated after a stop | Measured evidence |
 | --- | --- | --- | --- |
 | Streaming `data prepare` | Sealed chunks, configured by [preparation limits](runtime.md#interrupted-preparation). A finished split remains reusable. | Recheck sealed chunks, replay in-flight records, and repeat unfinished final array assembly or hashing. | Current interrupted-preparation cost unmeasured. |
-| Token-store and mixture packing paths | Reusable completed token-store or mixture input and completed prepared bundle. | Reuse verified input encodings and rebuild unpublished arrays and masks where applicable. | Mixture packing achieved 126M tokens/s on the synthetic 210M-token workload. [Mixture speed](token-store.md#mixture-speed) |
+| Token-store and mixture packing paths | Reusable completed token-store or mixture input and completed prepared bundle. | Reuse verified input encodings and rebuild unpublished arrays and masks where applicable. Known-length mixture arrays write directly to staged NPY files. | See [prepared array assembly measurements](runtime.md#prepared-array-assembly-measurements) and [mixture speed](token-store.md#mixture-speed). |
 | Stage validation and warmup | Complete verified stage bundle. Prepared inputs can be reused separately. | Restart the interrupted disposable pilot using the same declared inputs. | Runtime-specific interruption cost unmeasured. |
 | Training and post-training objectives | Full-state checkpoint at a committed optimizer update, including data cursor and random state. | Resume from the newest valid checkpoint and repeat updates since that checkpoint. Supported device-layout changes require explicit runtime options and record numerical drift. | Validate cadence and preemption costs with [#516](https://github.com/supernovae/model-lab/issues/516). See [Checkpoints](checkpointing.md#resume) and [Post-training](post-training.md). |
 | Evaluation and fixed panels | Complete result for one checkpoint and panel. A panel can retain incomplete accounting. | Repeat the interrupted pass over the same panel and checkpoint. | Per-panel recovery cost unmeasured. |
@@ -5565,7 +5565,8 @@ documents their own rows.
   bytes in place, refuses damage to the committed prefix, discards the
   uncommitted tail and rebuilds disposable SQL state from the index events.
   In reference mode, retry derives the range file from the committed record
-  prefix and the sealed segments before publishing.
+  prefix and the sealed segments before publishing. Layout and exposure
+  summaries use the same record pass when the reference schedule is built.
   Publication renames the staged files into the output. It removes the index
   segments and commit markers and keeps `progress.json`. Checkpoints from
   earlier Lab revisions start a separate assembly. Published mixtures can
@@ -5645,6 +5646,13 @@ tokenizer config on license, row count and the 73,042,751 validation
 budget. These were isolated NVMe measurement phases. A tokenizer
 export that already verified this same release and held-out file supplies
 its totals directly to the mixture dataset check.
+
+A synthetic reference schedule with one million records and a 212 MB
+record file produced identical range bytes, layout and exposure totals.
+Combining schedule emission with summary calculation reduced the
+isolated pass from 3.22 s and 424 MB of logical reads to 2.40 s and
+212 MB. The fixture supplied fixed segment offsets and excludes
+encoding and segment verification.
 
 Existing outputs retain their formats and identity. Changed Corpus
 verifier code can require a one-time refresh of release, export, or

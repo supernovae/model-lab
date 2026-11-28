@@ -429,9 +429,43 @@ operational measurements and never enter the cache identity.
 - **Supervision.** `contiguous-eos-v6` caches state their supervision:
   `{kind: all_tokens}` stores no mask, `{kind: token-loss-mask-v1}` stores a
   boolean mask for both splits.
-- **Hashing.** Arrays are hashed while they are written, and later checks in
-  the same process reuse that digest only while the file's identity is
-  unchanged. A new process always hashes from disk.
+- **Hashing.** Known-length arrays are hashed while they are written.
+  A sequential writer that only learns the length at the end fills in the
+  NumPy header and hashes the staged file before publishing. Receipt-backed
+  checks reuse the digest for the same file generation. An authenticated
+  Corpus export supplies the train and validation digests for preparation and
+  coverage. Plain local files keep their independent byte check.
+
+### Prepared array assembly measurements
+
+After the retained Workshop export had been verified, the preparation
+identity check reused its train and validation digests. Both digests
+matched a separate full hash of the input files. The full hash read
+79.56 GB in 104.51 s. Reusing the digests and checking the export's
+filesystem generations took 0.33 s with zero source payload reads.
+These single NVMe trials isolate the identity step from export
+verification, document checks and packing.
+
+An isolated 1 GiB int32 array on NVMe produced the same NPY bytes and
+SHA-256 in all three trials. Writes are logical process bytes and include
+the temporary file. The trials exclude encoding and chunk recovery.
+
+| Sequential array writer | Wall time | Logical payload reads | Logical writes |
+| --- | ---: | ---: | ---: |
+| Prior raw spool and final array | 1.54 s | 1.07 GB | 2.15 GB |
+| Direct staged array, length learned at end | 0.85 s | 1.07 GB | 1.07 GB |
+| Direct staged array, known length | 1.09 s | 0 GB | 1.07 GB |
+
+The two direct paths hold one array on disk. Completed native mixture
+packing knows its padded length and uses the known-length path for IDs
+and loss masks. Resumable streaming preparation still assembles its sealed
+raw chunks into the final array.
+
+Preparation code changes select a new automatic cache generation.
+This change also advances the executable source identity of prepared-input
+and stage bundles. Regenerate bundles for the new revision when those checks
+require it. The prepared array format and the meaning of its digest are
+unchanged.
 
 ### Interrupted preparation
 

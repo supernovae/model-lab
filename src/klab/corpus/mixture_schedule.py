@@ -6,6 +6,7 @@ import hashlib
 import re
 import struct
 from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -61,7 +62,14 @@ def token_cache_root(release: Path, output_parent: Path) -> Path:
         return output_parent / ".source-tokens"
 
 
-def write_schedule(path: Path, records: Path, cache, eos: int) -> dict:
+def write_schedule(
+    path: Path,
+    records: Path,
+    cache,
+    eos: int,
+    *,
+    observe: Callable[[dict], None] | None = None,
+) -> dict:
     """Resolve committed content keys after the cache's active segment seals."""
     from os import fsync
 
@@ -74,6 +82,8 @@ def write_schedule(path: Path, records: Path, cache, eos: int) -> dict:
             count = row["tokens"]
             if not 1 <= count <= available + 1:
                 raise ValueError("mixture token range exceeds the encoded document")
+            if observe is not None:
+                observe(row)
             ordinal = segments.setdefault(segment, len(segments))
             raw = SCHEDULE_RANGE.pack(ordinal, offset, count)
             stream.write(raw)

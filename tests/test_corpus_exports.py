@@ -436,11 +436,13 @@ def resume_export(
 
 
 def test_lm_export_fits_every_train_document(
-    frozen_sample: tuple[Path, Path], resume_export
+    frozen_sample: tuple[Path, Path], resume_export, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from klab.corpus.export import LICENSE_SCAN_STAGE
+    from klab.training import manifest as hashing
+    from klab.verification_proofs import verification_options
 
-    release, _ = frozen_sample
+    release, work = frozen_sample
     exported = resume_export(
         release,
         "lm",
@@ -452,7 +454,8 @@ def test_lm_export_fits_every_train_document(
     run_config = load_config(exported / "run.yaml")
     dataset = run_config.dataset
     assert dataset.source == "local_text"
-    binding = verify_release_export(dataset)
+    options = verification_options(work)
+    binding = verify_release_export(dataset, **options)
     assert binding["release_id"] == release.name
     assert list(iter_documents(dataset, "train")) == [
         json.loads(row)["text"]
@@ -462,13 +465,25 @@ def test_lm_export_fits_every_train_document(
     manifest = json.loads((artifact.parent / "tokenizer_manifest.json").read_text())
     assert manifest["corpus_export"] == binding
     assert manifest["selected_documents"] == binding_split_count(exported, "train")
-    prepared = prepare_data(run_config, load_tokenizer(artifact))
+    checked = {dataset.train_path, dataset.validation_path}
+    sha256 = hashing.sha256_file
+
+    def avoid_repeat_source_hash(path, *args, **kwargs):
+        assert Path(path) not in checked, "prepare hashed an authenticated split again"
+        return sha256(path, *args, **kwargs)
+
+    with monkeypatch.context() as observed:
+        observed.setattr(hashing, "sha256_file", avoid_repeat_source_hash)
+        prepared = prepare_data(run_config, load_tokenizer(artifact), **options)
+        assert (
+            prepare_data(run_config, load_tokenizer(artifact), **options).root
+            == prepared.root
+        )
     assert prepared.manifest["corpus_export"] == binding
     assert prepared.manifest["train"]["retained_documents"] == binding_split_count(
         exported, "train"
     )
     assert prepared.manifest["train"]["truncated_documents"] == 0
-    assert prepare_data(run_config, load_tokenizer(artifact)).root == prepared.root
 
 
 def test_changed_base_config_uses_distinct_export(
