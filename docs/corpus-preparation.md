@@ -2805,6 +2805,35 @@ configurations. An indivisible operation with a costly replay remains a
 closeout item until the bound is addressed or explicitly accepted. An
 isolated fixture demonstrates its own workload and recovery boundary.
 
+#### Retained release audit and receipt reuse
+
+The November 28, 2026 audit verified all 390.03 GB of declared members,
+33 source snapshots and coverage for the retained Workshop release
+`2bc68a80c4853fbcf9b3362b0d166147fbf41a55e824c8f5bbddfea566decc7a`.
+The pinned manifest SHA-256 was
+`aa0275b71c7f8cd6f17ad2f57a805434cb19be9d4187fc14528827e35f294d26`.
+The full verification started on revision `60d4252e` in receipt-backed mode.
+The previous whole-release receipt predated its verifier. The workspace used
+NVMe for the inputs, private ZFS scratch and at most eight workers.
+
+| Audit path | Wall time | Peak process RSS | Verification evidence |
+| --- | ---: | ---: | --- |
+| Full verification and receipt publication | 27 min 38 s | 7.98 GB | 1.06 TB of cumulative verification reads reported across passes |
+| Fresh audit command on `93ec16b5` | 1.80 s | 120 MB | Signed receipt matched 46,386 filesystem entries, zero device bytes read |
+
+The progress journal recorded a peak of 20.11 GB of logical scratch
+and 11.61 GB allocated. Multiple passes over the same artifacts contribute
+to the cumulative read counter. The two commands printed byte-identical
+audit JSON with SHA-256
+`de3ab2c3bd363add624fb17e249466f83a557520706867be57f186332e49a882`.
+An isolated receipt lookup on the same revision took 1.47 s including
+opening the verified release and read 2.29 MB logically. The receipt
+covered the five previously committed inventory files totaling 308.37 GB,
+along with the subsequent row, snapshot and coverage checks. This is evidence
+for the complete verification and its next consumer. The individual
+[restart trials](#retained-workshop-inventory-recovery) measure recovery at
+specific fault points. [#485](https://github.com/supernovae/model-lab/issues/485)
+
 ### Acquire, build, and publish a release
 
 | Step | Committed unit | Work repeated after a stop | Measured evidence |
@@ -4387,6 +4416,31 @@ together read 136.30 MB, down from 271.60 MB, and retained the same report
 digest and 196 candidates. Observed wall times were 18.07 s before and
 18.40 s after. These runs measure logical backing reads with the host cache
 in place.
+
+#### Retained release held-out setup and repair
+
+The [audited Workshop release](#retained-release-audit-and-receipt-reuse)
+supplied 20,869,920 records for a template-aware setup trial on
+`93ec16b5`. The trial used eight worker slots, 512 MiB source ranges
+and retained shingle evidence in private ZFS scratch. The release receipt
+authenticated the inputs before setup. The timed workload stops at the
+training comparison boundary, after indexing all 21,073 held-out documents
+and extracting vocabulary evidence from 81,553 sampled training documents.
+
+| Setup attempt | Evidence shards reused | Wall time | Logical reads | Device reads |
+| --- | ---: | ---: | ---: | ---: |
+| Empty evidence store | 0 / 351 | 94.92 s | 189.07 GB | 182.44 GB |
+| Intact evidence store | 351 / 351 | 6.40 s | 737.60 MB | 28.35 MB |
+| One damaged evidence file | 350 / 351 | 8.44 s | 1.29 GB | 535.46 MB |
+
+The corrupted file failed verification and replayed one 536.86 MB source
+range. All attempts produced the same digest of the ordered held-out rows,
+8,144,923 shingles and template evidence. The retained scratch files
+occupied 341.37 MB logically. Peak coordinator RSS was 526 MB and the
+largest worker peaked at 394 MB. These are per-process peaks. The trials
+measure setup and its bounded repair. A production training-side scan and a
+fault during its comparisons are separate acceptance workloads.
+[#485](https://github.com/supernovae/model-lab/issues/485)
 
 ### Prepare data, train, and score
 
