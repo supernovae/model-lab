@@ -45,7 +45,12 @@ from klab.data.local_sources import (
     audit_local_sources,
     require_isolated_splits,
 )
-from klab.data.preparation_chunks import PreparationChunks, published_array_proofs
+from klab.data.preparation_chunks import (
+    PreparationChunks,
+    published_array_proofs,
+    record_prepared_publication,
+    staged_prepared_publication,
+)
 from klab.data.preparation_telemetry import PreparationTelemetry
 from klab.data.preparation_workers import (
     PreparationWorkers,
@@ -72,6 +77,7 @@ from klab.resource_envelope import (
     check_envelope,
     current_process_rss_bytes,
 )
+from klab.result_publication import sync_directory
 from klab.safe_io import write_canonical_json
 from klab.training import manifest as manifest_module
 from klab.training.manifest import source_identity
@@ -322,6 +328,7 @@ def _verified_receipt(
 
     if verification_mode == "verified_reuse" and manifest.get("source") in {
         "local_text",
+        "local_token_mixture",
         "snapshot",
     }:
         proof_store = (
@@ -2431,6 +2438,43 @@ def _prepare_data(
                 proof_store=proof_store,
                 verification_mode=verification_mode,
             )
+    if (
+        token_mixture is not None
+        and verification_mode == "verified_reuse"
+        and proof_store is not None
+        and not require_prepared
+        and not root.exists()
+        and not root.is_symlink()
+        and (publication := staged_prepared_publication(root, proof_store)) is not None
+    ):
+        staged, digest, staged_proofs = publication
+        marker = staged / "manifest.json"
+        if marker.is_symlink() or not marker.is_file():
+            raise ValueError(
+                f"missing or unsafe prepared publication manifest: {marker}"
+            )
+        staged_manifest = json.loads(marker.read_bytes())
+        if (
+            not isinstance(staged_manifest, dict)
+            or staged_manifest.get("manifest_sha256") != digest
+        ):
+            raise ValueError(f"prepared publication manifest changed: {staged}")
+        staged_receipt = _verified_receipt(
+            staged,
+            staged_manifest,
+            cache_identity,
+            byte_enabled=byte_enabled,
+            verification="deep",
+            receipt=None,
+            telemetry=telemetry,
+            proof_store=staged_proofs,
+            verification_mode=verification_mode,
+        )
+        _publish_prepared_directory(staged, root)
+        sync_directory(root.parent)
+        recovered_receipt = _receipt_from_proofs(
+            root, staged_manifest, _relocate_proofs(root, dict(staged_receipt.proofs))
+        )
     if manifest_path.is_file():
         with (
             progress_phase(
@@ -2988,6 +3032,15 @@ def _prepare_data(
         if chunks_owner is not None
         else None
     )
+    if (
+        token_mixture is not None
+        and proof_store is not None
+        and verification_mode == "verified_reuse"
+    ):
+        sealed = _receipt_from_proofs(temporary_root, manifest, proofs)
+        record_prepared_publication(
+            proof_store, temporary_root, root, sealed.manifest_sha256, proofs
+        )
     _publish_prepared_directory(temporary_root, root)
     directory_fd = os.open(root.parent, os.O_RDONLY)
     try:

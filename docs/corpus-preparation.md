@@ -4269,7 +4269,18 @@ same digest and 44 MB of output.
 | Ordered merge, retry | 1.076 s | 0.942 s | 60 MiB | 441 MB | 391 MB | 28 MB |
 
 The retry still hashed the frozen candidates and verified the output
-prefix. Production and slower-storage recovery measurements remain open.
+prefix.
+
+An isolated ordered merge on rotational ZFS used one million synthetic
+document rows with 2.32 GB of document bytes and 184 MB of frozen candidates.
+The candidate file had a signed digest from its writer. A hard stop followed
+the commit of 509,977 pairs covering 1.28 GB of combined input. The retry
+resumed at those offsets and checked the 92.91 MB output prefix. It took
+5.04 s and 1.37 GB of logical reads, against 9.97 s and 2.55 GB uninterrupted.
+Both inventories matched the fixture digest for 990,000 kept rows. The
+fixture assigned each family to one split, including held-out families.
+These timings isolate the finalizer from release verification and use the
+host cache as observed.
 
 #### Declared family assembly measurements
 
@@ -4352,12 +4363,21 @@ and the resulting report digests matched. These timings exclude release
 verification and include rebuilding the in-memory index. The full runs still
 streamed the training split and scored it under the changed threshold.
 
+With referenced normalized text, setup selects held-out and sampled training
+rows from the release metadata before retrieving text. The comparison pass
+retrieves training text. In a single paired 100,000-document NVMe fixture,
+setup read 0.77 MB of normalized text rather than 135.80 MB. Both passes
+together read 136.30 MB, down from 271.60 MB, and retained the same report
+digest and 196 candidates. Observed wall times were 18.07 s before and
+18.40 s after. These runs measure logical backing reads with the host cache
+in place.
+
 ### Prepare data, train, and score
 
 | Step | Committed unit | Work repeated after a stop | Measured evidence |
 | --- | --- | --- | --- |
 | Streaming `data prepare` | Sealed encoding chunks, signed assembly windows and a cleanup ledger committed before publication. | Recheck pre-assembly chunks and replay in-flight records. A trusted retry reuses matching final arrays and cleanup members and checks changed generations before deleting scratch. | See [interrupted preparation](runtime.md#interrupted-preparation) and [recovery after publication](runtime.md#recovery-after-publication). |
-| Token-store and mixture packing paths | Reusable completed token-store or mixture input and completed prepared bundle. | Reuse verified input encodings and rebuild unpublished arrays and masks where applicable. Known-length mixture arrays write directly to staged NPY files. | See [prepared array assembly measurements](runtime.md#prepared-array-assembly-measurements) and [mixture speed](token-store.md#mixture-speed). |
+| Token-store and mixture packing paths | Reusable completed token-store or mixture input and completed prepared bundle. Mixture packing commits signed file-generation evidence before publishing the bundle. | Reuse verified input encodings. Receipt-backed retries can publish a sealed mixture bundle or reopen the completed bundle from the writer's evidence. An interruption before sealing still repeats unfinished packing. | See [recovery after publication](runtime.md#recovery-after-publication) and [mixture speed](token-store.md#mixture-speed). |
 | Stage validation and warmup | Complete verified stage bundle. Prepared inputs can be reused separately. | Restart the interrupted disposable pilot using the same declared inputs. | Runtime-specific interruption cost unmeasured. |
 | Training and post-training objectives | Full-state checkpoint at a committed optimizer update, including data cursor and random state. | Resume from the newest valid checkpoint and repeat updates since that checkpoint. Supported device-layout changes require explicit runtime options and record numerical drift. | Validate cadence and preemption costs with [#516](https://github.com/supernovae/model-lab/issues/516). See [Checkpoints](checkpointing.md#resume) and [Post-training](post-training.md). |
 | Evaluation and fixed panels | Complete result for one checkpoint and panel. A panel can retain incomplete accounting. | Repeat the interrupted pass over the same panel and checkpoint. | Per-panel recovery cost unmeasured. |
@@ -5522,8 +5542,9 @@ inside one split. Which command writes it depends on how the release was split.
   release assigned to a split, so isolation is whatever the source assignment
   says; the mixture re-checks that no family spans splits. The command refuses
   a release split by reviewed assignment files, a document whose source is
-  unmapped, or one whose `domains` omit its stratum, and never overwrites. It
-  streams the verified documents into receipted segments, then assembles
+  unmapped, or one whose `domains` omit its stratum. An existing output or
+  symlink is refused before release verification. It streams the verified
+  documents into receipted segments, then assembles
   them in release order. Several declarations over one release can share
   the inventory. Pass `--scratch-dir` and reuse that directory on retry to
   retain completed segments. Use `--cold` to read and verify the release

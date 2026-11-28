@@ -155,6 +155,82 @@ def published_array_proofs(
     return _PublicationProofs(store, root, saved["arrays"])
 
 
+def staged_prepared_publication(
+    destination: Path, store: ProofStore
+) -> tuple[Path, str, ProofStore] | None:
+    """Find the private, complete mixture publication named by a signed receipt."""
+    saved = store.load(_publication_receipt(store, destination))
+    if saved is None or not isinstance(saved.get("staging"), str):
+        return None
+    staging = Path(saved["staging"])
+    if (
+        staging.parent != destination.parent.resolve()
+        or not staging.name.startswith(f".{destination.name}-")
+        or staging.is_symlink()
+    ):
+        raise ValueError(f"invalid prepared publication staging path: {staging}")
+    if not staging.exists():
+        return None
+    if not staging.is_dir() or not store.trusted(staging):
+        raise ValueError(f"untrusted prepared publication staging path: {staging}")
+    return (
+        staging,
+        saved["manifest_sha256"],
+        _PublicationProofs(store, staging, saved["arrays"]),
+    )
+
+
+def record_prepared_publication(
+    store: ProofStore,
+    staging: Path,
+    destination: Path,
+    manifest_sha256: str,
+    proofs: dict[str, VerifiedFile],
+    *,
+    cleanup_digest: str | None = None,
+) -> None:
+    """Carry writer-owned file generations across an atomic directory rename."""
+    if store.read_only:
+        return
+    if not store.trusted(staging) or not store.trusted(destination.parent):
+        _LOG.warning(
+            "prepared publication receipt root is outside trusted storage: %s", staging
+        )
+        return
+    arrays = {}
+    for name, proof in proofs.items():
+        path = staging / name
+        if _cleanup_generation(path) is not None:
+            if (
+                _verified_fingerprint(path) != proof.fingerprint
+                or proof.path != path.resolve()
+            ):
+                raise ValueError(f"prepared file changed before publication: {path}")
+            arrays[name] = {
+                "sha256": proof.sha256,
+                "generation": list(proof.fingerprint),
+            }
+    try:
+        saved = store.publish(
+            _publication_receipt(store, destination),
+            {
+                "marker": cleanup_digest,
+                "manifest_sha256": manifest_sha256,
+                "arrays": arrays,
+                **(
+                    {"staging": str(staging.resolve())}
+                    if cleanup_digest is None
+                    else {}
+                ),
+            },
+        )
+    except OSError as error:
+        _LOG.warning("prepared publication receipt unavailable (%s)", error)
+    else:
+        if not saved:
+            _LOG.warning("prepared publication receipt store unavailable")
+
+
 class PreparationChunks:
     """Own the exact inventory of one <identity>.tmp staging directory."""
 
@@ -488,28 +564,14 @@ class PreparationChunks:
         marker = {**self._owner, "cleanup": cleanup}
         marker_digest = _store_document(root / "staging.json", marker)
         if self.proofs is not None:
-            arrays = {}
-            for name, proof in proofs.items():
-                path = root / name
-                if _cleanup_generation(path) is not None:
-                    arrays[name] = {
-                        "sha256": proof.sha256,
-                        "generation": list(proof.fingerprint),
-                    }
-            try:
-                saved = self.proofs.publish(
-                    _publication_receipt(self.proofs, destination),
-                    {
-                        "marker": marker_digest,
-                        "manifest_sha256": manifest["manifest_sha256"],
-                        "arrays": arrays,
-                    },
-                )
-            except OSError as error:
-                _LOG.warning("prepared publication receipt unavailable (%s)", error)
-            else:
-                if not saved:
-                    _LOG.warning("prepared publication receipt store unavailable")
+            record_prepared_publication(
+                self.proofs,
+                root,
+                destination,
+                manifest["manifest_sha256"],
+                proofs,
+                cleanup_digest=marker_digest,
+            )
         return cleanup
 
     def cleanup_published(self, root: Path, cleanup: dict) -> None:

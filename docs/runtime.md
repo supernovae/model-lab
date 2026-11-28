@@ -525,6 +525,29 @@ ran in a new process. Timings exclude source identity checks and tokenization.
 | First load after prior cleanup | 1.01 s | 2.15 GB |
 | First load with publication evidence | 0.12 s | 2.33 MB |
 
+Token-mixture preparation also signs its prepared file generations before
+publication. A restart can publish a sealed staging directory or reopen the
+completed bundle after rename. Both paths reuse exact arrays and, for a
+reference bundle, its copied records and schedule. A changed file or an
+explicit cold request still goes through the ordinary byte verifier.
+
+An isolated NVMe trial used a retained Workshop sample of 327,494 records
+and 334,984,971 target positions. The schedule and source records were checked
+before timing. The first process stopped before rename. The retry published
+the sealed directory and stopped immediately after the rename. A fresh
+process then opened the published bundle. Both retries reused the writer's
+evidence and did zero packing. Separate cold loader calls independently
+checked the prepared files and, for references, the segment dependencies.
+
+| Prepared storage | Signed file bytes reused | Retry before rename, logical reads | Retry after rename, logical reads | Cold load logical reads |
+| --- | ---: | ---: | ---: | ---: |
+| Contiguous | 1.68 GB | 6.74 MB | 7.79 MB | 1.68 GB |
+| References | 450 MB | 7.12 MB | 7.98 MB | 1.81 GB |
+
+The two layouts produced the same logical token array, supervision mask
+and input and target digest over 4,096 shuffled 512-position blocks.
+A changed byte in a sealed reference mask was rejected before publication.
+
 All manifest and array digests matched. Recording publication evidence added
 roughly 20 KB of logical writes to the fixture's rename and cleanup path.
 The automatic cache key and prepared-input and stage bundle executable

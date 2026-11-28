@@ -78,8 +78,16 @@ def derive_family_inventory(declaration: Path) -> dict[str, Any]:
     spec = MixtureDeclaration.model_validate(
         yaml.safe_load(declaration.read_text(encoding="utf-8"))
     )
+    _new_output(spec.family_inventory)
     with open_release(spec.release_path) as release:
         return _write_inventory(spec, release)
+
+
+def _new_output(path: Path) -> Path:
+    output = path.parent.resolve() / path.name
+    if output.exists() or output.is_symlink():
+        raise ValueError("family inventory already exists")
+    return output
 
 
 def _write_inventory(
@@ -87,7 +95,7 @@ def _write_inventory(
 ) -> dict[str, Any]:
     documents = release.member("documents.jsonl")
     verified_input = range_file_identity(documents)
-    output = spec.family_inventory.resolve()
+    output = _new_output(spec.family_inventory)
     manifest = release.manifest
     split = manifest["build_identity"]["split"]
     if split["unit"] not in DECLARED_UNITS or split.get("assignment_file"):
@@ -95,8 +103,6 @@ def _write_inventory(
             "release was not built with declared source-family splits; use "
             "finalize-family-inventory with its frozen splits"
         )
-    if output.exists() or output.is_symlink():
-        raise ValueError("family inventory already exists")
     strata = spec.source_strata
     plan = plan_ranges(
         INVENTORY_STAGE,

@@ -184,8 +184,24 @@ def test_derived_inventory_requires_stratum_in_domains_and_never_overwrites(
         b"".join(canonical_json(row) + b"\n" for row in rows)
     )
     declared_family_inventory.derive_family_inventory(declaration)
+    output = tmp_path / "out" / "family-inventory.jsonl"
+    expected = output.read_bytes()
+
+    def unexpected_release_open(_):
+        pytest.fail("a refused destination opened the release")
+
+    monkeypatch.setattr(
+        declared_family_inventory, "open_release", unexpected_release_open
+    )
     with pytest.raises(ValueError, match="already exists"):
         declared_family_inventory.derive_family_inventory(declaration)
+    assert output.read_bytes() == expected
+    output.unlink()
+    target = tmp_path / "other-inventory.jsonl"
+    output.symlink_to(target)
+    with pytest.raises(ValueError, match="already exists"):
+        declared_family_inventory.derive_family_inventory(declaration)
+    assert not target.exists()
 
 
 def test_sharded_inventory_is_byte_identical_to_the_single_process_pass(
