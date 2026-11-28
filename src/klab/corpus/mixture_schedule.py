@@ -301,7 +301,14 @@ def verify_schedule(
     path = output / TRAIN_SCHEDULE
     if symlinked(path):
         raise ValueError("unsafe mixture schedule path")
-    schedule_file = verify_file(path, expected_sha256=schedule["sha256"], memo=memo)
+    settings = current_settings()
+    schedule_file = verify_file(
+        path,
+        expected_sha256=schedule["sha256"],
+        memo=memo,
+        proof_store=settings.proof_store,
+        verification_mode=settings.verification_mode,
+    )
     if schedule_file.size_bytes != schedule["bytes"]:
         raise ValueError("mixture schedule size differs from receipt")
     store = cache_root / "sealed" / schedule["encoding"] / "segments"
@@ -319,7 +326,6 @@ def verify_schedule(
             if path.is_file() or path.is_symlink()
         } != members:
             raise ValueError("portable token segment inventory differs from schedule")
-    settings = current_settings()
     proofs = settings.proof_store
     if proofs is None or not proofs.trusted(store):
         proofs = None if portable else ProofStore(cache_root)

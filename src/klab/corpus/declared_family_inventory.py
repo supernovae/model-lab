@@ -121,7 +121,11 @@ def _write_inventory(
             "ranges": [(start, end) for _, start, end, _ in plan.tasks],
         }
     )
-    with inventory_writer(output, identity) as (checkpoints, view, state):
+    with inventory_writer(output, identity, record_digest=True) as (
+        checkpoints,
+        view,
+        state,
+    ):
         completed = state.get("ranges", 0)
         kept = state.get("kept", 0)
         echo = current_settings().echo

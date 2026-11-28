@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from klab.canonical import canonical_digest
+from klab.corpus.inventory_digest import record_published_inventory
 from klab.corpus.view_checkpoints import ViewCheckpoints
 from klab.result_publication import sync_directory
 from klab.verification_proofs import writable_by_others
@@ -17,7 +18,7 @@ INVENTORY_WINDOW_BYTES = 64 * 1024**2
 
 
 @contextmanager
-def inventory_writer(output: Path, identity: str):
+def inventory_writer(output: Path, identity: str, *, record_digest: bool = False):
     """Commit an ordered inventory in place and link its completed payload."""
     if output.exists() or output.is_symlink():
         raise ValueError(f"inventory output already exists: {output}")
@@ -50,10 +51,14 @@ def inventory_writer(output: Path, identity: str):
             view = checkpoints.add(payload.name, stream)
             state = checkpoints.restore()
             yield checkpoints, view, state
-            view.file_digest()
-        os.link(payload, output)
-        sync_directory(output.parent)
-        shutil.rmtree(directory)
-        sync_directory(output.parent)
+            written = view.file_digest()
+            os.link(payload, output)
+            sync_directory(output.parent)
+            shutil.rmtree(directory)
+            sync_directory(output.parent)
+            if record_digest:
+                record_published_inventory(
+                    output, written.sha256, written.generation, stream.fileno()
+                )
     finally:
         os.close(descriptor)

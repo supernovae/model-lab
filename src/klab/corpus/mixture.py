@@ -7,7 +7,6 @@ the release's source-family label, which identifies a source rather than a work.
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
 import os
@@ -27,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from klab.canonical import canonical_digest, canonical_json
 from klab.config.loading import load_tokenizer_config
 from klab.config.models import DatasetConfig
+from klab.corpus.inventory_digest import inventory_digest
 from klab.corpus.mixture_index import (
     MAX_RECEIPT_BYTES,
     MAX_ROW_BYTES,
@@ -43,6 +43,7 @@ from klab.corpus.mixture_schedule import (
 from klab.corpus.quota import shortfall_message
 from klab.corpus.release import ReleaseMembers, _verification_operation, verify_release
 from klab.corpus.release_verify import current_settings
+from klab.corpus.shards import range_file_identity
 from klab.data.row_layout import document_rows
 from klab.data.tokenizer import load_tokenizer, verify_tokenizer_artifact
 from klab.result_publication import sync_directory
@@ -352,9 +353,7 @@ def receipt_policy(spec) -> dict:
     return policy
 
 
-def _verify_records(
-    output: Path, receipt: dict, *, require_digest: bool = True
-) -> None:
+def _verify_records(output: Path, receipt: dict) -> None:
     """Verify bytes and any recorded exposure or row layout in one pass."""
     policy = {
         key: receipt[key]
@@ -367,11 +366,9 @@ def _verify_records(
         with path.open("rb") as stream:
             summary = record_summary(stream, policy, digest=digest)
         actual = digest.hexdigest()
-    elif require_digest:
+    else:
         summary = {}
         actual = sha256_file(path)
-    else:
-        return
     if actual != receipt["train_records_sha256"]:
         raise ValueError("mixture token export digest mismatch")
     if any(receipt.get(key) != value for key, value in summary.items()):
@@ -657,12 +654,12 @@ def _materialize_mixture(
     if completed is not None:
         _require_completed_mixture_storage(spec, output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    checkpoint_cache, checkpoint_request = _native_mixture_completion(
-        spec, raw, output, manifest, tokenizer_sha
-    )
     if reuse_tokens:
         from klab.corpus.mixture_pipeline import claim_assembly
 
+        checkpoint_cache, checkpoint_request = _native_mixture_completion(
+            spec, raw, output, manifest, tokenizer_sha
+        )
         assembly = assembly or claim_assembly(output, checkpoint_request)
         staging = assembly / "payload"
         if symlinked(staging):
@@ -696,10 +693,14 @@ def _materialize_mixture(
                 # digests; only the family inventory is outside it.
                 documents = members.member("documents.jsonl")
                 lineage = members.member("lm/train.lineage.jsonl")
+                family_generation = range_file_identity(spec.family_inventory)
+                family_sha256 = inventory_digest(
+                    spec.family_inventory, cold=not reuse_tokens
+                )
                 digests = {
                     documents: manifest["files"]["documents.jsonl"]["sha256"],
                     lineage: manifest["files"]["lm/train.lineage.jsonl"]["sha256"],
-                    spec.family_inventory: _inventory_sha256(spec.family_inventory),
+                    spec.family_inventory: family_sha256,
                 }
 
                 if reuse_tokens:
@@ -720,6 +721,7 @@ def _materialize_mixture(
             else:
                 from klab.corpus.retained_mixture import RetainedMixtureIndex
 
+                family_sha256 = manifest["files"]["family-inventory.jsonl"]["sha256"]
                 index = RetainedMixtureIndex(
                     Path(scratch),
                     root,
@@ -729,6 +731,13 @@ def _materialize_mixture(
                     spec.order_policy,
                 )
             with index:
+                if (
+                    cohorts is None
+                    and range_file_identity(spec.family_inventory) != family_generation
+                ):
+                    raise ValueError(
+                        "family inventory changed before mixture selection"
+                    )
                 if cohorts is None and not index.prepared:
                     index.inventory(
                         spec.family_inventory,
@@ -761,6 +770,7 @@ def _materialize_mixture(
                     eos,
                     index,
                     staging,
+                    family_sha256=family_sha256,
                     reuse_tokens=reuse_tokens,
                     frontier=frontier,
                 )
@@ -845,6 +855,7 @@ def _schedule(
     index,
     staging,
     *,
+    family_sha256: str,
     reuse_tokens=True,
     frontier=None,
 ):
@@ -1241,11 +1252,7 @@ def _schedule(
         "release_manifest_sha256": sha256_file(release.root / "manifest.json"),
         "tokenizer_sha256": tokenizer_sha,
         "declaration_sha256": hashlib.sha256(raw).hexdigest(),
-        "family_inventory_sha256": (
-            manifest["files"]["family-inventory.jsonl"]["sha256"]
-            if spec.additional_releases
-            else sha256_file(spec.family_inventory)
-        ),
+        "family_inventory_sha256": family_sha256,
         "seed": spec.seed,
         **({"order_policy": spec.order_policy} if spec.order_policy else {}),
         "requested_target_quotas": spec.target_quotas,
@@ -1352,7 +1359,9 @@ def _completed_mixture_request(spec, raw, output, manifest, tokenizer_sha):
     }
 
 
-def _seal_completed_mixture(spec, raw, output, manifest, tokenizer_sha, receipt):
+def _seal_completed_mixture(
+    spec, raw, output, manifest, tokenizer_sha, receipt, *, output_dependencies=None
+):
     from klab.corpus.admission_inspection_cache import capture
     from klab.corpus.completed_preparation import (
         corpus_work_root,
@@ -1372,9 +1381,9 @@ def _seal_completed_mixture(spec, raw, output, manifest, tokenizer_sha, receipt)
         "completed-mixture",
         _completed_mixture_request(spec, raw, output, manifest, tokenizer_sha),
         receipt,
-        capture(
+        (capture([output]) if output_dependencies is None else output_dependencies)
+        | capture(
             [
-                output,
                 spec.family_inventory,
                 spec.tokenizer_config,
                 load_tokenizer_config(spec.tokenizer_config).output_dir,
@@ -1404,19 +1413,6 @@ def _verify_completed_mixture(spec, raw, output, manifest, tokenizer_sha, receip
     return receipt
 
 
-@functools.cache
-def _stat_keyed_sha256(path: Path, stamp: tuple) -> str:
-    return sha256_file(path)
-
-
-def _inventory_sha256(path: Path) -> str:
-    """The family inventory's digest, read once per process while the file is unchanged."""
-    info = path.stat()
-    return _stat_keyed_sha256(
-        path, (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-    )
-
-
 def _native_mixture_request(
     spec, raw, output, release_id, tokenizer_sha, *, family_sha256=None
 ):
@@ -1425,7 +1421,7 @@ def _native_mixture_request(
         "release_id": release_id,
         "release_manifest_sha256": sha256_file(spec.release_path / "manifest.json"),
         "family_inventory_sha256": family_sha256
-        or _inventory_sha256(spec.family_inventory),
+        or inventory_digest(spec.family_inventory),
         "tokenizer_sha256": tokenizer_sha,
         "output": str(output),
     }
@@ -1476,14 +1472,22 @@ def _native_mixture_completion(
     return cache, request
 
 
-def _seal_native_mixture(spec, raw, output, manifest, tokenizer_sha, receipt):
+def _seal_native_mixture(
+    spec, raw, output, manifest, tokenizer_sha, receipt, *, output_dependencies=None
+):
     from klab.corpus.admission_inspection_cache import capture
 
     cache, request = _native_mixture_completion(
         spec, raw, output, manifest, tokenizer_sha
     )
+    if request["family_inventory_sha256"] != receipt["family_inventory_sha256"]:
+        raise ValueError("family inventory changed before mixture receipt publication")
     cache.publish(
-        "native-mixture", request, receipt, capture([output]), limit=MAX_RECEIPT_BYTES
+        "native-mixture",
+        request,
+        receipt,
+        capture([output]) if output_dependencies is None else output_dependencies,
+        limit=MAX_RECEIPT_BYTES,
     )
 
 
@@ -1616,6 +1620,9 @@ def _reseal_mixture(
     matches this declaration, release and tokenizer. It does not re-derive the
     schedule: only --audit shows the receipt follows from the inputs.
     """
+    from klab.corpus.admission_inspection_cache import capture
+
+    checked_output = capture([output])
     with (output / "receipt.json").open("rb") as stream:
         raw_receipt = stream.read(MAX_RECEIPT_BYTES + 1)
     if len(raw_receipt) > MAX_RECEIPT_BYTES:
@@ -1640,7 +1647,7 @@ def _reseal_mixture(
     if not spec.additional_releases:
         expected |= {
             "release_id": manifest["release_id"],
-            "family_inventory_sha256": _inventory_sha256(spec.family_inventory),
+            "family_inventory_sha256": inventory_digest(spec.family_inventory),
         }
     if any(receipt.get(key) != value for key, value in expected.items()):
         raise ValueError("mixture receipt does not match this declaration and release")
@@ -1685,9 +1692,25 @@ def _reseal_mixture(
         receipt.get("completed_preparation", {}).get("policy")
         == "completed_local_preparation"
     ):
-        _seal_completed_mixture(spec, raw, output, manifest, tokenizer_sha, receipt)
+        _seal_completed_mixture(
+            spec,
+            raw,
+            output,
+            manifest,
+            tokenizer_sha,
+            receipt,
+            output_dependencies=checked_output,
+        )
     else:
-        _seal_native_mixture(spec, raw, output, manifest, tokenizer_sha, receipt)
+        _seal_native_mixture(
+            spec,
+            raw,
+            output,
+            manifest,
+            tokenizer_sha,
+            receipt,
+            output_dependencies=checked_output,
+        )
     return receipt, schedule
 
 
@@ -1719,24 +1742,27 @@ def _authenticate_mixture_receipt(
 
 
 def _verify_mixture(declaration: Path, output: Path, *, audit: bool):
+    from klab.corpus.admission_inspection_cache import capture
+
     output = output.resolve()
+    checked_output = capture([output]) if audit else None
     receipt = _read_mixture_receipt(output)
     reference = "token_schedule" in receipt
     completed = (
         receipt.get("completed_preparation", {}).get("policy")
         == "completed_local_preparation"
     )
-    completed_inline = completed and not reference and not audit
-    if not completed_inline and (
-        receipt.get("schema_version") != 2
-        or (
+    if receipt.get("schema_version") != 2:
+        raise ValueError("mixture token export digest mismatch")
+    # Routine verification authenticates the exact output generation below.
+    # Cold verification and schedule replay still check the original bytes.
+    if audit or current_settings().verification_mode == "cold":
+        if (
             not reference
             and sha256_file(output / TRAIN_TOKENS) != receipt["train_tokens_sha256"]
-        )
-        or (output / TRAIN_RECORDS).stat().st_size != receipt["train_records_bytes"]
-    ):
-        raise ValueError("mixture token export digest mismatch")
-    _verify_records(output, receipt, require_digest=not completed_inline)
+        ) or (output / TRAIN_RECORDS).stat().st_size != receipt["train_records_bytes"]:
+            raise ValueError("mixture token export digest mismatch")
+        _verify_records(output, receipt)
     raw = declaration.read_bytes()
     spec = MixtureDeclaration.model_validate(yaml.safe_load(raw))
     release = _verified_members(spec.release_path.resolve())
@@ -1759,9 +1785,25 @@ def _verify_mixture(declaration: Path, output: Path, *, audit: bool):
         _replay_selection(declaration, output, receipt, schedule)
     # Explicit audit can recover an unsigned/legacy output without replacing it.
     if completed:
-        _seal_completed_mixture(spec, raw, output, manifest, tokenizer_sha, receipt)
+        _seal_completed_mixture(
+            spec,
+            raw,
+            output,
+            manifest,
+            tokenizer_sha,
+            receipt,
+            output_dependencies=checked_output,
+        )
     else:
-        _seal_native_mixture(spec, raw, output, manifest, tokenizer_sha, receipt)
+        _seal_native_mixture(
+            spec,
+            raw,
+            output,
+            manifest,
+            tokenizer_sha,
+            receipt,
+            output_dependencies=checked_output,
+        )
     return receipt, schedule
 
 
@@ -1845,10 +1887,21 @@ def _verify_mixture_dataset_members(
     spec = MixtureDeclaration.model_validate(
         yaml.safe_load(dataset.mixture_declaration_path.read_bytes())
     )
+    fit_generation = (
+        range_file_identity(spec.tokenizer_config)
+        if spec.tokenizer_config.is_file()
+        else None
+    )
+    fit = load_tokenizer_config(spec.tokenizer_config)
+    fit_dataset = getattr(fit, "dataset", None)
     receipt, schedule = _verify_mixture(
         dataset.mixture_declaration_path, dataset.mixture_output_path, audit=False
     )
-    fit = load_tokenizer_config(spec.tokenizer_config)
+    if (
+        fit_generation is not None
+        and range_file_identity(spec.tokenizer_config) != fit_generation
+    ):
+        raise ValueError("tokenizer config changed while verifying mixture dataset")
     release = _verified_members(spec.release_path.resolve())
     validation = release.member("lm/validation.jsonl")
     if (
@@ -1862,20 +1915,35 @@ def _verify_mixture_dataset_members(
         or vocab_size != fit.vocab_size
     ):
         raise ValueError("token mixture dataset or tokenizer identity mismatch")
-    if spec.tokenizer_observation is not None:
+    checked_export = (
+        fit_generation is not None
+        and fit_dataset is not None
+        and fit_dataset.corpus_export_path is not None
+        and fit_dataset.corpus_release_path is not None
+        and fit_dataset.corpus_release_path.resolve() == release.root
+        and fit_dataset.validation_path is not None
+        and fit_dataset.validation_path.resolve() == validation.resolve()
+    )
+    if spec.tokenizer_observation is not None or checked_export:
         # verify_mixture has just checked the observed export and its generated
-        # dataset against the retained release. Reuse those recorded validation
-        # bounds rather than scanning the same release and held-out view again.
+        # dataset for this release and held-out view. Carry its bounds forward.
         expected_license = fit.dataset.license
         records = fit.dataset.validation_max_documents
         token_budget = fit.dataset.validation_max_tokens
     else:
-        from klab.corpus.export import release_licenses, split_stats
+        from klab.corpus.export import verified_release_licenses, verified_split_stats
 
-        records, rendered_bytes = split_stats(validation, "lm")
+        settings = current_settings()
+        records, rendered_bytes = verified_split_stats(
+            release,
+            "lm",
+            "validation",
+            settings.proof_store,
+            settings.verification_mode,
+        )
         token_budget = rendered_bytes + records + 1
-        expected_license = release_licenses(
-            release.member("sources.json"), release.member("documents.jsonl")
+        expected_license = verified_release_licenses(
+            release, settings.proof_store, settings.verification_mode
         )
     if (
         dataset.license != expected_license

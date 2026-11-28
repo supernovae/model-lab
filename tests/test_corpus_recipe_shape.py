@@ -2158,7 +2158,7 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
     with monkeypatch.context() as warm:
         warm.setattr(index_module, "build_neighborhood_index", unexpected_features)
         warm.setattr(mixture_module, "_reference_schedule", unexpected_features)
-        warm.setattr(mixture_module, "_inventory_sha256", unexpected_features)
+        warm.setattr(mixture_module, "inventory_digest", unexpected_features)
         first = lab.json(*inspect)
         second = lab.json(*inspect, "--after", first["next_after"])
     assert first["outgoing_document_ids"] + second["outgoing_document_ids"] == sorted(
@@ -2244,7 +2244,7 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
     )
     with monkeypatch.context() as warm:
         warm.setattr(index_module, "build_neighborhood_index", unexpected_features)
-        warm.setattr(mixture_module, "_inventory_sha256", unexpected_features)
+        warm.setattr(mixture_module, "inventory_digest", unexpected_features)
         warm.setattr(mixture_module, "_reference_schedule", unexpected_features)
         first = lab.json(*inspect)
         second = lab.json(*inspect, "--after", first["next_after"])

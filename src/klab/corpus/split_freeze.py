@@ -27,6 +27,7 @@ from klab.corpus.bounded_metadata import (
 )
 from klab.corpus.build_stages import implementation_digests
 from klab.corpus.family_inventory_rows import covered_family_rows
+from klab.corpus.inventory_digest import inventory_digest, record_published_inventory
 from klab.corpus.inventory_writer import INVENTORY_WINDOW_BYTES, inventory_writer
 from klab.corpus.jsonl_records import iter_jsonl_records, records_from_path
 from klab.corpus.project import (
@@ -41,9 +42,10 @@ from klab.corpus.rights import verify_record_admission
 from klab.corpus.row_index import RowIndex, ValueMap
 from klab.corpus.split_inventory import write_split_inventory
 from klab.corpus.split_inventory_cache import InventoryCache, verified_inventory
+from klab.data.verification import HashingWriter
 from klab.result_publication import sync_directory as _sync_directory
 from klab.training.manifest import sha256_file
-from klab.verification_proofs import verification_options
+from klab.verification_proofs import artifact_fingerprint, verification_options
 
 _WEIGHTS = (8, 1, 1)
 _FREEZE_MARKER = b"# klab frozen split bundle; requires matching receipt\n"
@@ -65,7 +67,7 @@ def _sync_parents(path: Path, root: Path) -> None:
 def verify_split_bundle(
     output: Path, *, required: bool = True
 ) -> dict[str, Any] | None:
-    """Read-only commit check; legacy complete schema-1 receipts remain valid."""
+    """Check the bundle without changing its published members."""
     candidate = output.with_name(output.stem + ".family-candidates.jsonl")
     receipt_path = output.with_name(output.stem + ".receipt.json")
     try:
@@ -104,7 +106,7 @@ def verify_split_bundle(
             }.issubset(receipt)
             or receipt.get("schema_version") != 1
             or receipt.get("split_sha256") != hashlib.sha256(payload).hexdigest()
-            or receipt.get("family_candidate_sha256") != sha256_file(candidate)
+            or receipt.get("family_candidate_sha256") != inventory_digest(candidate)
         ):
             raise ValueError("receipt digest mismatch")
     except (OSError, ValueError) as exc:
@@ -152,6 +154,7 @@ def _publish_new(
     *,
     work_root: Path | None = None,
     before_publish: Callable[[], None] | None = None,
+    family_sha256: str | None = None,
 ) -> None:
     sync_root = work_root
     if sync_root is None:
@@ -168,18 +171,33 @@ def _publish_new(
         temporary = Path(stream.name)
         try:
             if isinstance(data, Path):
+                hashes = HashingWriter(stream) if family_sha256 is not None else None
                 with data.open("rb") as source:
-                    shutil.copyfileobj(source, stream)
+                    shutil.copyfileobj(source, hashes if hashes is not None else stream)
+                if hashes is not None and hashes.digest.hexdigest() != family_sha256:
+                    raise ValueError(
+                        "family inventory digest differs before publication"
+                    )
             else:
+                if family_sha256 is not None:
+                    raise TypeError("family digest requires a file payload")
                 stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
             if before_publish is not None:
                 before_publish()
+            generation = (
+                artifact_fingerprint(stream.fileno()) if family_sha256 else None
+            )
             os.link(temporary, path)
             _sync_parents(path.parent, sync_root)
         finally:
             temporary.unlink(missing_ok=True)
+        if family_sha256 is not None:
+            assert generation is not None
+            record_published_inventory(
+                path.resolve(), family_sha256, generation, stream.fileno()
+            )
 
 
 def _prior_family_splits(
@@ -648,17 +666,17 @@ def _freeze_splits(
     )
     # Validate every existing member before publishing anything, including receipt.
     for path, expected in members:
-        if path.is_symlink() or (
-            path.exists()
-            and (
-                not path.is_file()
-                or (
-                    sha256_file(path) != sha256_file(expected)
-                    if isinstance(expected, Path)
-                    else path.read_bytes() != expected
-                )
-            )
-        ):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"conflicting frozen split evidence: {path}")
+        if not path.exists():
+            continue
+        if path == candidate_path:
+            matches = inventory_digest(path) == receipt["family_candidate_sha256"]
+        elif path == assignment_output:
+            matches = sha256_file(path) == assignment_digest
+        else:
+            matches = path.read_bytes() == expected
+        if not matches:
             raise ValueError(f"conflicting frozen split evidence: {path}")
     unchanged(configuration)
     if adopted is not None:
@@ -675,7 +693,14 @@ def _freeze_splits(
                 os.fsync(stream.fileno())
             _sync_parents(path.parent, root)
             continue
-        _publish_new(path, expected, work_root=root)
+        _publish_new(
+            path,
+            expected,
+            work_root=root,
+            family_sha256=receipt["family_candidate_sha256"]
+            if path == candidate_path
+            else None,
+        )
     verify_split_bundle(output)
     return {
         "schema_version": 1,
@@ -730,7 +755,11 @@ def _finalize_family_inventory(
             ),
         }
     )
-    with inventory_writer(output, identity) as (checkpoints, view, state):
+    with inventory_writer(output, identity, record_digest=True) as (
+        checkpoints,
+        view,
+        state,
+    ):
         cursor = {
             "documents": 0,
             "kept": 0,
@@ -909,6 +938,7 @@ def _finalize_verified_inventory(
             output,
             release.member("family-inventory.jsonl"),
             before_publish=before_publish,
+            family_sha256=manifest["files"]["family-inventory.jsonl"]["sha256"],
         )
         return {
             "schema_version": 1,

@@ -4206,7 +4206,7 @@ I/O remain unmeasured.
 | Seeded tokenizer sample and verification | TRAIN lineage, rank histogram, and candidate range receipts with `--scratch-dir` on `tokenizer train` and `tokenizer verify`. | Reuse completed ranges and scan missing or damaged ranges. Reassemble the sample and read its selected payloads. A run without scratch does its own selection scans. | 13 s at 12 workers on a warm-page-cache synthetic 11.9 GB, 2M-document release with a 32 MiB fit quota. This measures selection. [#499](https://github.com/supernovae/model-lab/pull/499) |
 | Tokenizer fit and bakeoff | Complete staged tokenizer and provenance, published together, or completed bakeoff artifacts. | Verify and publish a matching staged pair without fitting again. A stop before both staged files are complete repeats the native fit. Concurrent fits coordinate on the destination and publication preserves an existing destination. | A 16 MiB synthetic fit took 1.04 s, and its retry after a stop inside BPE spent 1.03 s in the trainer call. See [the fitting measurements](#tokenizer-fit-timings). |
 | `materialize-mixture` | Authenticated output prefixes, index event segments and a reusable content token cache. Default commit thresholds are 4,096 candidates, 64 MiB or 30 s. | Verify committed bytes in place, trim the uncommitted tail, restore index state, and continue writing the same files. Reuse unchanged token encodings. | 24.2 s cold and 12.9 s with warm token cache on a synthetic 210M-token mixture. [Build and checkpoint measurements](token-store.md#mixture-speed) |
-| `verify-mixture`, `--reseal`, and `--audit` | Complete verification or completion receipt. | Routine verification and reseal may repeat output checks and hashes. `--audit` reruns an independent schedule in fresh scratch with token reuse disabled. | A real full audit took 94 min. The synthetic 6,000-document audit took 1.1 s with a mocked tokenizer. [#521](https://github.com/supernovae/model-lab/pull/521) |
+| `verify-mixture`, `--reseal`, and `--audit` | Signed completion binds the exact token and record generations. Referenced schedules also verify their segment closure. | Routine verification reuses the signed output check. `--cold` and `--reseal` check output bytes. `--audit` reruns an independent schedule in fresh scratch with token reuse disabled. | See [mixture handoff measurements](#mixture-handoff-measurements). A historical full audit took 94 min. [#521](https://github.com/supernovae/model-lab/pull/521) |
 
 Retry `split-inventory`, `derive-family-inventory` or native
 `finalize-family-inventory` with the same output path to resume a private
@@ -4261,6 +4261,25 @@ writer hashes bytes during append and links the completed file into place.
 It verifies the committed prefix on retry and takes the remaining segment
 inputs from the existing runner. Producer identity changes start a new
 assembly generation. Published inventories keep their existing format.
+
+##### Family inventory byte evidence
+
+Declared and reviewed family inventory publishers record the SHA-256 of
+the bytes they wrote for eligible files in the selected work root.
+Frozen split publication similarly verifies candidate bytes as it copies
+them. Split finalization, protected lineage, release review, token
+measurement and mixture selection can reuse that byte evidence for an
+exact generation. Changed files, an unavailable proof, or a cold check
+read the bytes. Mixture selection still checks inventory coverage, split
+and content agreement, and family and exact-content isolation.
+
+On the retained Workshop release, eight workers derived 20,850,709
+kept rows from the 188.23 GB document inventory in 133.48 s on NVMe.
+The 4.88 GB output matched the originally published inventory's
+SHA-256. In separate processes, an independent hash of the new file
+took 5.32 s and returned 4.88 GB of logical reads. Using the writer's
+signed digest took 0.027 s, returned 115 KB, and reported zero storage
+reads. The derivation trial excluded release verification.
 
 #### Near-duplicate evidence measurements
 
@@ -4341,6 +4360,7 @@ klab corpus audit-protected-lineage --prior-release PRIOR --candidate-release RE
   inputs through the verified release and checks their generation before
   publishing. It reuses the family inventory from an authenticated completed
   build and refuses mismatched split evidence or an existing output.
+  Use `--cold` for independent release and candidate-byte checks.
   Upgrading across a split producer change restarts unfinished merge
   checkpoints. Completed-preparation releases that require the current
   producer must be rebuilt. The retained-release route can authenticate
@@ -5524,8 +5544,10 @@ A declaration that sets neither keeps its identity and its receipt. When
 `document_start` adds `row_layout`: `row_tokens`, total `rows`,
 `filler_positions` and, per stratum with a minimum, the number of row-start
 `documents` and of `rows` whose every target belongs to one such document.
-`materialize-mixture` and `verify-mixture` print both, and `verify-mixture`
-recomputes them from `train.records.jsonl` and refuses a receipt that differs.
+`materialize-mixture` and `verify-mixture` print both. Cold checks and
+reseal recompute them from `train.records.jsonl` and refuse a differing
+receipt. Receipt-backed verification binds the sealed summary to the exact
+record file generation.
 `training.matched_stories` still refuses a mixture, whose packed data always
 carries a loss mask; `document_start` is the mixture's way to give long
 documents their own rows.
@@ -5573,16 +5595,15 @@ documents their own rows.
 - **Progress.** `.OUTPUT.assembly-ID/progress.json`, refreshed every few
   seconds, reports per-stratum counts, time spent waiting for the encoder,
   worker utilization and memory.
-- **Verify.** `verify-mixture` checks the recorded completion and current
-  inputs without rerunning; `--audit` reproduces the whole schedule without the
-  token cache. Both commands authenticate the tokenizer's export and byte sample
-  through the same signed receipts as the release:
-  the export is read from its bytes and the sample scanned once, by the first
-  command that needs them, and later commands check file metadata only.
-  Mixture input paths, including the held-out view used by training, resolve
-  from the verified release manifest. When the receipt specifies exposure or
-  row-layout checks, verification hashes the records during the same pass that
-  recomputes those checks.
+- **Verify.** Routine `verify-mixture` checks the signed completion against
+  the unchanged token and record generations. Reference outputs also verify
+  the schedule and sealed segment closure. `--cold` checks output bytes and
+  recorded layout or exposure summaries. `--audit` reproduces the whole
+  schedule with token reuse disabled. All modes authenticate the release
+  and tokenizer. When the tokenizer export has verified the same release
+  and held-out view, the training dataset check carries forward its license
+  and validation bounds. Other origins can reuse verified export measurements
+  for the current release from the selected proof store.
 - **Reseal.** When the recorded completion is gone or no longer matches the Lab
   code (`native mixture completion unavailable or changed`), `verify-mixture
   --reseal` records it again without replaying the schedule: it hashes
@@ -5606,6 +5627,29 @@ timings and output hashes, for comparing two Lab revisions on one host.
 Set `--token-cache sealed` to compare immutable cache segments with the
 default append cache. With that cache, `--token-output references`
 separates schedule time, dependency verification and logical target scans.
+
+#### Mixture handoff measurements
+
+A 2 GiB synthetic contiguous token array and its records checked against
+an actual signed completion. With the files in the host page cache, a
+separate cold process returned 2.15 GB of logical reads in 1.64 s.
+Receipt-backed verification returned 6.02 MB in 0.90 s, including
+verifier metadata. Both checks returned the same receipt. The fixture
+isolates output authentication from release and tokenizer verification.
+
+On the retained Workshop release, an eight-worker scan measured the
+license set and 21,073 validation rows in 90.44 s and returned 189.20 GB
+of logical reads. Reusing those signed export measurements in a new
+process returned 1.69 MB in 0.64 s. Both paths agreed with the published
+tokenizer config on license, row count and the 73,042,751 validation
+budget. These were isolated NVMe measurement phases. A tokenizer
+export that already verified this same release and held-out file supplies
+its totals directly to the mixture dataset check.
+
+Existing outputs retain their formats and identity. Changed Corpus
+verifier code can require a one-time refresh of release, export, or
+mixture receipts. Use the existing reseal mode when a mixture only needs
+its byte proof refreshed.
 
 The record-file check below used three warm runs per size with exposure and
 row-layout verification. It measures record verification alone. Logical
