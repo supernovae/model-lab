@@ -227,7 +227,7 @@ def lookup(
     if not skip_index_on_missing:
         proof = store.load(receipt)
     if proof is None:
-        _say(f"{kind} {identity[:12]}: no usable receipt, verifying from the bytes")
+        _say(f"{kind} {identity[:12]}: no usable receipt")
         return Lookup(False, index)
     if proof != _payload(kind, root, identity, dependencies, index[0]):
         why = (
@@ -235,9 +235,7 @@ def lookup(
             if proof.get("verifier") != verifier_digest(kind)
             else "files changed"
         )
-        _say(
-            f"{kind} {identity[:12]}: {why} since the receipt, verifying from the bytes"
-        )
+        _say(f"{kind} {identity[:12]}: {why} since the receipt")
         return Lookup(False, index)
     _say(
         f"{kind} {identity[:12]}: verified by receipt "
@@ -315,7 +313,8 @@ def receipt_first(
 
     Reuse a completed Corpus check through a signed receipt for this id
     and verifier whose stat index still
-    matches the files. Without one, `verify` runs the complete check and, when a
+    matches the files. A verified handoff, where supplied, can provide equivalent
+    evidence. Otherwise `verify` runs the complete check and, when a
     proof store is available, a receipt is recorded for it, so `--cold` refreshes
     the receipt a later command reuses. The fingerprint is taken before verifying.
     """

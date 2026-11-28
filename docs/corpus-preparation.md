@@ -2983,6 +2983,22 @@ control. Earlier eligible file and stage proofs could still be used.
 
 The final retry published in 0.247 s and preserved the staged manifest
 and release ID. These NVMe measurements predate the signed build handoff.
+
+##### Retained Workshop freeze recovery
+
+A private copy of the retained 390.03 GB Workshop release and its 33
+source snapshots used rotational ZFS storage for payloads and NVMe for
+scratch. The trial used eight workers and the existing host page cache.
+The first build verification started without receipts and took 2,938 s.
+SIGKILL stopped freeze immediately after the verified build moved into
+staging, before it wrote a staged release manifest. The interrupted
+attempt read 1.31 TB logically.
+
+The plan found the signed build handoff and forecast zero verification
+scratch. The retry published in 3.03 s, with 2.08 MB of logical reads,
+and reproduced the original manifest byte for byte. The log confirmed
+reuse of the build handoff. These times measure the first full check
+and a restart from one committed boundary.
 [#450](https://github.com/supernovae/model-lab/issues/450), [#485](https://github.com/supernovae/model-lab/issues/485)
 
 #### Snapshot hash recovery measurements
@@ -4240,6 +4256,25 @@ line-aligned ranges under the Corpus worker limit. Pass the same
 ranges and LM or chat split counts. Chat range results bind the renderer and
 report errors at the original file's line numbers. Release verification checks
 the artifact and its provenance before these results are used.
+
+### Retained Workshop export recovery
+
+The [retained release freeze trial](#retained-workshop-freeze-recovery)
+continued through LM export with the same rotational ZFS payloads and NVMe
+scratch. An injected stop followed both split measurements and 256 of
+2,803 document license ranges. The attempt took 308.74 s and read
+98.21 GB logically. The retry reused the 79.56 GB train and validation
+split measurements and those 256 license ranges. It completed in
+454.11 s and read 171.94 GB logically.
+
+A different vocabulary then produced and verified a new export in
+5.57 s with 37.6 MB of logical reads. It reused the signed measurements
+without a scratch directory or a split or license scan. Both exports
+matched the retained counts and rendered-byte totals for 20,829,636
+train and 21,073 validation records, as well as the original license
+labels. These single trials include release receipt lookup, export
+publication and, for successful exports, verification of the generated
+dataset binding.
 
 ### Export verification measurements
 
