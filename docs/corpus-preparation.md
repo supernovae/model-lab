@@ -2826,6 +2826,69 @@ Retry took 7.881 s before and 0.558 s with checkpoints. The retry
 used the pool's warm cache, so it measures saved work with that cache
 state. Both backends produced the same index rows.
 
+##### Retained Workshop row-index recovery
+
+On the retained pretraining release, eight workers indexed 20,869,920
+document rows and the same number of span rows, with NVMe input and
+private NVMe scratch. SIGTERM stopped the audit as raw-source replay
+began. The retry used the same scratch and proof namespace. It
+authenticated the completed document index and skipped both index
+builds. About 200 GB of source members were reused. The two sealed
+indexes and their file lookup table occupied 15.09 GB.
+
+| Row-index measurement | Fresh | Retry |
+| --- | ---: | ---: |
+| Wall time through raw replay entry | 375.30 s | 7.07 s |
+| Logical process reads | 443.77 GB | 13.74 GB |
+| Process storage reads | 212.41 GB | 0 GB |
+| Peak named scratch | 18.38 GB | 15.09 GB |
+
+The timed interval starts at row indexing and ends when raw replay
+begins. The retry hashes the document index and reads its replay
+groups. These were single trials with the host's page cache in place.
+The document index seals after duplicate validation and source-order
+sorting. Interrupting inside the document pass or sort
+can still repeat that pass. Raw replay and downstream lineage, freeze
+and export remain under [#485](https://github.com/supernovae/model-lab/issues/485).
+
+##### Compact span lookup
+
+Native releases emit spans in acquisition order and documents in ID
+order. The verifier writes the checked span facts into a temporary
+table, sorts by document ID and seals a primary-key table that
+contains the lookup values. Canonical hex IDs occupy 32 bytes in the
+index. Document replay can find its span with one B-tree lookup. The
+temporary table and sort can spill to the verifier's scratch device.
+Interrupting before the span stage seals still repeats that stage.
+
+A four-worker build of a synthetic 2,097,152-span fixture on ext4 NVMe
+took 6.15 s with the previous index and 6.48 s with the compact index.
+Logical writes rose from 949 MB to 1.02 GB, and the sealed span index
+shrunk from 475 MB to 275 MB. The build times are single trials.
+In a separate lookup comparison, one process queried every ID in
+sorted order under a 400 MiB cgroup limit. Both layouts returned the
+same ordered raw-span digest in three paired trials. Each trial
+requested file-local cache eviction on its private index.
+
+| Lookup measurement | Previous index | Compact index |
+| --- | ---: | ---: |
+| Median wall time | 15.99 s | 7.33 s |
+| Median process reads | 9.43 GB | 309 MB |
+| Median process storage reads | 772 MB | 275 MB |
+
+On the retained 20,869,920-span release, the sealed span index shrank
+from 4.87 GB to 2.72 GB. Both layouts contained the same row count.
+All 16,384 span lookups sampled across the ID space matched on every
+field. The production compact build took 61.68 s in an isolated
+span-stage run. The previous layout took 56.95 s in the full audit
+above. These single timings used eight workers, NVMe scratch and
+uncontrolled cache state. The synthetic lookup comparison isolates the
+effect of the layout on ordered reads.
+
+The changed verifier rebuilds existing row-index checkpoints on first
+use. Other receipts issued by the changed verifier domains also
+refresh. Released corpus artifacts remain usable.
+
 #### Streaming replay coverage measurements
 
 Three synthetic Linux tmpfs runs per size compared the lineage, stage and
