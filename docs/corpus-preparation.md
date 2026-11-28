@@ -2977,17 +2977,18 @@ recovery attempts, the verifier hashed 413.38 GB, including the repeated
 105 GB. These were single runs under the host's existing cache conditions.
 The NVMe column uses whole-device read counters.
 
-The measurement stops at stage verification. It establishes SHA-256
-inventory recovery on this retained release. Stage replay, source checks,
-row and lineage replay, freeze and export remain separate acceptance work
-under [#485](https://github.com/supernovae/model-lab/issues/485).
+The measurement stopped at stage verification. The subsequent
+[stage-output trial](#retained-workshop-stage-recovery) uses the same
+release and inventory receipts. [#485](https://github.com/supernovae/model-lab/issues/485)
 
 #### Stage output verification measurements
 
-Stage verification reads line-aligned ranges for canonical JSON validation,
-then streams those rows in order to check the stage identity and the file
-checksum. Both passes are counted in verification progress. The verifier
-checks that the file generation stays stable across the two passes.
+Stage verification checks canonical JSON in line-aligned ranges. The
+coordinator consumes the verified ranges in order and folds each into the
+stage identity and file checksum while its pages are still likely to be
+cached. The shared runner bounds the number of ranges in flight by its
+worker window. Both reads count in verification progress, and the verifier
+checks that the file generation stays stable throughout the operation.
 
 A synthetic stage had 600,000 records and occupied 644 MB on NVMe. The table
 uses medians of three runs. Cold trials requested eviction of the fixture from
@@ -3002,7 +3003,8 @@ the page cache. These times cover inventory and stage-output verification.
 For the four-worker cold trial, process reads fell from 1.96 GB to 1.31 GB.
 Storage reads were 644 MB in both cases. The fixture fit in the page cache,
 so the measured savings came from avoiding repeated processing of cached
-bytes. Production and HDD results remain to be measured. [#450](https://github.com/supernovae/model-lab/issues/450)
+bytes. The retained release results below cover NVMe. HDD stage-output
+performance remains unmeasured. [#450](https://github.com/supernovae/model-lab/issues/450)
 
 On the same 644 MB fixture, a separate SIGKILL trial stopped just after the
 stage proof was durable. The first retry in a new process took 214 ms and
@@ -3013,6 +3015,64 @@ stop took a median of 1.750 s and read the stage again. The signed proof
 contained 464 bytes. The fixture measures stage and inventory verification.
 It leaves interruption inside a stage and end-to-end production recovery
 for the long-stage audit. [#485](https://github.com/supernovae/model-lab/issues/485)
+
+##### Retained Workshop stage recovery
+
+Four NVMe attempts on the same retained release used four workers and
+the existing inventory proofs. Both verifiers authenticated the same
+81.54 GB stage output. Each audit was stopped at the snapshot boundary.
+The signed stage receipt covered both reads, and each retry reused
+163.08 GB of stage verification.
+
+| Stage attempt | Wall time | Process reads | Process storage reads |
+| --- | ---: | ---: | ---: |
+| Previous verifier | 234.5 s | 163.50 GB | 162.92 GB |
+| Previous receipt-backed retry | 0.38 s | 55.0 MB | 8 KiB |
+| Range-local verifier | 133.5 s | 163.50 GB | 79.46 GB |
+| Range-local receipt-backed retry | 0.41 s | 53.9 MB | 24 KiB |
+
+These are single trials under the host's existing cache conditions. The
+unfinished recovery unit is still the complete stage output if interrupted
+before its receipt is signed.
+
+Three paired trials per size measured range-local hashing on two
+synthetic ext4 NVMe files. Each trial used four workers and a 1.5 GiB
+cgroup limit, including page cache, and requested file-local cache
+eviction on the private fixture. Both implementations verified the
+same stage, file digest and row count in every trial.
+
+| Stage size | Wall time before / after | Process reads before / after | Storage reads before / after |
+| --- | ---: | ---: | ---: |
+| 537 MB | 1.02 / 0.86 s | 1.10 / 1.10 GB | 0.54 / 0.54 GB |
+| 3.22 GB | 6.28 / 3.42 s | 6.48 / 6.48 GB | 6.44 / 3.23 GB |
+
+The medians show the effect when the stage exceeds the cache available
+to the verifier. Peak RSS of any individual test process stayed below
+46 MiB. Published artifacts and manifest identities remain usable. On
+upgrade, host-local release and source verification receipts refresh
+under the updated verifier authority. Per-file SHA-256 receipts keep their
+existing authority.
+
+##### Retained Workshop snapshot recovery
+
+Two more attempts on the same release started with the inventory and
+stage receipts and stopped when the span index began. The first
+authenticated all 33 source snapshots and published their signed
+receipts. The retry reused those receipts. Both include source
+declaration and rights checks performed before span indexing.
+
+| Source phase attempt | Wall time | Process reads | Process storage reads | Peak observed RSS |
+| --- | ---: | ---: | ---: | ---: |
+| First verification with receipt publication | 294.7 s | 164.98 GB | 123.33 GB | 12.63 GiB |
+| Receipt-backed retry | 90.0 s | 37.50 GB | 0 GB | 10.88 GiB |
+
+The retry used cached pages and still spent CPU and memory on source
+manifest verification. The storage column covers reads attributed to the
+audit process. The host's NVMe counter advanced 9.81 GB during the retry.
+These single trials used four workers and the host's existing cache.
+The snapshot identity and rights checks passed through to the same
+boundary. Production row and lineage replay, interruption inside a
+snapshot, freeze and export remain under [#485](https://github.com/supernovae/model-lab/issues/485).
 
 #### Frozen document assignment verification
 

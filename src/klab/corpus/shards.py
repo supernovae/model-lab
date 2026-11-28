@@ -447,8 +447,9 @@ def run_tasks(
     consume: Callable[[Any], None],
     *,
     total_bytes: int,
+    ordered: bool = False,
 ) -> None:
-    """Run release-verification tasks in the pool, consuming results as they land."""
+    """Run release-verification tasks in the pool with optional ordered reduction."""
     plan = ShardPlan("release verification", list(tasks), total_bytes)
-    for result in run_sharded(plan, function):
+    for result in run_sharded(plan, function, ordered=ordered):
         consume(result)
