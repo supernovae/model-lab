@@ -1,14 +1,16 @@
 """Identity-bound, recoverable raw chunks for streaming prepared-data arrays.
 
-A chunk receipt is the commit record: raw files without that receipt belong only
- to the next unfinished chunk. A cold process hashes every committed raw file
-before it can use it; final NPY proofs are accumulated during the final write.
+A chunk receipt commits its raw files. Cold recovery checks the bytes of
+each committed chunk before using it. Receipt-backed recovery can reuse the
+checked source frontier and the last durable prefix of each NPY output.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import logging
 import os
 import re
 import stat
@@ -20,8 +22,9 @@ from typing import Self
 import numpy as np
 
 from klab.canonical import canonical_digest, canonical_json
+from klab.corpus.release_receipt import Untrustable, stat_index
+from klab.corpus.view_checkpoints import ViewOutput
 from klab.data.verification import (
-    HashingWriter,
     VerifiedFile,
     VerifiedPreparedData,
     _receipt_from_proofs,
@@ -34,9 +37,13 @@ from klab.data.verification import (
 )
 from klab.result_publication import sync_directory
 from klab.safe_io import write_canonical_json
+from klab.verification_proofs import ProofStore, VerificationMode, file_binding
+from klab.verifier_authority import verifier_authority
 
 _after_sealed_chunk: Callable[[str, int, Path], None] | None = None
 _after_unsealed_chunk_write: Callable[[str, int, Path], None] | None = None
+_ASSEMBLY_WINDOW = 2 * 1024**3
+_LOG = logging.getLogger(__name__)
 
 
 def _document(path: Path) -> dict[str, object]:
@@ -60,11 +67,11 @@ def _store_document(path: Path, payload: dict[str, object]) -> None:
     sync_directory(path.parent)
 
 
-def _fingerprint(path: Path) -> tuple[int, int, int, int]:
+def _fingerprint(path: Path) -> tuple[int, int, int, int, int]:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"staging entry is not a regular file: {path}")
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 class PreparationChunks:
@@ -80,6 +87,8 @@ class PreparationChunks:
         record_limit: int = 4096,
         raw_byte_limit: int = 16_777_216,
         telemetry: object | None = None,
+        proof_store: ProofStore | None = None,
+        verification_mode: VerificationMode = "cold",
     ) -> None:
         if (
             not arrays
@@ -125,6 +134,17 @@ class PreparationChunks:
         else:
             root.mkdir(parents=True, exist_ok=False)
             _store_document(root / "staging.json", owner)
+        self.proofs = (
+            proof_store
+            if verification_mode == "verified_reuse"
+            and proof_store is not None
+            and proof_store.trusted(root)
+            else None
+        )
+        if verification_mode == "verified_reuse" and proof_store and not self.proofs:
+            _LOG.warning(
+                "prepared assembly checkpoint root is outside trusted storage: %s", root
+            )
         self._inspect_inventory()
 
     def __enter__(self) -> Self:
@@ -463,6 +483,7 @@ class PreparationChunks:
         owner.record_limit = record_limit
         owner.raw_byte_limit = raw_byte_limit
         owner.telemetry = telemetry
+        owner.proofs = None
         owner._splits = {}
         owner._owner = {
             "schema_version": 1,
@@ -558,7 +579,7 @@ class SplitChunks:
         self.split = split
         self.root = owner.root
         self._sealed: list[
-            tuple[dict[str, object], dict[str, tuple[int, int, int, int]]]
+            tuple[dict[str, object], dict[str, tuple[int, int, int, int, int]]]
         ] = []
         state = {
             key: 0
@@ -586,24 +607,39 @@ class SplitChunks:
                 before = _fingerprint(path)
                 if before[2] != payload["arrays"][name]["length"]:
                     raise ValueError(f"staging raw length mismatch: {path}")
-                started = time.monotonic()
-                digest = hashlib.sha256()
-                with path.open("rb") as source:
-                    for block in iter(lambda: source.read(1024 * 1024), b""):
-                        digest.update(block)
-                if (
-                    _fingerprint(path) != before
-                    or digest.hexdigest() != payload["arrays"][name]["sha256"]
-                ):
-                    raise ValueError(f"sealed staging chunk changed: {path}")
                 fingerprints[name] = before
-                if owner.telemetry is not None:
-                    owner.telemetry.add(
-                        "deep_verification_hash_seconds", time.monotonic() - started
-                    )
             self._sealed.append((payload, fingerprints))
             for key in state:
                 state[key] += payload[key]
+        inputs = self._assembly_inputs() if self._sealed else None
+        self._verified_inputs = (
+            inputs if self._load_checkpoint("chunks", inputs) is not None else None
+        )
+        if self._verified_inputs is None:
+            for index, (payload, fingerprints) in enumerate(self._sealed):
+                for name, before in fingerprints.items():
+                    path = self._raw_path(index, name)
+                    started = time.monotonic()
+                    try:
+                        verify_file(
+                            path, expected_sha256=payload["arrays"][name]["sha256"]
+                        )
+                    except ValueError as error:
+                        raise ValueError(
+                            f"sealed staging chunk changed: {path}"
+                        ) from error
+                    if _fingerprint(path) != before:
+                        raise ValueError(f"sealed staging chunk changed: {path}")
+                    if owner.telemetry is not None:
+                        owner.telemetry.add(
+                            "deep_verification_hash_seconds", time.monotonic() - started
+                        )
+        elif owner.telemetry is not None:
+            owner.telemetry.reused_input_bytes += sum(
+                stamp[2]
+                for _, fingerprints in self._sealed
+                for stamp in fingerprints.values()
+            )
         self._state = state
         self._pending = {key: 0 for key in state}
         self._streams: dict[str, object] = {}
@@ -614,6 +650,11 @@ class SplitChunks:
     def state(self) -> dict[str, int]:
         """Only committed records count toward resume's tokenizer-free source skip."""
         return dict(self._state)
+
+    @property
+    def ready_for_assembly(self) -> bool:
+        """A previously checked source frontier reached array finalization."""
+        return self._verified_inputs is not None
 
     def _prefix(self, index: int) -> str:
         return f"{self.split}-{index:06d}"
@@ -784,8 +825,10 @@ class SplitChunks:
                 if destination.exists() or destination.is_symlink():
                     raise ValueError("worker adoption destination already exists")
                 source.rename(destination)
-                if _fingerprint(destination) != fingerprints[name]:
+                renamed = _fingerprint(destination)
+                if renamed[:-1] != fingerprints[name][:-1]:
                     raise ValueError("worker raw chunk changed during adoption")
+                fingerprints[name] = renamed
             sync_directory(self.root)
             _store_document(self._receipt_path(index), committed)
             self._sealed.append((committed, fingerprints))
@@ -795,66 +838,210 @@ class SplitChunks:
                 _after_sealed_chunk(self.split, index, self._receipt_path(index))
         self.owner.discard_work(work.root)
 
+    def _assembly_inputs(self) -> str | None:
+        if self.owner.proofs is None:
+            return None
+        paths = []
+        for index, (_, stamps) in enumerate(self._sealed):
+            paths.append(self._receipt_path(index))
+            for name, stamp in stamps.items():
+                path = self._raw_path(index, name)
+                if _fingerprint(path) != stamp:
+                    raise ValueError(f"sealed staging chunk changed: {path}")
+                paths.append(path)
+        try:
+            index, _ = stat_index(paths)
+        except (OSError, Untrustable) as error:
+            _LOG.warning("prepared %s checkpoint unavailable (%s)", self.split, error)
+            return None
+        return canonical_digest(
+            [
+                self.owner._owner,
+                self.split,
+                verifier_authority("prepared_data", 1),
+                index,
+                [payload for payload, _ in self._sealed],
+            ]
+        )
+
+    def _checkpoint_path(self, name: str) -> Path:
+        key = canonical_digest([str(self.root.resolve()), self.split, name])
+        return self.owner.proofs.directory / f"prepared-assembly-{key}.json"
+
+    def _load_checkpoint(self, name: str, inputs: str | None) -> dict | None:
+        if inputs is None:
+            return None
+        receipt = self.owner.proofs.load(self._checkpoint_path(name))
+        if receipt is not None and receipt.get("inputs") == inputs:
+            return receipt["state"]
+        return None
+
+    def _record_checkpoint(self, name: str, inputs: str, state: dict) -> bool:
+        try:
+            saved = self.owner.proofs.publish(
+                self._checkpoint_path(name), {"inputs": inputs, "state": state}
+            )
+        except OSError as error:
+            _LOG.warning("prepared %s checkpoint unavailable (%s)", name, error)
+            return False
+        if not saved:
+            _LOG.warning("prepared %s checkpoint store unavailable", name)
+        return saved
+
+    def _copy_chunk(self, index: int, name: str, output: ViewOutput) -> None:
+        receipt, fingerprints = self._sealed[index]
+        source_path = self._raw_path(index, name)
+        if _fingerprint(source_path) != fingerprints[name]:
+            raise ValueError(
+                f"sealed staging chunk changed before finalization: {source_path}"
+            )
+        size = 0
+        with source_path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                output.write(block)
+                size += len(block)
+        if (
+            _fingerprint(source_path) != fingerprints[name]
+            or size != receipt["arrays"][name]["length"]
+        ):
+            raise ValueError(
+                f"sealed staging chunk changed during finalization: {source_path}"
+            )
+
+    def _finish_array(
+        self, name: str, dtype: np.dtype, inputs: str | None
+    ) -> VerifiedFile:
+        field = "" if name == "ids" else "_" + name
+        path = self.root / f"{self.split}{field}.npy"
+        temporary = path.with_name(path.stem + ".tmp.npy")
+        count = self._state["output_tokens"]
+        header = io.BytesIO()
+        np.lib.format.write_array_header_1_0(
+            header,
+            {
+                "descr": np.lib.format.dtype_to_descr(dtype),
+                "fortran_order": False,
+                "shape": (count,),
+            },
+        )
+        expected_size = header.tell() + count * dtype.itemsize
+        for candidate in (path, temporary):
+            if candidate.is_symlink() or (
+                candidate.exists() and not candidate.is_file()
+            ):
+                raise ValueError(f"unexpected staging output: {candidate}")
+        state = self._load_checkpoint(path.name, inputs)
+        if state is not None and (
+            type(state.get("next_chunk")) is not int
+            or not 0 <= state["next_chunk"] <= len(self._sealed)
+        ):
+            state = None
+        completed = state is not None and state["next_chunk"] == len(self._sealed)
+        if completed and path.is_file() and not temporary.exists():
+            proof = verify_file(
+                path,
+                expected_sha256=state["prefix_sha256"],
+                proof_store=self.owner.proofs,
+                verification_mode="verified_reuse",
+            )
+            if proof.size_bytes != expected_size or proof.size_bytes != state["end"]:
+                raise ValueError(f"prepared assembly size mismatch: {path}")
+            if self.telemetry is not None:
+                self.telemetry.reused_assembly_bytes += proof.size_bytes
+            return proof
+
+        # A stale final array must not overlap a complete replacement on disk.
+        path.unlink(missing_ok=True)
+        indexed = 0
+        started = time.monotonic()
+        reusable = state is not None and self.owner.proofs.trusted(temporary)
+        if not reusable:
+            temporary.unlink(missing_ok=True)
+        with temporary.open("r+b" if reusable else "xb") as stream:
+            output = ViewOutput(stream)
+            if reusable:
+                indexed = state["next_chunk"]
+                expected_end = header.tell() + sum(
+                    self._sealed[index][0]["arrays"][name]["length"]
+                    for index in range(indexed)
+                )
+                digest = (
+                    output.validated_prefix(state)
+                    if state["end"] == expected_end
+                    else None
+                )
+                if digest is not None:
+                    output.whole, output.offset = digest, state["end"]
+                    stream.seek(output.offset)
+                    if os.fstat(stream.fileno()).st_size != output.offset:
+                        stream.truncate()
+                        os.fsync(stream.fileno())
+                    if self.telemetry is not None:
+                        self.telemetry.reused_assembly_bytes += output.offset
+                else:
+                    indexed = 0
+            if output.offset == 0:
+                stream.seek(0)
+                stream.truncate()
+                output.write(header.getvalue())
+            if inputs is not None:
+                # The marker can survive a stop only once the path itself is durable.
+                sync_directory(self.root)
+            saved_at = output.offset
+            for index in range(indexed, len(self._sealed)):
+                self._copy_chunk(index, name, output)
+                if (
+                    inputs is not None
+                    and stream.tell() - saved_at >= _ASSEMBLY_WINDOW
+                    and index + 1 < len(self._sealed)
+                ):
+                    part = output.seal()
+                    if not self._record_checkpoint(
+                        path.name, inputs, {**part, "next_chunk": index + 1}
+                    ):
+                        inputs = None
+                    saved_at = part["end"]
+                    output.offset = saved_at
+            seal_started = time.monotonic()
+            part = output.seal()
+            if part["end"] != expected_size:
+                raise ValueError(f"prepared assembly size mismatch: {path}")
+            if inputs is not None:
+                self._record_checkpoint(
+                    path.name, inputs, {**part, "next_chunk": len(self._sealed)}
+                )
+            written = _fingerprint(temporary)
+        temporary.replace(path)
+        sync_directory(self.root)
+        if _fingerprint(path)[:-1] != written[:-1]:
+            raise ValueError(
+                f"prepared array changed during assembly publication: {path}"
+            )
+        proof = _written_file(path, part["prefix_sha256"], part["end"])
+        if inputs is not None:
+            self.owner.proofs.record(file_binding(path, proof.sha256), proof)
+        if self.telemetry is not None:
+            self.telemetry.add("spool_write_seconds", seal_started - started)
+            self.telemetry.add(
+                "finalize_fsync_seconds", time.monotonic() - seal_started
+            )
+        return proof
+
     def finish(self) -> tuple[dict[str, VerifiedFile], dict[str, int]]:
         self.seal()
+        inputs = self._assembly_inputs()
+        if (
+            inputs is not None
+            and inputs != self._verified_inputs
+            and not self._record_checkpoint("chunks", inputs, {})
+        ):
+            inputs = None
         proofs = {}
         for name, dtype in self.owner.arrays.items():
-            basename = f"{self.split}{'' if name == 'ids' else '_' + name}.npy"
-            path = self.root / basename
-            temporary = self.root / basename.replace(".npy", ".tmp.npy")
-            # A previous unfinished finalization is never authority. It is safe
-            # to replace these exact owned outputs only, after sealed validation.
-            for stale in (path, temporary):
-                if stale.exists() or stale.is_symlink():
-                    if not stat.S_ISREG(stale.lstat().st_mode):
-                        raise ValueError(f"unexpected staging output: {stale}")
-                    stale.unlink()
-            count = self._state["output_tokens"]
-            with temporary.open("xb") as output:
-                writer = HashingWriter(output)
-                np.lib.format.write_array_header_1_0(
-                    writer,
-                    {
-                        "descr": np.lib.format.dtype_to_descr(dtype),
-                        "fortran_order": False,
-                        "shape": (count,),
-                    },
-                )
-                copy_started = time.monotonic()
-                for index, (receipt, fingerprints) in enumerate(self._sealed):
-                    source_path = self._raw_path(index, name)
-                    if _fingerprint(source_path) != fingerprints[name]:
-                        raise ValueError(
-                            f"sealed staging chunk changed before finalization: {source_path}"
-                        )
-                    size = 0
-                    with source_path.open("rb") as source:
-                        for block in iter(lambda: source.read(1024 * 1024), b""):
-                            writer.write(block)
-                            size += len(block)
-                    if (
-                        _fingerprint(source_path) != fingerprints[name]
-                        or size != receipt["arrays"][name]["length"]
-                    ):
-                        raise ValueError(
-                            f"sealed staging chunk changed during finalization: {source_path}"
-                        )
-                if self.telemetry is not None:
-                    self.telemetry.add(
-                        "spool_write_seconds", time.monotonic() - copy_started
-                    )
-                sync_started = time.monotonic()
-                output.flush()
-                os.fsync(output.fileno())
-            temporary.replace(path)
-            sync_directory(self.root)
-            if self.telemetry is not None:
-                self.telemetry.add(
-                    "finalize_fsync_seconds", time.monotonic() - sync_started
-                )
-            proofs[basename] = _written_file(
-                path, writer.digest.hexdigest(), writer.size
-            )
+            proof = self._finish_array(name, dtype, inputs)
+            proofs[proof.path.name] = proof
+        if inputs is not None and self._assembly_inputs() != inputs:
+            raise ValueError("sealed staging chunks changed during assembly")
         stats = {
             **self.state,
             "artifact_bytes": sum(proof.size_bytes for proof in proofs.values()),

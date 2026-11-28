@@ -498,6 +498,7 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
 
     from klab.data import encoding, packing, preparation_chunks
     from klab.resource_envelope import ResourceEnvelope
+    from klab.verification_proofs import ProofStore, verification_options
 
     # This exercises the chunked path's own failure and resume handling.
     monkeypatch.setattr(packing, "TOKEN_STORE_ENABLED", False)
@@ -582,13 +583,65 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
         return original_encode(self, texts)
 
     monkeypatch.setattr(PreparationEncoder, "encode", record_encoding)
-    prepared = prepare_data(
-        run,
-        tokenizer,
-        resource_envelope=ResourceEnvelope(
-            resource_envelope_version=1, max_workers=1, preparation_shard_workers=1
-        ),
+    monkeypatch.setattr(preparation_chunks, "_ASSEMBLY_WINDOW", 1)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    options = verification_options(tmp_path)
+    envelope = ResourceEnvelope(
+        resource_envelope_version=1, max_workers=1, preparation_shard_workers=1
     )
+    publish = ProofStore.publish
+
+    def stop_after_array_window(self, path, payload, **kwargs):
+        saved = publish(self, path, payload, **kwargs)
+        if saved and payload.get("state", {}).get("next_chunk") == 1:
+            raise RuntimeError("fixture interrupt during array assembly")
+        return saved
+
+    monkeypatch.setattr(ProofStore, "publish", stop_after_array_window)
+    with pytest.raises(RuntimeError, match="during array assembly"):
+        prepare_data(run, tokenizer, resource_envelope=envelope, **options)
+    with (staged[0].parent / "train.tmp.npy").open("ab") as stream:
+        stream.write(b"uncommitted tail")
+    assert encoded == [f"train fox {n} café" for n in range(4, 8)]
+    monkeypatch.setattr(ProofStore, "publish", publish)
+    array_reads = []
+    original_open = Path.open
+
+    def track_array_reads(self, mode="r", *args, **kwargs):
+        if (
+            mode == "rb"
+            and self.parent == staged[0].parent
+            and (self.suffix == ".raw" or self.name in {"train.npy", "validation.npy"})
+        ):
+            array_reads.append(self.name)
+        return original_open(self, mode, *args, **kwargs)
+
+    def stop_at_validation(self, texts):
+        if any(text.startswith("validation ") for text in texts):
+            raise InterruptedError("fixture interrupt at validation")
+        return record_encoding(self, texts)
+
+    monkeypatch.setattr(Path, "open", track_array_reads)
+    monkeypatch.setattr(PreparationEncoder, "encode", stop_at_validation)
+    with pytest.raises(InterruptedError, match="at validation"):
+        prepare_data(run, tokenizer, resource_envelope=envelope, **options)
+    assert array_reads == ["train-000001.ids.raw"]
+    assert (staged[0].parent / "train.npy").is_file()
+
+    monkeypatch.setattr(PreparationEncoder, "encode", record_encoding)
+    publish_prepared = packing._publish_prepared_directory
+
+    def stop_before_publish(*_args):
+        raise InterruptedError("fixture interrupt before prepared publication")
+
+    monkeypatch.setattr(packing, "_publish_prepared_directory", stop_before_publish)
+    with pytest.raises(InterruptedError, match="before prepared publication"):
+        prepare_data(run, tokenizer, resource_envelope=envelope, **options)
+
+    array_reads.clear()
+    monkeypatch.setattr(packing, "_publish_prepared_directory", publish_prepared)
+    prepared = prepare_data(run, tokenizer, resource_envelope=envelope, **options)
+    assert array_reads == []
     for split in ("train", "validation"):
         expected = [
             token
@@ -604,13 +657,16 @@ def test_parallel_shards_join_on_failure_and_resume_verified_chunks(
     receipt = json.loads(
         prepared.root.with_name(prepared.root.name + ".preparation.json").read_text()
     )
-    assert receipt["shard_workers"] == 1
+    assert receipt["shard_workers"] == 0
     assert set(receipt["shards"]) == {"train", "validation"}
+    assert receipt["reused_input_bytes"] > 0
+    assert receipt["reused_assembly_bytes"] == sum(
+        path.stat().st_size for path in prepared.root.glob("*.npy")
+    )
     assert sorted(encoded) == sorted(
         [f"train fox {n} café" for n in range(4, 8)]
         + [f"validation fox {n} café" for n in range(8)]
     )
-    assert receipt["worker_pool"]["effective_workers"] == 1
     assert not list(prepared.root.glob("work-*"))
 
 
