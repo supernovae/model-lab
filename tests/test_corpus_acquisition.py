@@ -9,6 +9,7 @@ import io
 import json
 import os
 import select
+import shutil
 import signal
 import stat
 import subprocess
@@ -1899,12 +1900,62 @@ def test_archive_rejects_changed_bytes_after_checkpoint_verification(
     assert not (base / "acquisition.json").exists()
 
 
+def test_archive_storage_floor_retains_accounted_body_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {"rfc1/chapter.txt": b"first chapter", "rfc1/notes.txt": b"notes"}
+    body = _tar_gz([(name, data, None) for name, data in files.items()])
+    project = load_project(_archive_recipe(tmp_path, body, budget=True))
+    work = tmp_path / "work"
+    base = work / "corpora/example"
+    ledger = base / "transport-budget.sqlite"
+    TransportBudget.initialize(ledger, project)
+    budget = TransportBudget(ledger, project)
+    budget.observe_storage(owner="fixture", reference="fixture", min_free_bytes=1)
+    calls = _serve_pinned(monkeypatch, {_RFC_URL: body})
+    step = {"source_id": "one", "min_free_bytes": 1}
+    disk_usage = shutil.disk_usage
+
+    def fill_disk_during_extraction(path):
+        usage = disk_usage(path)
+        output = Path(path) / "snapshot/files/rfc1/chapter.txt"
+        if output.is_file() and output.stat().st_size:
+            return usage._replace(free=0)
+        return usage
+
+    with monkeypatch.context() as fault:
+        fault.setattr(shutil, "disk_usage", fill_disk_during_extraction)
+        with pytest.raises(OSError, match="transport free-space floor exhausted"):
+            acquire(project, work, **step)
+    assert not (base / "acquisition.json").exists()
+    assert not list((base / "snapshots/one").glob("*/manifest.json"))
+    transfer = budget.receipt()["transfers"][0]
+    assert transfer["resources"]["peak_staging_bytes"] == len(body) + len(
+        files["rfc1/chapter.txt"]
+    )
+    # The body, staging layout, one new directory and the first member.
+    assert transfer["resources"]["peak_staging_inodes"] == 7
+    assert acquire(project, work, **step)["status"] == "source_verified"
+    lock = acquire(project, work, require_existing=True)
+    manifest, payload = _snapshot_payload(lock)
+    assert payload == files and calls == [_RFC_URL]
+    assert manifest["retrieval"]["resources"]["peak_staging_bytes"] == len(body) + sum(
+        map(len, files.values())
+    )
+    assert manifest["retrieval"]["resources"]["peak_staging_inodes"] == 8
+
+
 @pytest.mark.parametrize(
     ("members", "tamper", "message"),
     [
         ([("../rfc9.txt", b"escape\n", None)], False, "unsafe path"),
         ([("rfc9.txt", None, "/etc/passwd")], False, "not a plain regular file"),
         ([("rfc9.txt", b"text\n", None)], True, "SHA-256 mismatch"),
+        (
+            [(f"rfc{number}.txt", b"x" * 1024, None) for number in range(4, 8)],
+            False,
+            "source exceeds declared max_bytes",
+        ),
     ],
 )
 def test_archive_refuses_unsafe_members_and_unpinned_bytes(
@@ -1924,6 +1975,13 @@ def test_archive_refuses_unsafe_members_and_unpinned_bytes(
     snapshots = tmp_path / "work/corpora/example/snapshots/one"
     assert not any(not path.name.startswith(".") for path in snapshots.iterdir())
     assert not list(snapshots.glob(".archive-parts-*/snapshot/manifest.json"))
+    assert (
+        sum(
+            path.stat().st_size
+            for path in snapshots.glob(".archive-parts-*/snapshot/files/*")
+        )
+        <= 4096
+    )
 
 
 def _pdf(text: str) -> bytes:
