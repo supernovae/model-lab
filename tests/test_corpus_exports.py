@@ -166,6 +166,28 @@ def test_export_seals_immutable_inputs_before_first_verification(
             reuse.setattr(export, "split_stats", unexpected_payload_scan)
             reuse.setattr(export, "release_licenses", unexpected_payload_scan)
             assert export_release(release, "lm", base, 300, root, **options) == exported
+            another = export_release(release, "lm", base, 301, root, **options)
+        assert another != exported
+        assert _sidecar(another)["splits"] == _sidecar(exported)["splits"]
+        assert _dataset(another).license == dataset.license
+
+        train = release / "lm/train.jsonl"
+        train.write_bytes(train.read_bytes())
+        scans = []
+        split_stats = export.split_stats
+
+        def rescan(path, view):
+            scans.append(path)
+            return split_stats(path, view)
+
+        with monkeypatch.context() as reuse:
+            reuse.setattr(export, "split_stats", rescan)
+            reuse.setattr(export, "release_licenses", unexpected_payload_scan)
+            rebuilt = export_release(release, "lm", base, 302, root, **options)
+        assert scans == [train]
+        assert _sidecar(rebuilt)["splits"] == _sidecar(exported)["splits"]
+        # Refresh the original request's complete export receipt for its new generation.
+        assert export_release(release, "lm", base, 300, root, **options) == exported
 
         assert (
             verify_release_export(dataset, **verification_options(root, cold=True))

@@ -350,6 +350,11 @@ def test_resumed_freeze_reuses_verified_staging_after_another_stop(
             raise OSError("stopped before publication")
         return original_rename(source, target)
 
+    def stop_after_build_rename(source, target):
+        original_rename(source, target)
+        if target.name.startswith(".freezing-"):
+            raise OSError("stopped after moving the verified build")
+
     def forecast():
         with verification_settings(scratch_dir=scratch, **inspect_options):
             return freeze_planning.plan_freeze(
@@ -361,26 +366,22 @@ def test_resumed_freeze_reuses_verified_staging_after_another_stop(
 
     monkeypatch.setattr(release_module, "_verify_release_cold", observe)
     with monkeypatch.context() as fault:
+        fault.setattr(safe_io, "rename_noreplace", stop_after_build_rename)
+        with pytest.raises(OSError, match="after moving the verified build"):
+            freeze(build_dir, work, **options)
+    staged = next((build_dir.parent.parent / "releases").iterdir())
+    assert (staged / "build.json").is_file()
+    assert not (staged / "manifest.json").exists()
+    assert not checks
+    pending = forecast()
+    assert pending["verification_inspection"]["steps"][0]["method"] == "build_handoff"
+    assert pending["verification_scratch_bytes"] == 0
+
+    with monkeypatch.context() as fault:
         fault.setattr(safe_io, "rename_noreplace", stop_before_publish)
         with pytest.raises(OSError, match="stopped before publication"):
             freeze(build_dir, work, **options)
         assert not checks
-
-        def no_dependency_walk(*args):
-            pytest.fail("missing receipt scanned snapshot dependencies")
-
-        with monkeypatch.context() as missing:
-            missing.setattr(
-                freeze_planning, "snapshot_dependencies", no_dependency_walk
-            )
-            pending = forecast()
-        assert (
-            pending["verification_inspection"]["steps"][0]["method"] == "verify_bytes"
-        )
-        assert pending["verification_scratch_bytes"] is None
-        with pytest.raises(OSError, match="stopped before publication"):
-            freeze(build_dir, work, **options)
-        [staged] = checks
         assert list(staged.parent.iterdir()) == [staged]
         warm = forecast()
         inspection = warm["verification_inspection"]
@@ -391,14 +392,12 @@ def test_resumed_freeze_reuses_verified_staging_after_another_stop(
         assert not scratch.exists()
         with pytest.raises(OSError, match="stopped before publication"):
             freeze(build_dir, work, **verification_options(work, cold=True))
-        assert checks == [staged, staged], "cold freeze must recheck the staged files"
+        assert checks == [staged], "cold freeze must recheck the staged files"
 
     sealed = (staged / "manifest.json").read_bytes()
     release = freeze(build_dir, work, **options)
     assert verify_release(release, **options)["release_id"] == release.name
-    assert checks == [staged, staged], (
-        "both the staged and final receipts should be reusable"
-    )
+    assert checks == [staged], "both the staged and final receipts should be reusable"
     assert (release / "manifest.json").read_bytes() == sealed
     assert (
         release.name == consumed_release(build_dir) == json.loads(sealed)["release_id"]
@@ -425,12 +424,16 @@ def test_resumed_freeze_refuses_an_edit_after_staged_verification(
             freeze(build_dir, work, **options)
     staged = work / "corpora/prose-fixture/releases" / f".freezing-{build_dir.name}"
     sync = result_publication.sync_directory
+    staging_synced = False
 
     def edit_staged_file(path):
+        nonlocal staging_synced
         sync(path)
         if path == staged:
-            with (staged / "lm/train.jsonl").open("ab") as stream:
-                stream.write(b'{"text": "late edit"}\n')
+            if staging_synced:
+                with (staged / "lm/train.jsonl").open("ab") as stream:
+                    stream.write(b'{"text": "late edit"}\n')
+            staging_synced = True
 
     with monkeypatch.context() as fault:
         fault.setattr(result_publication, "sync_directory", edit_staged_file)

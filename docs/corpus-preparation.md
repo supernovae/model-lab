@@ -857,8 +857,9 @@ klab --work-dir WORK corpus plan --build BUILD --cold --json
 ```
 
 Inspection reports each build, staged release or published release check as
-`receipt`, `verify_bytes` or `after_placement`. A matching complete receipt
-forecasts zero verification scratch. A check without that receipt can reuse
+`receipt`, `build_handoff`, `verify_bytes` or `after_placement`. A matching
+complete receipt or verified build handoff forecasts zero verification
+scratch. A check without either can reuse
 lower-level proofs during verification. At an explicitly selected scratch
 location, the plan reports matching narrow row index candidates and their
 logical bytes. The span index is only used if the document index is rebuilt.
@@ -2778,12 +2779,12 @@ needs measurement where the table gives historical or fixture evidence.
 | Native disk build, index and dedup | Verified prepared-file groups and ranges, transactional compact index parts, duplicate-group windows, chain compression and ranked component windows, and final decision journals. Reviewed row admission uses indexed file and row numbers. | Repeat the unfinished index group or range, verify the merged prefix, and append missing parts. Final SQL index creation can repeat. Restore verified binary group links and repeat the unfinished window, which can include an oversized group. Apply a complete decision journal directly. Partial chain compression and ranked reduction can still reconstruct ordinal state. | See [native compact assembly recovery measurements](#native-compact-assembly-recovery-measurements), [chain compression](#native-chain-compression-measurements), [ranked reduction](#native-ranked-reduction-measurements), and [large duplicate groups](#native-large-duplicate-group-measurements). Historical Workshop indexing took about 30 min for roughly 13M rows. [#485](https://github.com/supernovae/model-lab/issues/485), [#450](https://github.com/supernovae/model-lab/issues/450) |
 | Native disk build, views and publication | Verified span and view append boundaries at 25,000 input rows or 64 MiB, lineage and view measurement checkpoints, and a receipted census. Final publication by rename. | Verify the committed view prefix, reconstruct its digests and render the uncommitted tail. Reuse finished census work for matching inputs. The manifest hashes ancillary outputs and reuses the view checksums. A stop in the final lineage sort or measurement merge may repeat that step. | A 128 MiB tmpfs append fixture took 0.082 s with two commits and 0.071 s for prefix verification. [Native build census measurements](#native-build-census-measurements) cover the report phase. [#579](https://github.com/supernovae/model-lab/pull/579) |
 | Completed-preparation build | Authenticated admission and source renders, reusable row phases, view range checkpoints and a signed receipt before publication. | Reuse authenticated upstream phases after downstream changes. Repeat an unfinished phase. View recovery verifies the committed prefix and resumes from stored span and document cursors. Intact staged views can publish directly, and a renamed build can recover completion from the signed receipt. A partial emission retry can recopy the frozen control inputs. | See [completed-preparation input reuse measurements](#completed-preparation-input-reuse-measurements), [row phase measurements](#completed-preparation-row-phase-measurements) and [view recovery measurements](#completed-preparation-view-recovery-measurements). Production restart cost unmeasured. |
-| Freeze | Native staging rename and build tombstone, signed verification after a staged replay, then the public release. Completed preparation seals a retained release against its existing build. | Reuse the complete staged receipt at the same path, or resume an unfinished check from eligible file and replay proofs. Retained freeze can repeat its final verification and seal. | Native freeze took 72.3 s on a 13.2 GB synthetic release, including build verification. The historical 374 GB copy took 92 min before in-place freeze. See [staged freeze recovery measurements](#staged-freeze-recovery-measurements). [#501](https://github.com/supernovae/model-lab/pull/501) |
+| Freeze | Native staging rename and build tombstone, then the public release. Inline native freeze records a signed handoff after build verification. Completed preparation seals a retained release against its existing build. | Reuse the complete staged receipt or the unchanged verified build after its first rename. Other resumes can reuse eligible file and replay proofs. | See [staged freeze recovery measurements](#staged-freeze-recovery-measurements). [#501](https://github.com/supernovae/model-lab/pull/501) |
 | Native release verification row indexes | Verified span and document indexes at completion, with explicitly chosen owned scratch in receipt-backed mode. | Reuse the finished document index, or reuse the span index and rebuild the unfinished document pass. Raw replay and downstream tally checks retain their own recovery boundaries. | See [native release row index measurements](#native-release-row-index-measurements). |
 | Streaming LM view verification | Each payload and lineage member has receipted line-boundary scan windows. Paired coverage ranges use both member generations and the sealed document index. | Resume the unfinished boundary scan and coverage ranges. Keep valid offsets for an unchanged member when its counterpart changes. | See [LM stage and view recovery](#lm-stage-and-view-recovery). |
 | Release verification, `audit`, and `sources` | Signed checks of eligible inventory files, stage outputs and streaming raw source replay, plus checked lineage and LM stage ranges in owned scratch, followed by the complete release proof. `audit` and `sources` read the corresponding published report after verification. | A receipt-backed retry skips eligible completed checks and continues the remaining work. Cold mode starts the checks from bytes. | See [inventory hash recovery measurements](#inventory-hash-recovery-measurements), [stage output verification measurements](#stage-output-verification-measurements) [raw source replay recovery](#raw-source-replay-recovery) and [lineage and LM stage range recovery](#lineage-and-lm-stage-range-recovery). An earlier cold audit took 67.3 s on 13.2 GB synthetic data, and the first receipt-backed audit took 0.94 s. [#500](https://github.com/supernovae/model-lab/pull/500), [#450](https://github.com/supernovae/model-lab/issues/450) |
 | `describe` | Cached measurement runs, per-split link offsets and verified lineage index ranges when a proof store or persistent scratch is available. Release verification has its own receipt. | Resume missing index ranges, link files and measurement ranges. An unfinished index sort or cold release check can repeat. Each chat view is one measurement run. | See [describe lineage index recovery measurements](#describe-lineage-index-recovery-measurements) and [describe link planning recovery measurements](#describe-link-planning-recovery-measurements). An earlier full measurement took 55.1 s for 5M synthetic rows (23 GB), 12 workers, without a tokenizer. [#502](https://github.com/supernovae/model-lab/pull/502) |
-| Corpus `export` | Document license labels and LM or chat split statistics by range with persistent scratch. Final export directory and verification receipt. | Reuse valid license and split statistics. Repeat unfinished ranges and final publication. Later consumers can use the complete receipt. | See [export verification measurements](#export-verification-measurements), [export license scan measurements](#export-license-scan-measurements) and [chat export split measurements](#chat-export-split-measurements). |
+| Corpus `export` | Signed measurements for document license labels and each LM or chat split. Range checkpoints with persistent scratch. Final export directory and verification receipt. | Reuse completed measurements after interruption or a change to the run config or vocabulary. Persistent scratch also recovers finished ranges inside an unfinished measurement. | See [export verification measurements](#export-verification-measurements), [export license scan measurements](#export-license-scan-measurements) and [chat export split measurements](#chat-export-split-measurements). |
 
 #### Native release row index measurements
 
@@ -2959,6 +2960,14 @@ on the production release and slower storage remains to be measured.
 
 #### Staged freeze recovery measurements
 
+For an ordinary inline build frozen in its existing Corpus work root,
+freeze records a host-local signed handoff before moving the verified build.
+A retry checks the staged payload and pinned input generations against that
+handoff, including the inode of the moved directory. The release manifest
+still has to match the expected build and placement. A stale handoff falls
+back to staged verification. Shared placement uses its existing checks, and
+`--cold` runs the byte checks even if a handoff exists.
+
 A synthetic NVMe fixture contained 896 local documents, 401 MB of build
 artifacts and 131 MB of pinned source files. An initial SIGKILL stopped
 freeze with a sealed staging directory. Three trials measured the retry
@@ -2973,9 +2982,23 @@ control. Earlier eligible file and stage proofs could still be used.
 | Explicit cold check | 2.606 s | 534 MB |
 
 The final retry published in 0.247 s and preserved the staged manifest
-and release ID. Reuse requires a complete signed check at that staging
-path. A first interruption before the staged check is recorded can still
-require replay. The timings cover this fixture on NVMe.
+and release ID. These NVMe measurements predate the signed build handoff.
+
+##### Retained Workshop freeze recovery
+
+A private copy of the retained 390.03 GB Workshop release and its 33
+source snapshots used rotational ZFS storage for payloads and NVMe for
+scratch. The trial used eight workers and the existing host page cache.
+The first build verification started without receipts and took 2,938 s.
+SIGKILL stopped freeze immediately after the verified build moved into
+staging, before it wrote a staged release manifest. The interrupted
+attempt read 1.31 TB logically.
+
+The plan found the signed build handoff and forecast zero verification
+scratch. The retry published in 3.03 s, with 2.08 MB of logical reads,
+and reproduced the original manifest byte for byte. The log confirmed
+reuse of the build handoff. These times measure the first full check
+and a restart from one committed boundary.
 [#450](https://github.com/supernovae/model-lab/issues/450), [#485](https://github.com/supernovae/model-lab/issues/485)
 
 #### Snapshot hash recovery measurements
@@ -4220,7 +4243,11 @@ Export creation and cold verification resolve split and evidence files through
 the verified release reader. Repeating the same export with a valid receipt
 reuses the exact counts and license labels. It derives both configs from the
 requested base again, compares their bytes and checks the export generation
-before returning. A missing or stale receipt repeats the scans.
+before returning. Each split's counts and the document license union also
+have signed measurement receipts that bind their input file generations
+and verifier. They apply across base config and tokenizer changes and can
+be recovered before the final export exists. A changed file requires a new
+measurement of the inputs that use it. `--cold` bypasses these receipts.
 
 Export combines declared source licenses with the exact license labels on
 normalized documents. When document-level labels are present, the scan uses
@@ -4229,6 +4256,25 @@ line-aligned ranges under the Corpus worker limit. Pass the same
 ranges and LM or chat split counts. Chat range results bind the renderer and
 report errors at the original file's line numbers. Release verification checks
 the artifact and its provenance before these results are used.
+
+### Retained Workshop export recovery
+
+The [retained release freeze trial](#retained-workshop-freeze-recovery)
+continued through LM export with the same rotational ZFS payloads and NVMe
+scratch. An injected stop followed both split measurements and 256 of
+2,803 document license ranges. The attempt took 308.74 s and read
+98.21 GB logically. The retry reused the 79.56 GB train and validation
+split measurements and those 256 license ranges. It completed in
+454.11 s and read 171.94 GB logically.
+
+A different vocabulary then produced and verified a new export in
+5.57 s with 37.6 MB of logical reads. It reused the signed measurements
+without a scratch directory or a split or license scan. Both exports
+matched the retained counts and rendered-byte totals for 20,829,636
+train and 21,073 validation records, as well as the original license
+labels. These single trials include release receipt lookup, export
+publication and, for successful exports, verification of the generated
+dataset binding.
 
 ### Export verification measurements
 
