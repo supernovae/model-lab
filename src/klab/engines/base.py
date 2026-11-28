@@ -34,6 +34,9 @@ class Microbatch:
     targets: np.ndarray
     byte_addresses: np.ndarray | None = None
     position_mask: np.ndarray | None = None
+    loss_weights: np.ndarray | None = None
+    rho1_keep_fraction: float | None = None
+    rho1_min_weight: float | None = None
 
 
 @dataclass(frozen=True)

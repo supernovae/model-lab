@@ -1131,11 +1131,33 @@ def _train_impl(
                         verification_mode=verification_mode,
                     )
                 )
+        rho1_enabled = config.training.token_loss_weighting == "rho1"
+        rho1_keep_fraction: float | None = None
+        rho1_min_weight: float | None = None
+        if rho1_enabled:
+            if data.train_loss_weights is None or data.rho1_metadata is None:
+                raise ValueError(
+                    "training.token_loss_weighting=rho1 requires offline Rho-1 loss "
+                    f"weights in {data.root}; run: klab data score-rho1 "
+                    f"--prepared-root {data.root} --ref-checkpoint <RUN_DIR>"
+                )
+            rho1_keep_fraction = (
+                config.training.rho1_keep_fraction
+                if config.training.rho1_keep_fraction is not None
+                else float(data.rho1_metadata["keep_fraction"])
+            )
+            rho1_min_weight = (
+                config.training.rho1_min_weight
+                if config.training.rho1_min_weight is not None
+                else float(data.rho1_metadata["min_weight"])
+            )
         dataset = TokenBlockDataset(
             train_ids,
             config.training.seq_len,
             data.train_byte_addresses,
             data.train_supervision,
+            loss_weights=data.train_loss_weights if rho1_enabled else None,
+            rho1_metadata=data.rho1_metadata if rho1_enabled else None,
         )
         matched = config.training.matched_stories
         if matched is not None:
@@ -2497,13 +2519,18 @@ def _train_impl(
                     committed_cursor = cursor
                     for index, candidate_cursor in candidates:
                         inputs, targets, addresses = dataset.numpy_microblock(index)
+                        loss_w = (
+                            dataset.numpy_block_loss_weights(index)
+                            if rho1_enabled and isinstance(dataset, TokenBlockDataset)
+                            else None
+                        )
                         labels = targets.copy()
                         available = int(np.count_nonzero(labels != -100))
                         allowed = min(remaining - valid_targets, available)
                         if allowed < available:
                             flat = labels.reshape(-1)
                             flat[np.flatnonzero(flat != -100)[allowed:]] = -100
-                        records.append((inputs, labels, addresses))
+                        records.append((inputs, labels, addresses, loss_w))
                         committed_cursor = candidate_cursor
                         valid_targets += allowed
                         if valid_targets == remaining:
@@ -2545,6 +2572,21 @@ def _train_impl(
                                 ],
                                 2,
                             ),
+                            loss_weights=(
+                                _stack_optional(
+                                    records[
+                                        offset : offset
+                                        + config.training.micro_batch_size
+                                    ],
+                                    3,
+                                )
+                                if rho1_enabled
+                                else None
+                            ),
+                            rho1_keep_fraction=rho1_keep_fraction
+                            if rho1_enabled
+                            else None,
+                            rho1_min_weight=rho1_min_weight if rho1_enabled else None,
                         )
                         for offset in range(
                             0, len(records), config.training.micro_batch_size

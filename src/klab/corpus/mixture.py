@@ -136,11 +136,21 @@ class NeighborhoodEvidence(BaseModel):
 class SequenceOrder(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["source", "lexical", "links", "entities"]
+    kind: Literal["source", "lexical", "links", "entities", "semantic_knn"]
     base_declaration: Path
     base_output: Path
     max_topics: int | None = Field(
         default=None, strict=True, ge=1, le=32, exclude_if=lambda value: value is None
+    )
+    lsh_bands: int | None = Field(
+        default=None, strict=True, ge=1, le=32, exclude_if=lambda value: value is None
+    )
+    max_bucket_size: int | None = Field(
+        default=None,
+        strict=True,
+        ge=16,
+        le=65536,
+        exclude_if=lambda value: value is None,
     )
     links: NeighborhoodEvidence | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -153,6 +163,12 @@ class SequenceOrder(BaseModel):
     def validate_grouping(self):
         if self.kind != "lexical" and self.max_topics is not None:
             raise ValueError("max_topics requires lexical sequence ordering")
+        if self.kind != "semantic_knn" and (
+            self.lsh_bands is not None or self.max_bucket_size is not None
+        ):
+            raise ValueError(
+                "lsh_bands and max_bucket_size require semantic_knn sequence ordering"
+            )
         if (self.kind == "links") != (self.links is not None):
             raise ValueError(
                 "links evidence is required exactly for link sequence ordering"
@@ -495,6 +511,7 @@ def _sequence_order_result(
         raise ValueError("sequence ordering requires a verified reference schedule")
     topic_scope = nullcontext()
     neighborhood_scope = nullcontext()
+    semantic_scope = nullcontext()
     if order.kind == "lexical":
         from klab.corpus.lexical_topics import lexical_topics
 
@@ -507,7 +524,17 @@ def _sequence_order_result(
         neighborhood_scope = open_neighborhood_index(
             spec, base, audit_directory=destination if audit_base else None
         )
-    with topic_scope as topics, neighborhood_scope as neighborhoods:
+    elif order.kind == "semantic_knn":
+        from klab.corpus.semantic_knn import open_semantic_knn_index
+
+        semantic_scope = open_semantic_knn_index(
+            spec, base, audit_directory=destination if audit_base else None
+        )
+    with (
+        topic_scope as topics,
+        neighborhood_scope as neighborhoods,
+        semantic_scope as semantic,
+    ):
         members, coverage = order_sequences(
             order.base_output / TRAIN_RECORDS,
             base,
@@ -520,6 +547,7 @@ def _sequence_order_result(
             },
             topics=topics,
             neighborhoods=neighborhoods,
+            semantic=semantic,
         )
     receipt = {
         **base,
@@ -1340,6 +1368,10 @@ def _completed_mixture_cache(spec):
         elif spec.sequence_order.kind in {"links", "entities"}:
             cache.authority["mixture"]["neighborhood_index.py"] = sha256_file(
                 Path(__file__).with_name("neighborhood_index.py")
+            )
+        elif spec.sequence_order.kind == "semantic_knn":
+            cache.authority["mixture"]["semantic_knn.py"] = sha256_file(
+                Path(__file__).with_name("semantic_knn.py")
             )
     return cache
 

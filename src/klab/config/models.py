@@ -998,6 +998,23 @@ class TrainingConfig(StrictModel):
         default_factory=lambda: ObjectiveConfig(),
         exclude_if=lambda value: value == ObjectiveConfig(),
     )
+    token_loss_weighting: Literal["uniform", "rho1"] = Field(
+        default="uniform", exclude_if=lambda value: value == "uniform"
+    )
+    rho1_keep_fraction: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        exclude_if=lambda value: value is None,
+    )
+    rho1_min_weight: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        exclude_if=lambda value: value is None,
+    )
 
     @model_serializer(mode="wrap")
     def _serialize_optional_experiment_fields(
@@ -1019,6 +1036,22 @@ class TrainingConfig(StrictModel):
             raise ValueError(
                 "training.trainable_parameters must be a nonempty tuple of unique canonical names"
             )
+        if self.token_loss_weighting != "rho1" and (
+            self.rho1_keep_fraction is not None or self.rho1_min_weight is not None
+        ):
+            raise ValueError(
+                "training.rho1_keep_fraction and training.rho1_min_weight require "
+                "training.token_loss_weighting=rho1"
+            )
+        if self.token_loss_weighting == "rho1":
+            if self.objective != ObjectiveConfig():
+                raise ValueError(
+                    "training.token_loss_weighting=rho1 requires the default next-token objective"
+                )
+            if self.matched_stories is not None:
+                raise ValueError(
+                    "training.token_loss_weighting=rho1 cannot be combined with matched_stories"
+                )
         return self
 
 
@@ -1523,6 +1556,13 @@ class RunConfig(StrictModel):
                 )
         if self.runtime.engine == "mlx" and self.model.output_head_rank is not None:
             raise ValueError("model.output_head_rank needs the PyTorch engine")
+        if (
+            self.training.token_loss_weighting == "rho1"
+            and self.runtime.engine != "pytorch"
+        ):
+            raise ValueError(
+                "training.token_loss_weighting=rho1 requires the PyTorch engine"
+            )
         if self.runtime.engine == "mlx" and (
             self.model.layers
             or self.external_components

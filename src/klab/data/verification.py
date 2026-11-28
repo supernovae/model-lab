@@ -304,6 +304,32 @@ def required_arrays(
 def required_prepared_members(manifest: dict) -> dict:
     """Describe prepared files, including byte files in a reference bundle."""
     members = required_arrays(manifest)
+    rho1 = manifest.get("rho1_loss_weights")
+    if rho1 is not None:
+        if (
+            not isinstance(rho1, dict)
+            or rho1.get("filename")
+            not in {"loss_weights.fp16.npy", "loss_weights.u8.npy"}
+            or rho1.get("encoding") != "ref_loss_nats"
+            or rho1.get("shape") != manifest["train"].get("shape")
+            or rho1.get("tokens") != manifest["train"].get("tokens")
+            or (
+                rho1.get("filename") == "loss_weights.fp16.npy"
+                and rho1.get("dtype") != "float16"
+            )
+            or (
+                rho1.get("filename") == "loss_weights.u8.npy"
+                and rho1.get("dtype") != "uint8"
+            )
+            or not isinstance(rho1.get("keep_fraction"), (int, float))
+            or not 0.0 < float(rho1["keep_fraction"]) <= 1.0
+            or not isinstance(rho1.get("min_weight"), (int, float))
+            or not 0.0 <= float(rho1["min_weight"]) <= 1.0
+            or not isinstance(rho1.get("ref_checkpoint_sha256"), str)
+            or len(rho1["ref_checkpoint_sha256"]) != 64
+        ):
+            raise ValueError("invalid rho1_loss_weights manifest metadata")
+        members[rho1["filename"]] = (rho1, rho1["dtype"], 1)
     reference_only = "train_reference" in manifest
     packing = (manifest.get("cache_identity") or {}).get("packing") or {}
     if reference_only != (packing.get("mixture_prepared_storage") == "references"):

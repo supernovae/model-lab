@@ -39,9 +39,12 @@ def initialize(tokenizer_json: str, eos: int) -> None:
     global _tokenizer, _eos
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     os.environ["RAYON_NUM_THREADS"] = "1"
-    from tokenizers import Tokenizer
+    if tokenizer_json:
+        from tokenizers import Tokenizer
 
-    _tokenizer = Tokenizer.from_str(tokenizer_json)
+        _tokenizer = Tokenizer.from_str(tokenizer_json)
+    else:
+        _tokenizer = None
     _eos = eos
 
 
@@ -229,6 +232,15 @@ def main() -> None:
             elif request[:1] == b"D":
                 texts = read_texts(*unpack_documents(request[1:]))
                 arrays = (*encode_texts(texts), text_digests(texts))
+            elif request[:1] == b"S":
+                from klab.corpus.semantic_knn import sketch_texts
+
+                texts = read_texts(*unpack_documents(request[1:]))
+                arrays = sketch_texts(texts)
+            elif request[:1] == b"s":
+                from klab.corpus.semantic_knn import sketch_texts
+
+                arrays = sketch_texts(unpack_texts(request[1:]))
             else:
                 line_limit, source_bytes = struct.unpack("<qq", request[1:17])
                 arrays = encode_lines(

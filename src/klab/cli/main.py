@@ -2810,8 +2810,10 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     register_coverage(data_commands)
     register_loader_benchmark(data_commands)
     from klab.data.engram_sizing import register_parser as register_engram_sizing
+    from klab.data.rho1 import register_parser as register_score_rho1
 
     register_engram_sizing(data_commands)
+    register_score_rho1(data_commands)
     data_prepare.set_defaults(handler=_data_prepare)
     data_tokens = data_commands.add_parser(
         "tokens",

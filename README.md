@@ -116,7 +116,7 @@ A run uses one host. Several GPUs on that host can share one run, and the
 | Area | What you get | Guide |
 | --- | --- | --- |
 | Architecture | Dense (`sdpa`/`flex`), grouped-query, sliding-window, sparse long-context and latent attention; mixture-of-experts; UltraMemV2 Tucker-core product-key memory; n-gram and byte memory tables; per-layer schedules; named presets scaled to a parameter count; parts from your own packages | [Architecture](docs/architecture.md) |
-| Data | Local text and chat, pinned Hugging Face datasets, a reusable binary token store, and corpus preparation for 10B+ token mixtures | [Datasets](docs/datasets.md) |
+| Data | Local text and chat, pinned Hugging Face datasets, a reusable binary token store, semantic-cluster (`semantic_knn`) coherent ordering, offline Rho-1 selective token weighting, and corpus preparation for 10B+ token mixtures | [Datasets](docs/datasets.md) |
 | Training | Checkpoints you can verify, resume and promote; AdamW, hybrid Muon+AdamW, Adafactor and sparse row-wise Adagrad; pure BF16 master weights with stochastic rounding (`bf16_sr`); memory planning; block and FFN-only activation recomputation and offload; multi-GPU ZeRO-1/2, FSDP and memory parallelism | [Training](docs/training.md) |
 | Post-training | Instruction tuning, distillation, preference optimization, chat templates and Hugging Face export | [Post-training](docs/post-training.md) |
 | Evaluation | Held-out loss, probe tiers with verdicts, standard benchmarks, comparison with public reference models | [Probes](docs/probes.md) |
@@ -143,6 +143,7 @@ backend and multi-GPU compatibility.
 | Activation recomputation (`transformer_block`, `transformer_block_and_attention`, `ffn_only`) | Yes (`ffn_only` enables `attention.implementation: flex` + `compile_transformer_blocks`) | Yes | `transformer_block` | `replicated`, `zero1`, `zero2`, `fsdp` | [Activation recomputation](docs/memory.md#activation-recomputation) |
 | Optimizer state offload & activation offload | Yes | Yes | No | `replicated` (single device for activation offload) | [Memory](docs/memory.md#optimizer-state-offload) |
 | Chunked output head (`output_head_chunk_tokens`) & factored head (`output_head_rank`) | Yes | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [Memory](docs/memory.md#chunked-output-head) |
+| Semantic-cluster ordering (`sequence_order.kind: semantic_knn`) & offline Rho-1 token weighting (`klab data score-rho1`, `training.token_loss_weighting: rho1`) | Yes (multi-core `EncoderPool` MinHash+SimHash LSH+NN-TSP; `fp16`/`uint8` manifest-bound Rho-1 weights) | Yes | `semantic_knn` only (`rho1` requires PyTorch) | `replicated`, `zero1`, `zero2`, `fsdp` | [Token store](docs/token-store.md#semantic-cluster-ordering-kind-semantic_knn) |
 
 ## Where models live
 

@@ -295,6 +295,36 @@ certification applies to an exhausted dataset snapshot.
 For large corpora, the [token store](token-store.md) encodes each document once
 and builds prepared arrays by copying.
 
+### Offline Rho-1 selective token weighting (`klab data score-rho1`)
+
+To focus training compute on high-signal learnable tokens (Lin et al., *Rho-1:
+Not All Tokens Are What You Need*), score a verified prepared token cache once
+offline through a small trained `klab` reference checkpoint:
+
+```sh
+klab data score-rho1 --prepared-root "$PREPARED" \
+  --ref-checkpoint "$REF_RUN_DIR" \
+  --keep-fraction 0.70 --min-weight 0.15
+```
+
+- Streams the prepared training stream (contiguous `train.npy` or reference-only
+  `train_reference`) in BF16/FP32 through the verified reference model and writes
+  per-token reference cross-entropy losses to `loss_weights.fp16.npy` (or
+  `loss_weights.u8.npy` with `--dtype uint8`, halving disk footprint for large
+  corpora).
+- Records `rho1_loss_weights` (filename, dtype, SHA-256, `keep_fraction`,
+  `min_weight`, and reference checkpoint digest) inside `manifest.json` and
+  re-signs `manifest_sha256`, so `load_prepared_data` authenticates the weights
+  alongside the token arrays.
+- During main training, set `training.token_loss_weighting: rho1` (and optionally
+  override `training.rho1_keep_fraction` and `training.rho1_min_weight`). Each
+  microbatch ranks valid targets by excess loss $L_{\text{base}}(t) - L_{\text{ref}}(t)$,
+  assigns raw weight `1.0` to the top `keep_fraction` (default `0.70`) and
+  `min_weight` (default `0.15`) to the remainder, and normalizes weights to sum
+  to the update's valid target count so gradient scale stays invariant across
+  microbatches, chunked output heads, and multi-GPU ranks. Held-out validation
+  always stays unweighted.
+
 ### What makes prepared data reusable
 
 A prepared directory is identified by the dataset declaration and the digests of

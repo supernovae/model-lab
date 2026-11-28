@@ -132,6 +132,12 @@ class EncoderPool:
     def pids(self) -> list[int]:
         return [process.pid for process in self._processes]
 
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
     def cpu_seconds(self) -> float:
         total = 0.0
         for process in self._processes:
