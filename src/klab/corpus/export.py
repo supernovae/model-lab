@@ -159,7 +159,7 @@ def split_stats(path: Path, view: str) -> tuple[int, int]:
 
 
 def _input_measurement(
-    release: ReleaseReader,
+    release: ReleaseMembers,
     phase: str,
     members: list[Path],
     measure: Callable,
@@ -206,7 +206,8 @@ def _input_measurement(
     return result
 
 
-def _export_split_stats(release, view, split, proof_store, verification_mode):
+def verified_split_stats(release, view, split, proof_store, verification_mode):
+    """Read or measure the validated split totals of a verified release."""
     records, size = _input_measurement(
         release,
         f"{view}/{split}",
@@ -218,7 +219,8 @@ def _export_split_stats(release, view, split, proof_store, verification_mode):
     return records, size
 
 
-def _export_licenses(release, proof_store, verification_mode):
+def verified_release_licenses(release, proof_store, verification_mode):
+    """Read or measure the license census of a verified release."""
     return _input_measurement(
         release,
         "document licenses",
@@ -385,10 +387,10 @@ def _publish_export(
             reused_index = found.index
     if reused_index is None:
         counts = [
-            _export_split_stats(release, view, split, proof_store, verification_mode)
+            verified_split_stats(release, view, split, proof_store, verification_mode)
             for split in ("train", "validation")
         ]
-        licenses = _export_licenses(release, proof_store, verification_mode)
+        licenses = verified_release_licenses(release, proof_store, verification_mode)
     else:
         verified = json.loads(sidecar_path.read_bytes())
         counts = [
@@ -674,7 +676,8 @@ def _verify_export_members(
             str(manifest["release_id"]),
             view,
         )
-        or dataset.license != _export_licenses(release, proof_store, verification_mode)
+        or dataset.license
+        != verified_release_licenses(release, proof_store, verification_mode)
     ):
         raise ValueError("corpus export request or license mismatch")
     config_digests = {}
@@ -703,7 +706,7 @@ def _verify_export_members(
         expected = release.member(f"{view}/{split}.jsonl")
         if path is None or path.resolve() != expected.resolve():
             raise ValueError(f"corpus export {split} split path mismatch")
-        records, rendered_bytes = _export_split_stats(
+        records, rendered_bytes = verified_split_stats(
             release, view, split, proof_store, verification_mode
         )
         counts.append((records, rendered_bytes))

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from klab.corpus.family_inventory_rows import covered_family_rows
+from klab.corpus.inventory_digest import inventory_digest
 from klab.corpus.release import ReleaseReader, open_release
 from klab.corpus.shards import range_file_identity
 from klab.result_publication import publish_immutable
@@ -60,7 +61,7 @@ def _audit(
     prior_manifest_sha256 = sha256_file(prior.root / "manifest.json")
     prior_generation = range_file_identity(prior_inventory)
     candidate_generation = range_file_identity(candidate_inventory)
-    prior_inventory_sha256 = sha256_file(prior_inventory)
+    prior_inventory_sha256 = inventory_digest(prior_inventory)
     if (
         profile.get("release_id") != prior_manifest["release_id"]
         or profile.get("release_manifest_sha256") != prior_manifest_sha256
@@ -106,7 +107,7 @@ def _audit(
             or assignments[content] != (row["family_id"], row["split"], row["stratum"])
         )
     )
-    candidate_inventory_sha256 = sha256_file(candidate_inventory)
+    candidate_inventory_sha256 = inventory_digest(candidate_inventory)
     if (
         range_file_identity(prior_inventory) != prior_generation
         or range_file_identity(candidate_inventory) != candidate_generation

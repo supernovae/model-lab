@@ -11,10 +11,12 @@ import pytest
 import yaml
 
 from klab.canonical import canonical_json
-from klab.corpus import declared_family_inventory, split_freeze
+from klab.corpus import declared_family_inventory, inventory_digest, split_freeze
 from klab.corpus.mixture_index import MixtureIndex
 from klab.corpus.release import ReleaseReader
 from klab.corpus.release_receipt import fingerprint
+from klab.corpus.release_verify import verification_settings
+from klab.verification_proofs import verification_options
 
 TRAIN_SOURCES = {"ref_a": 400, "ref_b": 40, "ref_c": 10}
 STRATA = {"ref_a": "reference", "ref_b": "reference", "ref_c": "reference"}
@@ -95,8 +97,18 @@ def test_derived_inventory_fills_a_multi_source_stratum_without_dropping_sources
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     release, declaration = _release(tmp_path, monkeypatch, _split())
-    result = declared_family_inventory.derive_family_inventory(declaration)
+    with verification_settings(**verification_options(tmp_path)):
+        result = declared_family_inventory.derive_family_inventory(declaration)
     output = Path(result["output"])
+    with monkeypatch.context() as check:
+        check.setattr(
+            inventory_digest,
+            "sha256_file",
+            lambda path: pytest.fail(f"rehashed emitted inventory {path}"),
+        )
+        # Use a separate proof-store instance, as a later mixture command does.
+        with verification_settings(**verification_options(tmp_path, read_only=True)):
+            assert inventory_digest.inventory_digest(output) == result["sha256"]
     rows = [json.loads(line) for line in output.read_text().splitlines()]
     assert result["kept_documents"] == len(rows) == 466
     assert {row["family_id"] for row in rows} == {*TRAIN_SOURCES, "ref_held"}
@@ -125,6 +137,10 @@ def test_derived_inventory_fills_a_multi_source_stratum_without_dropping_sources
     assert taken["ref_a"] > taken["ref_b"] > 0
     assert taken["ref_c"] >= 1
     assert taken["ref_a"] < 400 and sum(taken.values()) == 100
+    with output.open("ab") as stream:
+        stream.write(b"\n")
+    with verification_settings(**verification_options(tmp_path)):
+        assert inventory_digest.inventory_digest(output) != result["sha256"]
 
 
 def test_derived_inventory_refuses_reviewed_or_unmapped_releases(

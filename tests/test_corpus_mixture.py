@@ -22,6 +22,7 @@ from klab.corpus.release import ReleaseMembers
 from klab.corpus.release_verify import verification_settings
 from klab.data.packing import TokenBlockDataset, collect_token_mixture
 from klab.training.manifest import sha256_file
+from klab.verification_proofs import verification_options
 
 
 def _manifest(release: Path) -> dict:
@@ -295,13 +296,22 @@ def test_reseal_rebuilds_lost_completion_without_replay_and_refuses_tampering(
     with monkeypatch.context() as observe:
         observe.setattr(Path, "open", count_records)
         assert mixture.verify_mixture(declaration, output, reseal=True) == receipt
-        assert mixture.verify_mixture(declaration, output) == receipt
-    assert opened == [records, records]
+        with verification_settings(**verification_options(tmp_path)):
+            assert mixture.verify_mixture(declaration, output) == receipt
+        assert opened == [records]
+        with verification_settings(**verification_options(tmp_path, cold=True)):
+            assert mixture.verify_mixture(declaration, output) == receipt
+        assert opened == [records, records]
 
     original = records.read_bytes()
     changed = original.replace(b'"document_id":"g1"', b'"document_id":"x1"', 1)
     assert changed != original and len(changed) == len(original)
     records.write_bytes(changed)
+    with (
+        verification_settings(**verification_options(tmp_path)),
+        pytest.raises(ValueError, match="completion unavailable"),
+    ):
+        mixture.verify_mixture(declaration, output)
     with pytest.raises(ValueError, match="digest mismatch"):
         mixture.verify_mixture(declaration, output)
     records.write_bytes(original)
@@ -953,11 +963,8 @@ def test_mixture_dataset_binds_train_validation_and_tokenizer(
             None,
         ),
     )
-    monkeypatch.setattr(
-        mixture,
-        "load_tokenizer_config",
-        lambda *args: SimpleNamespace(output_dir=fit_dir, vocab_size=260),
-    )
+    fit = SimpleNamespace(output_dir=fit_dir, vocab_size=260)
+    monkeypatch.setattr(mixture, "load_tokenizer_config", lambda *args: fit)
     from klab.corpus import export
 
     monkeypatch.setattr(
@@ -977,6 +984,27 @@ def test_mixture_dataset_binds_train_validation_and_tokenizer(
         mixture_declaration_path=declaration,
         mixture_output_path=output,
     )
+    assert (
+        mixture.verify_mixture_dataset(dataset, fit_dir / "tokenizer.json", 260)[
+            "records"
+        ]
+        == 3
+    )
+    (tmp_path / "tokenizer.yaml").touch()
+    fit.dataset = SimpleNamespace(
+        corpus_export_path=tmp_path / "export",
+        corpus_release_path=release,
+        validation_path=validation,
+        license=dataset.license,
+        validation_max_documents=dataset.validation_max_documents,
+        validation_max_tokens=dataset.validation_max_tokens,
+    )
+
+    def repeat_census(*args):
+        pytest.fail("reread facts already verified by the tokenizer export")
+
+    monkeypatch.setattr(export, "release_licenses", repeat_census)
+    monkeypatch.setattr(export, "split_stats", repeat_census)
     assert (
         mixture.verify_mixture_dataset(dataset, fit_dir / "tokenizer.json", 260)[
             "records"
@@ -1206,6 +1234,7 @@ def test_real_batch_matches_single_document_output_and_warm_cache(
                 3,
                 index,
                 staging,
+                family_sha256=sha256_file(spec.family_inventory),
                 reuse_tokens=reuse_tokens,
                 frontier=frontier,
             )

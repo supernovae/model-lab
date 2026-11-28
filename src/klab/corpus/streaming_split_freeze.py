@@ -18,6 +18,7 @@ import yaml
 
 from klab.canonical import canonical_digest, canonical_json
 from klab.corpus.bounded_metadata import _HashedInput, _Reader
+from klab.corpus.inventory_digest import inventory_digest
 from klab.corpus.jsonl_records import records_from_path
 from klab.corpus.project import SPLITS, project_path, source_declaration_payload
 from klab.corpus.rights import (
@@ -665,28 +666,25 @@ def freeze_completed_preparation(
         receipt["split_weights"] = clusters["split_weights"]
     candidate_path = output.with_name(output.stem + ".family-candidates.jsonl")
     receipt_path = output.with_name(output.stem + ".receipt.json")
+    assignment_path = output.parent / ("assignments-" + assignment["sha256"] + ".jsonl")
     members = [
         (candidate_path, Path(candidates["path"])),
-        (
-            output.parent / ("assignments-" + assignment["sha256"] + ".jsonl"),
-            Path(assignment["path"]),
-        ),
+        (assignment_path, Path(assignment["path"])),
         (output, payload),
         (receipt_path, canonical_json(receipt) + b"\n"),
     ]
     for target, value in members:
-        if target.is_symlink() or (
-            target.exists()
-            and (
-                not target.is_file()
-                or sha256_file(target)
-                != (
-                    sha256_file(value)
-                    if isinstance(value, Path)
-                    else hashlib.sha256(value).hexdigest()
-                )
-            )
-        ):
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise ValueError("conflicting frozen split publication")
+        if not target.exists():
+            continue
+        if target == candidate_path:
+            matches = inventory_digest(target) == candidates["sha256"]
+        elif target == assignment_path:
+            matches = sha256_file(target) == assignment["sha256"]
+        else:
+            matches = target.read_bytes() == value
+        if not matches:
             raise ValueError("conflicting frozen split publication")
     unchanged(configuration)
     unchanged(request["inputs"])
@@ -697,7 +695,14 @@ def freeze_completed_preparation(
     )
     for target, value in members:
         if not target.exists():
-            _publish_new(target, value, work_root=root)
+            _publish_new(
+                target,
+                value,
+                work_root=root,
+                family_sha256=candidates["sha256"]
+                if target == candidate_path
+                else None,
+            )
     verify_split_bundle(output)
     return {
         "schema_version": 1,

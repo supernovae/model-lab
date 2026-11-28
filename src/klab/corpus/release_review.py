@@ -1,4 +1,4 @@
-"""Cold binding of an explicit reviewed release decision to its lineage evidence."""
+"""Bind an explicit reviewed release decision to its lineage evidence."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from pathlib import Path
 
 import yaml
 
+from klab.corpus.inventory_digest import inventory_digest
 from klab.corpus.release import ReleaseMembers, verify_release
 from klab.training.manifest import sha256_file
 
@@ -189,7 +190,7 @@ def verify_release_review(
     if (
         manifest["release_id"] != review["release_id"]
         or sha256_file(release / "manifest.json") != review["release_manifest_sha256"]
-        or sha256_file(locations["family_inventory_path"])
+        or inventory_digest(locations["family_inventory_path"])
         != review["family_inventory_sha256"]
         or sha256_file(locations["protected_lineage_path"])
         != review["protected_lineage_sha256"]

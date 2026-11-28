@@ -1794,6 +1794,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     command.add_argument("--splits", required=True)
     command.add_argument("--output", required=True)
     command.add_argument("--json", action="store_true")
+    _verification_flags(command)
     command.set_defaults(handler=_handle)
     command = sub.add_parser(
         "derive-family-inventory",

@@ -25,6 +25,7 @@ from klab.canonical import canonical_digest, canonical_json
 from klab.corpus.bounded_metadata import metadata_operation
 from klab.corpus.build_stages import implementation_digests
 from klab.corpus.family_inventory_rows import join_family_documents
+from klab.corpus.inventory_digest import inventory_digest
 from klab.corpus.normalized_documents import DocumentText
 from klab.corpus.progress import memory_bytes
 from klab.corpus.release import ReleaseReader
@@ -695,7 +696,7 @@ def _publish_source_measurement(
     inventory_generation = None
     if inventory is not None:
         inventory_generation = range_file_identity(inventory)
-        inventory_input = (inventory, sha256_file(inventory))
+        inventory_input = (inventory, inventory_digest(inventory))
     implementation, identity = _implementation()
     launch = uuid.uuid4().hex
     partial = safe_measurement_path(
