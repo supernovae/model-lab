@@ -718,7 +718,22 @@ def test_document_start_rows_and_stratum_exposures(
         declaration.read_text() + "\ntoken_cache: sealed\ntoken_output: references\n"
     )
     references = tmp_path / "references"
-    reference_receipt = mixture.materialize_mixture(reference_declaration, references)
+    opened_records = []
+    open_file = Path.open
+
+    def observe_record_reads(path, mode="r", *args, **kwargs):
+        if path.name == "train.records.jsonl" and mode == "rb":
+            opened_records.append(path)
+        return open_file(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as reads:
+        reads.setattr(Path, "open", observe_record_reads)
+        reference_receipt = mixture.materialize_mixture(
+            reference_declaration, references
+        )
+    assert len(opened_records) == 1
+    assert reference_receipt["row_layout"] == receipt["row_layout"]
+    assert reference_receipt["stratum_exposures"] == receipt["stratum_exposures"]
     inspected, transfer = mixture.inspect_mixture_transfer(
         reference_declaration, references
     )

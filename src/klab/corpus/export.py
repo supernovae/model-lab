@@ -508,11 +508,18 @@ class AuthenticatedExport:
     dependencies: tuple[Path, ...]
     generation: str
 
+    def require_unchanged(self) -> None:
+        """Check the authenticated export and release generation at handoff."""
+        if (
+            stat_index([self.sidecar, *self.dependencies], strict=False)[0]
+            != self.generation
+        ):
+            raise ValueError("corpus export or release changed during member reads")
+
     @contextmanager
     def release_members(self) -> Iterator[ReleaseMembers]:
         """Resolve members under the export proof without verifying the release again."""
         from klab.corpus.release import ReleaseMembers
-        from klab.corpus.release_receipt import stat_index
 
         export_bytes = self.sidecar.read_bytes()
         if hashlib.sha256(export_bytes).hexdigest() != self.binding["export_sha256"]:
@@ -528,11 +535,7 @@ class AuthenticatedExport:
         if manifest["release_id"] != self.binding["release_id"]:
             raise ValueError("corpus export release identity mismatch")
         yield ReleaseMembers(self.release_root, manifest)
-        if (
-            stat_index([self.sidecar, *self.dependencies], strict=False)[0]
-            != self.generation
-        ):
-            raise ValueError("corpus export or release changed during member reads")
+        self.require_unchanged()
 
 
 def verify_release_export(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import io
 import json
 import mmap
 import os
@@ -25,7 +26,7 @@ from tokenizers import Tokenizer
 
 from klab.canonical import canonical_json
 from klab.config.models import DatasetConfig, RunConfig
-from klab.corpus.export import verify_release_export
+from klab.corpus.export import authenticate_release_export
 from klab.data.byte_hash import table_address, token_bytes
 from klab.data.conversations import (
     RenderedConversation,
@@ -57,6 +58,7 @@ from klab.data.verification import (
     _written_file,
     required_arrays,
     required_prepared_members,
+    verify_file,
 )
 from klab.host_capacity import run_ordered, sha_work_plan
 from klab.progress import progress_phase
@@ -68,12 +70,18 @@ from klab.resource_envelope import (
 from klab.safe_io import write_canonical_json
 from klab.training import manifest as manifest_module
 from klab.training.manifest import source_identity
-from klab.verification_proofs import ProofStore, VerificationMode, file_binding
+from klab.verification_proofs import (
+    ProofStore,
+    VerificationMode,
+    artifact_fingerprint,
+    file_binding,
+)
 from klab.workdir import ensure_work_dir
 from klab.workspace_cleanup import mark_prepared_cache, workspace_lock
 
 if TYPE_CHECKING:
     from klab.bottleneck_observations import BottleneckObserver
+    from klab.corpus.export import AuthenticatedExport
     from klab.corpus.mixture_schedule import VerifiedSchedule
     from klab.data.mixture_batches import ReferencedTokenArray
     from klab.data.preparation_chunks import SplitChunks
@@ -470,7 +478,10 @@ def _encoded_token_bytes(
     return pieces
 
 
-def _local_chat_identity(config: DatasetConfig) -> dict[str, str] | None:
+def local_source_identity(
+    config: DatasetConfig, *, export: AuthenticatedExport | None = None
+) -> dict[str, str] | None:
+    """Bind local inputs to their bytes or the export authenticated for this dataset."""
     if config.source not in {"local_chat", "local_preference", "local_text"}:
         return None
     paths = (
@@ -481,6 +492,11 @@ def _local_chat_identity(config: DatasetConfig) -> dict[str, str] | None:
         raise ValueError(
             f"{config.source} requires readable train_path and validation_path"
         )
+    if export is not None:
+        return {
+            "train_sha256": str(export.binding["train_sha256"]),
+            "validation_sha256": str(export.binding["validation_sha256"]),
+        }
     return {
         "train_sha256": manifest_module.sha256_file(paths[0]),
         "validation_sha256": manifest_module.sha256_file(paths[1]),
@@ -894,11 +910,15 @@ def collect_token_mixture(
     if schedule is None and dataset.train_path.stat().st_size != 4 * target_count:
         raise ValueError("token mixture target count differs from verified receipt")
     ids = (
-        _ArraySpool(root / "train.npy", np.dtype(np.int32))
+        _ArraySpool(
+            root / "train.npy", np.dtype(np.int32), positions=padded_targets + 1
+        )
         if store_train
         else _LogicalTokenArray(padded_targets + 1)
     )
-    mask = _ArraySpool(root / "train_supervision.npy", np.dtype(bool))
+    mask = _ArraySpool(
+        root / "train_supervision.npy", np.dtype(bool), positions=padded_targets + 1
+    )
     ids.append([bos])
     mask.append([False])
     token_digest = hashlib.sha256()
@@ -1028,16 +1048,27 @@ class _LogicalTokenArray:
 
 
 class _ArraySpool:
-    """Bounded in-memory chunks with a disk-backed, exactly sized final array."""
+    """Append bounded batches directly to a staged NPY file."""
 
     def __init__(
-        self, path: Path, dtype: np.dtype, telemetry: PreparationTelemetry | None = None
+        self,
+        path: Path,
+        dtype: np.dtype,
+        telemetry: PreparationTelemetry | None = None,
+        *,
+        positions: int | None = None,
     ) -> None:
         self.telemetry = telemetry
         self.path = path
         self.dtype = np.dtype(dtype)
-        self.raw_path = path.with_suffix(".raw")
-        self.raw = self.raw_path.open("xb")
+        self.temporary = path.with_name(path.stem + ".tmp.npy")
+        self.stream = self.temporary.open("xb")
+        self.positions = positions
+        self.writer = (
+            HashingWriter(self.stream) if positions is not None else self.stream
+        )
+        _npy_header(self.writer, self.dtype, positions if positions is not None else 0)
+        self.header_bytes = self.stream.tell()
         self.buffer: list[int | bool] = []
         self.count = 0
 
@@ -1054,6 +1085,10 @@ class _ArraySpool:
 
     extend = append
 
+    def _write(self, data: bytes | memoryview) -> None:
+        if self.writer.write(data) != len(data):
+            raise OSError("short prepared array write")
+
     def append_array(self, values: np.ndarray) -> None:
         """Copy verified contiguous IDs without per-token Python conversion."""
         if (
@@ -1065,41 +1100,59 @@ class _ArraySpool:
                 "spool array must have matching contiguous one-dimensional dtype"
             )
         self.flush()
-        self.raw.write(memoryview(values).cast("B"))
+        self._write(memoryview(values).cast("B"))
         self.count += len(values)
 
     def flush(self) -> None:
         if self.buffer:
             started = time.monotonic()
-            self.raw.write(np.asarray(self.buffer, dtype=self.dtype).tobytes())
+            self._write(np.asarray(self.buffer, dtype=self.dtype).tobytes())
             self.buffer.clear()
             if self.telemetry is not None:
                 self.telemetry.add("spool_write_seconds", time.monotonic() - started)
 
     def finish(self) -> VerifiedFile:
-        self.flush()
         started = time.monotonic()
-        self.raw.flush()
-        os.fsync(self.raw.fileno())
-        self.raw.close()
-        temporary = self.path.with_name(self.path.stem + ".tmp.npy")
-        with temporary.open("xb") as output, self.raw_path.open("rb") as source:
-            writer = HashingWriter(output)
-            _npy_header(writer, self.dtype, self.count)
-            copy_started = time.monotonic()
-            shutil.copyfileobj(source, writer, length=1024 * 1024)
-            copy_seconds = time.monotonic() - copy_started
-            if self.telemetry is not None:
-                self.telemetry.add("spool_write_seconds", copy_seconds)
-            output.flush()
-            os.fsync(output.fileno())
-        temporary.replace(self.path)
-        self.raw_path.unlink()
+        with self.stream:
+            self.flush()
+            if self.positions is not None and self.count != self.positions:
+                raise ValueError("prepared array length differs from its packed shape")
+            if self.positions is None:
+                # NumPy reserves space for the final shape in a one-dimensional header.
+                header = io.BytesIO()
+                _npy_header(header, self.dtype, self.count)
+                if header.tell() != self.header_bytes:
+                    raise ValueError(
+                        "prepared array header length changed during assembly"
+                    )
+                self.stream.seek(0)
+                if self.stream.write(header.getbuffer()) != self.header_bytes:
+                    raise OSError("short prepared array header write")
+            self.stream.flush()
+            os.fsync(self.stream.fileno())
+            staged = artifact_fingerprint(self.stream.fileno())
         if self.telemetry is not None:
-            self.telemetry.add(
-                "finalize_fsync_seconds", time.monotonic() - started - copy_seconds
+            self.telemetry.add("finalize_fsync_seconds", time.monotonic() - started)
+        if isinstance(self.writer, HashingWriter):
+            digest = self.writer.digest.hexdigest()
+        else:
+            hash_started = time.monotonic()
+            digest = verify_file(self.temporary).sha256
+            if self.telemetry is not None:
+                self.telemetry.add(
+                    "deep_verification_hash_seconds", time.monotonic() - hash_started
+                )
+        if artifact_fingerprint(self.temporary) != staged:
+            raise ValueError(
+                f"staged array changed during finalization: {self.temporary}"
             )
-        return _written_file(self.path, writer.digest.hexdigest(), writer.size)
+        self.temporary.replace(self.path)
+        # The rename updates ctime. The staged inode, size and mtime stay fixed.
+        if artifact_fingerprint(self.path)[0][:-1] != staged[0][:-1]:
+            raise ValueError(f"staged array changed during publication: {self.path}")
+        return _written_file(
+            self.path, digest, self.header_bytes + self.count * self.dtype.itemsize
+        )
 
 
 def _streaming_values(
@@ -2111,7 +2164,9 @@ def _prepare_verified_append(
         envelope()
     if len(parent.train) + len(tail) != tokens or tail_eos != count - old_count:
         raise ValueError("prepared append tail token/document count mismatch")
-    spool = _ArraySpool(staged / "train.npy", np.dtype(np.int32), telemetry)
+    spool = _ArraySpool(
+        staged / "train.npy", np.dtype(np.int32), telemetry, positions=tokens
+    )
     for values in (parent.train, tail):
         for start in range(0, len(values), 1_048_576):
             spool.append_array(values[start : start + 1_048_576])
@@ -2136,7 +2191,7 @@ def _prepare_verified_append(
     elif min(len(train), len(parent.validation)) < config.training.seq_len + 1:
         raise ValueError("prepared split lacks a full next-token block")
     # Verify sources and parent file fingerprints again before publication.
-    if _local_chat_identity(config.dataset) != identity["local_chat_source"]:
+    if local_source_identity(config.dataset) != identity["local_chat_source"]:
         raise ValueError("prepared append source changed before publication")
     load_prepared_data(
         request.root,
@@ -2284,19 +2339,20 @@ def _prepare_data(
             raise ValueError(
                 "supplied tokenizer differs from verified snapshot tokenizer"
             )
-    corpus_export = (
-        verify_release_export(
+    export = (
+        authenticate_release_export(
             config.dataset, proof_store=proof_store, verification_mode=verification_mode
         )
         if config.dataset.corpus_release_path is not None
         else None
     )
+    corpus_export = export.binding if export is not None else None
     if (
         corpus_export is not None
         and corpus_export["vocab_size"] != config.model.vocab_size
     ):
         raise ValueError("corpus export vocabulary size does not match run model")
-    local_chat = _local_chat_identity(config.dataset)
+    local_chat = local_source_identity(config.dataset, export=export)
     missing_tokens = config.dataset.template.missing_special_tokens(tokenizer)
     if missing_tokens:
         raise ValueError(
@@ -2450,6 +2506,8 @@ def _prepare_data(
                 verification_mode=verification_mode,
                 mixture_schedule=mixture_schedule if reference_storage else None,
             )
+            if export is not None:
+                export.require_unchanged()
             _write_preparation_receipt(
                 root, cached.manifest["manifest_sha256"], telemetry, reused=True
             )
@@ -2925,6 +2983,8 @@ def _prepare_data(
             queue_depth=0,
         )
     manifest_path = temporary_root / "manifest.json"
+    if export is not None:
+        export.require_unchanged()
     finalize_started = time.monotonic()
     write_canonical_json(manifest_path, manifest, exclusive=True)
     staging_fd = os.open(temporary_root, os.O_RDONLY | os.O_DIRECTORY)

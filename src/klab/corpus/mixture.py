@@ -299,39 +299,48 @@ def minimum_document_tokens(spec) -> dict[str, int]:
     }
 
 
-def record_summary(lines, policy: dict, *, digest=None) -> dict:
-    """Per-stratum exposure counts and the document_start row layout.
+class _RecordSummary:
+    """Accumulate the exposure and row-layout evidence from parsed records."""
 
-    ``lines`` are the encoded record rows; ``policy`` holds the effective
-    settings the receipt records. Materialization writes this summary and
-    ``verify-mixture`` recomputes it from the records file.
-    """
-    exposures = policy.get("stratum_max_exposures")
-    counts = (
-        {
-            stratum: {"records": [0] * limit, "target_tokens": [0] * limit}
-            for stratum, limit in exposures.items()
-        }
-        if exposures is not None
-        else None
-    )
-    layout = document_rows(policy["row_layout"]) if "row_layout" in policy else None
+    def __init__(self, policy: dict):
+        exposures = policy.get("stratum_max_exposures")
+        self.counts = (
+            {
+                stratum: {"records": [0] * limit, "target_tokens": [0] * limit}
+                for stratum, limit in exposures.items()
+            }
+            if exposures is not None
+            else None
+        )
+        self.layout = (
+            document_rows(policy["row_layout"]) if "row_layout" in policy else None
+        )
+
+    def add(self, row: dict) -> None:
+        if self.counts is not None:
+            entry = self.counts[row["stratum"]]
+            entry["records"][row["exposure"] - 1] += 1
+            entry["target_tokens"][row["exposure"] - 1] += row["tokens"]
+        if self.layout is not None:
+            self.layout.place(row["stratum"], row["tokens"])
+
+    def result(self) -> dict:
+        summary = {}
+        if self.counts is not None:
+            summary["stratum_exposures"] = self.counts
+        if self.layout is not None:
+            summary["row_layout"] = self.layout.summary()
+        return summary
+
+
+def record_summary(lines, policy: dict, *, digest=None) -> dict:
+    """Compute the receipt's exposure and row layout from encoded records."""
+    summary = _RecordSummary(policy)
     for line in lines:
         if digest is not None:
             digest.update(line)
-        row = json.loads(line)
-        if counts is not None:
-            entry = counts[row["stratum"]]
-            entry["records"][row["exposure"] - 1] += 1
-            entry["target_tokens"][row["exposure"] - 1] += row["tokens"]
-        if layout is not None:
-            layout.place(row["stratum"], row["tokens"])
-    summary = {}
-    if counts is not None:
-        summary["stratum_exposures"] = counts
-    if layout is not None:
-        summary["row_layout"] = layout.summary()
-    return summary
+        summary.add(json.loads(line))
+    return summary.result()
 
 
 def receipt_policy(spec) -> dict:
@@ -1239,9 +1248,15 @@ def _schedule(
             frontier.output_digests = {
                 name: output_file.file_digest() for name, output_file in outputs.items()
             }
+        policy = receipt_policy(spec)
+        summary = _RecordSummary(policy) if policy and reference_output else None
         schedule = (
             write_schedule(
-                staging / TRAIN_SCHEDULE, staging / TRAIN_RECORDS, tokens, eos
+                staging / TRAIN_SCHEDULE,
+                staging / TRAIN_RECORDS,
+                tokens,
+                eos,
+                observe=summary.add if summary is not None else None,
             )
             if reference_output
             else None
@@ -1282,8 +1297,9 @@ def _schedule(
     if spec.unique_train_content_floors is not None:
         receipt["available_unique_content_tokens"] = dict(available_content)
         receipt["unique_train_content_floors"] = spec.unique_train_content_floors
-    policy = receipt_policy(spec)
-    if policy:
+    if summary is not None:
+        receipt.update(policy | summary.result())
+    elif policy:
         with (staging / TRAIN_RECORDS).open("rb") as lines:
             receipt.update(policy | record_summary(lines, policy))
     if len(canonical_json(receipt)) + 1 > MAX_RECEIPT_BYTES:
