@@ -10,6 +10,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
@@ -212,7 +213,9 @@ class VerifiedSchedule:
             if count != expected:
                 raise ValueError("mixture schedule range differs from its record")
 
-    def blocks(self, block_bytes: int, *, lengths=None):
+    def blocks(
+        self, block_bytes: int, *, lengths=None, start_record=0, checkpoint_safe=False
+    ):
         """Read scheduled ranges with bounded open files and append one EOS each."""
         width = self.token_dtype.itemsize
         limit = block_bytes // 4 * width
@@ -231,20 +234,29 @@ class VerifiedSchedule:
                 for _, stack in streams.values():
                     opened.callback(stack.close)
 
+        def checked_tokens(values):
+            if checkpoint_safe:
+                for segment, (stream, _) in streams.items():
+                    require_schedule_generation(self.tokens[segment], stream.fileno())
+            return logical_tokens(values)
+
         with ExitStack() as closing:
             closing.callback(close_streams)
             ranges = self.ranges()
             closing.callback(ranges.close)
+            # Retain whole-schedule range validation without rereading the
+            # committed token payloads. Packing frontiers end on record boundaries.
+            remaining = islice(ranges, start_record, None) if start_record else ranges
             entries = (
-                ((item, item[2]) for item in ranges)
+                ((item, item[2]) for item in remaining)
                 if lengths is None
-                else zip(ranges, lengths, strict=True)
+                else zip(remaining, islice(lengths, start_record, None), strict=True)
             )
             for (segment, offset, count), expected in entries:
                 if count != expected:
                     raise ValueError("mixture schedule range differs from its record")
                 if len(buffer) + width * count > limit and buffer:
-                    yield logical_tokens(buffer)
+                    yield checked_tokens(buffer)
                     buffer = bytearray()
                 if count > 1:
                     if segment not in streams:
@@ -263,7 +275,7 @@ class VerifiedSchedule:
                     )
                 buffer.extend(eos)
             if buffer:
-                yield logical_tokens(buffer)
+                yield checked_tokens(buffer)
             self.require_unchanged()
 
 
