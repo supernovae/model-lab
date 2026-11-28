@@ -147,6 +147,7 @@ def fixture(
     *,
     pages_per_member: int | None = None,
     selected_pages: int | None = None,
+    range_body_sizes: list[int] | None = None,
 ):
     records = synthetic_records(size, 256 if kind in CASES[:3] else 64)
     site = "https://fixture.example"
@@ -265,7 +266,9 @@ def fixture(
                 return str(upstream / revision)
 
             patch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
-    http_calls = serve_pinned_acquisition(patch, bodies)
+    http_calls = serve_pinned_acquisition(
+        patch, bodies, range_body_sizes=range_body_sizes
+    )
     recipe = write_acquisition_recipe(
         root,
         kind=kind,
@@ -290,6 +293,7 @@ def benchmark(
 ) -> None:
     with pytest.MonkeyPatch.context() as patch:
         indexed = interruption in INDEXED_INTERRUPTS
+        range_body_sizes = [] if interruption == "mid-body" else None
         project, http, hub, pinned_bytes = fixture(
             root,
             kind,
@@ -299,6 +303,7 @@ def benchmark(
                 interruption
             ),
             selected_pages=selected_pages,
+            range_body_sizes=range_body_sizes,
         )
         fetches: list[str] = []
         blob_processes: list[str] = []
@@ -318,6 +323,7 @@ def benchmark(
         run_stage = acquisition.run_stage
         run_plan_stage = wikimedia_ranges.run_stage
         copy_stream = acquisition._copy_stream
+        copy_http_body = acquisition._copy_hf_body
         observe_staging = acquisition._AcquisitionResources.observe
         staging_observations = 0
         staging_observation_seconds = 0.0
@@ -365,23 +371,24 @@ def benchmark(
         stop_after = "doc-128.txt" if kind == "archive" else "doc-032.txt"
         selected_bytes = 0
 
+        def interrupt_body(response, *args, **options):
+            read = response.read
+            remaining = pinned_bytes // 2
+
+            def read_prefix(size):
+                nonlocal remaining
+                if remaining == 0:
+                    raise Interrupted("archive body benchmark")
+                block = read(min(size, remaining))
+                remaining -= len(block)
+                return block
+
+            with pytest.MonkeyPatch.context() as body_fault:
+                body_fault.setattr(response, "read", read_prefix)
+                return copy_http_body(response, *args, **options)
+
         def interrupt_copy(source, target, *args, **options):
             nonlocal selected_bytes
-            if interruption == "mid-body" and target.name.endswith(".tar.gz"):
-                read = source.read
-                remaining = pinned_bytes // 2
-
-                def read_prefix(size):
-                    nonlocal remaining
-                    if remaining == 0:
-                        raise Interrupted("archive body benchmark")
-                    block = read(min(size, remaining))
-                    remaining -= len(block)
-                    return block
-
-                with pytest.MonkeyPatch.context() as body_fault:
-                    body_fault.setattr(source, "read", read_prefix)
-                    return copy_stream(source, target, *args, **options)
             result = copy_stream(source, target, *args, **options)
             if interruption == "mid-selection" and target.suffix == ".txt":
                 selected_bytes += result[1]
@@ -454,7 +461,9 @@ def benchmark(
                             fault.setattr(
                                 wikimedia_ranges, "run_stage", interrupt_plan_group
                             )
-                        elif interruption in COPY_INTERRUPTS:
+                        elif interruption == "mid-body":
+                            fault.setattr(acquisition, "_copy_hf_body", interrupt_body)
+                        elif interruption == "mid-selection":
                             selected_bytes = 0
                             fault.setattr(acquisition, "_copy_stream", interrupt_copy)
                         else:
@@ -495,6 +504,8 @@ def benchmark(
                         interrupted_selected_bytes = selected_bytes
                     for calls in (http, hub, fetches, blob_processes):
                         calls.clear()
+                    if range_body_sizes is not None:
+                        range_body_sizes.clear()
                     staging_observations = 0
                     staging_observation_seconds = 0.0
                     started = time.perf_counter()
@@ -587,6 +598,11 @@ def benchmark(
                         if completed
                         else None,
                         "http_requests": len(http),
+                        "retry_http_body_bytes": (
+                            sum(range_body_sizes)
+                            if range_body_sizes is not None
+                            else None
+                        ),
                         "hub_lookups": len(hub),
                         "git_fetches": len(fetches),
                         "git_cat_file_processes": len(blob_processes),

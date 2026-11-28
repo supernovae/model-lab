@@ -723,6 +723,35 @@ uv run --locked --no-sync python tools/benchmark_acquisition_replay.py --interru
 uv run --locked --no-sync python tools/benchmark_acquisition_replay.py --interrupt-at mid-selection --size-mib 64
 ```
 
+#### Pinned download suffix recovery
+
+A local HTTP server served the retained 31,174,994-byte CPython gzip tar
+archive at commit `ebf955df7a89ed0c7968f79faec1de49f61ed7cb`. It closed the
+first response after delivering 15,587,497 bytes. The retry requested a
+range from that offset and checked the SHA-256 of the assembled body before
+extraction. The selection contains 325 reference documents totaling
+6,823,267 bytes. Their inventory digest matched the clean run and the
+baseline at `5109b553`.
+
+| Storage | Retry payload before / after | Retry logical writes before / after | Retry wall time before / after |
+| --- | ---: | ---: | ---: |
+| NVMe ext4 | 31.17 / 15.59 MB | 38.07 / 22.48 MB | 9.11 / 8.97 s |
+| Rotational ZFS | 31.17 / 15.59 MB | 38.07 / 22.48 MB | 6.65 / 6.36 s |
+
+Each row is one pair with the file cache left in place. The server and
+client ran in the same process. Retry logical reads fell from 92.2 MB to
+76.6 MB on both filesystems. Clean wall times were 9.67 and 9.74 s on NVMe
+and 7.07 and 7.12 s on ZFS. Local HTTP removes WAN latency from the timing.
+Archive extraction still scans the pinned body. MediaWiki uses the same
+transfer path and retains its existing XML replay boundary. The test suite
+also covers a server returning the whole body, malformed ranges, corrupted
+prefixes, and recovery of a fully downloaded body without another request.
+Existing immutable snapshots are reusable after upgrading. Affected source,
+release, export, and tokenizer receipts refresh on use. Finish an existing
+completed-local-preparation workflow on its pinned checkout or republish
+the build with the current producer.
+[#485](https://github.com/supernovae/model-lab/issues/485)
+
 #### Streaming archive staging accounting
 
 The archive records staging growth from streamed write lengths and new paths,

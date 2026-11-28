@@ -150,8 +150,18 @@ candidate lock against both the origins and the copies before publication.
   any existing transport ledger to resume from the private checkpoint beside
   the snapshots. A finished derivation is verified and published from staging.
   If only the body verifies, extraction starts again from that local body.
+  Archive and MediaWiki downloads can continue a partial body with an HTTP
+  byte range. Lab reads the retained prefix once into the running hash,
+  validates the response's byte range, and verifies the full SHA-256 pin
+  before extraction. A server that returns a full body can supply a fresh
+  copy. A malformed range leaves the prefix available, and a digest mismatch
+  discards the assembled candidate. Metered retries charge actual body bytes
+  and retain the full-body reservation to cover servers that return a full
+  response.
   Archive and MediaWiki source-step plans report `pinned_checkpoint_reuse` as
-  `derivation`, `body`, or null. If the current generation lacks a verified
+  `derivation`, `body`, or null. `pinned_partial_bytes` reports the available
+  prefix of an unfinished download. A complete candidate that verifies can be
+  promoted without a new request. If the current generation lacks a verified
   body, Lab can reuse a committed body from an earlier generation for the
   same source and adapter. It checks the newest eligible candidate against
   the current byte cap and pins, then moves the verified file under the
@@ -169,8 +179,8 @@ candidate lock against both the origins and the copies before publication.
   body after the official checksum and declared pins verify, then rechecks
   SHA-1 and any declared SHA-256 pin together on resume. A complete
   download left before that commit can also be promoted after rechecking
-  the pins. An incomplete or damaged body needs a verified cache hit or
-  a fresh download.
+  the pins. An incomplete or damaged Wikimedia body needs a verified cache
+  hit or a fresh download.
 - **Observed rather than enforced limits.** On a local workflow where the owner
   wants time, network or storage observed rather than capped,
   `corpus budget-observe-time`, `budget-observe-network` and
@@ -201,9 +211,10 @@ candidate lock against both the origins and the copies before publication.
 
 A published immutable snapshot can be verified and reused even if a stop
 prevented publication of the project lock. Inside an unfinished snapshot,
-the source adapter determines what is reusable. A partially downloaded body
-restarts at its first byte. Metered retries preserve existing charges and
-need available allowance in the ledger.
+the source adapter determines what is reusable. Archive and MediaWiki
+downloads can reuse a partial body when the server supports byte ranges.
+Metered retries preserve existing charges and need available allowance in
+the ledger.
 
 | Source | Reusable work inside an unfinished source | Work replayed on retry |
 | --- | --- | --- |
@@ -215,8 +226,8 @@ need available allowance in the ledger.
 | Hugging Face with `include` | The Hub client's download cache can supply files at the pinned revision. | Resolve the file set through the Hub client, validate selected rows and copy the selected files again. |
 | Hugging Face retained subset | The verified local parent snapshot. | Replay the bounded selection from the parent. Cold verification also checks the derivative against its parent. |
 | PDF documents | Verified originals and receipted extracted text. | Transfer or extract unfinished and damaged documents as needed. Cold verification also re-extracts the published text. |
-| Tar, compressed tar or ZIP archive | A complete staged body or a verified staged derivation. The optional transport cache can supply a missing body. | An unfinished derivation repeats selection and extraction. A finished derivation is verified and published. |
-| MediaWiki dump | A complete staged body or a verified staged derivation. The optional transport cache can supply a missing body. | An unfinished derivation replays the XML stream from the start. A finished derivation is verified and published. |
+| Tar, compressed tar or ZIP archive | A staged download prefix, complete body, or verified staged derivation. The optional transport cache can supply a missing body. | Request the remaining bytes from a range-capable server. An unfinished derivation repeats selection and extraction. A finished derivation is verified and published. |
+| MediaWiki dump | A staged download prefix, complete body, or verified staged derivation. The optional transport cache can supply a missing body. | Request the remaining bytes from a range-capable server. An unfinished derivation replays the XML stream from the start. A finished derivation is verified and published. |
 | Wikimedia dump | A verified staged body or derivation. With `multistream_index`, verified range groups, the complete range plan and member outputs also survive a stop. | An indexed retry rechecks the pins and decodes unfinished range groups or extraction members as needed. Other unfinished derivations replay the XML stream from the start. Without a verified staged body or cache entry, acquisition fetches the checksum manifest and dump. |
 | Deterministic or recorded-response generator | Acquisition records the declared generator identity without producing documents. | Recreate the metadata-only snapshot if it was unfinished. Generation follows the build workflow. |
 

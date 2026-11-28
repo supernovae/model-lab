@@ -381,7 +381,10 @@ def write_acquisition_recipe(
 
 
 def serve_pinned_acquisition(
-    monkeypatch: pytest.MonkeyPatch, bodies: dict[str, bytes]
+    monkeypatch: pytest.MonkeyPatch,
+    bodies: dict[str, bytes],
+    *,
+    range_body_sizes: list[int] | None = None,
 ) -> list[str]:
     """Answer pinned HTTPS downloads from memory; record every requested URL."""
     calls: list[str] = []
@@ -397,7 +400,20 @@ def serve_pinned_acquisition(
     class Opener:
         def open(self, request: urllib.request.Request, timeout: float) -> Response:
             calls.append(request.full_url)
-            return Response(bodies[request.full_url], request.full_url)
+            body = bodies[request.full_url]
+            header = request.get_header("Range")
+            if range_body_sizes is not None and header:
+                offset = int(header.removeprefix("bytes=").removesuffix("-"))
+                response = Response(body[offset:], request.full_url)
+                response.status = 206
+                response.headers["Content-Range"] = (
+                    f"bytes {offset}-{len(body) - 1}/{len(body)}"
+                )
+            else:
+                response = Response(body, request.full_url)
+            if range_body_sizes is not None:
+                range_body_sizes.append(int(response.headers["Content-Length"]))
+            return response
 
     monkeypatch.setattr(urllib.request, "build_opener", lambda *_args: Opener())
     return calls

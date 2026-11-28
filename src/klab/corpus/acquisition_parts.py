@@ -179,7 +179,9 @@ class PinnedBodyParts(AcquisitionParts):
 
     @property
     def download(self) -> Path:
-        return self.body.with_name(".download")
+        return self.body.with_name(
+            ".download" if self.body.name != ".download" else ".partial-download"
+        )
 
     @property
     def cache_download(self) -> Path:
