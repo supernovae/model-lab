@@ -1264,6 +1264,7 @@ def stage(
                             config.model,
                             config.attention,
                             trainable_parameters=config.training.trainable_parameters,
+                            sparse_engram=config.uses_sparse_engram,
                         ).items()
                     },
                     runtime_forecast={

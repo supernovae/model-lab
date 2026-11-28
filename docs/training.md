@@ -188,9 +188,13 @@ are deterministically assigned across ranks for the optimizer step and synced
 with one `all_gather` per step (`fsdp` is refused for `muon_adamw` and
 `runtime.master_weight_dtype: bf16_sr`). Activation recomputation, the chunked
 output head, tied embeddings, Engram tables and `ultramem_v2` PKM blocks work as
-on one device; Engram tables are sharded with the rest, while `ultramem_v2`
-value tables use memory parallelism (`rows_per_rank` `bf16` rows per device,
-local sparse row-wise Adagrad, and canonical full-table checkpoints).
+on one device; on-device sparse Engram tables synchronize only touched-row
+gradients in `bf16`, `memory_storage: tiered_nvme` keeps one shared Zipfian Hot
+Cache and NVMe backing store on Rank 0 with compact unique-row prefetching for
+every rank, dense opt-in Engram tables (`memory_table_optimizer: adamw`) shard
+with the rest, and `ultramem_v2` value tables use memory parallelism
+(`rows_per_rank` `bf16` rows per device, local sparse row-wise Adagrad, and
+canonical full-table checkpoints).
 
 On Intel XPU every training process sees only its own card. A process that can
 see several Arc cards also holds its device memory in host RAM, so Lab sets

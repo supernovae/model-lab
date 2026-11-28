@@ -84,9 +84,59 @@ the same seed.
 
 ### Training settings
 
-For AdamW, `optimizer.memory_table_lr_multiplier` (default 1) scales the
-tables' learning rate and `optimizer.memory_table_weight_decay` overrides their
-weight decay. Tables use dense gradients and optimizer state.
+For token n-gram memory on the PyTorch engine, Lab defaults to **sparse row-wise
+Adagrad** (`optimizer.memory_table_optimizer: sparse_row_adagrad`) for both
+`adamw` and `muon_adamw`:
+
+- Only `torch.unique()` touched row IDs per step receive gradients and updates
+  (zero dense `.grad` tensor and zero dense AdamW/Muon moment tensors for tables).
+- Weights are stored in `bf16` (or `fp8_e4m3_rowscale` on NVMe) with one FP32
+  scalar `row_sum_sq` per row and deterministic stochastic rounding back to `bf16`.
+- `optimizer.memory_table_lr_multiplier` defaults to `5.0` and
+  `optimizer.memory_table_weight_decay` defaults to `0.0` (matching paper
+  Sec. 4.1, Table 5) unless explicitly overridden.
+
+Set `optimizer.memory_table_optimizer: adamw` to opt into dense gradients and
+dense AdamW state on `memory_storage: device` (at `memory_table_lr_multiplier: 1.0`
+by default).
+
+### Tiered NVMe offloading (`memory_storage: tiered_nvme`)
+
+For very large Engram tables (up to 40B+ parameters) on workstations with tight
+host RAM limits (for example `MemoryMax=84G`, `MemorySwapMax=0`, and 4x
+`ZE_AFFINITY_MASK`-isolated XPU ranks), set `model.memory_storage: tiered_nvme`:
+
+- **`memory_nvme_dir`:** scratch directory for the backing `weights.bin` and
+  `adagrad.bin` files. Tables start lazily initialized via a 1-bit-per-row bitmap
+  (62.5 MiB for 500M rows = 40B params) so startup is instant and zero device
+  VRAM is spent on tables, gradients, or optimizer moments.
+- **`memory_storage_dtype`:** `bf16` (default, 2 bytes/param on NVMe) or
+  `fp8_e4m3_rowscale` (`float8_e4m3fn` bytes plus one `bf16` scale per row,
+  halving 40B weights to ~40 GiB on NVMe).
+- **`memory_io_mode`:** `o_direct` (default, 4 KiB-aligned `posix_memalign`
+  `pread`/`pwrite` bypassing the Linux page cache, with automatic
+  `POSIX_FADV_DONTNEED` eviction on filesystems such as `tmpfs` that refuse
+  `O_DIRECT`), or `madvise` (explicit `POSIX_FADV_DONTNEED` eviction after every
+  block read/write). Both keep host page-cache growth bounded so `spill_guard`
+  never trips.
+- **`memory_hot_cache_gib`:** strict host RAM budget (default `16.0` GiB) for the
+  single Rank-0 **Zipfian Hot Cache** shared across all ranks (secondary ranks
+  allocate zero hot-cache RAM). Point `memory_hot_cache_sizing_path` at a sealed
+  `sizing.json` from `klab data engram-sizing --output sizing.json` to pin the
+  highest-traffic rows directly in host RAM.
+- **`memory_prefetch_lookahead`:** `true` (default) computes XOR-prime hashes and
+  deduplicated unique `[U, memory_dim]` rows for microbatch `m + 1` on CPU
+  background threads while devices run microbatch `m`, transferring only the
+  compact unique rows and inverse index map over async H2D/D2H streams.
+- **Incremental NVMe checkpointing:** checkpoints write only touched rows from
+  the NVMe backing files directly into `engram_nvme_snapshot/` in <=32 MiB
+  chunks with SHA-256 verification and bit-exact `--resume`, without copying the
+  full table into host RAM.
+
+`klab inspect` and `klab preflight --engram-sizing` account for zero device table
+bytes, the exact NVMe footprint (`engram_nvme_bytes`), and the strictly bounded
+host hot-cache + bitmap footprint (`host_engram_cache_bytes`), checking NVMe
+disk headroom and host RAM before training starts.
 
 ### Add memory to a trained dense model
 
@@ -161,9 +211,11 @@ klab data engram-sizing "$PREPARED" --config model.yaml --target-tokens 12000000
 ```
 
 Add `--output sizing.json` to keep the sealed result. It names the prepared
-data's manifest digest and the configured table sizes, so
-[`klab preflight --engram-sizing`](pretraining-preflight.md) can tell that the
-tables in a run's config were measured on these tokens.
+data's manifest digest, the configured table sizes, and the top Zipfian row IDs
+per configured head (`--hot-rows-limit`, default 4,096), so
+[`klab preflight --engram-sizing`](pretraining-preflight.md) can verify the
+tables and `model.memory_hot_cache_sizing_path` can pre-populate the
+`tiered_nvme` Zipfian Hot Cache.
 
 The command hashes a sample of the tokens (`--max-tokens`, default 33.5
 million, about 40 bytes per token of memory) with the exact functions the model
@@ -190,11 +242,16 @@ table protects. The default 25% is a starting point, not a measured optimum:
 the paper shows larger is monotonically better, so the real limit is the
 budget.
 
-**Budget.** Tables are `rows x memory_dim` parameters per stream. They train
-with dense gradients and Adam state, about 16 bytes per parameter in fp32
-(`klab inspect` gives the exact estimate), so every million rows at
-`memory_dim: 64` adds roughly 1 GiB of training state. Check that against the
-device before enlarging, and use `klab inspect` for the whole config.
+**Budget.** Tables are `rows x memory_dim` parameters per stream. Under the
+default `sparse_row_adagrad` on `memory_storage: device`, tables take
+`2 bytes/param` in `bf16` plus `4 bytes/row` for FP32 `row_sum_sq` and zero
+dense gradient or AdamW moment bytes (~0.12 GiB per million rows at
+`memory_dim: 64`). Under `memory_storage: tiered_nvme`, device VRAM cost is zero
+and NVMe footprint is `2 bytes/param + 4 bytes/row` (`bf16`) or
+`1 byte/param + 6 bytes/row` (`fp8_e4m3_rowscale`), with host RAM capped by
+`memory_hot_cache_gib`. Opting into dense `optimizer.memory_table_optimizer: adamw`
+uses about 16 bytes per parameter in fp32 (~1 GiB per million rows at
+`memory_dim: 64`). Use `klab inspect` for the whole config.
 
 **Failure modes.**
 

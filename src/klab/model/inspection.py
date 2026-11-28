@@ -22,6 +22,7 @@ class TensorSpec:
     trainable: bool = True
     alias_of: str | None = None
     sparse_row_adagrad: bool = False
+    offloaded_storage: str | None = None
 
     @property
     def numel(self) -> int:
@@ -59,12 +60,14 @@ def _add(
     dtype: str = "float32",
     trainable: bool = True,
     sparse_row_adagrad: bool = False,
+    offloaded_storage: str | None = None,
 ) -> None:
     tensors[name] = TensorSpec(
         shape,
         dtype=dtype,
         trainable=trainable,
         sparse_row_adagrad=sparse_row_adagrad,
+        offloaded_storage=offloaded_storage,
     )
 
 
@@ -276,6 +279,7 @@ def named_tensor_inventory(
     *,
     trainable_parameters: tuple[str, ...] | None = None,
     weight_dtype: str = "float32",
+    sparse_engram: bool = False,
 ) -> Mapping[str, TensorSpec]:
     """Return the canonical parameter schema without constructing a model.
 
@@ -316,6 +320,20 @@ def named_tensor_inventory(
             else 1
         )
         ports = max(1, len(m.memory_block_sites))
+        engram_offloaded = (
+            "tiered_nvme"
+            if m.memory == "ngram" and m.memory_storage == "tiered_nvme"
+            else None
+        )
+        engram_sparse = m.memory == "ngram" and (
+            sparse_engram or engram_offloaded is not None
+        )
+        engram_dtype = (
+            "float8_e4m3fn"
+            if engram_offloaded is not None
+            and m.memory_storage_dtype == "fp8_e4m3_rowscale"
+            else ("bfloat16" if engram_sparse else "float32")
+        )
         for port in range(ports):
             prefix = (
                 "memory"
@@ -325,7 +343,14 @@ def named_tensor_inventory(
             sizes = (m.memory_table_sizes or (m.memory_table_size,) * streams * ports)[
                 port * streams : (port + 1) * streams
             ]
-            _add(tensors, f"{prefix}.table.weight", (sizes[0], m.memory_dim))
+            _add(
+                tensors,
+                f"{prefix}.table.weight",
+                (sizes[0], m.memory_dim),
+                dtype=engram_dtype,
+                sparse_row_adagrad=engram_sparse,
+                offloaded_storage=engram_offloaded,
+            )
             if m.memory == "ngram":
                 for stream in range(1, streams):
                     _add(
@@ -335,6 +360,9 @@ def named_tensor_inventory(
                             sizes[stream],
                             m.memory_dim,
                         ),
+                        dtype=engram_dtype,
+                        sparse_row_adagrad=engram_sparse,
+                        offloaded_storage=engram_offloaded,
                     )
             if m.memory == "ngram":
                 _add(tensors, f"{prefix}.output.weight", (d, streams * m.memory_dim))
@@ -363,10 +391,11 @@ def named_tensor_inventory(
         tensors = {
             name: TensorSpec(
                 spec.shape,
-                dtype=weight_dtype,
+                dtype=spec.dtype if spec.sparse_row_adagrad else weight_dtype,
                 trainable=spec.trainable,
                 alias_of=spec.alias_of,
                 sparse_row_adagrad=spec.sparse_row_adagrad,
+                offloaded_storage=spec.offloaded_storage,
             )
             for name, spec in tensors.items()
         }
@@ -405,6 +434,7 @@ def named_tensor_inventory(
             ),
             alias_of=spec.alias_of,
             sparse_row_adagrad=spec.sparse_row_adagrad,
+            offloaded_storage=spec.offloaded_storage,
         )
         for name, spec in tensors.items()
     }
@@ -425,6 +455,7 @@ def parameter_inventory(config: RunConfig) -> ParameterInventory:
         m,
         config.attention,
         trainable_parameters=config.training.trainable_parameters,
+        sparse_engram=config.uses_sparse_engram,
     )
     stored = lambda name, spec: spec.alias_of is None
     embedding = _sum_specs(tensors, lambda name, spec: name == "embedding.weight")
@@ -454,7 +485,7 @@ def parameter_inventory(config: RunConfig) -> ParameterInventory:
     )
     pkm_table = _sum_specs(
         tensors,
-        lambda name, spec: spec.sparse_row_adagrad,
+        lambda name, spec: spec.sparse_row_adagrad and not _memory_table_name(name),
     )
     table = engram_table + pkm_table
     adapter = _sum_specs(
@@ -558,7 +589,10 @@ def memory_advisories(config: RunConfig) -> list[dict[str, str]]:
             ),
         }
     )
-    if config.optimizer.memory_table_lr_multiplier == 1.0:
+    if (
+        not config.uses_sparse_engram
+        and config.optimizer.memory_table_lr_multiplier == 1.0
+    ):
         notes.append(
             {
                 "code": "memory_table_optimizer_defaults",
@@ -572,6 +606,15 @@ def memory_advisories(config: RunConfig) -> list[dict[str, str]]:
             }
         )
     return notes
+
+
+def _spec_weight_bytes(spec: TensorSpec) -> int:
+    if spec.dtype == "float8_e4m3fn":
+        # 1 byte FP8 payload per weight + 1 bf16 (2 bytes) scale per row.
+        return spec.numel + spec.shape[0] * 2
+    if spec.dtype == "bfloat16":
+        return spec.numel * 2
+    return spec.numel * 4
 
 
 def inspection_report(config: RunConfig) -> dict[str, int | str]:
@@ -588,13 +631,44 @@ def inspection_report(config: RunConfig) -> dict[str, int | str]:
         weight_dtype="bfloat16"
         if config.runtime.master_weight_dtype == "bf16_sr"
         else "float32",
+        sparse_engram=config.uses_sparse_engram,
     )
     weight_bytes = sum(
-        spec.numel * (2 if spec.dtype == "bfloat16" else 4)
-        for spec in tensors.values()
-        if spec.alias_of is None
+        _spec_weight_bytes(spec) for spec in tensors.values() if spec.alias_of is None
     )
     optimizer_bytes = optimizer_state_bytes(config, inventory)
+    extra_engram: dict[str, int | str] = {}
+    if config.model.memory == "ngram":
+        extra_engram["memory_storage"] = config.model.memory_storage
+        extra_engram["memory_table_optimizer"] = (
+            "sparse_row_adagrad" if config.uses_sparse_engram else "adamw"
+        )
+        if config.model.memory_storage == "tiered_nvme":
+            nvme_weights = sum(
+                _spec_weight_bytes(spec)
+                for spec in tensors.values()
+                if spec.alias_of is None and spec.offloaded_storage == "tiered_nvme"
+            )
+            nvme_adagrad = sum(
+                spec.shape[0] * 4
+                for spec in tensors.values()
+                if spec.alias_of is None
+                and spec.offloaded_storage == "tiered_nvme"
+                and spec.trainable
+            )
+            nvme_total = nvme_weights + nvme_adagrad
+            total_rows = sum(
+                spec.shape[0]
+                for spec in tensors.values()
+                if spec.alias_of is None and spec.offloaded_storage == "tiered_nvme"
+            )
+            bitmap_bytes = (total_rows + 7) // 8
+            hot_cache_budget = int(config.model.memory_hot_cache_gib * (1024**3))
+            extra_engram["memory_storage_dtype"] = config.model.memory_storage_dtype
+            extra_engram["engram_nvme_bytes"] = nvme_total
+            extra_engram["engram_hot_cache_bytes"] = (
+                min(nvme_total, hot_cache_budget) + bitmap_bytes
+            )
     return {
         "total": inventory.total,
         "trainable": inventory.trainable,
@@ -621,6 +695,7 @@ def inspection_report(config: RunConfig) -> dict[str, int | str]:
             if config.model.memory_block_indices
             else {}
         ),
+        **extra_engram,
         "expert_note": "not present in dense model"
         if "moe" not in config.ffn_kinds
         else "routed and shared expert storage; expert is a non-additive subtotal",
@@ -699,7 +774,9 @@ def inspect_model(model: nn.Module) -> dict[str, int | str]:
             if not parameter.requires_grad
         )
         for module in memory.modules():
-            if isinstance(module, nn.Embedding):
+            if isinstance(module, nn.Embedding) or getattr(
+                getattr(module, "weight", None), "_klab_sparse_row_adagrad", False
+            ):
                 memory_tables += module.weight.numel()
                 active_memory_rows += module.embedding_dim
     active -= memory_tables - active_memory_rows

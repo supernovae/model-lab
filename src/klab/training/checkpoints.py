@@ -237,6 +237,8 @@ class TrainingSnapshot:
     checkpoint_sha256: str | None = None
     weight_source: WeightSource | None = None
     exposure: dict[str, Any] | None = None
+    engram_nvme_snapshot_fn: Callable[[Path], dict[str, Any] | None] | None = None
+    engram_nvme_snapshot_dir: Path | None = None
 
 
 def _check_rng(rng: dict[str, Any], backend: str, device_index: int) -> None:
@@ -286,10 +288,18 @@ def _check_tensor_inventory(
         weight_dtype="bfloat16"
         if config.runtime.master_weight_dtype == "bf16_sr"
         else "float32",
+        sparse_engram=config.uses_sparse_engram,
     )
-    if set(expected) != set(tensors) | set(aliases):
+    # Tiered NVMe Engram tables are checkpointed incrementally in engram_nvme_snapshot/
+    # rather than materialized in safetensors host RAM.
+    in_safetensors = {
+        name: spec
+        for name, spec in expected.items()
+        if spec.offloaded_storage != "tiered_nvme"
+    }
+    if set(in_safetensors) != set(tensors) | set(aliases):
         raise ValueError("configured tensor inventory mismatch")
-    for name, spec in expected.items():
+    for name, spec in in_safetensors.items():
         if spec.alias_of is not None:
             if aliases.get(name) != spec.alias_of:
                 raise ValueError(f"configured tensor alias mismatch: {name}")
@@ -448,7 +458,9 @@ def _check_native_state(
     sparse_expected = {
         name: spec
         for name, spec in expected.items()
-        if spec.sparse_row_adagrad and spec.alias_of is None
+        if spec.sparse_row_adagrad
+        and spec.alias_of is None
+        and spec.offloaded_storage != "tiered_nvme"
     }
     sparse_saved = optimizer.get("sparse_adagrad")
     if sparse_expected:
@@ -1009,8 +1021,9 @@ class CheckpointManager:
                     resolved.model,
                     resolved.attention,
                     trainable_parameters=resolved.training.trainable_parameters,
+                    sparse_engram=resolved.uses_sparse_engram,
                 ).items()
-                if spec.alias_of is None
+                if spec.alias_of is None and spec.offloaded_storage != "tiered_nvme"
             }
         try:
             weight_index, shards = self._save_weights(
@@ -1073,6 +1086,12 @@ class CheckpointManager:
                 ]
             else:
                 raise ValueError(f"unsupported checkpoint engine: {snapshot.engine}")
+            if snapshot.engram_nvme_snapshot_fn is not None:
+                nvme_manifest = snapshot.engram_nvme_snapshot_fn(
+                    temporary / "engram_nvme_snapshot"
+                )
+            else:
+                nvme_manifest = None
             files = [*native_files, *shards]
             content = {
                 "format_version": FORMAT_VERSION,
@@ -1099,6 +1118,13 @@ class CheckpointManager:
                     else None
                 ),
             }
+            if nvme_manifest is not None:
+                content["engram_nvme"] = {
+                    "directory": "engram_nvme_snapshot",
+                    "sha256": nvme_manifest["sha256"],
+                    "touched_rows": nvme_manifest["touched_rows"],
+                    "storage_dtype": nvme_manifest["storage_dtype"],
+                }
             if snapshot.exposure is not None:
                 if (
                     snapshot.exposure["committed_supervised_targets"]
@@ -1159,9 +1185,9 @@ class CheckpointManager:
             return record
         except BaseException:
             if temporary.exists():
-                for item in temporary.iterdir():
-                    item.unlink()
-                temporary.rmdir()
+                import shutil
+
+                shutil.rmtree(temporary, ignore_errors=True)
             raise
 
     def _resolve(self, path: Path) -> Path:
@@ -1451,7 +1477,12 @@ class CheckpointManager:
                 if record.relative_path not in protected:
                     directory = self.root / record.relative_path
                     for member in directory.iterdir():
-                        member.unlink()
+                        if member.is_dir():
+                            import shutil
+
+                            shutil.rmtree(member)
+                        else:
+                            member.unlink()
                     directory.rmdir()
             records[:] = [
                 record for record in records if record.relative_path in protected
@@ -1680,6 +1711,36 @@ class CheckpointManager:
                     or target not in tensors
                 ):
                     errors.append({"field": "aliases", "reason": "invalid alias"})
+            if "engram_nvme" in raw:
+                nvme_meta = raw["engram_nvme"]
+                if not isinstance(nvme_meta, dict):
+                    errors.append(
+                        {"field": "engram_nvme", "reason": "invalid metadata"}
+                    )
+                else:
+                    nvme_dir = _safe_member(directory, nvme_meta.get("directory"))
+                    if nvme_dir is None or not nvme_dir.is_dir():
+                        errors.append(
+                            {"field": "engram_nvme", "reason": "missing snapshot dir"}
+                        )
+                    else:
+                        from klab.model.engram_nvme import TieredNVMeEngramStore
+
+                        try:
+                            verified_nvme = TieredNVMeEngramStore.verify_checkpoint(
+                                nvme_dir
+                            )
+                            if verified_nvme["sha256"] != nvme_meta.get("sha256"):
+                                errors.append(
+                                    {
+                                        "field": "engram_nvme",
+                                        "reason": "snapshot digest mismatch",
+                                    }
+                                )
+                        except (OSError, ValueError, KeyError) as error:
+                            errors.append(
+                                {"field": "engram_nvme", "reason": str(error)}
+                            )
             if expected_config is not None:
                 if raw.get("architecture_sha256") != architecture_sha256(
                     expected_config.model_dump(mode="json")
@@ -1840,6 +1901,11 @@ class CheckpointManager:
                 weights.update(load_file(directory / entry["name"], device="cpu"))
         for alias, target in raw["weights"]["aliases"].items():
             weights[alias] = weights[target]
+        engram_nvme_dir = (
+            directory / raw["engram_nvme"]["directory"]
+            if isinstance(raw.get("engram_nvme"), dict)
+            else None
+        )
         if mode == "promote":
             return TrainingSnapshot(
                 model=weights,
@@ -1854,6 +1920,7 @@ class CheckpointManager:
                 backend=raw["backend"],
                 lineage_best=_lineage_best(raw.get("lineage_best")),
                 checkpoint_sha256=raw["sha256"],
+                engram_nvme_snapshot_dir=engram_nvme_dir,
             )
         if raw["state_codec"] == MLX_CODEC:
             native = strict_json(directory / "training_state.json")
@@ -1891,6 +1958,7 @@ class CheckpointManager:
             lineage_best=_lineage_best(native.get("lineage_best")),
             checkpoint_sha256=raw["sha256"],
             exposure=raw.get("exposure"),
+            engram_nvme_snapshot_dir=engram_nvme_dir,
         )
 
     def latest_valid(self) -> RecoveryResult:

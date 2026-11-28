@@ -34,6 +34,17 @@ _MACHINE_LOCAL_PATH_KEYS = frozenset(
         "prepared_path",
         "corpus_release_path",
         "corpus_export_path",
+        "memory_nvme_dir",
+        "memory_hot_cache_sizing_path",
+    }
+)
+_ENGRAM_EXECUTION_ONLY_KEYS = frozenset(
+    {
+        "memory_nvme_dir",
+        "memory_hot_cache_gib",
+        "memory_hot_cache_sizing_path",
+        "memory_io_mode",
+        "memory_prefetch_lookahead",
     }
 )
 
@@ -60,8 +71,8 @@ def _without_machine_local_paths(value: object) -> object:
 
 
 def _without_default_injection(model: Mapping[str, Any]) -> dict[str, Any]:
-    """Drop ``memory_injection: final``, the default that configs omit."""
-    identity = dict(model)
+    """Drop ``memory_injection: final`` and execution-only NVMe plumbing."""
+    identity = {k: v for k, v in model.items() if k not in _ENGRAM_EXECUTION_ONLY_KEYS}
     if identity.get("memory_injection") == "final":
         identity.pop("memory_injection")
     return identity

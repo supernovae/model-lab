@@ -57,12 +57,17 @@ from klab.engines.multi_device import (
     stop_replica_processes,
     to_host,
 )
+from klab.model.engram_nvme import (
+    EngramLookaheadPrefetcher,
+    PortPrefetchBundle,
+    sparse_device_engram_tables,
+    tiered_nvme_store_of,
+)
 from klab.model.transformer import DenseLM
 from klab.model.ultramem_v2 import (
     has_nonfinite_sparse_grads,
     is_sparse_row_adagrad_parameter,
     sparse_row_adagrad_pools,
-    step_sparse_row_adagrad,
     zero_sparse_row_adagrad,
 )
 from klab.runtime import release_cached_memory, synchronize, torch_device_for
@@ -117,7 +122,16 @@ def shard_model(model: DenseLM, mode: str) -> DenseLM:
     # are gathered once and held through backward.
     for memory in (model.memory, *model.extra_memories.values()):
         if memory is not None:
-            fully_shard(memory, reshard_after_forward=gather_per_use)
+            mem_ignored = (
+                {p for p in memory.parameters() if p in sparse_params}
+                if sparse_params
+                else None
+            )
+            fully_shard(
+                memory,
+                reshard_after_forward=gather_per_use,
+                ignored_params=mem_ignored or None,
+            )
     fully_shard(
         model,
         reshard_after_forward=False,
@@ -207,6 +221,82 @@ def _unpack_tensor(value: Any) -> Any:
     if isinstance(value, np.ndarray):
         return torch.from_numpy(value.copy())
     return value
+
+
+def _pack_prefetch_bundles(
+    bundles_list: list[dict[str, PortPrefetchBundle]],
+) -> list[dict[str, dict[str, Any]]]:
+    packed: list[dict[str, dict[str, Any]]] = []
+    for bundles in bundles_list:
+        entry: dict[str, dict[str, Any]] = {}
+        for port_key, bundle in bundles.items():
+            entry[port_key] = {
+                "unique_global_ids": _pack_tensor(bundle.unique_global_ids),
+                "inverse_maps": _pack_tensor(bundle.inverse_maps),
+                "unique_vectors": _pack_tensor(bundle.unique_vectors),
+                "addresses": [_pack_tensor(a) for a in bundle.addresses],
+            }
+        packed.append(entry)
+    return packed
+
+
+def _unpack_prefetch_bundles(
+    packed_list: list[dict[str, dict[str, Any]]] | None,
+) -> list[dict[str, PortPrefetchBundle]] | None:
+    if packed_list is None:
+        return None
+    unpacked: list[dict[str, PortPrefetchBundle]] = []
+    for item in packed_list:
+        bundles: dict[str, PortPrefetchBundle] = {}
+        for port_key, data in item.items():
+            bundles[port_key] = PortPrefetchBundle(
+                port_key=port_key,
+                unique_global_ids=_unpack_tensor(data["unique_global_ids"]),
+                inverse_maps=_unpack_tensor(data["inverse_maps"]),
+                unique_vectors=_unpack_tensor(data["unique_vectors"]),
+                addresses=tuple(_unpack_tensor(a) for a in data["addresses"]),
+            )
+        unpacked.append(bundles)
+    return unpacked
+
+
+def _bind_worker_tiered_grad_sink(
+    model: DenseLM, sink: list[tuple[torch.Tensor, torch.Tensor]]
+) -> None:
+    from klab.model.memory import TokenNgramMemory
+
+    def _record(gids: torch.Tensor, grad: torch.Tensor) -> None:
+        sink.append(
+            (
+                gids.detach().to("cpu", dtype=torch.int64),
+                grad.detach().to("cpu", dtype=torch.float32),
+            )
+        )
+
+    for module in (model.memory, *model.extra_memories.values()):
+        if isinstance(module, TokenNgramMemory) and module.tiered_nvme:
+            module._tiered_grad_sink = _record
+
+
+def _clear_worker_tiered_grad_sink(model: DenseLM) -> None:
+    from klab.model.memory import TokenNgramMemory
+
+    for module in (model.memory, *model.extra_memories.values()):
+        if isinstance(module, TokenNgramMemory) and module.tiered_nvme:
+            module._tiered_grad_sink = None
+
+
+def _step_device_only_sparse(
+    model: DenseLM, lr: float, update_index: int, seed: int
+) -> None:
+    """Step UltraMemV2 pools and device sparse Engram tables (not tiered NVMe)."""
+    stream_id = 0
+    for _, pool in sparse_row_adagrad_pools(model):
+        pool.step_sparse_adagrad(lr, update_index, seed, stream_id)
+        stream_id += 1
+    for _, table in sparse_device_engram_tables(model):
+        table.step_sparse_adagrad(lr, update_index, seed, stream_id, distributed=True)
+        stream_id += 1
 
 
 def _assign_parameter_owners(
@@ -337,6 +427,7 @@ class ShardedRank:
         pad_to: int,
         pad_template: Microbatch,
         update_index: int = 0,
+        prefetch_bundles: list[dict[str, PortPrefetchBundle]] | None = None,
     ) -> dict[str, Any]:
         """ZeRO-1/ZeRO-2 for Muon+AdamW with whole-matrix rank ownership.
 
@@ -353,6 +444,12 @@ class ShardedRank:
         config = self.config
         self.optimizer.zero_grad(set_to_none=True)
         zero_sparse_row_adagrad(self.model)
+        worker_tiered_grads: list[tuple[torch.Tensor, torch.Tensor]] = []
+        is_tiered_worker = (
+            config.model.memory_storage == "tiered_nvme" and self.rank > 0
+        )
+        if is_tiered_worker:
+            _bind_worker_tiered_grad_sink(self.model, worker_tiered_grads)
         param_dtype = (
             self._trainable_named[0][1].dtype
             if self._trainable_named
@@ -401,6 +498,7 @@ class ShardedRank:
                 after_backward=_reduce_microbatch_grads_zero2
                 if self.mode == "zero2"
                 else None,
+                prefetch_bundles=prefetch_bundles,
             )
             if self.mode == "zero1":
                 send_grads = torch.zeros(
@@ -449,8 +547,11 @@ class ShardedRank:
 
             finite = out["losses_finite"].to(torch.int32).to(self.device)
             dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+            local_sparse_bad = has_nonfinite_sparse_grads(self.model) or any(
+                not bool(torch.isfinite(g).all()) for _, g in worker_tiered_grads
+            )
             sparse_finite = torch.tensor(
-                0 if has_nonfinite_sparse_grads(self.model) else 1,
+                0 if local_sparse_bad else 1,
                 dtype=torch.int32,
                 device=self.device,
             )
@@ -475,7 +576,7 @@ class ShardedRank:
 
             set_optimizer_learning_rate(self.optimizer, lr)
             self.optimizer.step()
-            step_sparse_row_adagrad(self.model, lr, update_index, config.seed)
+            _step_device_only_sparse(self.model, lr, update_index, config.seed)
             self.optimizer.zero_grad(set_to_none=True)
 
             # Synchronize all updated weights in one all_gather per step.
@@ -506,12 +607,19 @@ class ShardedRank:
                         offset += n
 
             out["grad_norm"] = norm_value
+            if is_tiered_worker:
+                out["tiered_engram_grads"] = [
+                    (_pack_tensor(gids), _pack_tensor(g))
+                    for gids, g in worker_tiered_grads
+                ]
             return out
         except BaseException:
             self.optimizer.zero_grad(set_to_none=True)
             zero_sparse_row_adagrad(self.model)
             raise
         finally:
+            if is_tiered_worker:
+                _clear_worker_tiered_grad_sink(self.model)
             synchronize(self.device)
 
     def update(
@@ -522,11 +630,18 @@ class ShardedRank:
         pad_to: int,
         pad_template: Microbatch,
         update_index: int = 0,
+        prefetch_bundles: list[dict[str, PortPrefetchBundle]] | None = None,
     ) -> dict[str, Any]:
         """Run this rank's microbatches, then clip and apply the update."""
         if self._whole_param_zero:
             return self._update_whole_param_zero(
-                pairs, valid_targets, lr, pad_to, pad_template, update_index
+                pairs,
+                valid_targets,
+                lr,
+                pad_to,
+                pad_template,
+                update_index,
+                prefetch_bundles,
             )
         from klab.engines.pytorch import output_projection_cross_entropy
 
@@ -534,6 +649,12 @@ class ShardedRank:
         model = self.model
         self.optimizer.zero_grad(set_to_none=True)
         zero_sparse_row_adagrad(model)
+        worker_tiered_grads: list[tuple[torch.Tensor, torch.Tensor]] = []
+        is_tiered_worker = (
+            config.model.memory_storage == "tiered_nvme" and self.rank > 0
+        )
+        if is_tiered_worker:
+            _bind_worker_tiered_grad_sink(model, worker_tiered_grads)
 
         def before_backward(index: int, count: int) -> None:
             # ZeRO-1 keeps whole gradients and reduces them once, on the last.
@@ -550,14 +671,18 @@ class ShardedRank:
                 pad_to=pad_to,
                 pad_template=pad_template,
                 before_backward=before_backward,
+                prefetch_bundles=prefetch_bundles,
             )
             # Gradients live on the sharded parameters, which a mode that keeps
             # parameters gathered through backward only shows again once released.
             self.release()
             finite = out["losses_finite"].to(torch.int32).to(self.device)
             dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+            local_sparse_bad = has_nonfinite_sparse_grads(model) or any(
+                not bool(torch.isfinite(g).all()) for _, g in worker_tiered_grads
+            )
             sparse_finite = torch.tensor(
-                0 if has_nonfinite_sparse_grads(model) else 1,
+                0 if local_sparse_bad else 1,
                 dtype=torch.int32,
                 device=self.device,
             )
@@ -585,14 +710,21 @@ class ShardedRank:
                 raise EngineNonFiniteError("nonfinite unscaled gradients")
             set_optimizer_learning_rate(self.optimizer, lr)
             self.optimizer.step()
-            step_sparse_row_adagrad(model, lr, update_index, config.seed)
+            _step_device_only_sparse(model, lr, update_index, config.seed)
             out["grad_norm"] = norm_value
+            if is_tiered_worker:
+                out["tiered_engram_grads"] = [
+                    (_pack_tensor(gids), _pack_tensor(g))
+                    for gids, g in worker_tiered_grads
+                ]
             return out
         except BaseException:
             self.optimizer.zero_grad(set_to_none=True)
             zero_sparse_row_adagrad(model)
             raise
         finally:
+            if is_tiered_worker:
+                _clear_worker_tiered_grad_sink(model)
             model.set_requires_gradient_sync(True)
             self.release()
             synchronize(self.device)
@@ -602,12 +734,19 @@ class ShardedRank:
         batches: list[Microbatch],
         positions: Any = None,
         observer: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+        prefetch_bundles: list[dict[str, PortPrefetchBundle]] | None = None,
     ) -> EvaluationResult:
         from klab.engines.pytorch import evaluate_batches
 
         try:
             return evaluate_batches(
-                self.config, self.device, self.model, batches, positions, observer
+                self.config,
+                self.device,
+                self.model,
+                batches,
+                positions,
+                observer,
+                prefetch_bundles=prefetch_bundles,
             )
         finally:
             self.release()
@@ -683,6 +822,9 @@ class ShardedRank:
                     .to("cpu", copy=True)
                     .contiguous(),
                 }
+        for name, table in sparse_device_engram_tables(self.model):
+            if self.rank == 0:
+                gathered[name] = table.export_sparse_state()
         return gathered
 
     def gather_optimizer_state(self) -> dict[str, Any] | None:
@@ -730,17 +872,23 @@ class ShardedRank:
     def restore_sparse_pool(
         self, name: str, step: int, row_sum_sq: Any, offset: int
     ) -> int:
-        """Restore one sparse Adagrad pool shard and return its checksum."""
+        """Restore one sparse Adagrad pool or Engram table shard and return checksum."""
         pools = dict(sparse_row_adagrad_pools(self.model))
-        pool = pools[name]
-        shard = _unpack_tensor(row_sum_sq)
-        if tuple(shard.shape) != (pool.local_valid_rows,):
-            raise ValueError(
-                f"sparse Adagrad state for {name!r}: rank {self.rank} received "
-                f"{tuple(shard.shape)}, expected {(pool.local_valid_rows,)}"
-            )
-        pool.load_sparse_state({"step": step, "row_sum_sq": shard})
-        return _checksum(pool.row_sum_sq[: pool.local_valid_rows], offset)
+        if name in pools:
+            pool = pools[name]
+            shard = _unpack_tensor(row_sum_sq)
+            if tuple(shard.shape) != (pool.local_valid_rows,):
+                raise ValueError(
+                    f"sparse Adagrad state for {name!r}: rank {self.rank} received "
+                    f"{tuple(shard.shape)}, expected {(pool.local_valid_rows,)}"
+                )
+            pool.load_sparse_state({"step": step, "row_sum_sq": shard})
+            return _checksum(pool.row_sum_sq[: pool.local_valid_rows], offset)
+        tables = dict(sparse_device_engram_tables(self.model))
+        table = tables[name]
+        full = _unpack_tensor(row_sum_sq)
+        table.load_sparse_state({"step": step, "row_sum_sq": full})
+        return _checksum(table.row_sum_sq, 0)
 
     def _owner_of_index(self, index: int) -> int:
         parameter = self._restore_parameters()[index]
@@ -902,9 +1050,17 @@ def _shard_worker_main(
         try:
             result = None
             if command == "update":
-                result = to_host(worker.update(*message[1:]))
+                args = list(message[1:])
+                if len(args) >= 7 and args[6] is not None:
+                    args[6] = _unpack_prefetch_bundles(args[6])
+                result = to_host(worker.update(*args))
             elif command == "evaluate":
-                worker.evaluate(message[1])
+                eval_bundles = (
+                    _unpack_prefetch_bundles(message[2])
+                    if len(message) >= 3 and message[2] is not None
+                    else None
+                )
+                worker.evaluate(message[1], prefetch_bundles=eval_bundles)
             elif command == "weights":
                 worker.gather_weights()
             elif command == "optimizer":
@@ -936,10 +1092,15 @@ class ShardGroup:
     ) -> None:
         indices = config.runtime.secondary_device_indices
         self.world_size = 1 + len(indices)
+        # Only UltraMemV2 pools are row-sharded across ranks; device sparse Engram
+        # tables are replicated in base_state so every rank initializes identically.
+        sharded_pool_ids = {
+            id(pool.values) for _, pool in sparse_row_adagrad_pools(model)
+        }
         sparse_names = {
             name
             for name, parameter in model.named_parameters(remove_duplicate=False)
-            if is_sparse_row_adagrad_parameter(parameter)
+            if id(parameter) in sharded_pool_ids
         }
         state = {
             name: tensor.detach().cpu().share_memory_()
@@ -1077,11 +1238,38 @@ class ShardGroup:
         pad_to = -(-len(active_pairs) // world)
         template = active_pairs[0][0]
         slices = [active_pairs[index::world] for index in range(world)]
+        tiered_store = tiered_nvme_store_of(self.rank.model)
+        rank_bundles: list[list[dict[str, PortPrefetchBundle]] | None] = [
+            None for _ in range(world)
+        ]
+        if tiered_store is not None:
+            # Rank 0 owns the single shared Zipfian Hot Cache + NVMe store and
+            # prefetches compact [U, memory_dim] bundles for all ranks' slices.
+            for r in range(world):
+                padded_inputs = [b.inputs for b, _ in slices[r]]
+                while len(padded_inputs) < pad_to:
+                    padded_inputs.append(template.inputs)
+                with EngramLookaheadPrefetcher(
+                    self.rank.model,
+                    tiered_store,
+                    padded_inputs,
+                    pin_memory=(r == 0 and self.device.type in {"cuda", "xpu"}),
+                    lookahead=self.config.model.memory_prefetch_lookahead,
+                ) as prefetcher:
+                    rank_bundles[r] = [
+                        prefetcher.get(i) for i in range(len(padded_inputs))
+                    ]
         started = time.perf_counter()
         local, replies = self.run(
             "update",
             lambda: self.rank.update(
-                slices[0], valid_targets, lr, pad_to, template, update_index
+                slices[0],
+                valid_targets,
+                lr,
+                pad_to,
+                template,
+                update_index,
+                rank_bundles[0],
             ),
             [
                 (
@@ -1091,10 +1279,20 @@ class ShardGroup:
                     pad_to,
                     template,
                     update_index,
+                    _pack_prefetch_bundles(rank_bundles[index + 1])
+                    if rank_bundles[index + 1] is not None
+                    else None,
                 )
                 for index in range(len(self.replicas))
             ],
         )
+        if tiered_store is not None:
+            for reply in replies:
+                for packed_gids, packed_g in reply.pop("tiered_engram_grads", ()):
+                    tiered_store.record_sparse_grad(
+                        _unpack_tensor(packed_gids), _unpack_tensor(packed_g)
+                    )
+            tiered_store.step_sparse_adagrad(lr, update_index, self.config.seed)
         merged = merge_replica_outputs(local, replies, self.device, microbatches)
         merged["grad_norm"] = local["grad_norm"]
         merged["gradient_names"] = local["gradient_names"]
@@ -1113,10 +1311,25 @@ class ShardGroup:
     ) -> EvaluationResult:
         assert self.rank is not None
         held = list(batches)
+        tiered_store = tiered_nvme_store_of(self.rank.model)
+        eval_bundles: list[dict[str, PortPrefetchBundle]] | None = None
+        packed_eval_bundles: Any = None
+        if tiered_store is not None and held:
+            with EngramLookaheadPrefetcher(
+                self.rank.model,
+                tiered_store,
+                [b.inputs for b in held],
+                pin_memory=(self.device.type in {"cuda", "xpu"}),
+                lookahead=self.config.model.memory_prefetch_lookahead,
+            ) as prefetcher:
+                eval_bundles = [prefetcher.get(i) for i in range(len(held))]
+            packed_eval_bundles = _pack_prefetch_bundles(eval_bundles)
         result, _ = self.run(
             "evaluate",
-            lambda: self.rank.evaluate(held, positions, observer),
-            [(held,)] * len(self.replicas),
+            lambda: self.rank.evaluate(
+                held, positions, observer, prefetch_bundles=eval_bundles
+            ),
+            [(held, packed_eval_bundles)] * len(self.replicas),
         )
         return result
 
@@ -1147,10 +1360,12 @@ class ShardGroup:
     def _restore_sparse_adagrad(self, sparse_state: dict[str, Any]) -> None:
         assert self.rank is not None
         pools = dict(sparse_row_adagrad_pools(self.rank.model))
-        if set(sparse_state) != set(pools):
+        engram_tables = dict(sparse_device_engram_tables(self.rank.model))
+        expected_names = set(pools) | set(engram_tables)
+        if set(sparse_state) != expected_names:
             raise ValueError(
                 "saved sparse Adagrad pool names differ from the live model: "
-                f"saved={sorted(sparse_state)}, live={sorted(pools)}"
+                f"saved={sorted(sparse_state)}, live={sorted(expected_names)}"
             )
         for name in sorted(sparse_state):
             entry = sparse_state[name]
@@ -1162,6 +1377,21 @@ class ShardGroup:
                 raise ValueError(
                     f"checkpoint sparse Adagrad state for {name!r} is invalid"
                 )
+            if name in engram_tables:
+                packed_full = _pack_tensor(full)
+                mine, theirs = self.run(
+                    "restore_sparse",
+                    lambda name=name, step=step, piece=full: (
+                        self.rank.restore_sparse_pool(name, step, piece, -1)
+                    ),
+                    [(name, step, packed_full, -1) for _ in range(1, self.world_size)],
+                )
+                expected_cs = _checksum(full)
+                if any(cs != expected_cs for cs in (mine, *theirs)):
+                    raise ValueError(
+                        f"restored sparse Adagrad state for {name!r} differs from checkpoint"
+                    )
+                continue
             total_slots = full.shape[0]
             rows_per_rank = math.ceil(total_slots / self.world_size)
             slices = []

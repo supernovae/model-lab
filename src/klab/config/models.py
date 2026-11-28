@@ -396,6 +396,30 @@ class ModelConfig(StrictModel):
     memory_dim: int = 0
     memory_ngram_orders: tuple[int, ...] = ()
     memory_hash_heads: int = Field(default=1, gt=0)
+    memory_storage: Literal["device", "tiered_nvme"] = Field(
+        default="device", exclude_if=lambda value: value == "device"
+    )
+    memory_storage_dtype: Literal["bf16", "fp8_e4m3_rowscale"] = Field(
+        default="bf16", exclude_if=lambda value: value == "bf16"
+    )
+    memory_nvme_dir: Path | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    memory_hot_cache_gib: float = Field(
+        default=16.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        exclude_if=lambda value: value == 16.0,
+    )
+    memory_hot_cache_sizing_path: Path | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    memory_io_mode: Literal["o_direct", "madvise"] = Field(
+        default="o_direct", exclude_if=lambda value: value == "o_direct"
+    )
+    memory_prefetch_lookahead: bool = Field(
+        default=True, exclude_if=lambda value: value
+    )
 
     @property
     def memory_block_sites(self) -> tuple[int, ...]:
@@ -578,10 +602,35 @@ class ModelConfig(StrictModel):
             or self.memory_token_mapping is not None
             or self.memory_independent_init
             or self.memory_padding_token_id
+            or self.memory_storage != "device"
+            or self.memory_storage_dtype != "bf16"
+            or self.memory_nvme_dir is not None
+            or self.memory_hot_cache_gib != 16.0
+            or self.memory_hot_cache_sizing_path is not None
+            or self.memory_io_mode != "o_direct"
+            or not self.memory_prefetch_lookahead
         ):
             raise ValueError(
-                "token table sizes, seed, mapping and independent initialization require ngram memory"
+                "token table sizes, seed, mapping, storage tiering and independent initialization require ngram memory"
             )
+        if self.memory_storage == "tiered_nvme":
+            if self.memory_nvme_dir is None:
+                raise ValueError(
+                    "model.memory_storage=tiered_nvme requires model.memory_nvme_dir"
+                )
+        else:
+            if (
+                self.memory_nvme_dir is not None
+                or self.memory_hot_cache_sizing_path is not None
+                or self.memory_storage_dtype != "bf16"
+                or self.memory_hot_cache_gib != 16.0
+                or self.memory_io_mode != "o_direct"
+                or not self.memory_prefetch_lookahead
+            ):
+                raise ValueError(
+                    "NVMe directory, fp8_e4m3_rowscale, hot-cache and IO settings "
+                    "require model.memory_storage=tiered_nvme"
+                )
         if self.memory == "ngram":
             from klab.address_hash import validate_engram_table_sizes
 
@@ -974,6 +1023,10 @@ class TrainingConfig(StrictModel):
 
 
 class AdamWConfig(StrictModel):
+    memory_table_optimizer: Literal["sparse_row_adagrad", "adamw"] = Field(
+        default="sparse_row_adagrad",
+        exclude_if=lambda value: value == "sparse_row_adagrad",
+    )
     memory_table_lr_multiplier: float = Field(
         default=1.0, gt=0, allow_inf_nan=False, exclude_if=lambda value: value == 1.0
     )
@@ -1016,6 +1069,10 @@ class AdafactorConfig(StrictModel):
 class MuonAdamWConfig(StrictModel):
     """Hybrid Muon (2D hidden linear matrices) + SR-capable AdamW (rest)."""
 
+    memory_table_optimizer: Literal["sparse_row_adagrad", "adamw"] = Field(
+        default="sparse_row_adagrad",
+        exclude_if=lambda value: value == "sparse_row_adagrad",
+    )
     memory_table_lr_multiplier: float = Field(
         default=1.0, gt=0, allow_inf_nan=False, exclude_if=lambda value: value == 1.0
     )
@@ -1247,6 +1304,38 @@ class RunConfig(StrictModel):
         if isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig)):
             return self.optimizer.state_dtype
         return "fp32"
+
+    @property
+    def uses_sparse_engram(self) -> bool:
+        """Whether n-gram Engram tables train via sparse row-wise Adagrad."""
+        return (
+            self.model.memory == "ngram"
+            and self.runtime.engine == "pytorch"
+            and isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig))
+            and self.optimizer.memory_table_optimizer == "sparse_row_adagrad"
+        )
+
+    @property
+    def effective_memory_table_lr_multiplier(self) -> float:
+        """Effective learning-rate multiplier for Engram tables."""
+        if not isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig)):
+            return 1.0
+        if self.uses_sparse_engram and self.optimizer.memory_table_lr_multiplier == 1.0:
+            return 5.0
+        return self.optimizer.memory_table_lr_multiplier
+
+    @property
+    def effective_memory_table_weight_decay(self) -> float:
+        """Effective weight decay for Engram tables."""
+        if not isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig)):
+            return self.optimizer.weight_decay
+        if self.optimizer.memory_table_weight_decay is not None:
+            return self.optimizer.memory_table_weight_decay
+        if self.uses_sparse_engram:
+            return 0.0
+        if isinstance(self.optimizer, MuonAdamWConfig):
+            return self.optimizer.adamw_weight_decay
+        return self.optimizer.weight_decay
 
     @property
     def attention_kinds(self) -> frozenset[str]:
@@ -1492,12 +1581,31 @@ class RunConfig(StrictModel):
             and (
                 self.optimizer.memory_table_lr_multiplier != 1.0
                 or self.optimizer.memory_table_weight_decay is not None
+                or self.optimizer.memory_table_optimizer != "sparse_row_adagrad"
             )
             and (self.runtime.engine != "pytorch" or self.model.memory != "ngram")
         ):
             raise ValueError(
                 "memory table optimizer policy requires PyTorch ngram memory"
             )
+        if self.model.memory_storage == "tiered_nvme":
+            if self.runtime.engine != "pytorch":
+                raise ValueError(
+                    "model.memory_storage=tiered_nvme requires the PyTorch engine"
+                )
+            if not self.uses_sparse_engram:
+                raise ValueError(
+                    "model.memory_storage=tiered_nvme requires "
+                    "optimizer.memory_table_optimizer=sparse_row_adagrad"
+                )
+            if (
+                self.runtime.secondary_device_indices
+                and not self.runtime.parallel.sharded
+            ):
+                raise ValueError(
+                    "model.memory_storage=tiered_nvme multi-device training requires "
+                    "a sharded parallel mode (zero1, zero2, or fsdp), not replicated"
+                )
         if self.optimizer.floor > self.optimizer.peak:
             raise ValueError("optimizer.floor cannot exceed optimizer.peak")
         if isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig)) and any(

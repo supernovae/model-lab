@@ -216,7 +216,9 @@ def _snapshot(
             memory="ngram", memory_table_size=17, memory_dim=8, memory_ngram_size=2
         )
         values["optimizer"].update(
-            memory_table_lr_multiplier=5.0, memory_table_weight_decay=0.0
+            memory_table_optimizer="adamw",
+            memory_table_lr_multiplier=5.0,
+            memory_table_weight_decay=0.0,
         )
     config = RunConfig.model_validate(values)
     model = DenseLM(config.model, config.attention)

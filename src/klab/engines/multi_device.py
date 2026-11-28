@@ -128,6 +128,7 @@ def execute_replica_microbatches(
     pad_template: Microbatch | None = None,
     before_backward: Any = None,
     after_backward: Any = None,
+    prefetch_bundles: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Run one replica's slice, leaving its gradients on its parameters.
 
@@ -160,6 +161,10 @@ def execute_replica_microbatches(
             raise ValueError("padding microbatches need a template")
         work += [(masked_copy(pad_template), 0, False)] * (pad_to - len(work))
 
+    from contextlib import nullcontext
+
+    from klab.model.engram_nvme import engram_prefetch_context
+
     for index, (batch, chunk_valid, real) in enumerate(work):
         executed_microbatches += real
         x = torch.from_numpy(batch.inputs).to(device)
@@ -173,7 +178,15 @@ def execute_replica_microbatches(
             batch, device, chunk_valid
         )
         valid_target_mask = y != -100
-        with precision_context(config, device):
+        bundle = (
+            prefetch_bundles[index]
+            if prefetch_bundles is not None and index < len(prefetch_bundles)
+            else None
+        )
+        with (
+            engram_prefetch_context(bundle) if bundle is not None else nullcontext(),
+            precision_context(config, device),
+        ):
             logits, auxiliary = model.forward_with_aux(
                 x,
                 byte_addresses=addresses,
@@ -308,6 +321,10 @@ def build_replica(
     """Build the replica the primary's model would be on ``device``."""
     from klab.engines.pytorch import apply_recomputation_strategy, cap_allocator
     from klab.memory import SpillLimits
+    from klab.model.engram_nvme import (
+        engram_runtime_context,
+        sparse_device_engram_tables,
+    )
     from klab.model.ultramem_v2 import sparse_row_adagrad_pools
     from klab.training.reduced_precision import cast_parameters_bf16
     from klab.training.trainable import apply_trainable_parameter_filter
@@ -319,19 +336,34 @@ def build_replica(
     cap_allocator(device, SpillLimits.from_config(config))
     # Built on the device: the weights are overwritten from ``state`` anyway,
     # and a host copy per replica is memory the host does not have to spare.
-    with device, ultramem_shard_context(shard_rank, world_size):
+    with (
+        device,
+        ultramem_shard_context(shard_rank, world_size),
+        engram_runtime_context(
+            sparse_row_adagrad=config.uses_sparse_engram,
+            lr_multiplier=config.effective_memory_table_lr_multiplier,
+            weight_decay=config.effective_memory_table_weight_decay,
+            tiered_worker_only=(
+                config.model.memory_storage == "tiered_nvme" and shard_rank > 0
+            ),
+        ),
+    ):
         model = DenseLM(config.model, config.attention)
     if config.runtime.master_weight_dtype == "bf16_sr":
         cast_parameters_bf16(model)
     merged_state = dict(state)
+    has_sparse = bool(
+        sparse_row_adagrad_pools(model) or sparse_device_engram_tables(model)
+    )
     if sparse_state is not None:
         merged_state.update(sparse_state)
         model.load_state_dict(merged_state)
-    elif sparse_row_adagrad_pools(model):
+    elif has_sparse:
         sparse_keys = {
             name
             for name, parameter in model.named_parameters(remove_duplicate=False)
             if getattr(parameter, "_klab_sparse_row_adagrad", False)
+            and name not in merged_state
         }
         incompatible = model.load_state_dict(merged_state, strict=False)
         if (
@@ -379,10 +411,13 @@ def _replica_main(
     weights: list[torch.Tensor],
     gradients: list[torch.Tensor],
     has_gradient: torch.Tensor,
+    sparse_weights: list[torch.Tensor] | None = None,
 ) -> None:
     """A secondary device's process: build the replica, then run slices on request."""
     try:
         from klab.engines.pytorch import output_projection_cross_entropy
+        from klab.model.engram_nvme import sparse_device_engram_tables
+        from klab.model.ultramem_v2 import zero_sparse_row_adagrad
         from klab.runtime import torch_device_for
 
         device = torch_device_for(backend, device_index)
@@ -391,6 +426,7 @@ def _replica_main(
         shapes = [tuple(parameter.shape) for parameter in replica.trainable_params]
         if shapes != [tuple(weight.shape) for weight in weights]:
             raise ValueError("replica trainable parameters differ from the primary's")
+        sparse_tables = sparse_device_engram_tables(replica.model)
         version = -1
         connection.send(("ready", None))
     except Exception:  # noqa: BLE001 - the primary reports the replica's error
@@ -408,7 +444,13 @@ def _replica_main(
                         replica.trainable_params, weights, strict=True
                     ):
                         parameter.copy_(weight)
+                    if sparse_weights:
+                        for (_, table), weight in zip(
+                            sparse_tables, sparse_weights, strict=True
+                        ):
+                            table.weight.data.copy_(weight)
                 version = weights_version
+            zero_sparse_row_adagrad(replica.model)
             result = execute_replica_microbatches(
                 replica, config, pairs, valid_targets, output_projection_cross_entropy
             )
@@ -417,7 +459,22 @@ def _replica_main(
                     has_gradient[index] = parameter.grad is not None
                     if parameter.grad is not None:
                         gradients[index].copy_(parameter.grad)
+                sparse_grads: list[tuple[str, torch.Tensor, torch.Tensor]] = []
+                for name, table in sparse_tables:
+                    coalesced = table._coalesce_pending()
+                    if coalesced is not None:
+                        ids, grads = coalesced
+                        sparse_grads.append(
+                            (
+                                name,
+                                ids.detach().cpu().contiguous(),
+                                grads.detach().cpu().contiguous(),
+                            )
+                        )
+                if sparse_grads:
+                    result["sparse_engram_grads"] = sparse_grads
             replica.model.zero_grad(set_to_none=True)
+            zero_sparse_row_adagrad(replica.model)
             connection.send(("done", to_host(result)))
         except Exception:  # noqa: BLE001 - the primary reports the replica's error
             report_failure(connection)
@@ -529,10 +586,18 @@ class ReplicaPool:
         model: DenseLM,
         trainable_params: list[torch.nn.Parameter],
     ) -> None:
+        from klab.model.engram_nvme import sparse_device_engram_tables
+
         self.trainable_params = trainable_params
         self.weights = [
             torch.empty(p.shape, dtype=p.dtype).share_memory_()
             for p in trainable_params
+        ]
+        self.sparse_engram_tables = sparse_device_engram_tables(model)
+        self._sparse_table_by_name = dict(self.sparse_engram_tables)
+        self.sparse_weights = [
+            torch.empty(t.weight.shape, dtype=t.weight.dtype).share_memory_()
+            for _, t in self.sparse_engram_tables
         ]
         # The replicas' starting state, shared once and released when all are ready.
         state = {
@@ -558,6 +623,7 @@ class ReplicaPool:
                         self.weights,
                         gradients,
                         has_gradient,
+                        self.sparse_weights,
                     ),
                     backend,
                     device_index,
@@ -609,6 +675,10 @@ class ReplicaPool:
                     self.weights, self.trainable_params, strict=True
                 ):
                     weight.copy_(parameter)
+                for weight, (_, table) in zip(
+                    self.sparse_weights, self.sparse_engram_tables, strict=True
+                ):
+                    weight.copy_(table.weight.data)
             self.version += 1
             self.stale = False
         published = time.perf_counter()
@@ -646,6 +716,11 @@ class ReplicaPool:
                     parameter.grad = gradient
                 else:
                     parameter.grad.add_(gradient)
+            for out in replica_outs:
+                for name, ids, grads in out.pop("sparse_engram_grads", ()):
+                    self._sparse_table_by_name[name].record_sparse_grad(
+                        ids.to(primary_device), grads.to(primary_device)
+                    )
         synchronize(primary_device)
         finished = time.perf_counter()
         all_computed = max(

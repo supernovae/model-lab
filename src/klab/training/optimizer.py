@@ -109,16 +109,18 @@ def make_optimizer(
         not math.isfinite(memory_table_weight_decay) or memory_table_weight_decay < 0
     ):
         raise ValueError("memory table weight decay must be finite and nonnegative")
+    has_ngram = any(isinstance(module, TokenNgramMemory) for module in model.modules())
     table_ids = {
         id(table.weight)
         for module in model.modules()
-        if isinstance(module, TokenNgramMemory)
+        if isinstance(module, TokenNgramMemory) and module.table is not None
         for table in (module.table, *module.extra_tables)
+        if not getattr(table.weight, "_klab_sparse_row_adagrad", False)
     }
     custom_tables = (
         memory_table_lr_multiplier != 1.0 or memory_table_weight_decay is not None
     )
-    if custom_tables and not table_ids:
+    if custom_tables and not has_ngram:
         raise ValueError("memory table optimizer policy requires token-ngram tables")
     decay, no_decay, tables, seen = [], [], [], set()
     for parameter in model.parameters():
@@ -176,17 +178,19 @@ def make_muon_adamw(
 ) -> MuonAdamW:
     from klab.model.memory import TokenNgramMemory
 
+    has_ngram = any(isinstance(module, TokenNgramMemory) for module in model.modules())
     table_ids = {
         id(table.weight)
         for module in model.modules()
-        if isinstance(module, TokenNgramMemory)
+        if isinstance(module, TokenNgramMemory) and module.table is not None
         for table in (module.table, *module.extra_tables)
+        if not getattr(table.weight, "_klab_sparse_row_adagrad", False)
     }
     custom_tables = (
         config.memory_table_lr_multiplier != 1.0
         or config.memory_table_weight_decay is not None
     )
-    if custom_tables and not table_ids:
+    if custom_tables and not has_ngram:
         raise ValueError("memory table optimizer policy requires token-ngram tables")
 
     muon_params: list[torch.nn.Parameter] = []

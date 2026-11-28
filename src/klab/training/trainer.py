@@ -431,6 +431,12 @@ def _snapshot(
         cumulative_update_seconds=update_seconds,
         lineage_best=lineage_best,
         exposure=exposure,
+        engram_nvme_snapshot_fn=(
+            engine.snapshot_tiered_engram
+            if config.model.memory_storage == "tiered_nvme"
+            and hasattr(engine, "snapshot_tiered_engram")
+            else None
+        ),
     )
 
 
@@ -1307,6 +1313,10 @@ def _train_impl(
                     snapshot.optimizer_parameter_names or [],
                 )
             )
+            if snapshot.engram_nvme_snapshot_dir is not None and hasattr(
+                engine, "restore_tiered_engram"
+            ):
+                engine.restore_tiered_engram(snapshot.engram_nvme_snapshot_dir)
             step, tokens = snapshot.step, snapshot.tokens_seen
             cursor = BatchCursor(*snapshot.cursor)
             watermarks = snapshot.cadence or {}

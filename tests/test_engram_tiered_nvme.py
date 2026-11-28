@@ -1,0 +1,552 @@
+"""Tests for sparse row-wise Adagrad and tiered NVMe Engram memory."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from lab_fixtures import write_smoke_inputs
+
+from klab.address_hash import engram_table_sizes
+from klab.config.loading import load_config
+from klab.config.models import RunConfig
+from klab.data.engram_sizing import EngramSetup, analyze, write_result
+from klab.memory import estimate_memory, validate_offload_headroom
+from klab.model.engram_nvme import (
+    AlignedDirectFile,
+    TieredNVMeEngramStore,
+    sparse_device_engram_tables,
+)
+from klab.model.inspection import (
+    inspection_report,
+    named_tensor_inventory,
+    parameter_inventory,
+)
+from klab.runtime import RuntimeInfo
+from klab.training.checkpoints import CheckpointManager
+from klab.training.trainer import train
+
+
+def _assert_bit_exact_final_checkpoint(full_dir: Path, resumed_dir: Path) -> None:
+    left = CheckpointManager(full_dir).load(full_dir / "checkpoints" / "latest.json")
+    right = CheckpointManager(resumed_dir).load(
+        resumed_dir / "checkpoints" / "latest.json"
+    )
+    assert left.step == right.step
+    assert left.tokens_seen == right.tokens_seen
+    assert left.cursor == right.cursor
+    assert left.validation_loss == pytest.approx(
+        right.validation_loss, rel=0.0, abs=0.0
+    )
+    assert set(left.model) == set(right.model)
+    for name in left.model:
+        assert torch.equal(left.model[name], right.model[name]), (
+            f"weight mismatch: {name}"
+        )
+    if left.engram_nvme_snapshot_dir is not None:
+        assert right.engram_nvme_snapshot_dir is not None
+        left_m = TieredNVMeEngramStore.verify_checkpoint(left.engram_nvme_snapshot_dir)
+        right_m = TieredNVMeEngramStore.verify_checkpoint(
+            right.engram_nvme_snapshot_dir
+        )
+        assert left_m["sha256"] == right_m["sha256"]
+
+
+def _make_engram_config(
+    tmp_path: Path,
+    *,
+    baseline_yaml: Path,
+    max_steps: int = 4,
+    checkpoint_every: int = 2,
+    memory_storage: str = "device",
+    memory_storage_dtype: str = "bf16",
+    memory_table_optimizer: str = "sparse_row_adagrad",
+    memory_io_mode: str = "o_direct",
+    memory_hot_cache_gib: float = 0.01,
+    memory_hot_cache_sizing_path: Path | None = None,
+    memory_block_indices: tuple[int, ...] = (0, 1),
+    memory_conv_kernel_size: int = 4,
+    optimizer_name: str = "adamw",
+    master_weight_dtype: str = "fp32",
+    secondary_devices: tuple[int, ...] = (),
+    parallel_mode: str = "replicated",
+    run_root: Path | None = None,
+    nvme_dir: Path | None = None,
+) -> RunConfig:
+    base = load_config(baseline_yaml).model_dump(mode="json")
+    base["logging"]["root_dir"] = str(run_root or (tmp_path / "runs"))
+    base["checkpoint"]["every_steps"] = checkpoint_every
+    base["evaluation"]["every_steps"] = 2
+    base["training"]["max_steps"] = max_steps
+    base["training"]["max_tokens"] = 1_000_000
+    base["training"]["micro_batch_size"] = 2
+    base["training"]["gradient_accumulation"] = 2
+    base["training"]["seq_len"] = 16
+    base["model"]["num_layers"] = 2
+    base["model"]["memory"] = "ngram"
+    base["model"]["memory_injection"] = "after_block"
+    base["model"]["memory_block_index"] = None
+    base["model"]["memory_block_indices"] = list(memory_block_indices)
+    base["model"]["memory_conv_kernel_size"] = memory_conv_kernel_size
+    base["model"]["memory_ngram_size"] = 3
+    base["model"]["memory_ngram_orders"] = [2, 3]
+    base["model"]["memory_hash_heads"] = 2
+    base["model"]["memory_dim"] = 16
+    streams_total = len(memory_block_indices) * 2 * 2
+    sizes = list(engram_table_sizes(31, streams_total))
+    base["model"]["memory_table_size"] = sizes[0]
+    base["model"]["memory_table_sizes"] = sizes
+    base["model"]["memory_storage"] = memory_storage
+    if memory_storage == "tiered_nvme":
+        base["model"]["memory_storage_dtype"] = memory_storage_dtype
+        base["model"]["memory_io_mode"] = memory_io_mode
+        base["model"]["memory_hot_cache_gib"] = memory_hot_cache_gib
+        base["model"]["memory_nvme_dir"] = str(nvme_dir or (tmp_path / "nvme"))
+    if memory_hot_cache_sizing_path is not None:
+        base["model"]["memory_hot_cache_sizing_path"] = str(
+            memory_hot_cache_sizing_path
+        )
+    if optimizer_name == "muon_adamw":
+        base["optimizer"] = {
+            "name": "muon_adamw",
+            "peak": 1e-3,
+            "floor": 1e-4,
+            "warmup_steps": 1,
+            "weight_decay": 0.01,
+            "memory_table_optimizer": memory_table_optimizer,
+        }
+    else:
+        base["optimizer"]["memory_table_optimizer"] = memory_table_optimizer
+    base["runtime"]["master_weight_dtype"] = master_weight_dtype
+    base["runtime"]["secondary_device_indices"] = list(secondary_devices)
+    base["runtime"]["parallel"] = {"mode": parallel_mode}
+    return RunConfig.model_validate(base)
+
+
+def test_engram_tiered_nvme_config_validation(tmp_path: Path) -> None:
+    baseline_yaml = write_smoke_inputs(tmp_path)
+    default_cfg = _make_engram_config(tmp_path, baseline_yaml=baseline_yaml)
+    assert default_cfg.uses_sparse_engram is True
+    assert default_cfg.effective_memory_table_lr_multiplier == 5.0
+    assert default_cfg.effective_memory_table_weight_decay == 0.0
+
+    dense_cfg = _make_engram_config(
+        tmp_path,
+        baseline_yaml=baseline_yaml,
+        memory_table_optimizer="adamw",
+    )
+    assert dense_cfg.uses_sparse_engram is False
+    assert dense_cfg.effective_memory_table_lr_multiplier == 1.0
+
+    # tiered_nvme requires memory_nvme_dir
+    raw = default_cfg.model_dump(mode="json")
+    raw["model"]["memory_storage"] = "tiered_nvme"
+    raw["model"]["memory_nvme_dir"] = None
+    with pytest.raises(ValueError, match="memory_nvme_dir"):
+        RunConfig.model_validate(raw)
+
+    # tiered_nvme refuses dense adamw
+    raw["model"]["memory_nvme_dir"] = str(tmp_path / "nvme")
+    raw["optimizer"]["memory_table_optimizer"] = "adamw"
+    with pytest.raises(ValueError, match="sparse_row_adagrad"):
+        RunConfig.model_validate(raw)
+
+    # tiered_nvme multi-device requires sharded mode
+    raw["optimizer"]["memory_table_optimizer"] = "sparse_row_adagrad"
+    raw["runtime"]["secondary_device_indices"] = [0]
+    raw["runtime"]["parallel"] = {"mode": "replicated"}
+    with pytest.raises(ValueError, match="sharded"):
+        RunConfig.model_validate(raw)
+
+
+def test_device_sparse_row_adagrad_training_and_exact_resume(tmp_path: Path) -> None:
+    baseline_yaml = write_smoke_inputs(tmp_path)
+
+    # Uninterrupted 4-step run with default sparse_row_adagrad + muon_adamw + bf16_sr,
+    # checkpointing at step 2 and step 4.
+    full_cfg = _make_engram_config(
+        tmp_path,
+        baseline_yaml=baseline_yaml,
+        max_steps=4,
+        checkpoint_every=2,
+        optimizer_name="muon_adamw",
+        master_weight_dtype="bf16_sr",
+        run_root=tmp_path / "full_runs",
+    )
+    full_id = train(full_cfg)
+    full_dir = tmp_path / "full_runs" / full_id
+    step2_ckpt = next((full_dir / "checkpoints").glob("step_00000002_*"))
+
+    # Verify step-2 checkpoint contains sparse_adagrad state and 0 dense Adam/Muon state for tables.
+    manager = CheckpointManager(full_dir)
+    loaded = manager.load(step2_ckpt)
+    sparse_state = loaded.optimizer.get("sparse_adagrad", {})
+    assert any(name.endswith("table.weight") for name in sparse_state)
+    for name, entry in sparse_state.items():
+        if "table" in name:
+            assert entry["step"] == 2
+            assert entry["row_sum_sq"].dtype == torch.float32
+            assert float(entry["row_sum_sq"].max()) > 0.0
+
+    # Resume from step-2 checkpoint to step 4 — must be bit-identical to uninterrupted run.
+    resumed_cfg = _make_engram_config(
+        tmp_path,
+        baseline_yaml=baseline_yaml,
+        max_steps=4,
+        checkpoint_every=2,
+        optimizer_name="muon_adamw",
+        master_weight_dtype="bf16_sr",
+        run_root=tmp_path / "resume_runs",
+    )
+    resumed_id = train(resumed_cfg, resume=step2_ckpt)
+    resumed_dir = tmp_path / "resume_runs" / resumed_id
+    _assert_bit_exact_final_checkpoint(full_dir, resumed_dir)
+
+    # Explicit dense AdamW opt-in still trains and checkpoints cleanly.
+    dense_cfg = _make_engram_config(
+        tmp_path,
+        baseline_yaml=baseline_yaml,
+        max_steps=2,
+        checkpoint_every=2,
+        memory_table_optimizer="adamw",
+        run_root=tmp_path / "dense_runs",
+    )
+    dense_id = train(dense_cfg)
+    assert (
+        tmp_path / "dense_runs" / dense_id / "checkpoints" / "latest.json"
+    ).is_file()
+
+
+@pytest.mark.parametrize(
+    ("storage_dtype", "io_mode"),
+    [
+        ("bf16", "o_direct"),
+        ("fp8_e4m3_rowscale", "madvise"),
+    ],
+)
+def test_aligned_direct_file_and_tiered_nvme_store(
+    tmp_path: Path, storage_dtype: str, io_mode: str
+) -> None:
+    # 1. Direct/madvise file unaligned row I/O round-trip.
+    raw_file = AlignedDirectFile(
+        tmp_path / "io_test.bin", size_bytes=32768, io_mode=io_mode
+    )
+    try:
+        offsets = np.array([37, 4090], dtype=np.int64)
+        rows = np.stack(
+            [
+                np.arange(1, 201, dtype=np.uint8),
+                np.arange(50, 250, dtype=np.uint8),
+            ]
+        )
+        raw_file.write_rows(offsets, rows)
+        read_back = raw_file.read_rows(offsets, rows.shape[1])
+        assert np.array_equal(read_back, rows)
+        assert raw_file.write_bytes > 0
+        assert raw_file.read_bytes > 0
+    finally:
+        raw_file.close()
+
+    # 2. TieredNVMeEngramStore lazy init, bounded hot cache eviction, sizing seeding,
+    #    and incremental NVMe checkpoint snapshot/verify/restore.
+    bytes_per_slot = 32 * 2 + 4 + 32
+    # Tight hot cache budget allowing at most 16 rows in RAM while table has 128 rows.
+    tight_gib = (16 * bytes_per_slot + 16) / (1024**3)
+    store = TieredNVMeEngramStore(
+        nvme_dir=tmp_path / f"store_{storage_dtype}",
+        stream_table_sizes=(61, 67),
+        memory_dim=32,
+        storage_dtype=storage_dtype,
+        hot_cache_gib=tight_gib,
+        io_mode=io_mode,
+        init_seed=1337,
+    )
+    try:
+        assert store.total_rows == 128
+        assert store.max_hot_rows == 16
+        assert int(np.unpackbits(store.initialized_bitmap).sum()) == 0
+
+        # Populate Zipfian hot cache from a real sizing.json report.
+        rng = np.random.default_rng(7)
+        zipf_tokens = np.clip(rng.zipf(1.6, size=4096) - 1, 0, 63).astype(np.int64)
+        setup = EngramSetup(
+            orders=(2,),
+            heads=2,
+            seed=0,
+            vocab_size=64,
+            padding_token_id=0,
+            sites=(0,),
+            memory_dim=32,
+            configured_sizes=(61, 67),
+        )
+        report = analyze([zipf_tokens], setup, candidates=(61,), hot_rows_limit=8)
+        sizing_path = tmp_path / "sizing.json"
+        write_result(sizing_path, report)
+        pinned = store.populate_hot_cache_from_sizing(sizing_path)
+        assert 0 < pinned <= store.max_hot_rows
+
+        # Read more rows than max_hot_rows to exercise eviction and NVMe writeback.
+        ids = torch.arange(0, 48, dtype=torch.int64)
+        before = store.fetch_unique_rows(ids)
+        assert before.shape == (48, 32)
+        assert len(store.global_to_slot) <= store.max_hot_rows
+
+        # Apply sparse row-wise Adagrad update.
+        grads = torch.ones((48, 32), dtype=torch.float32) * 0.25
+        store.record_sparse_grad(ids, grads)
+        store.step_sparse_adagrad(lr=0.01, update_index=1, seed=1337)
+        after = store.fetch_unique_rows(ids)
+        assert not torch.equal(before, after)
+
+        # Incremental checkpoint snapshot -> verify -> mutate -> restore.
+        snap_dir = tmp_path / f"snap_{storage_dtype}"
+        manifest = store.snapshot_checkpoint(snap_dir)
+        assert manifest["touched_rows"] >= 48
+        verified = TieredNVMeEngramStore.verify_checkpoint(snap_dir)
+        assert verified["sha256"] == manifest["sha256"]
+
+        # Mutate live store with another step, then restore from snapshot.
+        store.record_sparse_grad(ids[:10], grads[:10] * 2.0)
+        store.step_sparse_adagrad(lr=0.05, update_index=2, seed=1337)
+        mutated = store.fetch_unique_rows(ids)
+        assert not torch.equal(mutated, after)
+
+        store.restore_checkpoint(snap_dir)
+        restored = store.fetch_unique_rows(ids)
+        assert torch.equal(restored, after)
+        assert store.step_count == 1
+
+        # Tamper detection on NVMe checkpoint shard.
+        shard = snap_dir / "touched_rows.bin"
+        shard.write_bytes(shard.read_bytes() + b"x")
+        with pytest.raises(ValueError, match="mismatch"):
+            TieredNVMeEngramStore.verify_checkpoint(snap_dir)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("storage_dtype", ["bf16", "fp8_e4m3_rowscale"])
+def test_tiered_nvme_training_lookahead_and_exact_resume(
+    tmp_path: Path, storage_dtype: str
+) -> None:
+    baseline_yaml = write_smoke_inputs(tmp_path)
+
+    # Generate a real sizing.json to seed the Zipfian hot cache.
+    sample_cfg = _make_engram_config(
+        tmp_path,
+        baseline_yaml=baseline_yaml,
+        memory_storage="tiered_nvme",
+        memory_storage_dtype=storage_dtype,
+        nvme_dir=tmp_path / "nvme_sizing",
+    )
+    setup = EngramSetup.from_config(sample_cfg)
+    rng = np.random.default_rng(11)
+    sample_tokens = np.clip(
+        rng.zipf(1.5, size=2048) - 1, 0, sample_cfg.model.vocab_size - 1
+    ).astype(np.int64)
+    sizing_report = analyze([sample_tokens], setup, candidates=(31,), hot_rows_limit=16)
+    sizing_path = tmp_path / f"sizing_{storage_dtype}.json"
+    write_result(sizing_path, sizing_report)
+
+    full_cfg = _make_engram_config(
+        tmp_path,
+        baseline_yaml=baseline_yaml,
+        max_steps=4,
+        checkpoint_every=2,
+        memory_storage="tiered_nvme",
+        memory_storage_dtype=storage_dtype,
+        memory_hot_cache_sizing_path=sizing_path,
+        run_root=tmp_path / f"full_{storage_dtype}",
+        nvme_dir=tmp_path / f"nvme_full_{storage_dtype}",
+    )
+    full_id = train(full_cfg)
+    full_dir = tmp_path / f"full_{storage_dtype}" / full_id
+    step2_ckpt = next((full_dir / "checkpoints").glob("step_00000002_*"))
+    manifest = json.loads((step2_ckpt / "manifest.json").read_text())
+
+    # Confirm NVMe tables are NOT in safetensors and ARE in engram_nvme_snapshot/.
+    assert "engram_nvme" in manifest
+    assert (step2_ckpt / "engram_nvme_snapshot" / "engram_nvme_manifest.json").is_file()
+    assert not any(
+        "table.weight" in name or "extra_tables." in name
+        for name in manifest["weights"]["tensors"]
+    )
+
+    resumed_cfg = _make_engram_config(
+        tmp_path,
+        baseline_yaml=baseline_yaml,
+        max_steps=4,
+        checkpoint_every=2,
+        memory_storage="tiered_nvme",
+        memory_storage_dtype=storage_dtype,
+        memory_hot_cache_sizing_path=sizing_path,
+        run_root=tmp_path / f"resume_{storage_dtype}",
+        nvme_dir=tmp_path / f"nvme_resumed_{storage_dtype}",
+    )
+    resumed_id = train(resumed_cfg, resume=step2_ckpt)
+    resumed_dir = tmp_path / f"resume_{storage_dtype}" / resumed_id
+    _assert_bit_exact_final_checkpoint(full_dir, resumed_dir)
+
+
+def test_tiered_nvme_sharded_zero2_single_hot_cache_and_resume(tmp_path: Path) -> None:
+    baseline_yaml = write_smoke_inputs(tmp_path)
+    full_cfg = _make_engram_config(
+        tmp_path,
+        baseline_yaml=baseline_yaml,
+        max_steps=4,
+        checkpoint_every=2,
+        memory_storage="tiered_nvme",
+        memory_storage_dtype="bf16",
+        optimizer_name="muon_adamw",
+        master_weight_dtype="bf16_sr",
+        secondary_devices=(0,),
+        parallel_mode="zero2",
+        run_root=tmp_path / "sharded_full",
+        nvme_dir=tmp_path / "nvme_sharded_full",
+    )
+    full_id = train(full_cfg)
+    full_dir = tmp_path / "sharded_full" / full_id
+    step2_ckpt = next((full_dir / "checkpoints").glob("step_00000002_*"))
+
+    resumed_cfg = _make_engram_config(
+        tmp_path,
+        baseline_yaml=baseline_yaml,
+        max_steps=4,
+        checkpoint_every=2,
+        memory_storage="tiered_nvme",
+        memory_storage_dtype="bf16",
+        optimizer_name="muon_adamw",
+        master_weight_dtype="bf16_sr",
+        secondary_devices=(0,),
+        parallel_mode="zero2",
+        run_root=tmp_path / "sharded_resume",
+        nvme_dir=tmp_path / "nvme_sharded_resumed",
+    )
+    resumed_id = train(resumed_cfg, resume=step2_ckpt)
+    resumed_dir = tmp_path / "sharded_resume" / resumed_id
+    _assert_bit_exact_final_checkpoint(full_dir, resumed_dir)
+
+
+def test_40b_tiered_nvme_inspect_memory_and_preflight(tmp_path: Path) -> None:
+    """40B-parameter Engram config inspects without allocation and stays inside 84 GiB RAM."""
+    base = load_config(Path("configs/smoke_memory_cpu.yaml")).model_dump(mode="json")
+    # 2 sites x (2 orders x 8 heads = 16 streams) = 32 tables x ~15,625,003 rows x 80 dim
+    # = ~40,000,000,000 Engram parameters!
+    sizes = list(engram_table_sizes(15_625_003, 32))
+    total_rows = sum(sizes)
+    engram_params = total_rows * 80
+    assert engram_params >= 40_000_000_000
+
+    base["model"].update(
+        vocab_size=32768,
+        hidden_dim=1024,
+        num_layers=12,
+        num_heads=16,
+        ffn_dim=2816,
+        memory="ngram",
+        memory_injection="after_block",
+        memory_block_index=None,
+        memory_block_indices=[2, 8],
+        memory_conv_kernel_size=4,
+        memory_ngram_orders=[2, 3],
+        memory_hash_heads=8,
+        memory_dim=80,
+        memory_table_size=sizes[0],
+        memory_table_sizes=sizes,
+        memory_storage="tiered_nvme",
+        memory_storage_dtype="fp8_e4m3_rowscale",
+        memory_nvme_dir=str(tmp_path / "nvme40b"),
+        memory_hot_cache_gib=16.0,
+        memory_io_mode="o_direct",
+    )
+    base["training"].update(
+        max_steps=1000,
+        max_tokens=10_000_000,
+        gradient_accumulation=4,
+    )
+    base["optimizer"] = {
+        "name": "muon_adamw",
+        "peak": 3e-4,
+        "floor": 3e-5,
+        "warmup_steps": 100,
+        "weight_decay": 0.01,
+        "memory_table_optimizer": "sparse_row_adagrad",
+    }
+    base["runtime"].update(
+        backend="xpu",
+        precision="bf16",
+        master_weight_dtype="bf16_sr",
+        secondary_device_indices=[1, 2, 3],
+        parallel={"mode": "zero2"},
+    )
+    cfg = RunConfig.model_validate(base)
+    inv = parameter_inventory(cfg)
+    assert inv.memory_table == engram_params
+    assert inv.total > 40_000_000_000
+
+    report = inspection_report(cfg)
+    assert report["memory_storage"] == "tiered_nvme"
+    assert report["memory_storage_dtype"] == "fp8_e4m3_rowscale"
+    # FP8 rowscale NVMe footprint: 40B * 1B + 500M * 2B scale + 500M * 4B Adagrad = ~40.05 GiB.
+    expected_nvme = engram_params + total_rows * 2 + total_rows * 4
+    assert report["engram_nvme_bytes"] == expected_nvme
+    assert 38 * 1024**3 <= report["engram_nvme_bytes"] <= 43 * 1024**3
+
+    xpu_runtime = RuntimeInfo(
+        engine="pytorch",
+        backend="xpu",
+        torch_device="xpu",
+        device_index=0,
+        device_name="Intel Arc Pro B70",
+        physical_device_id=None,
+        framework_version="2.10.0",
+        runtime_version=None,
+        driver_version=None,
+        os="linux",
+        system_total_bytes=84 * 1024**3,
+        system_available_bytes=72 * 1024**3,
+        device_total_bytes=32 * 1024**3,
+        device_free_bytes=30 * 1024**3,
+        device_recommended_bytes=None,
+        measurement_source="test",
+        measured_at="2026-11-28T00:00:00Z",
+        precision_capabilities=("bf16", "fp32"),
+    )
+    est = estimate_memory(cfg, xpu_runtime, inv)
+    # 0 GPU table/gradient/moment bytes for the 40B NVMe tables!
+    dense_params = inv.total - engram_params
+    assert est.resident_weights_bytes == dense_params * 2
+    assert est.optimizer_bytes < 4 * 1024**3
+    assert est.nvme_engram_bytes == expected_nvme
+    # Strictly bounded host RAM: 16 GiB hot cache + ~62.5 MiB bitmap << 84 GiB!
+    expected_bitmap = (total_rows + 7) // 8
+    assert est.host_engram_cache_bytes == 16 * 1024**3 + expected_bitmap
+    assert est.host_engram_cache_bytes < 17 * 1024**3
+
+    # Also verify preflight _tiered_nvme_check runs cleanly and reports exact figures.
+    from klab.preflight import _tiered_nvme_check
+
+    check = _tiered_nvme_check(SimpleNamespace(config=cfg))
+    assert check is not None
+    assert check["evidence"]["nvme_required_bytes"] == expected_nvme
+    assert (
+        check["evidence"]["host_cache_and_bitmap_bytes"] == est.host_engram_cache_bytes
+    )
+
+    # Verify validate_offload_headroom charges <=32 MiB NVMe stream buffer, NOT 2 * 40 GiB.
+    headroom = validate_offload_headroom(cfg, xpu_runtime, est)
+    assert headroom is not None
+    assert headroom["checkpoint_staging_bytes"] < 6 * 1024**3
+
+    # Verify named_tensor_inventory marks tiered_nvme tables with offloaded_storage.
+    tensors = named_tensor_inventory(
+        cfg.model, cfg.attention, sparse_engram=cfg.uses_sparse_engram
+    )
+    assert tensors["memory.table.weight"].offloaded_storage == "tiered_nvme"
+    assert tensors["memory.table.weight"].dtype == "float8_e4m3fn"
+    assert tensors["memory.table.weight"].sparse_row_adagrad is True
+    assert not sparse_device_engram_tables(torch.nn.Linear(2, 2))

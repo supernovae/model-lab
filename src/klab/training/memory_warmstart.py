@@ -12,6 +12,7 @@ import torch
 from torch import Tensor
 
 from klab.config.models import RunConfig
+from klab.model.engram_nvme import engram_runtime_context
 from klab.model.inspection import named_tensor_inventory
 from klab.model.memory import build_token_memory
 from klab.model.transformer import initialize_module
@@ -35,6 +36,13 @@ _TOKEN_MEMORY_FIELDS = frozenset(
         "memory_padding_token_id",
         "memory_independent_init",
         "memory_gate_transform",
+        "memory_storage",
+        "memory_storage_dtype",
+        "memory_nvme_dir",
+        "memory_hot_cache_gib",
+        "memory_hot_cache_sizing_path",
+        "memory_io_mode",
+        "memory_prefetch_lookahead",
     }
 )
 
@@ -106,6 +114,7 @@ def migrate_dense_to_ngram(
         target.model,
         target.attention,
         trainable_parameters=target.training.trainable_parameters,
+        sparse_engram=target.uses_sparse_engram,
     )
     blocks = getattr(target.model, "memory_block_indices", ())
     ports = [
@@ -139,7 +148,11 @@ def migrate_dense_to_ngram(
     # initialization according to memory size. Constructors retain their normal
     # convolution initialization; only the value/output projection is zeroed.
     weights = dict(source_weights)
-    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+    with (
+        torch.random.fork_rng(devices=[]),
+        torch.device("cpu"),
+        engram_runtime_context(sparse_row_adagrad=target.uses_sparse_engram),
+    ):
         torch.random.default_generator.manual_seed(target.seed)
         for prefix, block in ports:
             memory = build_token_memory(target.model, block_index=block)

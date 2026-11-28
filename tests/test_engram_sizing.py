@@ -169,7 +169,12 @@ def test_cli_reads_a_prepared_root_and_refuses_out_of_vocabulary_ids(tmp_path):
     assert "outside the model vocabulary" in refused.stderr
 
 
-def _memory_config(sizes, multiplier=1.0, memory="ngram"):
+def _memory_config(
+    sizes,
+    multiplier=1.0,
+    memory="ngram",
+    memory_table_optimizer="sparse_row_adagrad",
+):
     from pathlib import Path
 
     from klab.config.loading import load_config
@@ -183,7 +188,10 @@ def _memory_config(sizes, multiplier=1.0, memory="ngram"):
         }
     )
     optimizer = config.optimizer.model_copy(
-        update={"memory_table_lr_multiplier": multiplier}
+        update={
+            "memory_table_lr_multiplier": multiplier,
+            "memory_table_optimizer": memory_table_optimizer,
+        }
     )
     return config.model_copy(update={"model": model, "optimizer": optimizer})
 
@@ -191,8 +199,21 @@ def _memory_config(sizes, multiplier=1.0, memory="ngram"):
 def test_inspect_advises_on_small_unmeasured_tables_without_refusing():
     from klab.model.inspection import memory_advisories
 
-    small = {
+    # Default sparse_row_adagrad already defaults to 5x LR and 0 weight decay.
+    sparse_small = {
         n["code"]: n for n in memory_advisories(_memory_config([257, 263, 269, 271]))
+    }
+    assert set(sparse_small) == {
+        "memory_tables_small_for_vocabulary",
+        "memory_tables_never_measured",
+    }
+
+    # Explicit dense AdamW opt-in at 1x LR still emits the optimizer defaults note.
+    small = {
+        n["code"]: n
+        for n in memory_advisories(
+            _memory_config([257, 263, 269, 271], memory_table_optimizer="adamw")
+        )
     }
     assert set(small) == {
         "memory_tables_small_for_vocabulary",
@@ -203,7 +224,12 @@ def test_inspect_advises_on_small_unmeasured_tables_without_refusing():
     assert "unmeasured" in small["memory_tables_never_measured"]["message"]
 
     sizes = engram_table_sizes(10_007, 4)  # at least 17.5 rows per vocabulary entry
-    large = {n["code"] for n in memory_advisories(_memory_config(sizes, 5.0))}
+    large = {
+        n["code"]
+        for n in memory_advisories(
+            _memory_config(sizes, 5.0, memory_table_optimizer="adamw")
+        )
+    }
     assert large == {"memory_tables_never_measured"}
 
     assert memory_advisories(_memory_config([257], memory="none")) == []

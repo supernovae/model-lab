@@ -40,6 +40,7 @@ from klab.address_hash import (
 DEFAULT_MAX_TOKENS = 1 << 25
 DEFAULT_BLOCKS = 64
 DEFAULT_LADDER = tuple(1 << power for power in range(14, 25))
+DEFAULT_HOT_ROWS_LIMIT = 4096
 TOP_COUNTS = (1_000, 10_000, 100_000, 1_000_000)
 PREFIX_FRACTIONS = (8, 4, 2, 1)
 # Adam keeps two fp32 moments; the gradient and weights are fp32 as well.
@@ -254,7 +255,7 @@ def count_orders(
 
 
 def head_statistics(
-    stream: OrderCounts, prime: int
+    stream: OrderCounts, prime: int, *, hot_rows_limit: int = 0
 ) -> tuple[dict, np.ndarray, np.ndarray]:
     """Measured collision statistics of one table; also returns per-ngram flags."""
     rows = engram_address_finish(stream.keys, prime)
@@ -266,7 +267,7 @@ def head_statistics(
     tokens = stream.tokens
     distinct = stream.distinct
     occupied = int(np.count_nonzero(distinct_per_row))
-    stats = {
+    stats: dict = {
         "rows": prime,
         "occupancy": occupied / prime,
         "expected_occupancy": 1 - (1 - 1 / prime) ** distinct,
@@ -276,15 +277,35 @@ def head_statistics(
         "mean_purity": float((stream.counts * purity).sum() / tokens),
         "largest_row_share": float(load.max() / tokens),
     }
+    if hot_rows_limit > 0 and occupied > 0:
+        nonzero_rows = np.flatnonzero(load > 0)
+        nonzero_loads = load[nonzero_rows]
+        k = min(len(nonzero_rows), hot_rows_limit)
+        if k < len(nonzero_rows):
+            top_idx = np.argpartition(nonzero_loads, -k)[-k:]
+            top_idx = top_idx[np.argsort(nonzero_loads[top_idx])[::-1]]
+        else:
+            top_idx = np.argsort(nonzero_loads)[::-1]
+        top_rows = nonzero_rows[top_idx]
+        top_loads = nonzero_loads[top_idx]
+        stats["hot_rows_coverage"] = float(top_loads.sum() / tokens)
+        stats["hot_rows"] = [
+            {"row": int(r), "share": float(w / tokens)}
+            for r, w in zip(top_rows, top_loads, strict=True)
+        ]
     return stats, shared, clobbered
 
 
-def evaluate_table(stream: OrderCounts, primes: Sequence[int]) -> dict:
+def evaluate_table(
+    stream: OrderCounts, primes: Sequence[int], *, hot_rows_limit: int = 0
+) -> dict:
     """Per-head and all-heads statistics for the heads of one order."""
     heads = []
     shared_all = clobbered_all = None
     for prime in primes:
-        stats, shared, clobbered = head_statistics(stream, prime)
+        stats, shared, clobbered = head_statistics(
+            stream, prime, hot_rows_limit=hot_rows_limit
+        )
         heads.append(stats)
         shared_all = shared if shared_all is None else shared_all & shared
         clobbered_all = (
@@ -318,6 +339,8 @@ def parameter_cost(
         "parameters": parameters,
         "weight_gib_fp32": parameters * 4 / 1024**3,
         "training_state_gib": parameters * TRAINING_BYTES_PER_PARAMETER / 1024**3,
+        "sparse_device_gib": (parameters * 2 + rows * 4) / 1024**3,
+        "tiered_nvme_fp8_gib": (parameters + rows * 6) / 1024**3,
         "share_of_model": None if not total else parameters / total,
     }
 
@@ -344,6 +367,7 @@ def analyze(
     candidates: Sequence[int] = DEFAULT_LADDER,
     max_clobbered: float = 0.25,
     target_tokens: int | None = None,
+    hot_rows_limit: int = DEFAULT_HOT_ROWS_LIMIT,
 ) -> dict:
     """Report statistics for every site, order and candidate table size."""
     candidate_sizes = sorted(set(candidates))
@@ -371,7 +395,10 @@ def analyze(
             if setup.configured_sizes:
                 start = site_index * setup.streams + stream_index * setup.heads
                 primes = setup.configured_sizes[start : start + setup.heads]
-                row = {"requested": None, **evaluate_table(stream, primes)}
+                row = {
+                    "requested": None,
+                    **evaluate_table(stream, primes, hot_rows_limit=hot_rows_limit),
+                }
                 row["rows"] = sum(primes)
                 if projected:
                     row["projected_shared_all_heads"] = projected_shared(
@@ -649,6 +676,7 @@ def _handle(args: argparse.Namespace) -> None:
             candidates=args.sizes or DEFAULT_LADDER,
             max_clobbered=args.max_clobbered,
             target_tokens=args.target_tokens,
+            hot_rows_limit=args.hot_rows_limit,
         )
         report["source"] = {"tokens": str(args.tokens), **prepared_binding(args.tokens)}
         if args.output is not None:
@@ -691,6 +719,12 @@ def register_parser(data_commands: argparse._SubParsersAction) -> None:
         help="training tokens, to project distinct n-grams with a Heaps fit",
     )
     command.add_argument("--max-clobbered", type=float, default=0.25)
+    command.add_argument(
+        "--hot-rows-limit",
+        type=int,
+        default=DEFAULT_HOT_ROWS_LIMIT,
+        help="top Zipfian row IDs per configured head exported for tiered_nvme hot-cache seeding",
+    )
     command.add_argument(
         "--output",
         type=Path,
