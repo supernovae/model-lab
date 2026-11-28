@@ -2941,6 +2941,47 @@ pass still hashed every file. These times cover inventory hashing.
 An unfinished file repeats as a whole, so production restart cost
 still depends on the largest in-flight file. [#450](https://github.com/supernovae/model-lab/issues/450)
 
+##### Retained Workshop inventory recovery
+
+On November 28, 2026, the retained Workshop pretraining release
+`2bc68a80c4853fbcf9b3362b0d166147fbf41a55e824c8f5bbddfea566decc7a`
+contained 20,869,920 documents and 390.03 GB of declared members. Its pinned
+manifest SHA-256 was
+`aa0275b71c7f8cd6f17ad2f57a805434cb19be9d4187fc14528827e35f294d26`.
+The manifest inventory pass checked 308.49 GB, including the manifest bytes.
+Stage outputs are verified in a separate phase.
+
+The input was on ext4 over NVMe, with the progress journal in private ZFS
+scratch and four hash workers. Each trial used receipt-backed mode. The
+full inventory comparison used an empty proof domain outside the release
+root to measure a complete byte scan. The recovery trials used a fresh
+private namespace under the owning work root. The OS cache was left in
+place between attempts.
+
+SIGTERM interrupted the recovery trial after it processed 225.03 GB, when
+four file receipts covering 120.14 GB were durable. They covered the
+release's spans, document lineage, TRAIN view and TRAIN view lineage.
+The retry reused all four. The unfinished 188.23 GB document file had no
+receipt, so the retry hashed it from byte zero, repeating about 105 GB.
+This is the largest individual inventory recovery unit in this release.
+The trials wrote only to dedicated scratch and proof paths.
+
+| Inventory attempt | Wall time | CPU time | Process reads | NVMe reads | Verified bytes reused | Peak observed RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full scan | 255.2 s | 168.4 s | 308.53 GB | 308.53 GB | 0 GB | 172.1 MiB |
+| Interrupted scan | 151.7 s | 125.3 s | 225.08 GB | 214.77 GB | 0 GB | 147.4 MiB |
+| Retry | 191.3 s | 99.8 s | 188.39 GB | 173.79 GB | 120.14 GB | 115.0 MiB |
+
+The retry avoided 38.9% of the inventory's hashing work. Across both
+recovery attempts, the verifier hashed 413.38 GB, including the repeated
+105 GB. These were single runs under the host's existing cache conditions.
+The NVMe column uses whole-device read counters.
+
+The measurement stops at stage verification. It establishes SHA-256
+inventory recovery on this retained release. Stage replay, source checks,
+row and lineage replay, freeze and export remain separate acceptance work
+under [#485](https://github.com/supernovae/model-lab/issues/485).
+
 #### Stage output verification measurements
 
 Stage verification reads line-aligned ranges for canonical JSON validation,
@@ -4632,16 +4673,27 @@ An experimental full-audit run with coalescing enabled fetched the same
 9.40 GB from storage and took 49.69 s versus 49.11 s with per-row reads on the
 million-document fixture below. Coalescing is used for mixture encoding.
 
-The Linux audit benchmark runs the normal `corpus audit` command with a
-private proof store, first with `--cold` and then allowing receipt reuse.
-Give it the path of an existing release and a new results directory on the
-desired scratch filesystem. Results include elapsed time, CPU time, maximum
-individual process RSS, Linux I/O counters, the audit digest, and the final
-replay journal sample when one was written.
+The Linux audit benchmark runs the same release verifier as `corpus audit`,
+first with cold verification and then allowing receipt reuse. Give it the
+path of an existing release and a new results directory on the desired
+scratch filesystem. Results include elapsed time, CPU time, maximum
+individual process RSS, Linux I/O counters and the audit digest. When the
+verifier writes a progress journal, the report includes its last sample and
+wall time, processed bytes, reused bytes and documents for each phase.
+The benchmark times the verifier call directly.
 
 ```sh
 uv run --locked --no-sync python benchmarks/corpus_release_audit.py RELEASE RESULTS --workers 4
 ```
+
+Pass `--proof-work-root WORK_ROOT` to measure with the release inside its
+owning proof domain. The benchmark creates a private receipt namespace in
+that root and a separate signing key under `RESULTS`. By default
+`RESULTS/proofs` is the proof domain, which supports whole-release
+receipts. File-level receipts require both the proof namespace and the
+file to be inside the selected domain. For interrupted audits, keep the
+same work root and scratch path across attempts and use receipt-backed
+mode from the start. An explicit cold audit ignores prior evidence.
 
 Pass `--sample-scratch 0.2` to also sample named scratch and unlinked regular
 files held open by the audit process tree. The report gives individual peaks,
