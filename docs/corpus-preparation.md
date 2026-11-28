@@ -2503,11 +2503,19 @@ klab --work-dir WORK corpus audit RELEASE --scratch-dir /fast/disk --workers 16
   edit that restores the modification time still changes ctime), when the
   verifier changed, when the receipt does not carry this host's key, or when a
   file has another hard link or is writable by others. The verifier digest
-  includes `corpus.release`, its scoped Corpus imports and shared verification
-  and rendering helpers. A change to any of those inputs refreshes the
-  affected receipts on next use. Run-report and dashboard presentation live
-  outside these scopes, so editing their context-extension display can reuse
-  the same Corpus receipts.
+  includes `corpus.release`, its scoped Corpus imports and shared verification,
+  schema and rendering helpers. Export also binds the dataset and tokenizer
+  validators and the config loader. An export opened by receipt still parses
+  the full run config using the current schema and checks its dataset and
+  vocabulary against the export. Model and optimizer schema edits can reuse
+  the release and export receipts. The tokenizer, mixture and prepared-data
+  receipts also bind data schemas independently. Full staging keeps its run
+  schema dependency because it verifies model and runtime settings too.
+
+  The change to verifier scope refreshes existing affected receipts on their
+  next use. Published releases and exports retain their identities. Existing
+  native mixtures can use `verify-mixture --reseal` to refresh their proof.
+  Preparation code uses a new cache identity on this revision.
   Receipts trust the filesystem's own metadata and the key under your
   configuration directory: they are not protection against an account that can
   write both. `--cold` (also on `acquire` and `build`) ignores receipts, verifies
@@ -4650,6 +4658,25 @@ Process reads for verification fell from 229 MB to 1.4 MB. These runs
 measure export creation and verification. Production-scale and slower
 storage measurements remain open.
 [#450](https://github.com/supernovae/model-lab/issues/450)
+
+#### Receipt reuse after a model-only edit
+
+Two local NVMe fixtures published a release and an LM export. A separate
+process opened each release and checked the exported dataset. Then a Lab
+source edit added an upper bound to the AdamW peak learning-rate validator.
+The fixture's run config passed both versions. The old and new verifier
+ran on the same inputs with warm filesystem caches. Each cell is one trial.
+
+| Declared release bytes | Before scoping, after the edit | One-time refresh on upgrade | After scoping, after the edit |
+| ---: | ---: | ---: | ---: |
+| 153 MB | 2.49 s, 730 MB read | 2.48 s, 730 MB read | 0.33 s, 5.81 MB read |
+| 611 MB | 6.54 s, 2.56 GB read | 7.08 s, 2.94 GB read | 0.41 s, 6.59 MB read |
+
+Counts are process logical reads. All trials reported zero device reads.
+Release IDs and export bindings matched. After scoping, both verifier keys
+survived the optimizer edit. In a separate check a dataset-schema change
+refreshed the export receipt and reused the release receipt. The
+completed-preparation producer key matched the baseline across this change.
 
 For repeated export creation, the following local measurements used built
 and frozen synthetic LM corpora, one worker and warm signed receipts.

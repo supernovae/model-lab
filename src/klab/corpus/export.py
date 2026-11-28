@@ -16,8 +16,9 @@ from typing import TYPE_CHECKING
 import yaml
 
 from klab.canonical import canonical_digest, canonical_json
+from klab.config.data import DatasetConfig, TokenizerTrainConfig
 from klab.config.loading import load_config, load_tokenizer_config
-from klab.config.models import DatasetConfig, RunConfig, TokenizerTrainConfig
+from klab.config.models import RunConfig
 from klab.corpus.release_receipt import Untrustable, stat_index, verifier_digest
 from klab.corpus.release_verify import current_settings
 from klab.corpus.shards import declare_stage, plan_ranges, run_sharded
@@ -577,10 +578,12 @@ def authenticate_release_export(
     sidecar = export_dir / "export.json"
 
     def reused() -> dict[str, object]:
-        # A receipt vouches for the export directory, not for a caller's dataset.
-        if load_config(export_dir / "run.yaml").dataset != dataset:
-            raise ValueError("corpus export generated dataset mismatch")
-        return _export_binding(json.loads(sidecar.read_bytes()))
+        # Apply the current run schema even when the expensive corpus checks
+        # were receipted. The receipt binds the exact run.yaml bytes.
+        export = json.loads(sidecar.read_bytes())
+        run = load_config(export_dir / "run.yaml")
+        _require_run_binding(run, dataset, export["vocab_size"])
+        return _export_binding(export)
 
     with _verification_operation():
         dependencies = _export_receipt_dependencies(export_dir, release_dir)
@@ -613,6 +616,13 @@ def _export_binding(export: dict[str, object]) -> dict[str, object]:
         "license_report_sha256": export["license_report_sha256"],
         "export_sha256": hashlib.sha256(canonical_json(export) + b"\n").hexdigest(),
     }
+
+
+def _require_run_binding(
+    run: RunConfig, dataset: DatasetConfig, vocab_size: int
+) -> None:
+    if run.dataset != dataset or run.model.vocab_size != vocab_size:
+        raise ValueError("corpus export generated dataset or vocabulary mismatch")
 
 
 def _verify_release_export_cold(
@@ -693,10 +703,9 @@ def _verify_export_members(
             raise ValueError(f"corpus export config changed: {name}")
     exported_run = load_config(export_dir / "run.yaml")
     exported_tokenizer = load_tokenizer_config(export_dir / "tokenizer.yaml")
+    _require_run_binding(exported_run, dataset, request["vocab_size"])
     if (
-        exported_run.dataset != dataset
-        or exported_tokenizer.dataset != dataset
-        or exported_run.model.vocab_size != request["vocab_size"]
+        exported_tokenizer.dataset != dataset
         or exported_tokenizer.vocab_size != request["vocab_size"]
         or exported_tokenizer.min_frequency != request.get("min_frequency", 1)
     ):

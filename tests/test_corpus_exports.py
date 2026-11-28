@@ -132,6 +132,7 @@ def test_export_seals_immutable_inputs_before_first_verification(
     frozen_sample: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from klab.corpus import export
+    from klab.corpus.release_receipt import verifier_digest
     from klab.verification_proofs import verification_options
 
     release, _ = frozen_sample
@@ -158,6 +159,43 @@ def test_export_seals_immutable_inputs_before_first_verification(
             path.write_bytes(b"derived output")
         assert verify_release_export(dataset, **options) == binding
         assert len(checks) == 0
+
+        from klab.config import models
+
+        model_source = Path(models.__file__)
+        read_bytes = Path.read_bytes
+        release_key = verifier_digest("release")
+        try:
+            with monkeypatch.context() as edited:
+                edited.setattr(
+                    Path,
+                    "read_bytes",
+                    lambda path: (
+                        read_bytes(path)
+                        + (b"\n# edited model config" if path == model_source else b"")
+                    ),
+                )
+                verifier_digest.cache_clear()
+                assert verifier_digest("release") == release_key
+                assert verify_release_export(dataset, **options) == binding
+
+                # A warm export still applies the current full run schema and
+                # checks its resolved vocabulary against the receipt.
+                run = load_config(exported / "run.yaml")
+                edited.setattr(
+                    export,
+                    "load_config",
+                    lambda path: run.model_copy(
+                        update={
+                            "model": run.model.model_copy(update={"vocab_size": 301})
+                        }
+                    ),
+                )
+                with pytest.raises(ValueError, match="dataset or vocabulary mismatch"):
+                    verify_release_export(dataset, **options)
+                assert len(checks) == 0
+        finally:
+            verifier_digest.cache_clear()
 
         def unexpected_payload_scan(*args, **kwargs):
             pytest.fail("authenticated export repeated a payload scan")

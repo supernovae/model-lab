@@ -491,12 +491,13 @@ NOT_VERIFICATION = frozenset({"corpus.cli", "corpus.measurement"})
 # digested but not followed: their lazy imports reach the whole program.
 SHARED = (
     "canonical",
-    "config.models",
+    "config.schema",
     "safe_io",
     "training.manifest",
     "verification_proofs",
     "verifier_authority",
 )
+DATA_CONFIG_MODULES = ("config.data", "chat_template")
 CHAT_RENDERER_MODULES = ("data.conversations", "chat_template", "evaluation.chat")
 _TOKENIZER_CORPUS = ("corpus.release", "corpus.export", "corpus.tokenizer_bakeoff")
 _PREPARED_DATA = ("data.verification", "data.packing")
@@ -511,6 +512,7 @@ _SCOPES: dict[str, dict[str, tuple[str, ...]]] = {
         "data": _PREPARED_DATA,
         "leaves": (
             *SHARED,
+            *DATA_CONFIG_MODULES,
             "experiments.artifacts",
             "memory_tokenizer",
             "address_hash",
@@ -526,6 +528,7 @@ _SCOPES: dict[str, dict[str, tuple[str, ...]]] = {
         "data": (*_PREPARED_DATA, *_TOKENIZER_DATA, "data.encoding"),
         "leaves": (
             *SHARED,
+            "config.models",
             "experiments.artifacts",
             "config.loading",
             "memory_tokenizer",
@@ -561,6 +564,7 @@ _SCOPES["selected_mixture"] = {
     "data": _PREPARED_DATA,
     "leaves": (
         *SHARED,
+        *DATA_CONFIG_MODULES,
         "corpus.mixture_projection",
         "corpus.mixture_transfer",
         "corpus.mixture_schedule",
@@ -578,6 +582,10 @@ def scoped_modules(
     leaves: tuple[str, ...] = (),
 ) -> dict[str, str]:
     """Digests of the corpus and data import closures plus the shared leaf modules."""
+    if "config.loading" in leaves:
+        # A Corpus config reader depends on the data schema and renderer.
+        # Full run validation is applied when reading a generated run config.
+        leaves += DATA_CONFIG_MODULES
     return {
         **local_import_closure(corpus, within="corpus", exclude=NOT_VERIFICATION),
         **local_import_closure(data, within="data"),

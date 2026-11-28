@@ -14,7 +14,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from klab.canonical import canonical_digest, canonical_json
-from klab.config.models import DatasetConfig, TokenizerTrainConfig
+from klab.config.data import DatasetConfig, TokenizerTrainConfig
 from klab.corpus.jsonl_records import iter_rows
 from klab.corpus.release import ReleaseReader, open_release, resolve_release_reference
 from klab.data.tokenizer import (

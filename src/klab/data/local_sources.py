@@ -23,7 +23,7 @@ from klab.verification_proofs import (
 from klab.verifier_authority import scoped_modules, verifier_authority
 
 if TYPE_CHECKING:
-    from klab.config.models import DatasetConfig
+    from klab.config.data import DatasetConfig
     from klab.corpus.export import AuthenticatedExport
     from klab.data.preparation_telemetry import PreparationTelemetry
 
