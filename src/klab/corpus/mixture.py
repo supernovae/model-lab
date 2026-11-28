@@ -24,8 +24,8 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from klab.canonical import canonical_digest, canonical_json
+from klab.config.data import DatasetConfig
 from klab.config.loading import load_tokenizer_config
-from klab.config.models import DatasetConfig
 from klab.corpus.inventory_digest import inventory_digest
 from klab.corpus.mixture_index import (
     MAX_RECEIPT_BYTES,

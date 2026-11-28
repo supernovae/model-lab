@@ -28,7 +28,8 @@ import torch
 from tokenizers import Tokenizer
 
 from klab.canonical import canonical_json
-from klab.config.models import DatasetConfig, RunConfig
+from klab.config.data import DatasetConfig
+from klab.config.models import RunConfig
 from klab.corpus.export import authenticate_release_export
 from klab.corpus.hash_checkpoints import CHECKPOINT_BYTES as MIXTURE_CHECKPOINT_BYTES
 from klab.corpus.hash_checkpoints import checkpoint_backend
@@ -249,10 +250,11 @@ def preparation_source_identity(inventory: dict[str, str] | None = None) -> str:
     inspect prepared data. Snapshot verification and all preparation modules
     (including newly added ones) remain fail-closed.
     """
+    config_modules = ("chat_template.py", "config/data.py", "config/schema.py")
     if inventory is None:
         root = Path(__file__).parents[1]
         paths = sorted((root / "data").glob("*.py"))
-        paths += [root / "config" / "models.py"]
+        paths.extend(root / name for name in config_modules)
         inventory = {str(path.relative_to(root)): _sha256(path) for path in paths}
     names = sorted(
         name
@@ -267,7 +269,7 @@ def preparation_source_identity(inventory: dict[str, str] | None = None) -> str:
             "data/loader_benchmark.py",
         }
     )
-    names.append("config/models.py")
+    names.extend(config_modules)
     return hashlib.sha256(
         canonical_json([(name, inventory[name]) for name in names])
     ).hexdigest()

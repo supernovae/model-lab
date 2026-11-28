@@ -301,9 +301,11 @@ A prepared directory is identified by the dataset declaration and the digests of
 its inputs, the complete tokenizer, the packing settings and the version of
 Lab's preparation code. Model shape, optimizer, batch sizes, worker counts and
 file locations are not part of it, so models of different sizes share prepared
-data. Changing any input, the tokenizer or Lab's preparation code produces a new
-directory. Coverage and loader benchmark edits are outside the preparation
-fingerprint.
+data. Changing an input, the tokenizer or Lab's preparation code produces a
+new directory. The preparation fingerprint includes the dataset and
+tokenizer schemas and their renderer. Architecture and optimizer schema edits
+can reuse the same directory when the resolved packing settings agree.
+Coverage and loader benchmarks also use the existing cache identity.
 
 To copy prepared data to another disk, copy the whole directory, manifest
 included, and point the config's `cache_dir` at the new location. Lab verifies

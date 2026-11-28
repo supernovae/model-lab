@@ -55,7 +55,12 @@ def test_writer_changes_and_model_scaling_reuse_relocated_arrays(
     original_hash = packing._sha256
 
     def changed_writer(path):
-        return "f" * 64 if path.name == "snapshot_writer.py" else original_hash(path)
+        if path.name == "snapshot_writer.py" or path.parts[-2:] == (
+            "config",
+            "models.py",
+        ):
+            return "f" * 64
+        return original_hash(path)
 
     monkeypatch.setattr(packing, "_sha256", changed_writer)
 
@@ -90,6 +95,7 @@ def test_writer_changes_and_model_scaling_reuse_relocated_arrays(
         "encoding.py",
         "packing.py",
         "tokenizer.py",
+        "config/data.py",
     ],
 )
 def test_semantic_source_changes_invalidate_preparation(tmp_path, monkeypatch, module):
@@ -100,7 +106,9 @@ def test_semantic_source_changes_invalidate_preparation(tmp_path, monkeypatch, m
     monkeypatch.setattr(
         packing,
         "_sha256",
-        lambda path: "e" * 64 if path.name == module else original_hash(path),
+        lambda path: (
+            "e" * 64 if path.as_posix().endswith("/" + module) else original_hash(path)
+        ),
     )
     changed = packing.prepare_data(configured, tokenizer)
     assert changed.root != prepared.root
@@ -130,7 +138,12 @@ def test_content_inputs_invalidate_preparation(tmp_path, change):
 
 
 def test_unknown_data_implementation_is_fail_closed():
-    inventory = {"config/models.py": "a", "data/packing.py": "b"}
+    inventory = {
+        "config/data.py": "a",
+        "config/schema.py": "b",
+        "chat_template.py": "c",
+        "data/packing.py": "d",
+    }
     baseline = packing.preparation_source_identity(inventory)
     assert (
         packing.preparation_source_identity({**inventory, "data/new_transform.py": "c"})

@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, BinaryIO, NamedTuple
 from tokenizers import Tokenizer
 
 from klab.canonical import canonical_json
-from klab.config.models import TokenizerTrainConfig
+from klab.config.data import TokenizerTrainConfig
 from klab.corpus import release_verify
 from klab.corpus.mixture import validate_source_strata
 from klab.corpus.mixture_index import MAX_ROW_BYTES

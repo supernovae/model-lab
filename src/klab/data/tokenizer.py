@@ -19,7 +19,8 @@ from tokenizers.models import BPE
 from tokenizers.pre_tokenizers import ByteLevel
 from tokenizers.trainers import BpeTrainer
 
-from klab.config.models import DatasetConfig, RunConfig, TokenizerTrainConfig
+from klab.config.data import DatasetConfig, TokenizerTrainConfig
+from klab.config.models import RunConfig
 from klab.corpus.export import authenticate_release_export
 from klab.corpus.shards import Single, declare_stage
 from klab.data.datasets import iter_documents

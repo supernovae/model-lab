@@ -9,7 +9,8 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ValidationError
 
-from klab.config.models import RunConfig, TokenizerTrainConfig
+from klab.config.data import TokenizerTrainConfig
+from klab.config.models import RunConfig
 
 _PATH_KEYS = {
     "path",

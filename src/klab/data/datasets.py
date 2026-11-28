@@ -8,7 +8,7 @@ from typing import Any
 
 from datasets import load_dataset
 
-from klab.config.models import DatasetConfig
+from klab.config.data import DatasetConfig
 from klab.data.chat_recall import iter_chat_recall
 from klab.data.conversations import iter_conversations, iter_preference_pairs
 from klab.data.engram_recall import iter_engram_recall

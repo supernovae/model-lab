@@ -49,6 +49,7 @@ def _edited(monkeypatch: pytest.MonkeyPatch, *relative: str) -> None:
         ("tokenizer", "data/tokenizer.py"),
         ("prepared_data", "data/packing.py"),
         ("prepared_array", "data/verification.py"),
+        ("selected_mixture", "config/data.py"),
         ("stage_bundle", "staging.py"),
         ("stage_inventory_file", "data/encoding.py"),
     ],
@@ -67,3 +68,20 @@ def test_receipt_keys_ignore_unrelated_modules_and_follow_relevant_ones(
     assert authority.verifier_authority(kind, 1)["sha256"] == before
     _edited(monkeypatch, relevant)
     assert authority.verifier_authority(kind, 1)["sha256"] != before
+
+
+def test_model_only_edits_leave_data_receipts_reusable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = (
+        "tokenizer",
+        "native_mixture",
+        "prepared_data",
+        "prepared_array",
+        "selected_mixture",
+        "stage_bundle",
+    )
+    before = {kind: authority.verifier_authority(kind, 1)["sha256"] for kind in keys}
+    _edited(monkeypatch, "config/models.py")
+    after = {kind: authority.verifier_authority(kind, 1)["sha256"] for kind in keys}
+    assert {kind for kind in keys if before[kind] != after[kind]} == {"stage_bundle"}
