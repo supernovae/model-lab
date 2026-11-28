@@ -27,7 +27,7 @@ import yaml
 from corpus_fixtures import serve_pinned_acquisition as _serve_pinned
 from corpus_fixtures import write_acquisition_recipe as _fixture
 
-from klab.canonical import canonical_digest
+from klab.canonical import canonical_digest, canonical_json
 from klab.corpus.acquisition import (
     acquire,
     declaration_sha256,
@@ -717,8 +717,20 @@ def test_reacquire_reads_advisory_lock_once_and_can_fall_back(
 def test_hf_declaration_hash_and_receipt_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    content = b'{"text":"one"}\n'
-    recipe = _bounded_hf_fixture(tmp_path, content, "default/train/data.jsonl", rows=1)
+    from klab.corpus.bounded_metadata import metadata_operation
+    from klab.verification_proofs import verification_options
+
+    rows = 640  # Cross both the JSON read window and the scratch batch boundaries.
+    content = b'{"text":"one"}\n' * rows
+    recipe = _bounded_hf_fixture(
+        tmp_path, content, "default/train/data.jsonl", rows=rows
+    )
+    source_path = recipe.parent / "sources/one.yaml"
+    declaration = yaml.safe_load(source_path.read_text())
+    spec = declaration["acquisition"]
+    spec.update(max_rows=rows, max_bytes=rows * 1024)
+    spec["bounded_shards"][0].update(hash_modulus=1, hash_remainders=[0])
+    _yaml(source_path, declaration)
     project = load_project(recipe)
     source = project.sources[0]
     full = source.model_dump(mode="json")
@@ -739,13 +751,38 @@ def test_hf_declaration_hash_and_receipt_reuse(
         ).hexdigest()
     )
     calls = _mock_hf_stream(monkeypatch, content)
-    first = acquire(project, tmp_path / "work")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "settings"))
+    work = tmp_path / "work"
+    first = acquire(project, work)
     manifest = verify_snapshot(first["sources"]["one"]["snapshot_path"])
     assert manifest["declaration_sha256"] == declaration_sha256(source)
     assert "transport_budget" not in manifest["retrieval"]
     assert "row_encoding" not in manifest["retrieval"]
-    assert acquire(project, tmp_path / "work") == first
+    assert acquire(project, work) == first
     assert len(calls) == 1
+
+    options = verification_options(work)
+    selected = first["sources"]["one"]["receipt"]["retrieval"]["shards"][0][
+        "selected_rows"
+    ]
+    assert len(selected) == rows
+    # The lock and manifest contain the same rows. One bounded scratch copy fits.
+    with metadata_operation(work / "metadata-scratch", max_database_bytes=192 * 1024):
+        verified = verify_acquisition(project, work, **options)
+        assert verified == first
+        verified_rows = verified["sources"]["one"]["receipt"]["retrieval"]["shards"][0][
+            "selected_rows"
+        ]
+        assert verified_rows[256] == selected[256] and verified_rows[-1] == selected[-1]
+
+    lock_path = work / "corpora/example/acquisition.json"
+    selected[256], selected[257] = selected[257], selected[256]
+    lock_path.write_bytes(canonical_json(first))
+    with (
+        metadata_operation(work / "metadata-scratch"),
+        pytest.raises(ValueError, match="snapshot receipt mismatch"),
+    ):
+        verify_acquisition(project, work, **options)
 
 
 def test_warm_release_audit_requires_retained_subset_parent(

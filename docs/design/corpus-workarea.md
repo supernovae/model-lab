@@ -541,9 +541,8 @@ Acquisition now reads the advisory lock at most once and falls back to
 verified immutable snapshots if that read fails, including on memory
 exhaustion. Acquisition then reads and verifies the candidate lock before
 atomically publishing it. Independent audits verify the published lock. The
-peak RSS, physical I/O and time of reading the production lock remain
-unmeasured. Keep wide metadata and production measurements tracked in
-[#450](https://github.com/supernovae/model-lab/issues/450).
+[wide acquisition metadata trials](#wide-acquisition-metadata) measure
+the full lock read separately from the snapshot audit.
 
 The first retained-copy optimization used the final candidate-lock check
 for the origin recheck before publication. On ext4 over local NVMe,
@@ -617,6 +616,49 @@ derivation reduced payload bytes hashed from 48 MiB to 16 MiB. A retry from
 the body reduced that count from 50.74 MiB to 25.37 MiB. These counters cover
 SHA-256 reads in one source-step call. They exclude extraction reads and
 later verification in a separate command.
+
+#### Wide acquisition metadata
+
+The bounded metadata reader stores selected rows in ordered batches. A
+narrow digest index shares identical batches between the acquisition lock
+and snapshot manifests within one operation. The SQLite payload table uses
+integer row IDs and appends new batches in input order. Verification still
+checks exact input bytes, JSON validity, and row order. The batch store is
+disposable scratch.
+
+An independent acquisition-lock audit compared with `c171571f` used the
+retained 4.06 GB row shard. Each snapshot has a 223 MB manifest. Receipts
+were present for both snapshots before timing the warm runs. Both modes
+used the host page cache.
+
+| Verification mode | Storage | Logical reads before / after | Wall time before / after |
+| --- | --- | ---: | ---: |
+| Both snapshot receipts present | NVMe ext4 | 2.19 / 1.12 GB | 75.52 / 3.80 s |
+| Both snapshot receipts present | Rotational ZFS | 2.19 / 1.12 GB | 75.79 / 4.04 s |
+| Receipts disabled | NVMe ext4 | 9.86 / 8.80 GB | 79.75 / 6.81 s |
+
+The warm comparison uses one baseline run and the median of three new
+runs on each filesystem. The cold comparison uses one run per revision.
+Warm named SQLite scratch fell from 807 MB to 222 MB. Peak RSS stayed
+near 92 MiB. The same audit completed under a 384 MiB database cap on both
+filesystems. A Git control with 3,812 files read about 8.4 MB on both
+revisions and took about one second. The cold audit checked both payloads.
+Snapshot identities matched in every trial.
+
+A read-only parse of the full retained 4.12 GB lock covered 33 sources
+and 20,719,707 selected rows in 21.67 s. It read 4.42 GB logically, used
+4.15 GB of named SQLite scratch, and peaked at 25 MiB RSS. An initial
+layout that stored payloads in the digest index read 70.29 GB logically on
+the same lock. The final layout keeps wide payloads out of index probes.
+This full-lock trial used the host page cache and timed parsing and hashing
+the lock. A full audit also verifies the 33 source snapshots.
+
+Existing lock and snapshot files can be reused after upgrading. The
+changed snapshot, release, export, and tokenizer verifiers refresh affected
+host-local receipts on next use. Existing completed-local-preparation
+workflows can finish on their pinned checkout or republish their build with
+the current producer.
+[#485](https://github.com/supernovae/model-lab/issues/485)
 
 #### Interrupted transfer and file selection
 
