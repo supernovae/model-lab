@@ -23,7 +23,7 @@ from klab.safe_io import database_byte_cap, symlinked
 
 _MAX_INPUT_BYTES = 256 * 1024**2
 _STRING_SPECIAL = re.compile(rb'["\\]')
-_INVENTORY_READ_BYTES = 64 * 1024
+_METADATA_READ_BYTES = 64 * 1024
 # Acquisition emits these compact selected-row objects with sorted keys.
 # Requiring a comma leaves the final row and closing bracket to the JSON parser.
 _CANONICAL_SELECTED_ROWS = re.compile(
@@ -32,6 +32,8 @@ _CANONICAL_SELECTED_ROWS = re.compile(
 )
 _REUSED_INPUTS = 128
 _REUSED_HEADER_BYTES = 8 * 1024**2  # Eviction budget, not a workload/RSS limit.
+_SELECTION_BLOCK_ROWS = 256
+_SELECTION_BLOCK_BYTES = 256 * 1024
 
 
 def _fingerprint(info):
@@ -82,9 +84,7 @@ def _content_digest(stream, limit):
 def _metadata_view(value):
     """Fresh small headers, shared immutable row backing; never expand rows."""
     if isinstance(value, DiskRows):
-        result = DiskRows(value.store, value.identifier)
-        result._length = value._length
-        return result
+        return value.view()
     if isinstance(value, dict):
         return {key: _metadata_view(item) for key, item in value.items()}
     if isinstance(value, list):
@@ -94,19 +94,7 @@ def _metadata_view(value):
 
 def _materialization_present(value):
     if isinstance(value, DiskRows):
-        if not value._length:
-            return True
-        # SQLite can roll back earlier imports after a capacity/write error.
-        # Whole collections are private and otherwise changed only by append
-        # detachment or explicit scoped release; check their indexed endpoints.
-        return all(
-            value.store.connection.execute(
-                "SELECT 1 FROM rows WHERE collection=? AND ordinal=?",
-                (value.identifier, ordinal),
-            ).fetchone()
-            is not None
-            for ordinal in {0, value._length - 1}
-        )
+        return value.present()
     if isinstance(value, dict):
         return all(_materialization_present(item) for item in value.values())
     if isinstance(value, list):
@@ -125,6 +113,22 @@ class DiskRows(list):
     def __len__(self):
         return self._length
 
+    def view(self):
+        result = type(self)(self.store, self.identifier)
+        result._length = self._length
+        return result
+
+    def present(self):
+        # SQLite can roll back earlier imports after a capacity/write error.
+        return not self._length or all(
+            self.store.connection.execute(
+                "SELECT 1 FROM rows WHERE collection=? AND ordinal=?",
+                (self.identifier, ordinal),
+            ).fetchone()
+            is not None
+            for ordinal in {0, self._length - 1}
+        )
+
     def __repr__(self):
         return f"DiskRows(length={len(self)})"
 
@@ -139,13 +143,17 @@ class DiskRows(list):
         finally:
             cursor.close()
 
-    def __getitem__(self, index):
+    def _row_index(self, index):
         if not isinstance(index, int):
             raise TypeError("disk-backed rows require an integer index")
         if index < 0:
             index += self._length
         if not 0 <= index < self._length:
             raise IndexError(index)
+        return index
+
+    def __getitem__(self, index):
+        index = self._row_index(index)
         row = self.store.connection.execute(
             "SELECT payload FROM rows WHERE collection=? AND ordinal=?",
             (self.identifier, index),
@@ -191,6 +199,93 @@ class DiskRows(list):
     __setitem__ = __delitem__ = __iadd__ = __imul__ = _readonly
 
 
+class _SelectedRows(DiskRows):
+    """Immutable row view over content-addressed batches in the same scratch DB."""
+
+    def __init__(self, store, identifier):
+        super().__init__(store, identifier)
+        self.digest = None
+
+    def view(self):
+        view = super().view()
+        view.digest = self.digest
+        return view
+
+    def present(self):
+        if not self._length:
+            return True
+        return self.store.connection.execute(
+            "SELECT end FROM selection_spans s JOIN selection_blocks b ON b.id=s.block "
+            "WHERE s.collection=? ORDER BY s.ordinal DESC LIMIT 1",
+            (self.identifier,),
+        ).fetchone() == (self._length,)
+
+    def __iter__(self):
+        cursor = self.store.connection.execute(
+            "SELECT b.payload FROM selection_spans s JOIN selection_blocks b ON b.id=s.block "
+            "WHERE s.collection=? ORDER BY s.ordinal",
+            (self.identifier,),
+        )
+        try:
+            for (payload,) in cursor:
+                yield from json.loads(payload)
+        finally:
+            cursor.close()
+
+    def __getitem__(self, index):
+        index = self._row_index(index)
+        ordinal, payload = self.store.connection.execute(
+            "SELECT s.ordinal,b.payload FROM selection_spans s JOIN selection_blocks b ON b.id=s.block "
+            "WHERE s.collection=? AND s.ordinal<=? ORDER BY s.ordinal DESC LIMIT 1",
+            (self.identifier, index),
+        ).fetchone()
+        return json.loads(payload)[index - ordinal]
+
+    def __eq__(self, other):
+        if (
+            isinstance(other, _SelectedRows)
+            and self.digest is not None
+            and self.digest == other.digest
+            and self._length == other._length
+        ):
+            if not self.present() or not other.present():
+                raise ValueError("selected metadata rows unavailable")
+            return True
+        return super().__eq__(other)
+
+
+class _SelectionWriter:
+    """Build stable batches regardless of JSON buffer and field placement."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.pending = []
+        self.size = 0
+        self.digest = hashlib.sha256()
+
+    def append(self, row):
+        if self.pending and self.size + len(row) + 1 > _SELECTION_BLOCK_BYTES:
+            self.flush()
+        self.pending.append(row)
+        self.size += len(row) + 1
+        if len(self.pending) == _SELECTION_BLOCK_ROWS:
+            self.flush()
+
+    def flush(self):
+        payload = b"[" + b",".join(self.pending) + b"]"
+        digest = hashlib.sha256(payload).digest()
+        self.rows.store.append_selection(self.rows, digest, payload, len(self.pending))
+        self.digest.update(digest)
+        self.pending.clear()
+        self.size = 0
+
+    def finish(self):
+        if self.pending:
+            self.flush()
+        self.rows.digest = self.digest.digest()
+        return self.rows
+
+
 class MetadataStore:
     """Owned disk scratch with an optional explicit quota; cache size is not RSS enforcement."""
 
@@ -223,6 +318,13 @@ class MetadataStore:
                 "CREATE TABLE rows(collection INTEGER, ordinal INTEGER, payload BLOB, "
                 "PRIMARY KEY(collection, ordinal)) WITHOUT ROWID"
             )
+            self.connection.execute(
+                "CREATE TABLE selection_blocks(id INTEGER PRIMARY KEY, payload BLOB NOT NULL)"
+            )
+            self.connection.execute(
+                "CREATE TABLE selection_spans(collection INTEGER, ordinal INTEGER, end INTEGER, "
+                "block INTEGER, PRIMARY KEY(collection, ordinal)) WITHOUT ROWID"
+            )
         except BaseException:
             self.close()
             raise
@@ -245,6 +347,30 @@ class MetadataStore:
         self.next_identifier += 1
         return DiskRows(self, self.next_identifier)
 
+    def new_selection(self):
+        self.next_identifier += 1
+        return _SelectionWriter(_SelectedRows(self, self.next_identifier))
+
+    def append_selection(self, rows, digest, payload, count):
+        found = self.connection.execute(
+            "SELECT payload FROM rows WHERE collection=0 AND ordinal=?", (digest,)
+        ).fetchone()
+        if found is None:
+            # Collection zero maps digests to rowids. Keeping payloads in the
+            # append-ordered rowid table prevents index probes from reading them.
+            block = self.connection.execute(
+                "INSERT INTO selection_blocks(payload) VALUES(?)", (payload,)
+            ).lastrowid
+            self.connection.execute("INSERT INTO rows VALUES(0,?,?)", (digest, block))
+        else:
+            (block,) = found
+        end = rows._length + count
+        self.connection.execute(
+            "INSERT INTO selection_spans VALUES(?,?,?,?)",
+            (rows.identifier, rows._length, end, block),
+        )
+        rows._length = end
+
     def release_after(self, identifier):
         """Release scoped scratch and invalidate only materializations using it."""
         for key, cached in tuple(self._loaded.items()):
@@ -252,6 +378,21 @@ class MetadataStore:
                 self._loaded_header_bytes -= cached[3]
                 del self._loaded[key]
         self.connection.execute("DELETE FROM rows WHERE collection > ?", (identifier,))
+        unused = (
+            "SELECT block FROM selection_spans WHERE collection>? "
+            "EXCEPT SELECT block FROM selection_spans WHERE collection<=?"
+        )
+        self.connection.execute(
+            f"DELETE FROM rows WHERE collection=0 AND payload IN ({unused})",
+            (identifier, identifier),
+        )
+        self.connection.execute(
+            f"DELETE FROM selection_blocks WHERE id IN ({unused})",
+            (identifier, identifier),
+        )
+        self.connection.execute(
+            "DELETE FROM selection_spans WHERE collection>?", (identifier,)
+        )
 
     def append(self, rows, value):
         if rows.store is not self:
@@ -393,7 +534,7 @@ class _Reader:
         self.offset = self.total = self.header = 0
         self.row_bytes = None
         self.inventory_only = inventory_only
-        self.read_bytes = _INVENTORY_READ_BYTES if inventory_only else 4096
+        self.read_bytes = _METADATA_READ_BYTES
 
     def peek(self):
         if self.offset == len(self.buffer):
@@ -518,38 +659,48 @@ class _Reader:
                     raise ValueError("malformed metadata object")
         if char == b"[":
             self.take()
-            result = self.store.new_rows() if spill and not self.inventory_only else []
-            batch_selected_rows = (
-                spill
-                and self.inventory_only
-                and path[-1] == "selected_rows"
-                and self.row_limit >= self.read_bytes
+            selected = spill and path[-1] == "selected_rows"
+            writer = (
+                self.store.new_selection()
+                if selected and not self.inventory_only
+                else None
             )
+            result = (
+                self.store.new_rows()
+                if spill and not self.inventory_only and writer is None
+                else []
+            )
+            scan_canonical = selected and self.row_limit >= self.read_bytes
             self.whitespace()
             if self.peek() == b"]":
                 self.take()
-                return result
+                return writer.finish() if writer is not None else result
             while True:
-                if batch_selected_rows:
+                if scan_canonical:
                     self.peek()
                     match = _CANONICAL_SELECTED_ROWS.match(self.buffer, self.offset)
                     if match is not None:
                         with self.record():
-                            self.take_run(match.end() - self.offset)
+                            raw = self.take_run(match.end() - self.offset)
+                        if writer is not None:
+                            for row in raw[:-2].split(b"},"):
+                                writer.append(row + b"}")
                         continue
                 if spill:
                     with self.record():
                         item = self.value(depth + 1, path=(*path, None))
                         self.whitespace()
                         end = self.take()
-                    if not self.inventory_only:
+                    if writer is not None:
+                        writer.append(canonical_json(item))
+                    elif not self.inventory_only:
                         self.store.append(result, item)
                 else:
                     result.append(self.value(depth + 1, path=(*path, None)))
                     self.whitespace()
                     end = self.take()
                 if end == b"]":
-                    return result
+                    return writer.finish() if writer is not None else result
                 if end != b",":
                     raise ValueError("malformed metadata array")
         raw = bytearray()
