@@ -40,6 +40,11 @@ from klab.data.encoding import (
     PreparationEncoder,
     validate_tokenizer_batch_limits,
 )
+from klab.data.local_sources import (
+    LocalSources,
+    audit_local_sources,
+    require_isolated_splits,
+)
 from klab.data.preparation_chunks import PreparationChunks, published_array_proofs
 from klab.data.preparation_telemetry import PreparationTelemetry
 from klab.data.preparation_workers import (
@@ -491,74 +496,8 @@ def local_source_identity(
     config: DatasetConfig, *, export: AuthenticatedExport | None = None
 ) -> dict[str, str] | None:
     """Bind local inputs to their bytes or the export authenticated for this dataset."""
-    if config.source not in {"local_chat", "local_preference", "local_text"}:
-        return None
-    paths = (
-        getattr(config, "train_path", None),
-        getattr(config, "validation_path", None),
-    )
-    if not all(isinstance(path, Path) and path.is_file() for path in paths):
-        raise ValueError(
-            f"{config.source} requires readable train_path and validation_path"
-        )
-    if export is not None:
-        return {
-            "train_sha256": str(export.binding["train_sha256"]),
-            "validation_sha256": str(export.binding["validation_sha256"]),
-        }
-    return {
-        "train_sha256": manifest_module.sha256_file(paths[0]),
-        "validation_sha256": manifest_module.sha256_file(paths[1]),
-    }
-
-
-def _assert_local_chat_disjoint(
-    config: DatasetConfig, *, local_text_source_bytes: int | None = None
-) -> None:
-    if config.source not in {"local_chat", "local_preference", "local_text"}:
-        return
-    train = {
-        hashlib.sha256(document.encode("utf-8")).digest()
-        for document in iter_documents(
-            config, "train", local_text_source_bytes=local_text_source_bytes
-        )
-    }
-    overlap = next(
-        (
-            document
-            for document in iter_documents(
-                config, "validation", local_text_source_bytes=local_text_source_bytes
-            )
-            if hashlib.sha256(document.encode("utf-8")).digest() in train
-        ),
-        None,
-    )
-    if overlap is not None:
-        raise ValueError(
-            f"{config.source} train and validation contain an overlapping conversation"
-        )
-
-
-def _assert_local_chat_supervision_consistent(config: DatasetConfig) -> None:
-    if config.source != "local_chat":
-        return
-    assert config.train_path is not None and config.validation_path is not None
-    train_modes = {
-        item.loss_mode
-        for item in iter_rendered_conversations(config.train_path, config.template)
-    }
-    validation_modes = {
-        item.loss_mode
-        for item in iter_rendered_conversations(config.validation_path, config.template)
-    }
-    if (
-        len(train_modes) != 1
-        or len(validation_modes) != 1
-        or train_modes != validation_modes
-    ):
-        raise ValueError(
-            "local_chat training and validation must use one matching supervision mode"
-        )
+    sources = LocalSources.for_dataset(config)
+    return sources.identity(export=export) if sources is not None else None
 
 
 def _supervision_for_encoding(
@@ -2150,7 +2089,7 @@ def _prepare_verified_append(
     )
     # The authenticated parent already checked its history against the identical
     # validation source. Apply that same native check to every new tail document.
-    _assert_local_chat_disjoint(
+    require_isolated_splits(
         tail_config, local_text_source_bytes=tokenizer_batch_source_bytes
     )
     tail_proofs: dict[str, VerifiedFile] = {}
@@ -2348,6 +2287,7 @@ def _prepare_data(
             raise ValueError(
                 "supplied tokenizer differs from verified snapshot tokenizer"
             )
+    local_sources = LocalSources.for_dataset(config.dataset)
     export = (
         authenticate_release_export(
             config.dataset, proof_store=proof_store, verification_mode=verification_mode
@@ -2361,7 +2301,14 @@ def _prepare_data(
         and corpus_export["vocab_size"] != config.model.vocab_size
     ):
         raise ValueError("corpus export vocabulary size does not match run model")
-    local_chat = local_source_identity(config.dataset, export=export)
+    if export is not None and local_sources is not None:
+        local_sources.require_unchanged()
+    source_store = proof_store if verification_mode == "verified_reuse" else None
+    local_chat = (
+        local_sources.identity(export=export, store=source_store, telemetry=telemetry)
+        if local_sources is not None
+        else None
+    )
     missing_tokens = config.dataset.template.missing_special_tokens(tokenizer)
     if missing_tokens:
         raise ValueError(
@@ -2520,6 +2467,8 @@ def _prepare_data(
             )
             if export is not None:
                 export.require_unchanged()
+            if local_sources is not None:
+                local_sources.require_unchanged()
             _write_preparation_receipt(
                 root, cached.manifest["manifest_sha256"], telemetry, reused=True
             )
@@ -2548,15 +2497,20 @@ def _prepare_data(
         before_packing()
     if root.exists() or root.is_symlink():
         raise RuntimeError(f"unverified prepared-data destination exists: {root}")
-    _assert_local_chat_disjoint(
-        config.dataset,
-        local_text_source_bytes=(
-            tokenizer_batch_source_bytes
-            if config.dataset.source == "local_text"
-            else None
-        ),
-    )
-    _assert_local_chat_supervision_consistent(config.dataset)
+    if local_sources is not None:
+        assert local_chat is not None
+        audit_local_sources(
+            config.dataset,
+            local_sources,
+            local_chat,
+            store=source_store,
+            local_text_source_bytes=(
+                tokenizer_batch_source_bytes
+                if config.dataset.source == "local_text"
+                else None
+            ),
+            telemetry=telemetry,
+        )
     from klab.workspace_preflight import (
         check_storage,
         projected_data_bytes,
@@ -3009,6 +2963,8 @@ def _prepare_data(
     manifest_path = temporary_root / "manifest.json"
     if export is not None:
         export.require_unchanged()
+    if local_sources is not None:
+        local_sources.require_unchanged()
     finalize_started = time.monotonic()
     write_canonical_json(manifest_path, manifest, exclusive=True)
     staging_fd = os.open(temporary_root, os.O_RDONLY | os.O_DIRECTORY)

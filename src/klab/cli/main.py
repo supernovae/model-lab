@@ -642,8 +642,14 @@ def _data_prepare(args: argparse.Namespace) -> None:
     from klab.data.tokenizer import load_tokenizer, verify_run_tokenizer
 
     config = load_config(Path(args.config))
-    if config.dataset.source != "local_token_mixture":
-        verify_run_tokenizer(config)
+    options = verification_options(
+        resolve_work_dir(args.work_dir), cold=args.cold_verify
+    )
+    # Preparation verifies pinned origins and snapshot tokenizers itself.
+    if config.dataset.source not in {"local_token_mixture", "snapshot"} and (
+        config.tokenizer.origin is None
+    ):
+        verify_run_tokenizer(config, **options)
     tokenizer = load_tokenizer(config.tokenizer.path)
     print(
         prepare_data(
@@ -653,6 +659,7 @@ def _data_prepare(args: argparse.Namespace) -> None:
             tokenizer_batch_documents=args.tokenizer_batch_documents,
             tokenizer_batch_source_bytes=args.tokenizer_batch_source_bytes,
             observer=getattr(args, "observer", None),
+            **options,
         ).root
     )
 

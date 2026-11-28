@@ -434,7 +434,7 @@ operational measurements and never enter the cache identity.
   NumPy header and hashes the staged file before publishing. Receipt-backed
   checks reuse the digest for the same file generation. An authenticated
   Corpus export supplies the train and validation digests for preparation and
-  coverage. Plain local files keep their independent byte check.
+  coverage. Local source hashes can be reused for unchanged trusted files.
 
 ### Prepared array assembly measurements
 
@@ -485,8 +485,8 @@ assembly can finish without starting tokenizer workers.
 The preparation receipt reports `reused_input_bytes` for raw chunk verification
 reads avoided and `reused_assembly_bytes` for array bytes kept in place. A saved
 partial prefix still costs one read. Explicit cold verification and an untrusted
-staging area use independent byte checks. Plain local sources still undergo
-source identity and split checks.
+staging area use independent byte checks. Local source identity and split
+audits have separate receipts.
 
 On ext4 over NVMe, a synthetic 3 GiB int32 array used 192 sealed 16 MiB chunks.
 The interrupted writer received SIGTERM after committing 2 GiB. These trials
@@ -530,6 +530,40 @@ roughly 20 KB of logical writes to the fixture's rename and cleanup path.
 The automatic cache key and prepared-input and stage bundle executable
 identities advance with this change. Regenerate those bundles when moving
 to the new revision.
+
+#### Local source hashes and split audits
+
+`klab data prepare` uses host-local verification receipts by default. Each
+trusted file has its own exact byte digest. A changed generation is hashed
+independently. A completed split audit can be reused for identical ordered
+split contents, rendering and parsing settings. The audit checks every source
+record on a miss, retains the validation-side digests, and checks chat
+supervision modes in the same render pass.
+
+The `--cold-verify` option hashes the source bytes independently and
+reruns the split audit when building or resuming an unpublished bundle. Files
+outside the trusted workspace are also hashed independently. If their hashes
+match a completed audit, receipt-backed preparation can reuse that audit.
+The receipt exposes `source_hash_bytes`, `reused_source_hash_bytes`,
+`source_identity_hash_seconds`, `source_audit_seconds` and `source_audit_reused`.
+
+The NVMe fixture contained 1.08 GB of JSONL across 1,048,576 training records
+and 8,192 validation records. These measurements isolate source hashing and
+the split audit from tokenization and array verification.
+
+| Path | Wall time | Logical reads | Peak process RSS |
+| --- | ---: | ---: | ---: |
+| Previous first check, median of three | 3.17 s | 2.16 GB | 468 MiB |
+| First check with receipts, median of three | 2.78 s | 2.16 GB | 359 MiB |
+| Previous retry | 3.16 s | 2.16 GB | 468 MiB |
+| Retry after a completed audit | 0.05 s | 357 KB | 359 MiB |
+| Retry after touching only validation | 0.30 s | 8.79 MB | 357 MiB |
+| Explicitly cold check | 2.67 s | 2.16 GB | 358 MiB |
+
+The touch run independently hashed the 8.41 MB validation file and reused the
+audit after its digest matched. Source digests matched across all runs.
+Switching to this revision advances the automatic cache key and the executable
+identities of prepared-input and stage bundles.
 
 ### Parallel preparation
 
