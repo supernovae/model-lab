@@ -545,11 +545,12 @@ peak RSS, physical I/O and time of reading the production lock remain
 unmeasured. Keep wide metadata and production measurements tracked in
 [#450](https://github.com/supernovae/model-lab/issues/450).
 
-Retained copies now use the final candidate-lock check for the origin
-recheck before publication. On ext4 over local NVMe, copying a new retained
-Git snapshot in cold verification mode read one fewer full payload than
-`11b1b9a1`. The medians below are from three runs per revision and fixture
-with the origin already acquired. Reads are Linux process `rchar` counters.
+The first retained-copy optimization used the final candidate-lock check
+for the origin recheck before publication. On ext4 over local NVMe,
+copying a new retained Git snapshot in cold verification mode read one
+fewer full payload than `11b1b9a1`. The medians below are from three runs
+per revision and fixture with the origin already acquired. Reads are
+Linux process `rchar` counters.
 
 | Synthetic payload | Logical reads before / after | Elapsed before / after | Peak RSS before / after |
 | --- | --- | --- | --- |
@@ -557,10 +558,49 @@ with the origin already acquired. Reads are Linux process `rchar` counters.
 | 128 MiB across 512 files | 769.00 / 640.76 MiB | 1.194 / 1.091 s | 77.4 / 77.4 MiB |
 
 Snapshot identities matched across revisions. Origin hashing went from
-384 to 256 MiB for both fixtures. The copy still hashes 256 MiB across
-staging and final validation. Separate cold audits continue to read the
-origin and copy. Production-scale and rotational-disk timing remain
-unmeasured. [#485](https://github.com/supernovae/model-lab/issues/485)
+384 to 256 MiB for both fixtures. That revision hashed the copy twice,
+once in staging and once during final validation.
+
+Acquisition now carries verified retained snapshots through lock publication.
+A new copy gets one independent payload check in staging. Lock finalization
+reuses that check and the verified origin while their fingerprints and exact
+manifests match. Receipt-backed publication records proof for the new copy
+through the existing verifier. Separate cold audits read both payloads.
+
+The retained-source trials compare against `0e1b875c`. They use a new
+destination for each acquisition and private copies of two Workshop
+snapshots. The Git snapshot contains 3,812 files totaling 21.24 MB.
+The row snapshot contains one 4.06 GB shard and a 223 MB manifest.
+Each trial allows four verification workers and caps the disposable
+metadata database at 1.5 GiB. The receipt-backed trials seed the origin
+receipt before timing. The cold trials disable receipts. Both leave the
+host page cache in place. Reported logical reads are Linux process `rchar`.
+
+| Snapshot and verification mode | Storage | Logical reads before / after | Wall time before / after |
+| --- | --- | ---: | ---: |
+| Git, origin receipt present | NVMe ext4 | 80.10 / 57.48 MB | 19.33 / 19.43 s |
+| Git, origin receipt present | Rotational ZFS | 80.04 / 57.46 MB | 3.43 / 3.62 s |
+| Row shard, origin receipt present | NVMe ext4 | 16.83 / 12.46 GB | 115.75 / 108.29 s |
+| Row shard, origin receipt present | Rotational ZFS | 16.83 / 12.46 GB | 119.65 / 107.62 s |
+| Row shard, receipts disabled | NVMe ext4 | 24.06 / 15.31 GB | 116.68 / 86.01 s |
+
+The Git figures are medians of three acquisitions per condition. Timings
+varied on the host while the logical reads stayed consistent. Each
+acquisition preserved the pinned snapshot identity. A fresh receipt-backed
+process reused both Git snapshot receipts after lock publication.
+The row-shard comparison uses one trial per condition. With receipts
+disabled, peak RSS stayed near 78 MiB, and named SQLite scratch at
+completion went from 1.08 GB to 0.81 GB. With the origin receipt present,
+peak RSS was 90–93 MiB and named scratch stayed near 1.08 GB. Device reads
+were below 0.1 MB in the row-shard trials. These timings characterize
+warm filesystem caches on both storage types.
+
+The verifier code change refreshes affected snapshot, release, and export
+receipts on next use. Reuse immutable snapshots and prepared arrays by their
+existing identities. Completed local preparation binds the execution producer
+to its checkout. Finish an existing completed-preparation workflow on its
+pinned checkout, or republish its build using the current producer.
+[#485](https://github.com/supernovae/model-lab/issues/485)
 
 Archive and MediaWiki acquisition now retain the verified body and seal the
 derived output before publication. Using the same fixture on tmpfs, the
