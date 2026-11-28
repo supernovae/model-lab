@@ -253,6 +253,29 @@ klab data budget --prepared-root "$PREPARED" --config run.yaml \
   default) refuses when the source was not fully covered. Review the schedule
   it implies before training.
 
+Coverage and budgeting share the selected work area's verification receipts
+with preparation. They can reuse exact local source, prepared-file, export,
+and mixture proofs. A report also records completed supervision-mask or
+matched-group counts for the verified manifest and loader settings. Budgeting
+can reuse those counts after checking the same input bindings. Use
+`--cold-verify` on either command for independent byte checks and counts.
+
+On an NVMe fixture with 1.08 GB of prepared arrays and 0.56 GB of local
+sources, preparation receipts were present before the first report. Each CLI
+call ran in a separate process. The byte counts cover read syscalls. Memory
+mapping the supervision masks is reflected in elapsed time and peak RSS.
+
+| Command | Wall time | Read syscall bytes | Peak process RSS |
+| --- | ---: | ---: | ---: |
+| Prior coverage | 1.07 s | 1.65 GB | 577 MiB |
+| First coverage with preparation receipts | 0.78 s | 13.56 MB | 580 MiB |
+| Prior budget after coverage | 1.09 s | 1.65 GB | 576 MiB |
+| Budget with verified receipts and completed counts | 0.32 s | 13.54 MB | 379 MiB |
+| Explicitly cold coverage | 1.08 s | 1.66 GB | 576 MiB |
+
+Coverage report digests and budget config bytes matched. Existing prepared
+data and stage bundles can be used with these commands.
+
 With `training.matched_stories`, coverage reports EOS-delimited groups for the
 training split and for whole-document validation. Each group makes one update
 in training, including the final group in a pass. Every stored token is a

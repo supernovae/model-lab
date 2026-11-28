@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -20,6 +21,14 @@ from klab.canonical import canonical_digest
 from klab.config.loading import load_config
 from klab.config.models import RunConfig
 from klab.training.manifest import sha256_file, source_identity
+from klab.verification_proofs import (
+    ProofStore,
+    VerificationMode,
+    artifact_fingerprint,
+    verification_options,
+)
+from klab.verifier_authority import scoped_modules
+from klab.workdir import resolve_work_dir
 
 if TYPE_CHECKING:
     from tokenizers import Tokenizer
@@ -28,16 +37,21 @@ if TYPE_CHECKING:
     from klab.data.packing import PreparedData
 
 _CHUNK_TOKENS = 1 << 20
+_LOG = logging.getLogger(__name__)
 
 
 def _bind_config(
-    manifest: dict, config: RunConfig
+    manifest: dict,
+    config: RunConfig,
+    *,
+    proof_store: ProofStore | None,
+    verification_mode: VerificationMode,
 ) -> tuple[dict | None, VerifiedSchedule | None, Tokenizer]:
     """Match the native packing identity, including live source bindings."""
     identity = manifest["cache_identity"]
+    from klab.data.local_sources import LocalSources
     from klab.data.packing import (
         canonical_tokenizer_sha256,
-        local_source_identity,
         packing_identity,
         prepared_dataset_identity,
         prepared_source_matches,
@@ -57,10 +71,11 @@ def _bind_config(
     export = None
     snapshot = None
     schedule = None
+    local = LocalSources.for_dataset(config.dataset)
     if config.dataset.source == "snapshot":
         from klab.data.sources import verify_snapshot
 
-        snapshot = verify_snapshot(config.dataset)
+        snapshot = verify_snapshot(config.dataset, verification_mode=verification_mode)
         expected["snapshot_source_sha256"] = canonical_digest(snapshot)
         declared = snapshot["lock"]["source"]
         if (
@@ -80,14 +95,20 @@ def _bind_config(
     if config.dataset.corpus_release_path is not None:
         from klab.corpus.export import authenticate_release_export
 
-        export = authenticate_release_export(config.dataset)
+        export = authenticate_release_export(
+            config.dataset, proof_store=proof_store, verification_mode=verification_mode
+        )
         expected["corpus_export"] = export.binding
-    expected["local_chat_source"] = local_source_identity(config.dataset, export=export)
+    expected["local_chat_source"] = (
+        local.identity(export=export, store=proof_store) if local is not None else None
+    )
     if config.dataset.source == "local_token_mixture":
         from klab.corpus.mixture import verified_mixture_dataset
         from klab.corpus.release_verify import verification_settings
 
-        with verification_settings(verification_mode="verified_reuse"):
+        with verification_settings(
+            proof_store=proof_store, verification_mode=verification_mode
+        ):
             mixture, schedule = verified_mixture_dataset(
                 config.dataset, config.tokenizer.path, config.model.vocab_size
             )
@@ -103,6 +124,8 @@ def _bind_config(
         )
     if export is not None:
         export.require_unchanged()
+    if local is not None:
+        local.require_unchanged()
     return snapshot, schedule, tokenizer
 
 
@@ -240,7 +263,82 @@ def _matched_counts(config: RunConfig, data: PreparedData, tokenizer: Tokenizer)
     }
 
 
-def coverage(prepared_root: Path, config: RunConfig | Path | None = None) -> dict:
+def _layout_counts(
+    config: RunConfig,
+    data: PreparedData,
+    tokenizer: Tokenizer,
+    proof_store: ProofStore | None,
+) -> dict:
+    def unchanged() -> bool:
+        return all(
+            proof.path.is_file()
+            and not proof.path.is_symlink()
+            and artifact_fingerprint(proof.path) == ((".", *proof.fingerprint),)
+            for proof in data.receipt.proofs.values()
+        )
+
+    matched = config.training.matched_stories
+    receipt = None
+    key = None
+    if proof_store is not None and (
+        matched is not None
+        or data.train_supervision is not None
+        or data.validation_supervision is not None
+    ):
+        key = canonical_digest(
+            {
+                "manifest": data.receipt.manifest_sha256,
+                "seq_len": config.training.seq_len,
+                "memory": config.model.memory,
+                "matched": matched.model_dump(mode="json") if matched else None,
+                "producer": scoped_modules(
+                    data=("data.story_packing",) if matched else (),
+                    leaves=("data.coverage",),
+                ),
+            }
+        )
+        receipt = proof_store.directory / f"prepared-layout-counts-{key}.json"
+        saved = proof_store.load(receipt)
+        if saved is not None and saved.get("key") == key:
+            if not unchanged():
+                raise ValueError("prepared data changed while reading coverage counts")
+            return saved["counts"]
+
+    matched_counts = _matched_counts(config, data, tokenizer) if matched else {}
+    counts = {}
+    for split in ("train", "validation"):
+        if split in matched_counts:
+            counts[split] = {"blocks": None, "matched_groups": matched_counts[split]}
+        else:
+            counts[split] = {
+                "blocks": _block_counts(
+                    data.manifest[split]["tokens"],
+                    getattr(data, f"{split}_supervision"),
+                    config.training.seq_len,
+                )
+            }
+    if not unchanged():
+        raise ValueError("prepared data changed while counting coverage")
+    if receipt is not None and not proof_store.read_only:
+        try:
+            saved = proof_store.publish(
+                receipt, {"key": key, "counts": counts}, before_replace=unchanged
+            )
+        except OSError as error:
+            _LOG.warning("coverage count receipt unavailable (%s)", error)
+        else:
+            if not saved:
+                _LOG.warning("coverage count receipt store unavailable")
+    return counts
+
+
+def coverage(
+    prepared_root: Path,
+    config: RunConfig | Path | None = None,
+    *,
+    proof_store: ProofStore | None = None,
+    verification_mode: VerificationMode = "cold",
+) -> dict:
     """Read an authenticated report; block exposure needs a sequence-length config.
 
     Without a config, historical prepared identities are reported as recorded;
@@ -249,17 +347,25 @@ def coverage(prepared_root: Path, config: RunConfig | Path | None = None) -> dic
     """
     from klab.data.packing import load_prepared_data
 
+    if verification_mode == "cold":
+        proof_store = None
     root = Path(prepared_root)
     if isinstance(config, (str, Path)):
         config = load_config(Path(config))
     header = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     verified_snapshot, schedule, tokenizer = (
-        _bind_config(header, config) if config is not None else (None, None, None)
+        _bind_config(
+            header, config, proof_store=proof_store, verification_mode=verification_mode
+        )
+        if config is not None
+        else (None, None, None)
     )
     data = load_prepared_data(
         root,
         byte_enabled=header.get("byte_addressing") is not None,
         mixture_schedule=schedule,
+        proof_store=proof_store,
+        verification_mode=verification_mode,
     )
     manifest = data.manifest
     if manifest != header:
@@ -275,24 +381,19 @@ def coverage(prepared_root: Path, config: RunConfig | Path | None = None) -> dic
         if snapshot is not None and snapshot != verified_snapshot:
             raise ValueError("embedded snapshot differs from verified source")
         snapshot = verified_snapshot
-    matched_counts = {}
-    if config is not None and config.training.matched_stories is not None:
+    counts = {}
+    if config is not None:
         assert tokenizer is not None
-        matched_counts = _matched_counts(config, data, tokenizer)
+        counts = _layout_counts(config, data, tokenizer, proof_store)
     splits = {}
     for split in ("train", "validation"):
         positions = manifest[split]["tokens"]
-        mask = getattr(data, f"{split}_supervision")
         splits[split] = {
             "source_coverage": _source_coverage(snapshot, split, manifest[split]),
             "preparation": manifest[split],
             "packed_tokens": positions,
-            "blocks": None
-            if config is None or split in matched_counts
-            else _block_counts(positions, mask, config.training.seq_len),
+            **counts.get(split, {"blocks": None}),
         }
-        if split in matched_counts:
-            splits[split]["matched_groups"] = matched_counts[split]
     return {
         "format": "klab-dataset-coverage-v1",
         "prepared_root": str(root.absolute()),
@@ -323,6 +424,9 @@ def derive_budget(
     passes: int,
     output: Path,
     require_full: bool = True,
+    *,
+    proof_store: ProofStore | None = None,
+    verification_mode: VerificationMode = "cold",
 ) -> dict:
     """Exclusively write a validated fresh-run config and return its derivation."""
     if type(passes) is not int or passes <= 0:
@@ -337,7 +441,12 @@ def derive_budget(
         raise ValueError(
             "fresh budgeting cannot author a checkpoint-bound group transition"
         )
-    report = coverage(prepared_root, config)
+    report = coverage(
+        prepared_root,
+        config,
+        proof_store=proof_store,
+        verification_mode=verification_mode,
+    )
     if require_full and not all(
         row["source_coverage"]["full"] for row in report["splits"].values()
     ):
@@ -386,10 +495,13 @@ def derive_budget(
 
 
 def _handle(args: argparse.Namespace) -> None:
+    options = verification_options(
+        resolve_work_dir(args.work_dir), cold=args.cold_verify
+    )
     try:
         with redirect_stdout(sys.stderr):
             result = (
-                coverage(args.prepared_root, args.config)
+                coverage(args.prepared_root, args.config, **options)
                 if args.coverage_command == "coverage"
                 else derive_budget(
                     args.config,
@@ -397,6 +509,7 @@ def _handle(args: argparse.Namespace) -> None:
                     args.passes,
                     args.output,
                     args.require_full,
+                    **options,
                 )
             )
     except (OSError, ValueError, TypeError, KeyError) as error:
@@ -454,6 +567,7 @@ def register_parser(data_commands: argparse._SubParsersAction) -> None:
         command.add_argument("--prepared-root", required=True, type=Path)
         command.add_argument("--config", type=Path, required=name == "budget")
         command.add_argument("--json", action="store_true")
+        command.add_argument("--cold-verify", action="store_true")
         if name == "budget":
             command.add_argument("--passes", required=True, type=int)
             command.add_argument("--output", required=True, type=Path)
