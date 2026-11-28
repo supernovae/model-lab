@@ -241,7 +241,11 @@ klab data budget --prepared-root "$PREPARED" --config run.yaml \
 - **`tokenizer train`** fits on training text only.
 - **`tokenizer verify`** checks a run's tokenizer against its manifest and
   origin, and that `<pad>`, `<unk>`, `<bos>` and `<eos>` are IDs 0 to 3. It
-  writes nothing.
+  never changes the tokenizer, the run or the release. With `--scratch-dir` it
+  keeps range receipts and a progress journal there for reuse (see
+  [fitting a tokenizer on a byte sample](corpus-preparation.md#fitting-a-tokenizer-on-a-byte-sample));
+  without it, a release verification's progress journal goes to the system
+  temporary directory.
 - **`data prepare`** packs documents end to end with EOS, writes token arrays
   (plus loss masks for assistant-only chat and byte addresses for byte memory)
   and prints the prepared directory. It refuses budgets that would cut a

@@ -188,8 +188,10 @@ Every buffer an xccl collective exchanges between Arc cards stays resident in ho
 memory for the life of the process (`drm-resident-gtt` in a rank's
 `/proc/PID/fdinfo`), so host memory, not device memory, is what a sharded run on
 several cards runs out of. A resume therefore restores the optimizer state without
-a collective: each rank is handed the checkpoint tensors over its pipe and keeps its
-own shard. Resumed from a real checkpoint of that model, a run leaves 38 GB of 96 GB
+a collective: the primary cuts each checkpoint tensor on the host and hands every
+rank only its own slice over its pipe. A rank refuses a slice that is not its
+shard's shape, and the ranks' checksums must add up to the checkpoint tensor's.
+Resumed from a real checkpoint of that model, a run leaves 38 GB of 96 GB
 available while it trains (24 GB when the restore scattered and gathered the state)
 and 35 GB during a checkpoint write.
 

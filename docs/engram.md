@@ -116,8 +116,8 @@ Each update logs, per memory and per stream (`engram/stream_N/*`, and
 repeated row accesses (`collision_count`, which includes identical keys), row
 reuse rate, table utilization, the largest row's share, mean gate value and
 vector norms. High reuse can come from a small table or repetitive text; it does
-not by itself mean the memory helps. The dashboard's Engram page and
-`klab explore` show the same values.
+not by itself mean the memory helps. The Engram memory tab of the
+dashboard's Run detail page and `klab explore` show the same values.
 
 ## Size the tables
 

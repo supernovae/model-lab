@@ -480,7 +480,7 @@ It reads projected metadata only; no weights are loaded and no inference runs.
 Save-time verification is distinct from a current local file check; the
 **Checkpoints** tab verifies files.
 
-The **Evaluation** page draws every `validation/` metric against the step for the
+The **Evaluation** tab draws every `validation/` metric against the step for the
 selected runs, so several runs overlay (for example the arms of a sweep). Dotted
 lines mark saved checkpoints, and a second chart shows each metric's change since
 the run's previous evaluation, which is where a bend in training stands out.

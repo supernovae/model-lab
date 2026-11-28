@@ -7,7 +7,7 @@ CPU, CUDA/ROCm, XPU, and MPS/Metal do not have interchangeable allocator measure
 The dashboard shows requested precision from the resolved configuration separately from the effective precision recorded by the runtime. An unavailable probe result is not evidence that the request executed.
 
 Runtime forecasting is operational telemetry, not a guarantee. The Training
-and Runtime pages show target-based live progress, optimizer-only ETA, the
+and Runtime tabs of Run detail show target-based live progress, optimizer-only ETA, the
 latest bounded snapshot, and the separate final phase observation. Missing
 history/device identity leaves planning unavailable; stale progress suspends
 ETA rather than rewriting or stopping a run. The dashboard is read-only and
