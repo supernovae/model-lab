@@ -55,9 +55,10 @@ def _add(
     name: str,
     shape: tuple[int, ...],
     *,
+    dtype: str = "float32",
     trainable: bool = True,
 ) -> None:
-    tensors[name] = TensorSpec(shape, trainable=trainable)
+    tensors[name] = TensorSpec(shape, dtype=dtype, trainable=trainable)
 
 
 def _memory_table_name(name: str) -> bool:
@@ -203,6 +204,7 @@ def named_tensor_inventory(
     attention_config: AttentionConfig | None = None,
     *,
     trainable_parameters: tuple[str, ...] | None = None,
+    weight_dtype: str = "float32",
 ) -> Mapping[str, TensorSpec]:
     """Return the canonical parameter schema without constructing a model.
 
@@ -279,6 +281,16 @@ def named_tensor_inventory(
         _add(tensors, "output.weight", (v, m.output_head_rank))
     else:
         _add(tensors, "output.weight", (v, d))
+    if weight_dtype != "float32":
+        tensors = {
+            name: TensorSpec(
+                spec.shape,
+                dtype=weight_dtype,
+                trainable=spec.trainable,
+                alias_of=spec.alias_of,
+            )
+            for name, spec in tensors.items()
+        }
     if trainable_parameters is None:
         return tensors
     if (
@@ -473,7 +485,9 @@ def inspection_report(config: RunConfig) -> dict[str, int | str]:
     inventory = parameter_inventory(config)
     expert = inventory.routed_expert + inventory.shared_expert
     engram = inventory.memory_table + inventory.memory_adapter
-    weight_bytes = inventory.total * 4
+    weight_bytes = inventory.total * (
+        2 if config.runtime.master_weight_dtype == "bf16_sr" else 4
+    )
     optimizer_bytes = optimizer_state_bytes(config, inventory)
     return {
         "total": inventory.total,

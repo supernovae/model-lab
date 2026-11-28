@@ -9,10 +9,11 @@ trade memory for time.
 `inspect` reports disjoint categories, so nothing is counted twice:
 
 - **Resident weights:** every parameter, including inactive experts and frozen
-  memory tables. Tied embeddings count once.
+  memory tables. Tied embeddings count once. Four bytes per parameter in FP32,
+  or two bytes per parameter with `runtime.master_weight_dtype: bf16_sr`.
 - **Runtime buffers:** RoPE caches and token-memory maps.
 - **Gradients:** FP32 for trainable parameters, or bf16 with `runtime.gradient_dtype: bf16`.
-- **Optimizer state:** AdamW's two moments (FP32, or bf16 with `optimizer.state_dtype: bf16`), or Adafactor's factors (below).
+- **Optimizer state:** AdamW's two moments (FP32, or bf16 with `optimizer.state_dtype: bf16`), Muon+AdamW's single momentum buffer on 2D hidden linear matrices plus AdamW's two moments on the rest, or Adafactor's factors (below).
 - **Retained activations:** tensors kept for backward, including logits and
   memory values.
 - **Attention working tensors**, sized by how many keys each query scores: two
@@ -203,6 +204,15 @@ backward. This cuts retained activations for extra compute; it does not reduce
 weights, gradients or optimizer state. `recompute/block_call_ratio` counts the
 extra block calls. MLX supports it too.
 
+`strategy: ffn_only` leaves each block's attention sub-block outside
+`torch.utils.checkpoint` and wraps only its feed-forward sub-block (`SwiGLU`,
+MoE, or external FFN component) in `checkpoint(..., use_reentrant=False)`. This
+allows `attention.implementation: flex` together with
+`runtime.compile_transformer_blocks: true` (avoiding `pytorch/pytorch#166926`)
+while still discarding per-layer FFN intermediates. The estimate keeps attention
+activations and attention working tensors across all layers and charges only one
+block's FFN activations.
+
 `strategy: transformer_block_and_attention` also recomputes `local_selected`
 attention inside each block one chunk of query blocks at a time. Without it a
 block's recomputation holds every chunk's gathered keys, mask and scores at once
@@ -304,32 +314,41 @@ is a new experiment.
 
 ```yaml
 runtime:
+  master_weight_dtype: bf16_sr
   gradient_dtype: bf16
 optimizer:
   state_dtype: bf16
 ```
 
-Weights stay FP32 (the master copy) and every update is computed in FP32. The
-two options narrow only what waits in memory, and each saves 2 bytes per
-trainable parameter against 16 (weights 4, gradients 4, AdamW moments 8):
+Every optimizer update is computed in FP32 registers. Three options narrow what
+waits in memory between operations, saving 2 bytes per parameter each:
 
+- `runtime.master_weight_dtype: bf16_sr` stores resident and master parameters
+  in bfloat16 (2 bytes/param instead of 4) under `replicated`, `zero1`, or
+  `zero2` with AdamW or Muon+AdamW. Each parameter's update runs in FP32
+  registers and writes back with seeded stochastic rounding keyed by
+  `(seed, step, param_id)`, keeping interrupted `--resume` runs bit-identical.
+  It is recorded in `resource_decisions` and allowed in proposals via
+  `runtime.memory.allowed_low_precision: [bf16_master_weights]`.
 - `runtime.gradient_dtype: bf16` keeps each parameter's gradient in a persistent
   bf16 buffer. Autograd's FP32 gradient for one parameter is folded into its
   buffer by a hook and freed, so only one parameter's FP32 gradient exists at a
   time. Gradient accumulation adds into the buffer; clipping takes the norm in
-  FP32. It needs AdamW, no fp16 loss scaling and no `secondary_device_indices`.
-- `optimizer.state_dtype: bf16` keeps AdamW's two moments in bf16. It applies to
-  AdamW only (Adafactor keeps factors, not moments) and works with
-  `optimizer.state_offload`.
+  FP32. It needs AdamW or Muon+AdamW, no fp16 loss scaling and no
+  `secondary_device_indices`.
+- `optimizer.state_dtype: bf16` keeps AdamW's two moments (and Muon's momentum
+  buffer under `muon_adamw`) in bf16. It works with `optimizer.state_offload`
+  and with `zero1`/`zero2`.
 
-Both narrow by stochastic rounding: a value rounds up with the probability of
+All three narrow by stochastic rounding: a value rounds up with the probability of
 the discarded fraction, so the stored value is unbiased and a step smaller than
 bf16's spacing still moves it on average, where round-to-nearest drops it every
-time. The random bits come from a generator seeded by `seed` and the update
-number, so a resumed run rounds exactly as an uninterrupted one; the tests check
-that resume reproduces the model and optimizer state bit for bit. A checkpoint
-stores the moments in bf16 and resumes only under the same `state_dtype`. With
-FP32 storage the optimizer reproduces `torch.optim.AdamW`.
+time. The random bits come from a generator seeded by `seed`, the update
+number and parameter stream, so a resumed run rounds exactly as an uninterrupted
+one; the tests check that resume reproduces the model and optimizer state bit
+for bit. A checkpoint stores weights in bf16 when `bf16_sr` is active and stores
+moments in bf16 when `state_dtype: bf16` is active. With FP32 storage the
+optimizer reproduces `torch.optim.AdamW`.
 
 These options change results, so they are new experiments; the FP32 default is the
 baseline to compare with. A one-layer, 16-wide model on synthetic text (600
@@ -338,11 +357,12 @@ at a mean training loss over the last 50 updates of 0.610 with FP32 storage,
 0.598 with bf16 moments, 0.598 with bf16 gradients and 0.601 with both; the
 seeds themselves spread by 0.03.
 
-The estimate charges the narrowed bytes exactly (`gradients` and `optimizer`
-categories) and keeps `workspace` and `headroom` as percentages of the smaller
-totals. A proposal uses an option only when `runtime.memory.allowed_low_precision`
-lists it (`bf16_gradients`, `bf16_optimizer_state`), under `policy: max_fit`, and
-records it as scientifically significant. `klab inspect --explain` shows both.
+The estimate charges the narrowed bytes exactly (`resident_weights`, `gradients`
+and `optimizer` categories) and keeps `workspace` and `headroom` as percentages
+of the smaller totals. A proposal uses an option only when
+`runtime.memory.allowed_low_precision` lists it (`bf16_master_weights`,
+`bf16_gradients`, `bf16_optimizer_state`), under `policy: max_fit`, and records
+it as scientifically significant. `klab inspect --explain` shows all three.
 
 Measured on one Arc Pro B70, bf16 autocast, 12 layers (390M parameters) of width
 1,536, a 4,096-token row, 4 accumulated microbatches, activation recomputation,
@@ -356,10 +376,9 @@ steady updates:
 | both | 3.65 GiB | 5.97 GiB | 1.69 |
 
 The peak fell by exactly the bytes narrowed (1.45 GiB for moments, 0.73 GiB for
-gradients), at 4% to 14% more time per update. Pure bf16 parameters without a
-master copy, and 8-bit optimizer state, are not offered: the first discards
-the master weights this design keeps, and the second needs a quantization library
-Lab does not depend on and that has no XPU build.
+gradients), at 4% to 14% more time per update. 8-bit optimizer state is not
+offered because it needs a quantization library Lab does not depend on and that
+has no XPU build.
 
 ## Measured memory
 

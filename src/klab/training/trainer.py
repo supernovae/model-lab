@@ -1432,6 +1432,19 @@ def _train_impl(
                 )
                 if offload_headroom is not None
                 else ()
+            )
+            + (
+                (
+                    {
+                        "requested": "bf16_master_weights",
+                        "master_weight_dtype": config.runtime.master_weight_dtype,
+                        "effective": True,
+                        "scientifically_significant": True,
+                        "reason": "pure BF16 master weights with deterministic stochastic rounding",
+                    },
+                )
+                if config.runtime.master_weight_dtype == "bf16_sr"
+                else ()
             ),
         )
         manifest_digest = write_manifest(run / "manifest.json", manifest)

@@ -6,7 +6,12 @@ import re
 import torch
 from torch import nn
 
-from klab.config.models import AdamWConfig, RunConfig
+from klab.config.models import AdamWConfig, MuonAdamWConfig, RunConfig
+from klab.training.muon import (
+    MuonAdamW,
+    is_muon_parameter,
+    muon_slice_sizes,
+)
 from klab.training.reduced_precision import ReducedPrecision, ReducedPrecisionAdamW
 
 
@@ -52,7 +57,9 @@ def schedule_payload(config: RunConfig, step: int) -> dict[str, object]:
         "peak": optimizer.peak,
         "floor": optimizer.floor,
     }
-    if isinstance(optimizer, AdamWConfig) and optimizer.decay_steps is not None:
+    if isinstance(optimizer, (AdamWConfig, MuonAdamWConfig)) and (
+        optimizer.decay_steps is not None
+    ):
         payload["kind"] = "warmup_cosine_floor_v1"
         payload["decay_steps"] = optimizer.decay_steps
     if config.training.stable_steps:
@@ -156,7 +163,127 @@ def make_optimizer(
     )
 
 
-def build_optimizer(model: nn.Module, config: RunConfig) -> torch.optim.Optimizer:
+def make_muon_adamw(
+    model: nn.Module,
+    config: MuonAdamWConfig,
+    *,
+    seed: int,
+    owned_params: set[torch.nn.Parameter] | None = None,
+) -> MuonAdamW:
+    from klab.model.memory import TokenNgramMemory
+
+    table_ids = {
+        id(table.weight)
+        for module in model.modules()
+        if isinstance(module, TokenNgramMemory)
+        for table in (module.table, *module.extra_tables)
+    }
+    custom_tables = (
+        config.memory_table_lr_multiplier != 1.0
+        or config.memory_table_weight_decay is not None
+    )
+    if custom_tables and not table_ids:
+        raise ValueError("memory table optimizer policy requires token-ngram tables")
+
+    muon_params: list[torch.nn.Parameter] = []
+    adamw_decay: list[torch.nn.Parameter] = []
+    adamw_no_decay: list[torch.nn.Parameter] = []
+    tables: list[torch.nn.Parameter] = []
+    slice_sizes: dict[torch.nn.Parameter, tuple[int, ...]] = {}
+    param_streams: dict[torch.nn.Parameter, int] = {}
+    seen: set[int] = set()
+    stream_index = 0
+    for name, parameter in model.named_parameters():
+        if not parameter.requires_grad or id(parameter) in seen:
+            continue
+        seen.add(id(parameter))
+        param_streams[parameter] = stream_index
+        stream_index += 1
+        if custom_tables and id(parameter) in table_ids:
+            tables.append(parameter)
+        elif is_muon_parameter(name, tuple(parameter.shape)):
+            muon_params.append(parameter)
+            splits = muon_slice_sizes(name, parameter, model)
+            if splits is not None:
+                slice_sizes[parameter] = splits
+        else:
+            (adamw_decay if parameter.ndim >= 2 else adamw_no_decay).append(parameter)
+
+    adamw_lr = config.peak if config.adamw_lr is None else config.adamw_lr
+    adamw_multiplier = adamw_lr / config.peak
+    groups: list[dict[str, object]] = []
+    if muon_params:
+        groups.append(
+            {
+                "kind": "muon",
+                "params": muon_params,
+                "lr": config.peak,
+                "lr_multiplier": 1.0,
+                "weight_decay": config.weight_decay,
+                "momentum": config.momentum,
+                "nesterov": config.nesterov,
+                "ns_steps": config.ns_steps,
+                "rms_scale": config.rms_scale,
+            }
+        )
+    if adamw_decay:
+        groups.append(
+            {
+                "kind": "adamw",
+                "params": adamw_decay,
+                "lr": adamw_lr,
+                "lr_multiplier": adamw_multiplier,
+                "weight_decay": config.adamw_weight_decay,
+                "betas": config.betas,
+                "eps": config.eps,
+            }
+        )
+    if adamw_no_decay:
+        groups.append(
+            {
+                "kind": "adamw",
+                "params": adamw_no_decay,
+                "lr": adamw_lr,
+                "lr_multiplier": adamw_multiplier,
+                "weight_decay": 0.0,
+                "betas": config.betas,
+                "eps": config.eps,
+            }
+        )
+    if tables:
+        table_mult = adamw_multiplier * config.memory_table_lr_multiplier
+        groups.append(
+            {
+                "kind": "adamw",
+                "params": tables,
+                "lr": config.peak * table_mult,
+                "lr_multiplier": table_mult,
+                "weight_decay": (
+                    config.adamw_weight_decay
+                    if config.memory_table_weight_decay is None
+                    else config.memory_table_weight_decay
+                ),
+                "betas": config.betas,
+                "eps": config.eps,
+            }
+        )
+    state_dtype = torch.bfloat16 if config.state_dtype == "bf16" else torch.float32
+    return MuonAdamW(
+        groups,
+        state_dtype=state_dtype,
+        seed=seed,
+        slice_sizes=slice_sizes,
+        param_streams=param_streams,
+        owned_params=owned_params,
+    )
+
+
+def build_optimizer(
+    model: nn.Module,
+    config: RunConfig,
+    *,
+    owned_params: set[torch.nn.Parameter] | None = None,
+) -> torch.optim.Optimizer:
     """The optimizer a run's ``config.optimizer`` names, over ``model``'s parameters."""
     optimizer = config.optimizer
     if optimizer.name == "adamw":
@@ -170,6 +297,13 @@ def build_optimizer(model: nn.Module, config: RunConfig) -> torch.optim.Optimize
             memory_table_weight_decay=optimizer.memory_table_weight_decay,
             reduced_precision=ReducedPrecision.from_config(config),
             fused=optimizer.fused,
+        )
+    if optimizer.name == "muon_adamw":
+        return make_muon_adamw(
+            model,
+            optimizer,
+            seed=config.seed,
+            owned_params=owned_params,
         )
     return make_adafactor(
         model,

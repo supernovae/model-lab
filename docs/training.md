@@ -50,6 +50,7 @@ klab train configs/smoke_cpu.yaml --run-id dense-smoke
 klab train configs/smoke_moe_cpu.yaml --run-id moe-smoke
 klab train configs/smoke_sparse_cpu.yaml --run-id sparse-smoke
 klab train configs/smoke_combined_cpu.yaml --run-id combined-smoke
+klab train configs/smoke_muon_bf16sr_cpu.yaml --run-id muon-bf16sr-smoke
 ```
 
 A smoke run checks the path through training, checkpointing, evaluation and
@@ -175,12 +176,19 @@ Checkpoints hold whole tensors in the layout of a one-device run, gathered to
 the primary's host memory when saved, so a run resumes in any mode and on any
 number of devices: `replicated` to `fsdp` and back, or four devices to two.
 
-Sharded modes need AdamW without `optimizer.state_offload` (Adafactor's
-factored state is not elementwise), bf16 or fp32 without activation offload,
-the next-token objective and no
-`evaluation.gradient_bottleneck`. Activation recomputation, the chunked output
-head, tied embeddings and Engram tables work as on one device; the tables are
-sharded with the rest.
+Sharded modes need AdamW or Muon+AdamW without `optimizer.state_offload`
+(Adafactor's factored state is not elementwise), bf16 or fp32 without activation
+offload, the next-token objective and no `evaluation.gradient_bottleneck`.
+`optimizer.name: muon_adamw` routes 2D hidden linear matrices inside transformer
+blocks to 5-step BF16 Newton-Schulz Muon (splitting fused QKV or SwiGLU gate/up
+projections into independent slices before orthogonalizing) and routes 1D norms,
+embeddings, output heads, gates and routers to SR-capable AdamW with separate
+`adamw_lr` and `adamw_weight_decay`. Under `zero1` and `zero2`, whole matrices
+are deterministically assigned across ranks for the optimizer step and synced
+with one `all_gather` per step (`fsdp` is refused for `muon_adamw` and
+`runtime.master_weight_dtype: bf16_sr`). Activation recomputation, the chunked
+output head, tied embeddings and Engram tables work as on one device; the tables
+are sharded with the rest.
 
 On Intel XPU every training process sees only its own card. A process that can
 see several Arc cards also holds its device memory in host RAM, so Lab sets

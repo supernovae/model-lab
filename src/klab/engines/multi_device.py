@@ -125,6 +125,7 @@ def execute_replica_microbatches(
     pad_to: int = 0,
     pad_template: Microbatch | None = None,
     before_backward: Any = None,
+    after_backward: Any = None,
 ) -> dict[str, Any]:
     """Run one replica's slice, leaving its gradients on its parameters.
 
@@ -205,6 +206,8 @@ def execute_replica_microbatches(
         if before_backward is not None:
             before_backward(index, len(work))
         torch.autograd.backward(backward_loss, inputs=trainable_inputs)
+        if after_backward is not None:
+            after_backward(index, len(work))
         if not real:
             continue
         losses_finite = (
@@ -297,6 +300,7 @@ def build_replica(
     """Build the replica the primary's model would be on ``device``."""
     from klab.engines.pytorch import apply_recomputation_strategy, cap_allocator
     from klab.memory import SpillLimits
+    from klab.training.reduced_precision import cast_parameters_bf16
     from klab.training.trainable import apply_trainable_parameter_filter
 
     # The same limit as the primary: without it this rank's caching allocator grows
@@ -307,6 +311,8 @@ def build_replica(
     # and a host copy per replica is memory the host does not have to spare.
     with device:
         model = DenseLM(config.model, config.attention)
+    if config.runtime.master_weight_dtype == "bf16_sr":
+        cast_parameters_bf16(model)
     model.load_state_dict(state)
     apply_trainable_parameter_filter(model, config)
     apply_recomputation_strategy(model, config)

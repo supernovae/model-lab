@@ -21,7 +21,7 @@ from pydantic import ValidationError
 
 from klab import host_capacity
 from klab.canonical import canonical_json
-from klab.config.models import AttentionConfig, ParallelConfig, RunConfig
+from klab.config.models import AdamWConfig, AttentionConfig, ParallelConfig, RunConfig
 from klab.engines.base import EngineOutOfMemory
 from klab.model.attention.local_selected import CHUNK_CELLS
 from klab.model.inspection import (
@@ -31,6 +31,7 @@ from klab.model.inspection import (
 )
 from klab.runtime import RuntimeInfo, allocated_memory_bytes, process_rss_bytes
 from klab.training.manifest import config_sha256
+from klab.training.muon import is_muon_parameter
 from klab.training.optimizer import offloaded_state_device_bytes
 
 _MIB = 1024 * 1024
@@ -163,6 +164,19 @@ def optimizer_state_bytes(
         return (
             inventory or parameter_inventory(config)
         ).trainable * 2 * moment_bytes + steps * 4
+    if config.optimizer.name == "muon_adamw":
+        moment_bytes = 2 if config.optimizer_state_dtype == "bf16" else 4
+        total = 0
+        for name, spec in named_tensor_inventory(
+            config.model,
+            config.attention,
+            trainable_parameters=config.training.trainable_parameters,
+        ).items():
+            if spec.alias_of is not None or not spec.trainable:
+                continue
+            moments = 1 if is_muon_parameter(name, spec.shape) else 2
+            total += spec.numel * moments * moment_bytes + 4
+        return total
     return _adafactor_state_bytes(config)
 
 
@@ -283,11 +297,13 @@ def parallel_devices(config: RunConfig) -> int:
 
 
 def _sharding_groups(config: RunConfig) -> dict[str, tuple[int, int]]:
-    """FP32 weight and gradient bytes of each group ``shard_model`` wraps.
+    """Weight and gradient bytes of each group ``shard_model`` wraps.
 
     A group is one block, one token memory, or the rest (embedding, norm and
     output head); aliases are counted once.
     """
+    weight_bytes = 2 if config.runtime.master_weight_dtype == "bf16_sr" else 4
+    grad_bytes = 2 if config.runtime.gradient_dtype == "bf16" else 4
     groups: dict[str, list[int]] = {}
     for name, spec in named_tensor_inventory(
         config.model,
@@ -305,8 +321,8 @@ def _sharding_groups(config: RunConfig) -> dict[str, tuple[int, int]]:
             else "root"
         )
         entry = groups.setdefault(key, [0, 0])
-        entry[0] += 4 * spec.numel
-        entry[1] += 4 * spec.numel * spec.trainable
+        entry[0] += weight_bytes * spec.numel
+        entry[1] += grad_bytes * spec.numel * spec.trainable
     return {key: (weights, gradients) for key, (weights, gradients) in groups.items()}
 
 
@@ -318,14 +334,20 @@ def sharded_device_bytes(
 ) -> dict[str, int]:
     """Per-device weights, gradients, optimizer state and gather transient for ``mode``.
 
-    ``zero1`` and ``zero2`` keep the parameters whole beside their shard;
-    ``fsdp`` keeps the shard and gathers the embedding group, the block being
-    computed and the next one (prefetch) at a time. Gradients that a mode
-    reduces per group are held whole for the embedding group and for the
-    groups in flight.
+    ``zero1`` and ``zero2`` keep the parameters whole beside their shard (for
+    ``muon_adamw``, whole parameters are assigned across ranks without an FSDP2
+    master shard copy); ``fsdp`` keeps the shard and gathers the embedding
+    group, the block being computed and the next one (prefetch) at a time.
+    Gradients that a mode reduces per group are held whole for the embedding
+    group and for the groups in flight.
     """
     n = parallel_devices(config)
-    weights, gradients = inventory.total * 4, inventory.trainable * 4
+    weight_bytes = 2 if config.runtime.master_weight_dtype == "bf16_sr" else 4
+    grad_bytes = 2 if config.runtime.gradient_dtype == "bf16" else 4
+    weights, gradients = (
+        inventory.total * weight_bytes,
+        inventory.trainable * grad_bytes,
+    )
     shard = {
         "weights": -(-weights // n),
         "gradients": -(-gradients // n),
@@ -336,19 +358,23 @@ def sharded_device_bytes(
     others = [value for key, value in groups.items() if key != "root"]
     widest_w = max((w for w, _ in others), default=0)
     widest_g = max((g for _, g in others), default=0)
+    whole_param_zero = config.optimizer.name == "muon_adamw"
     if mode == "zero1":
         return {
-            "weights": weights + shard["weights"],
-            "gradients": gradients + shard["gradients"],
+            "weights": weights if whole_param_zero else weights + shard["weights"],
+            "gradients": gradients
+            if whole_param_zero
+            else gradients + shard["gradients"],
             "optimizer": shard["optimizer"],
             "gather": 0,
         }
     in_flight_gradients = min(
-        shard["gradients"] + root_g + 2 * widest_g, gradients + shard["gradients"]
+        shard["gradients"] + root_g + 2 * widest_g,
+        gradients if whole_param_zero else gradients + shard["gradients"],
     )
     if mode == "zero2":
         return {
-            "weights": weights + shard["weights"],
+            "weights": weights if whole_param_zero else weights + shard["weights"],
             "gradients": in_flight_gradients,
             "optimizer": shard["optimizer"],
             "gather": 0,
@@ -382,7 +408,8 @@ def estimate_memory(
         config.model.vocab_size,
     )
     model = config.model
-    weights = inventory.total * 4
+    bf16_master = config.runtime.master_weight_dtype == "bf16_sr"
+    weights = inventory.total * (2 if bf16_master else 4)
     buffers = registered_runtime_buffers_bytes(config)
     bf16_gradients = config.runtime.gradient_dtype == "bf16"
     gradients = inventory.trainable * (2 if bf16_gradients else 4)
@@ -407,17 +434,21 @@ def estimate_memory(
     # Each block is charged for its own feed-forward and attention kind. A
     # feed-forward kind from another package is charged as one dense SwiGLU.
     nonattention: list[int] = []
+    attention_side_activations: list[int] = []
+    ffn_activations: list[int] = []
     attention_working_per_block: list[int] = []
     attention_notes: list[str] = []
     for layer, layer_attention in config.layer_specs:
         f = layer.ffn_dim
+        attn_act = b * t * (4 * 6 * d)
         if layer.ffn == "moe":
             direct = layer.experts_per_token + int(layer.shared_expert)
-            nonattention.append(
-                b * t * (4 * 6 * d + 4 * (3 * f * direct + 2 * layer.num_experts))
-            )
+            ffn_act = b * t * (4 * (3 * f * direct + 2 * layer.num_experts))
         else:
-            nonattention.append(b * t * (4 * 6 * d + 4 * 3 * f))
+            ffn_act = b * t * (4 * 3 * f)
+        attention_side_activations.append(attn_act)
+        ffn_activations.append(ffn_act)
+        nonattention.append(attn_act + ffn_act)
         projected_width = (
             2 * d + (layer_attention.latent_dim or d)
             if layer_attention.kind == "mla"
@@ -462,7 +493,13 @@ def estimate_memory(
     # A chunked output head holds the logits of one chunk, not the microbatch.
     head_tokens = min(b * t, config.runtime.output_head_chunk_tokens or b * t)
     logits_and_memory = 2 * 4 * head_tokens * v + 2 * 4 * b * t * streams * d
-    if config.runtime.memory.activation_checkpointing.enabled:
+    ckpt = config.runtime.memory.activation_checkpointing
+    if ckpt.enabled and ckpt.strategy == "ffn_only":
+        activations = (
+            sum(attention_side_activations) + max(ffn_activations) + logits_and_memory
+        )
+        attention_working = sum(attention_working_per_block)
+    elif ckpt.enabled:
         activations = (l + 1) * 4 * b * t * d + max(nonattention) + logits_and_memory
         attention_working = max(attention_working_per_block)
     else:
@@ -510,33 +547,56 @@ def estimate_memory(
         what
         for what, on in (
             ("gradients", bf16_gradients),
-            ("AdamW moments", config.optimizer_state_dtype == "bf16"),
+            (
+                "optimizer moments",
+                config.optimizer_state_dtype == "bf16",
+            ),
         )
         if on
     ]
+    master_note = (
+        "reference-v2: BF16 master parameters (stochastic rounding in FP32 update registers)"
+        if bf16_master
+        else "reference-v2: FP32 master parameters"
+    )
     assumptions = [
-        "reference-v2: FP32 master parameters"
+        master_note
         + (
             f"; bf16 {' and '.join(narrowed)} (stochastic rounding, one FP32 "
             "parameter's temporaries charged to workspace)"
             if narrowed
-            else " and gradients"
+            else ("" if bf16_master else " and gradients")
         )
         + "; autocast does not reduce resident model or optimizer state",
         "categories are disjoint: registered buffers, retained activations, attention working tensors, workspace, and headroom",
         *attention_notes,
     ]
+    if ckpt.enabled and ckpt.strategy == "ffn_only":
+        assumptions.append(
+            "activation checkpointing strategy ffn_only recomputes only the "
+            "feed-forward sub-block; attention activations and working tensors "
+            "remain retained across all layers"
+        )
     if config.runtime.memory.activation_offload.enabled:
         assumptions.append(
             "activation offload is unsupported here and receives no estimated saving"
         )
     if config.runtime.parallel.sharded:
-        assumptions.append(
-            f"runtime.parallel {config.runtime.parallel.mode} over "
-            f"{parallel_devices(config)} devices: weights, gradients and "
-            "optimizer state are per device; sharded modes keep FP32 master "
-            "shards and gather in FP32"
-        )
+        master_label = "BF16" if bf16_master else "FP32"
+        if config.optimizer.name == "muon_adamw":
+            assumptions.append(
+                f"runtime.parallel {config.runtime.parallel.mode} over "
+                f"{parallel_devices(config)} devices (muon_adamw): whole matrices "
+                f"are assigned across ranks for the optimizer step and synced via "
+                f"one {master_label} all-gather per step"
+            )
+        else:
+            assumptions.append(
+                f"runtime.parallel {config.runtime.parallel.mode} over "
+                f"{parallel_devices(config)} devices: weights, gradients and "
+                f"optimizer state are per device; sharded modes keep {master_label} "
+                f"master shards and gather in {master_label}"
+            )
     if offloaded_optimizer:
         assumptions.append(
             "optimizer state offload keeps the full state in host memory and "
@@ -635,6 +695,11 @@ def calibration_key(
         "precision": "fp32"
         if config.runtime.precision == "auto"
         else config.runtime.precision,
+        **(
+            {"master_weight_dtype": config.runtime.master_weight_dtype}
+            if config.runtime.master_weight_dtype != "fp32"
+            else {}
+        ),
         "diagnostics": config.logging.architecture_diagnostics,
         "seq_len": config.training.seq_len,
         "micro_batch_size": config.training.micro_batch_size,
@@ -948,6 +1013,10 @@ def _offload_lever(config: RunConfig, runtime_info: RuntimeInfo) -> RunConfig | 
 def _adafactor_lever(config: RunConfig, runtime_info: RuntimeInfo) -> RunConfig | str:
     if config.runtime.parallel.sharded:
         return "not available with runtime.parallel sharded modes"
+    if config.runtime.master_weight_dtype != "fp32":
+        return "not available with runtime.master_weight_dtype: bf16_sr"
+    if config.runtime.gradient_dtype != "fp32":
+        return "not available with runtime.gradient_dtype: bf16"
     if config.optimizer.name == "adafactor":
         return "already Adafactor"
     if runtime_info.engine != "pytorch":
@@ -963,8 +1032,8 @@ def _bf16_gradients_lever(
         return "already bf16"
     if runtime_info.engine != "pytorch":
         return "needs the PyTorch engine"
-    if config.optimizer.name != "adamw":
-        return "needs AdamW"
+    if config.optimizer.name not in {"adamw", "muon_adamw"}:
+        return "needs AdamW or Muon+AdamW"
     if runtime.precision == "fp16" or runtime.secondary_device_indices:
         return "not available with fp16 loss scaling or secondary devices"
     return config.model_copy(
@@ -975,10 +1044,10 @@ def _bf16_gradients_lever(
 def _bf16_optimizer_state_lever(
     config: RunConfig, runtime_info: RuntimeInfo
 ) -> RunConfig | str:
-    if config.optimizer.name != "adamw":
-        return "only AdamW keeps full moments"
-    if config.runtime.parallel.sharded:
-        return "not available with runtime.parallel sharded modes"
+    if config.optimizer.name not in {"adamw", "muon_adamw"}:
+        return "only AdamW and Muon+AdamW keep full moments"
+    if config.runtime.parallel.mode == "fsdp":
+        return "not available with runtime.parallel.mode: fsdp"
     if config.optimizer.state_dtype == "bf16":
         return "already bf16"
     if runtime_info.engine != "pytorch":
@@ -986,6 +1055,29 @@ def _bf16_optimizer_state_lever(
     return config.model_copy(
         update={
             "optimizer": config.optimizer.model_copy(update={"state_dtype": "bf16"})
+        }
+    )
+
+
+def _bf16_master_weights_lever(
+    config: RunConfig, runtime_info: RuntimeInfo
+) -> RunConfig | str:
+    runtime = config.runtime
+    if runtime.master_weight_dtype == "bf16_sr":
+        return "already bf16_sr"
+    if runtime_info.engine != "pytorch":
+        return "needs the PyTorch engine"
+    if config.optimizer.name not in {"adamw", "muon_adamw"}:
+        return "needs AdamW or Muon+AdamW"
+    if runtime.precision == "fp16":
+        return "not available with fp16 loss scaling"
+    if runtime.parallel.mode == "fsdp":
+        return "not available with runtime.parallel.mode: fsdp"
+    if isinstance(config.optimizer, AdamWConfig) and config.optimizer.fused:
+        return "not available with optimizer.fused"
+    return config.model_copy(
+        update={
+            "runtime": runtime.model_copy(update={"master_weight_dtype": "bf16_sr"})
         }
     )
 
@@ -1018,6 +1110,13 @@ MEMORY_LEVERS: tuple[MemoryLever, ...] = (
         "optimizer state crosses the host link every update",
         False,
         _offload_lever,
+    ),
+    MemoryLever(
+        "bf16_master_weights",
+        "runtime.master_weight_dtype: bf16_sr",
+        "master weights stored in bf16 with stochastic rounding: a numerics change",
+        True,
+        _bf16_master_weights_lever,
     ),
     MemoryLever(
         "bf16_gradients",
@@ -1105,13 +1204,16 @@ def explain_levers(
     def entry(
         lever: MemoryLever, base: RunConfig, before: MemoryEstimate
     ) -> tuple[dict[str, object], RunConfig | None, MemoryEstimate | None]:
-        changed = lever.apply(base, runtime_info)
         row: dict[str, object] = {
             "lever": lever.name,
             "setting": lever.setting,
             "cost": lever.cost,
             "changes_numerics": lever.changes_numerics,
         }
+        try:
+            changed = lever.apply(base, runtime_info)
+        except ValidationError as error:
+            return {**row, "applicable": False, "reason": _refusal(error)}, None, None
         if isinstance(changed, str):
             return {**row, "applicable": False, "reason": changed}, None, None
         try:
@@ -1411,7 +1513,8 @@ def plan_memory(
             precision_levers = {
                 lever.name: lever
                 for lever in MEMORY_LEVERS
-                if lever.name in {"bf16_gradients", "bf16_optimizer_state"}
+                if lever.name
+                in {"bf16_master_weights", "bf16_gradients", "bf16_optimizer_state"}
             }
             for option in config.runtime.memory.allowed_low_precision:
                 if current.result == "LIKELY_TO_FIT":
@@ -1422,11 +1525,17 @@ def plan_memory(
                         {"requested": option, "effective": False, "reason": changed}
                     )
                     continue
+                reason = (
+                    "explicitly allowed bf16_sr master weights change numerics "
+                    "(FP32 update registers with stochastic rounding)"
+                    if option == "bf16_master_weights"
+                    else "explicitly allowed reduced-precision storage changes numerics "
+                    "(FP32 master weights stay)"
+                )
                 consider(
                     option,
                     changed,
-                    "explicitly allowed reduced-precision storage changes numerics "
-                    "(FP32 master weights stay)",
+                    reason,
                     effective=True,
                     scientifically_significant=True,
                 )

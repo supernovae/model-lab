@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import numpy as np
 
@@ -38,10 +38,10 @@ class Microbatch:
 
 @dataclass(frozen=True)
 class CanonicalTensor:
-    """One contiguous CPU array, kept stable while its shard is being written."""
+    """One contiguous CPU array or tensor, kept stable while its shard is being written."""
 
     name: str
-    array: np.ndarray
+    array: np.ndarray | Any
     trainable: bool
 
 

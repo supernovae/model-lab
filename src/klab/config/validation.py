@@ -80,7 +80,11 @@ def declaration_kind(document: object) -> str | None:
         return "tokenizer"
     if {"hidden_dim", "num_layers", "num_heads"} <= keys:
         return "model"
-    if {"name", "peak"} <= keys and document["name"] in {"adamw", "adafactor"}:
+    if {"name", "peak"} <= keys and document["name"] in {
+        "adamw",
+        "adafactor",
+        "muon_adamw",
+    }:
         return "optimizer"
     return None
 

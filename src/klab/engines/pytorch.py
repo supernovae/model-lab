@@ -14,7 +14,7 @@ import numpy as np
 import torch
 from torch.nn import functional
 
-from klab.config.models import AdamWConfig, RunConfig
+from klab.config.models import AdamWConfig, MuonAdamWConfig, RunConfig
 from klab.engines.base import (
     CanonicalTensor,
     EngineNonFiniteError,
@@ -59,7 +59,7 @@ from klab.training.optimizer import (
     set_optimizer_learning_rate,
 )
 from klab.training.pilot_progress import current_pilot_progress, pilot_phase
-from klab.training.reduced_precision import Bf16GradientBuffers
+from klab.training.reduced_precision import Bf16GradientBuffers, cast_parameters_bf16
 from klab.training.trainable import apply_trainable_parameter_filter
 
 
@@ -146,8 +146,9 @@ def _translate_allocation_failures(
 
 
 def apply_recomputation_strategy(model: DenseLM, config: RunConfig) -> None:
-    """Recompute attention chunks inside blocks where the strategy asks for it."""
+    """Configure per-block recomputation (attention chunks or FFN-only)."""
     recomputation = config.runtime.memory.activation_checkpointing
+    model._recomputation_strategy = recomputation.strategy
     chunks = (
         recomputation.enabled
         and recomputation.strategy == "transformer_block_and_attention"
@@ -166,6 +167,10 @@ def compile_transformer_blocks(
     against its final buffers. A table that grew during the first forward would
     give the forward and its recomputation different graphs, and recomputation
     refuses saved tensors that differ from the forward's.
+
+    With ``strategy: ffn_only``, the attention and feed-forward sub-blocks are
+    compiled separately so ``torch.utils.checkpoint`` wraps only the compiled
+    feed-forward sub-block and leaves flex attention outside checkpointing.
     """
     from klab.model.rope import RoPE
 
@@ -175,10 +180,20 @@ def compile_transformer_blocks(
         if getattr(module, "implementation", None) == "flex":
             module.reserve_flex_mask(config.training.seq_len, device)
     dynamic = config.runtime.compile_dynamic_shapes
+    recomputation = config.runtime.memory.activation_checkpointing
+    ffn_only = recomputation.enabled and recomputation.strategy == "ffn_only"
     for block in model.blocks:
-        block.forward_with_aux = torch.compile(
-            block.forward_with_aux, dynamic=dynamic, fullgraph=dynamic
-        )
+        if ffn_only:
+            block._attention_subblock = torch.compile(
+                block._attention_subblock, dynamic=dynamic, fullgraph=dynamic
+            )
+            block._ffn_subblock = torch.compile(
+                block._ffn_subblock, dynamic=dynamic, fullgraph=dynamic
+            )
+        else:
+            block.forward_with_aux = torch.compile(
+                block.forward_with_aux, dynamic=dynamic, fullgraph=dynamic
+            )
 
 
 def cap_allocator(device: torch.device, spill_limits: SpillLimits | None) -> bool:
@@ -343,6 +358,18 @@ def state_dict_aliases(model: torch.nn.Module) -> dict[str, str]:
     return aliases
 
 
+def _export_host_array(
+    tensor: torch.Tensor, *, copy: bool = False
+) -> np.ndarray | torch.Tensor:
+    """Return a contiguous CPU NumPy array, or CPU tensor for bfloat16."""
+    host = (
+        tensor.detach().to("cpu", copy=True).contiguous()
+        if copy
+        else tensor.detach().cpu().contiguous()
+    )
+    return host if host.dtype == torch.bfloat16 else host.numpy()
+
+
 class _PyTorchWeights(WeightSource):
     def __init__(self, model: DenseLM) -> None:
         self._model = model
@@ -361,8 +388,9 @@ class _PyTorchWeights(WeightSource):
         for name, tensor in self._model.state_dict().items():
             if name in self._aliases:
                 continue
-            array = tensor.detach().cpu().contiguous().numpy()
-            yield CanonicalTensor(name, array, self._trainable.get(name, False))
+            yield CanonicalTensor(
+                name, _export_host_array(tensor), self._trainable.get(name, False)
+            )
 
     def detached(self) -> WeightSource:
         """Copy every tensor to host memory now, so training can continue."""
@@ -371,7 +399,7 @@ class _PyTorchWeights(WeightSource):
             [
                 CanonicalTensor(
                     name,
-                    tensor.detach().to("cpu", copy=True).contiguous().numpy(),
+                    _export_host_array(tensor, copy=True),
                     self._trainable.get(name, False),
                 )
                 for name, tensor in self._model.state_dict().items()
@@ -549,6 +577,8 @@ class PyTorchEngine:
         device = torch_device_for(runtime.backend, config.runtime.device_index)
         with pilot_phase("model_initialization"):
             model = DenseLM(config.model, config.attention).to(device)
+            if config.runtime.master_weight_dtype == "bf16_sr":
+                cast_parameters_bf16(model)
         if initial_weights is not None:
             model.load_state_dict(initial_weights)  # type: ignore[arg-type]
         trainable_parameters = apply_trainable_parameter_filter(model, config)
@@ -746,7 +776,7 @@ class PyTorchEngine:
             stable_steps=config.training.stable_steps,
             decay_steps=(
                 config.optimizer.decay_steps
-                if isinstance(config.optimizer, AdamWConfig)
+                if isinstance(config.optimizer, (AdamWConfig, MuonAdamWConfig))
                 else None
             ),
         )
@@ -1230,7 +1260,11 @@ class PyTorchEngine:
             return _DetachedWeights(
                 self._shard.rank.aliases,
                 [
-                    CanonicalTensor(name, tensor.numpy(), trainable.get(name, False))
+                    CanonicalTensor(
+                        name,
+                        _export_host_array(tensor),
+                        trainable.get(name, False),
+                    )
                     for name, tensor in self._shard.weights().items()
                 ],
             )
