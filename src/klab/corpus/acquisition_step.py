@@ -141,6 +141,7 @@ def prepare(
                 effect,
                 proof_store=None,
                 verification_mode="cold",
+                remember=not plan_only,
             )
     existing = None
     parent = base / "snapshots" / source.id

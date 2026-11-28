@@ -23,6 +23,7 @@ import xml.etree.ElementTree as ET
 from bisect import bisect_right
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from functools import partial
@@ -3262,12 +3263,19 @@ def verify_snapshot(
 ) -> dict[str, Any]:
     """Authenticate a snapshot; trusted receipts are optional for published roots."""
     path = Path(path)
+    publish = proof_store is not None and verification_mode == "verified_reuse"
     if (
         not _staged
-        and not _domain_cold
-        and proof_store is not None
-        and verification_mode == "verified_reuse"
+        and (checks := _retained_checks.get()) is not None
+        and (checked := checks.get(path.absolute())) is not None
+        # Give newly published copies to the regular receipt writer once.
+        and (not publish or _domain_cold or not checked.value.staged)
+        and checked.matches(path.absolute())
+        and sha256_file(path / "manifest.json") == checked.value.manifest_sha256
+        and checked.matches(path.absolute())
     ):
+        return checked.value.manifest
+    if not _staged and not _domain_cold and publish:
         from klab.experiments.artifacts import verify_source_snapshot_artifact
 
         return verify_source_snapshot_artifact(path, proof_store=proof_store)
@@ -3446,6 +3454,50 @@ def _retained_origin(work_root: Path, effect: Any) -> Path:
     return origin
 
 
+@dataclass(frozen=True)
+class _RetainedSnapshot:
+    manifest: dict[str, Any]
+    manifest_sha256: str
+    staged: bool
+
+
+_retained_checks: ContextVar[
+    dict[Path, CheckedCheckpoint[_RetainedSnapshot]] | None
+] = ContextVar("retained_acquisition_checks", default=None)
+
+
+@contextmanager
+def _retained_handoff() -> Iterator[None]:
+    token = _retained_checks.set({})
+    try:
+        yield
+    finally:
+        _retained_checks.reset(token)
+
+
+def _capture_retained_snapshot(
+    path: Path,
+    *,
+    staged: bool = False,
+    proof_store: ProofStore | None = None,
+    verification_mode: VerificationMode = "cold",
+) -> CheckedCheckpoint[_RetainedSnapshot]:
+    def verify(candidate: Path) -> _RetainedSnapshot:
+        manifest = verify_snapshot(
+            candidate,
+            _staged=staged,
+            proof_store=proof_store,
+            verification_mode=verification_mode,
+        )
+        return _RetainedSnapshot(
+            manifest, sha256_file(candidate / "manifest.json"), staged=staged
+        )
+
+    checked = check_checkpoint(path.absolute(), verify)
+    assert checked is not None
+    return checked
+
+
 def _verify_retained(
     project: Project,
     work_root: Path,
@@ -3454,14 +3506,23 @@ def _verify_retained(
     *,
     proof_store: ProofStore | None,
     verification_mode: VerificationMode,
+    remember: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     if effect.origin_project_id == project.config.id:
         raise ValueError("reuse-only origin must be another immutable project")
     origin = _retained_origin(work_root, effect)
     try:
-        manifest = verify_snapshot(
-            origin, proof_store=proof_store, verification_mode=verification_mode
-        )
+        checks = _retained_checks.get() if remember else None
+        if checks is not None:
+            checked = _capture_retained_snapshot(
+                origin, proof_store=proof_store, verification_mode=verification_mode
+            )
+            checks[origin] = checked
+            manifest = checked.value.manifest
+        else:
+            manifest = verify_snapshot(
+                origin, proof_store=proof_store, verification_mode=verification_mode
+            )
     except OSError as error:
         raise ValueError(f"missing retained snapshot: {source.id}") from error
     if (
@@ -3626,6 +3687,7 @@ def prune_acquisition_staging(
     }
 
 
+@_retained_handoff()
 def acquire(
     project: Project,
     work_root: Path | str,
@@ -3739,6 +3801,7 @@ def acquire(
                     effect,
                     proof_store=proof_store,
                     verification_mode=verification_mode,
+                    remember=True,
                 )
     snapshot_root = base / "snapshots"
     snapshot_root.mkdir(parents=True, exist_ok=True)
@@ -3759,8 +3822,13 @@ def acquire(
         effect = effects[source.id] if effects is not None else None
         if effect is not None and effect.effect == "reuse_only":
             origin, manifest = retained[source.id]
-            destination = snapshot_root / source.id / manifest["snapshot_sha256"]
-            _safe_snapshot_path(destination.absolute())
+            checks = _retained_checks.get()
+            assert checks is not None
+            origin_sha256 = checks[origin].value.manifest_sha256
+            destination = (
+                snapshot_root / source.id / manifest["snapshot_sha256"]
+            ).absolute()
+            _safe_snapshot_path(destination)
             copied = None
             if not destination.exists():
                 if require_existing:
@@ -3770,11 +3838,8 @@ def acquire(
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with acquisition_staging(destination.parent, None) as staging:
                     shutil.copytree(origin, staging, dirs_exist_ok=True, symlinks=True)
-                    checked = check_checkpoint(
-                        staging, lambda path: verify_snapshot(path, _staged=True)
-                    )
-                    assert checked is not None
-                    if checked.value != manifest:
+                    checked = _capture_retained_snapshot(staging, staged=True)
+                    if checked.value.manifest_sha256 != origin_sha256:
                         raise ValueError("retained snapshot copy differs from origin")
                     for member in sorted(staging.rglob("*"), reverse=True):
                         if member.is_file():
@@ -3786,15 +3851,19 @@ def acquire(
                     rename_noreplace(staging, destination)
                     sync_directory(destination.parent)
                     if checked.matches(destination, renamed=True):
-                        copied = checked.value
+                        copied = checked.after_rename(destination)
             if copied is None:
-                copied = verify_snapshot(
+                copied = _capture_retained_snapshot(
                     destination,
                     proof_store=proof_store,
                     verification_mode=verification_mode,
                 )
-            if copied != manifest:
-                raise ValueError("retained snapshot copy identity mismatch")
+                if (
+                    copied.value.manifest_sha256 != origin_sha256
+                    and copied.value.manifest != manifest
+                ):
+                    raise ValueError("retained snapshot copy identity mismatch")
+            checks[destination] = copied
             entries[source.id] = {
                 "declaration_sha256": declared_digest,
                 "snapshot_sha256": manifest["snapshot_sha256"],

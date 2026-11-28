@@ -180,6 +180,12 @@ candidate lock against both the origins and the copies before publication.
 - **Finalize without fetching.** `corpus acquire PROJECT --require-existing`
   publishes a lock from snapshots already on disk and refuses if any source is
   missing; it never downloads. `--offline` verifies an already published lock.
+- **Reuse a retained snapshot.** A `reuse_only` source verifies the declared
+  origin before acquisition work and verifies a new copy before publication.
+  Lock finalization uses those checks while each snapshot's filesystem
+  fingerprint and exact manifest still match. A later command can use the
+  host-local receipts when eligible. A separate cold audit verifies both the
+  origin and the copy from bytes.
 - **Retained subsets.** A Hugging Face source can declare
   `acquisition.retained_subset` to take a seeded 1% row sample of an existing
   snapshot (pinned by path and digests) without any network access. Keep both

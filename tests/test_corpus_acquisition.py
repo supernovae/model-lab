@@ -309,11 +309,14 @@ def _declare(recipe: Path, edit) -> None:
     _yaml(path, source)
 
 
-def test_retained_origin_checked_before_replacing_active_lock(
+def test_retained_snapshots_checked_before_replacing_active_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from klab.corpus import acquisition
+    from klab.training import manifest
+    from klab.verification_proofs import verification_options
 
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "settings"))
     _, recipe = _identity_repo(tmp_path)
     work = tmp_path / "work"
     original = acquire(load_project(recipe), work)["sources"]["one"]
@@ -330,8 +333,27 @@ def test_retained_origin_checked_before_replacing_active_lock(
     ]
     _yaml(recipe, declaration)
     project = load_project(recipe)
-    active = acquire(project, work)
+    hashed = []
+    sha256_file = manifest.sha256_file
+
+    def observe(path, *args, **kwargs):
+        if path.name == "guide.md":
+            hashed.append(path)
+        return sha256_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(manifest, "sha256_file", observe)
+    options = verification_options(work)
+    active = acquire(project, work, **options)
     assert active["sources"]["one"]["snapshot_sha256"] == original["snapshot_sha256"]
+    origin_guide = Path(original["snapshot_path"]) / "files/docs/guide.md"
+    target_guide = (
+        Path(active["sources"]["one"]["snapshot_path"]) / "files/docs/guide.md"
+    )
+    assert len(hashed) == 2 and hashed[0] == origin_guide
+    assert hashed[1].is_relative_to(target_guide.parents[3] / ".disposable-staging")
+    hashed.clear()
+    assert acquire(project, work, offline=True, **options) == active
+    assert hashed == []
     lock_path = work / "corpora/retained/acquisition.json"
     inode = lock_path.stat().st_ino
     origin_manifest = Path(original["snapshot_path"]) / "manifest.json"
@@ -353,7 +375,23 @@ def test_retained_origin_checked_before_replacing_active_lock(
             acquire(project, work)
     assert lock_path.stat().st_ino == inode
     origin_manifest.write_bytes(original_manifest)
+    target_bytes = target_guide.read_bytes()
+
+    def change_copy_during_finalization(*args, **kwargs):
+        target_guide.write_bytes(bytes([target_bytes[0] ^ 1]) + target_bytes[1:])
+        return verify_acquisition(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            acquisition, "verify_acquisition", change_copy_during_finalization
+        )
+        with pytest.raises(ValueError, match="snapshot byte mismatch"):
+            acquire(project, work, **options)
+    assert lock_path.stat().st_ino == inode
+    target_guide.write_bytes(target_bytes)
+    hashed.clear()
     assert acquire(project, work, offline=True) == active
+    assert hashed == [origin_guide, target_guide]
 
 
 _BUILD_ONLY_EDITS = {
