@@ -317,6 +317,23 @@ def hash_inventory(
         )
 
 
+def inventory_hash_generation(path: Path, expected: str, store: ProofStore):
+    """Return the exact generation covered by a completed large-file hash."""
+    from klab.corpus.release_receipt import lookup
+    from klab.verification_proofs import artifact_fingerprint
+
+    if not store.trusted(path):
+        return None
+    before = artifact_fingerprint(path)
+    if not lookup(
+        store, "inventory_hash", path, expected, [], skip_index_on_missing=True
+    ).hit:
+        return None
+    if artifact_fingerprint(path) != before:
+        raise ValueError(f"inventory file changed after verification: {path}")
+    return before
+
+
 def range_records(path: Path, start: int, end: int) -> Iterator[tuple[Any, int, int]]:
     """Yield (value, byte offset, byte length) for each nonblank JSON line in a range."""
     with path.open("rb") as stream:

@@ -14,6 +14,7 @@ import tempfile
 from array import array
 from collections import Counter
 from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from klab.canonical import canonical_digest, canonical_json
+from klab.corpus import hash_checkpoints
 from klab.corpus.bounded_metadata import metadata_operation, read_metadata
 from klab.corpus.build_stages import RECEIPT, StageStore, run_stage
 from klab.corpus.document_coverage import document_coverage
@@ -68,10 +70,13 @@ from klab.corpus.release_verify import (
     INVENTORY_RECEIPT_MIN_BYTES,
     current_settings,
     hash_inventory,
+    inventory_hash_generation,
     line_boundaries,
     open_progress,
     range_records,
     scratch_root,
+    verification_settings,
+    worker_count,
 )
 from klab.corpus.shards import (
     ShardPlan,
@@ -83,12 +88,17 @@ from klab.corpus.shards import (
 from klab.corpus.split_assignments import document_assignments
 from klab.corpus.view_checkpoints import ViewCheckpoints
 from klab.experiments.artifacts import snapshot_dependencies
+from klab.host_capacity import sha_work_plan
 from klab.safe_io import symlinked
 from klab.training.manifest import sha256_file
 
 if TYPE_CHECKING:
     from klab.corpus.progress import BuildProgress
-    from klab.verification_proofs import ProofStore, VerificationMode
+    from klab.verification_proofs import (
+        ArtifactFingerprint,
+        ProofStore,
+        VerificationMode,
+    )
 
 
 @dataclass(frozen=True)
@@ -784,19 +794,42 @@ def _raw_group(
     options: NormalizerOptions,
     row_selection=None,
     code: bool = False,
+    checkpoint: hash_checkpoints.SemanticCheckpoint | None = None,
+    byte_generation: ArtifactFingerprint | None = None,
 ):
     """Replay one raw file using checked facts from the document index."""
     from klab.corpus.document_normalization import normalize_text
     from klab.corpus.jsonl_records import iter_jsonl_records, verified_line_replay
 
-    count = 0
     with (
         closing(_readonly(database)) as db,
-        verified_line_replay(raw_path, expected_sha256=raw_sha) as raw_stream,
+        verified_line_replay(
+            raw_path,
+            expected_sha256=raw_sha,
+            checkpoint=checkpoint,
+            byte_generation=byte_generation,
+        ) as raw_stream,
     ):
-        current_line = current_offset = 0
-        raw_rows = iter_jsonl_records(raw_stream, source=str(raw_path))
+        state = raw_stream.state
+        count = state.get("rows", 0)
+        current_line = origin_line = state.get("source_line", 0)
+        current_offset = raw_stream.origin
+        next_index_line = state.get("next_line", 1)
+        next_checkpoint = raw_stream.origin + hash_checkpoints.CHECKPOINT_BYTES
+        raw_rows = iter_jsonl_records(
+            raw_stream, source=str(raw_path), line_offset=raw_stream.origin_line
+        )
         selection_column = "selection_reason" if row_selection is not None else "NULL"
+        rows = (
+            db.execute(
+                "SELECT line_start,line_end,byte_start,byte_end,raw_content_sha256,"
+                f"content_sha256,structure_sha256,{selection_column} FROM replay "
+                "WHERE file=? AND line_start>=? ORDER BY line_start,document",
+                (file_id, next_index_line),
+            )
+            if next_index_line
+            else ()
+        )
         for (
             start,
             end,
@@ -806,17 +839,28 @@ def _raw_group(
             content_digest,
             structure,
             selection_reason,
-        ) in db.execute(
-            "SELECT line_start,line_end,byte_start,byte_end,raw_content_sha256,"
-            f"content_sha256,structure_sha256,{selection_column} FROM replay "
-            "WHERE file=? ORDER BY line_start,document",
-            (file_id,),
-        ):
+        ) in rows:
+            # A safe seam has consumed every earlier SQL record, and the next
+            # source span starts beyond the line cursor. Later rewinds may keep
+            # this origin because source starts are nondecreasing.
+            if (
+                checkpoint is not None
+                and checkpoint.writable
+                and raw_stream.position >= next_checkpoint
+                and raw_stream.position == raw_stream.hashed_through
+                and start > current_line
+            ):
+                raw_stream.save(start, count, current_line)
+                next_checkpoint = (
+                    raw_stream.position + hash_checkpoints.CHECKPOINT_BYTES
+                )
             count += 1
             if start <= current_line:
                 raw_stream.rewind()
-                raw_rows = iter_jsonl_records(raw_stream, source=str(raw_path))
-                current_line = current_offset = 0
+                raw_rows = iter_jsonl_records(
+                    raw_stream, source=str(raw_path), line_offset=raw_stream.origin_line
+                )
+                current_line, current_offset = origin_line, raw_stream.origin
             if byte_start is not None:
                 while current_line < start - 1:
                     line = raw_stream.readline()
@@ -880,7 +924,12 @@ def _raw_group(
                 )
             ):
                 raise ValueError("structured document replay mismatch")
-    return source_id, raw_name, count, raw_path.stat().st_size
+        raw_stream.completed = (count, current_line)
+        size = raw_path.stat().st_size
+        reused = raw_stream.origin
+        if byte_generation is not None:
+            reused += size - raw_stream.hashed_through
+    return source_id, raw_name, count, size, reused
 
 
 def _replay_sources(
@@ -929,6 +978,15 @@ def _replay_sources(
     inline_spans = None if parts else members.member(SPAN_MEMBER)
     use_receipts = proof_store is not None and verification_mode == "verified_reuse"
     if use_receipts:
+        from klab.verification_proofs import ProofStore
+
+        # Workers need signing access, not the coordinator's accumulated
+        # proof diagnostics. Preserve the exact private store and host key.
+        worker_proofs = ProofStore(proof_store.root, read_only=proof_store.read_only)
+        worker_proofs.directory = proof_store.directory
+        worker_proofs.config_root = proof_store.config_root
+        worker_proofs.key_path = proof_store.key_path
+        database_generation = range_file_identity(Path(database))
         # The path separates build, staged, and release checks at distinct locations.
         replay_inputs = canonical_digest(
             [
@@ -948,6 +1006,7 @@ def _replay_sources(
     unfinished = {}
     total = reused = 0
     for source_id, raw_name, count, file_id in groups:
+        checkpoint = byte_generation = None
         raw_path = _safe(files_roots[source_id], raw_name)
         spans = (
             inline_spans
@@ -995,6 +1054,27 @@ def _replay_sources(
                     check.index,
                     dependencies,
                 )
+                if size >= hash_checkpoints.CHECKPOINT_BYTES and proof_store.trusted(
+                    raw_path
+                ):
+                    byte_generation = inventory_hash_generation(
+                        raw_path, file["sha256"], proof_store
+                    )
+                    if (
+                        byte_generation is not None
+                        or hash_checkpoints.checkpoint_backend() is not None
+                    ):
+                        checkpoint = hash_checkpoints.SemanticCheckpoint(
+                            worker_proofs,
+                            raw_path,
+                            "raw-replay",
+                            identity,
+                            inputs=(
+                                check.index[0],
+                                database_generation,
+                                byte_generation is not None,
+                            ),
+                        )
         code = (
             row_selection is not None
             and row_selection.language is not None
@@ -1016,6 +1096,8 @@ def _replay_sources(
                 options,
                 row_selection,
                 code,
+                checkpoint,
+                byte_generation,
             )
         )
 
@@ -1024,17 +1106,25 @@ def _replay_sources(
         progress.update(input_bytes_reused=reused)
 
     def consume(result):
-        source_id, raw_name, count, size = result
+        source_id, raw_name, count, size, recovered = result
         if proof := unfinished.pop((source_id, raw_name), None):
+            if range_file_identity(Path(database)) != database_generation:
+                raise ValueError("release replay index changed during verification")
             path, identity, index, dependencies = proof
             release_receipt.record(
                 proof_store, "raw_replay", path, identity, dependencies, index=index
             )
         if progress is not None:
-            progress.update(documents=count, input_bytes=size)
+            progress.update(
+                documents=count,
+                input_bytes=size - recovered,
+                input_bytes_reused=recovered,
+            )
 
     if tasks:
         run_tasks(_raw_group, tasks, consume, total_bytes=total - reused)
+    if use_receipts and range_file_identity(Path(database)) != database_generation:
+        raise ValueError("release replay index changed during verification")
     if any(
         range_file_identity(path) != stamp for path, stamp in checked_inputs.items()
     ):
@@ -3268,26 +3358,42 @@ def _verify_stages(
             raise ValueError(f"tampered artifact: {name}")
         if stage["output_sha256"] != entry["sha256"]:
             raise ValueError("stage receipt does not match output")
-        verify = partial(_verify_stage_output, output, stage, generation, progress)
+        checkpoint = None
         if (
             proof_store is not None
             and verification_mode == "verified_reuse"
             and entry["size"] >= INVENTORY_RECEIPT_MIN_BYTES
         ):
+            identity_digest = canonical_digest({"stage": stage, "file": entry})
+            if (
+                generation[2] >= hash_checkpoints.CHECKPOINT_BYTES
+                and proof_store.trusted(output)
+                and hash_checkpoints.checkpoint_backend() is not None
+            ):
+                checkpoint = hash_checkpoints.SemanticCheckpoint(
+                    proof_store, output, "canonical-stage", identity_digest
+                )
             receipt_first(
                 "stage_output",
                 output,
-                canonical_digest({"stage": stage, "file": entry}),
+                identity_digest,
                 [],
                 proof_store,
                 verification_mode,
-                verify,
+                partial(
+                    _verify_stage_output,
+                    output,
+                    stage,
+                    generation,
+                    progress,
+                    checkpoint,
+                ),
                 partial(progress.update, input_bytes_reused=2 * generation[2])
                 if progress is not None
                 else lambda: None,
             )
         else:
-            verify()
+            _verify_stage_output(output, stage, generation, progress)
 
 
 def _verify_stage_output(
@@ -3295,40 +3401,109 @@ def _verify_stage_output(
     stage: dict[str, Any],
     generation: list[int],
     progress: BuildProgress | None,
+    checkpoint: hash_checkpoints.SemanticCheckpoint | None = None,
 ) -> None:
     """Fold each verified range into the ordered hashes while it is still in cache."""
     total = generation[2]
-    file_digest, identity_digest = hashlib.sha256(), hashlib.sha256()
-    identity_digest.update(canonical_json([stage["id"]])[:-1] + b",[")
-    count = size = 0
-    with output.open("rb") as stream:
+    with output.open("rb") as stream, ExitStack() as resources:
+        state = checkpoint.open(stream) if checkpoint is not None else {}
+        size, count = state.get("offset", 0), state.get("rows", 0)
+        if not 0 <= size <= total or not 0 <= count <= stage["output_count"]:
+            raise ValueError("invalid canonical stage checkpoint")
+        if checkpoint is None:
+            file_digest, identity_digest = hashlib.sha256(), hashlib.sha256()
+        else:
+            file_digest = checkpoint.sha256(state.get("file"))
+            identity_digest = checkpoint.sha256(state.get("identity"))
+        if size:
+            if state["file"]["size"] != size:
+                raise ValueError("invalid canonical stage hash checkpoint")
+            stream.seek(size)
+            if progress is not None:
+                progress.update(input_bytes_reused=2 * size)
+        else:
+            identity_digest.update(canonical_json([stage["id"]])[:-1] + b",[")
+        next_checkpoint = size + hash_checkpoints.CHECKPOINT_BYTES
+        pending: Future | None = None
+        hash_thread = None
+        if (
+            checkpoint is not None
+            and total - size >= hash_checkpoints.CHECKPOINT_BYTES
+            and worker_count() >= 3
+        ):
+            try:
+                workers = sha_work_plan(operator_cap=worker_count()).workers
+            except ValueError:
+                workers = 1
+            if workers >= 3:
+                # Reserve one worker slot for the independent native file hash.
+                resources.enter_context(verification_settings(workers=workers - 1))
+                hash_thread = resources.enter_context(ThreadPoolExecutor(max_workers=1))
 
         def consume(result: tuple[int, int]) -> None:
-            nonlocal count, size
+            nonlocal count, size, next_checkpoint, pending
             rows, width = result
             expected_count = count + rows
             end = size + width
-            while size < end and (line := stream.readline()):
-                file_digest.update(line)
-                size += len(line)
-                if not line.strip():
-                    continue
-                if count:
-                    identity_digest.update(b",")
-                identity_digest.update(line.rstrip(b"\n"))
-                count += 1
+            if hash_thread is None:
+                while size < end and (line := stream.readline()):
+                    file_digest.update(line)
+                    size += len(line)
+                    if not line.strip():
+                        continue
+                    if count:
+                        identity_digest.update(b",")
+                    identity_digest.update(line.rstrip(b"\n"))
+                    count += 1
+            else:
+                while size < end and (
+                    block := stream.read(min(4 * 1024**2, end - size))
+                ):
+                    if not block.endswith(b"\n"):
+                        block += stream.readline(end - size - len(block))
+                    if pending is not None:
+                        pending.result()
+                    pending = hash_thread.submit(file_digest.update, block)
+                    records = [line for line in block.split(b"\n") if line.strip()]
+                    if records:
+                        if count:
+                            identity_digest.update(b",")
+                        identity_digest.update(b",".join(records))
+                        count += len(records)
+                    size += len(block)
             if size != end or count != expected_count:
                 raise ValueError("stage receipt does not match output")
+            if (
+                checkpoint is not None
+                and checkpoint.writable
+                and size >= next_checkpoint
+            ):
+                if pending is not None:
+                    pending.result()
+                checkpoint.commit(
+                    {
+                        "offset": size,
+                        "rows": count,
+                        "file": file_digest.checkpoint(),
+                        "identity": identity_digest.checkpoint(),
+                    }
+                )
+                next_checkpoint = size + hash_checkpoints.CHECKPOINT_BYTES
             if progress is not None:
                 progress.update(input_bytes=2 * width)
 
         run_tasks(
             _canonical_lines,
-            ((str(output), start, end) for start, end in chunk_ranges(output)),
+            (
+                (str(output), start, end)
+                for start, end in chunk_ranges(output, start=size)
+            ),
             consume,
-            total_bytes=total,
+            total_bytes=total - size,
             ordered=True,
         )
+        if pending is not None:
+            pending.result()
     identity_digest.update(b"]]")
     if range_file_identity(output) != generation:
         raise ValueError(f"stage output changed during verification: {output}")

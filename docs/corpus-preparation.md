@@ -2782,7 +2782,7 @@ needs measurement where the table gives historical or fixture evidence.
 | Freeze | Native staging rename and build tombstone, then the public release. Inline native freeze records a signed handoff after build verification. Completed preparation seals a retained release against its existing build. | Reuse the complete staged receipt or the unchanged verified build after its first rename. Other resumes can reuse eligible file and replay proofs. | See [staged freeze recovery measurements](#staged-freeze-recovery-measurements). [#501](https://github.com/supernovae/model-lab/pull/501) |
 | Native release verification row indexes | Verified span and document indexes at completion, with explicitly chosen owned scratch in receipt-backed mode. | Reuse the finished document index, or reuse the span index and rebuild the unfinished document pass. Raw replay and downstream tally checks retain their own recovery boundaries. | See [native release row index measurements](#native-release-row-index-measurements). |
 | Streaming LM view verification | Each payload and lineage member has receipted line-boundary scan windows. Paired coverage ranges use both member generations and the sealed document index. | Resume the unfinished boundary scan and coverage ranges. Keep valid offsets for an unchanged member when its counterpart changes. | See [LM stage and view recovery](#lm-stage-and-view-recovery). |
-| Release verification, `audit`, and `sources` | Signed inventory file hashes and prefixes, stage output and streaming raw replay receipts, plus checked lineage and LM stage ranges in owned scratch. `audit` and `sources` read the published report after verification. | A receipt-backed retry skips eligible completed checks and continues the remaining work. Cold mode starts the checks from bytes. | See [inventory hash recovery measurements](#inventory-hash-recovery-measurements), [stage output verification measurements](#stage-output-verification-measurements), [raw source replay recovery](#raw-source-replay-recovery) and [lineage and LM stage range recovery](#lineage-and-lm-stage-range-recovery). An earlier cold audit took 67.3 s on 13.2 GB synthetic data, and the first receipt-backed audit took 0.94 s. [#500](https://github.com/supernovae/model-lab/pull/500), [#450](https://github.com/supernovae/model-lab/issues/450) |
+| Release verification, `audit`, and `sources` | Signed inventory hashes, ordered canonical-stage and raw-replay cursors, completed check receipts, and checked lineage and LM stage ranges in owned scratch. `audit` and `sources` read the published report after verification. | A receipt-backed retry skips eligible completed checks and continues the remaining work. Cold mode starts the checks from bytes. | See [inventory hash recovery measurements](#inventory-hash-recovery-measurements), [stage output verification measurements](#stage-output-verification-measurements), [raw source replay recovery](#raw-source-replay-recovery) and [lineage and LM stage range recovery](#lineage-and-lm-stage-range-recovery). An earlier cold audit took 67.3 s on 13.2 GB synthetic data, and the first receipt-backed audit took 0.94 s. [#500](https://github.com/supernovae/model-lab/pull/500), [#450](https://github.com/supernovae/model-lab/issues/450) |
 | `describe` | Cached measurement runs, per-split link offsets and verified lineage index ranges when a proof store or persistent scratch is available. Release verification has its own receipt. | Resume missing index ranges, link files and measurement ranges. An unfinished index sort or cold release check can repeat. Each chat view is one measurement run. | See [describe lineage index recovery measurements](#describe-lineage-index-recovery-measurements) and [describe link planning recovery measurements](#describe-link-planning-recovery-measurements). An earlier full measurement took 55.1 s for 5M synthetic rows (23 GB), 12 workers, without a tokenizer. [#502](https://github.com/supernovae/model-lab/pull/502) |
 | Corpus `export` | Signed measurements for document license labels and each LM or chat split. Range checkpoints with persistent scratch. Final export directory and verification receipt. | Reuse completed measurements after interruption or a change to the run config or vocabulary. Persistent scratch also recovers finished ranges inside an unfinished measurement. | See [export verification measurements](#export-verification-measurements), [export license scan measurements](#export-license-scan-measurements) and [chat export split measurements](#chat-export-split-measurements). |
 
@@ -3092,8 +3092,8 @@ always hashes from byte zero. Eligible Corpus receipts refresh under
 the new verifier authority. Prepared-file verification retains its
 existing authority. Release and snapshot manifests use the same digest
 and format.
-Raw source row replay and canonical stage verification have their own
-recovery boundaries. [OpenSSL SHA-256 API](https://docs.openssl.org/3.0/man3/SHA256_Init/)
+The [canonical stage](#recovery-inside-a-canonical-stage) and [raw replay](#recovery-inside-a-raw-source)
+checks have separate semantic cursors. [OpenSSL SHA-256 API](https://docs.openssl.org/3.0/man3/SHA256_Init/)
 
 The 188.23 GB document inventory above was checked in single-worker
 trials on NVMe. SIGKILL stopped the checkpointed pass at 96 GiB plus
@@ -3149,8 +3149,8 @@ work. A full pass took a median of 1.757 s. With checkpointing enabled and
 no existing proof, the median was 1.777 s. An explicit cold pass after the
 stop took a median of 1.750 s and read the stage again. The signed proof
 contained 464 bytes. The fixture measures stage and inventory verification.
-It leaves interruption inside a stage and end-to-end production recovery
-for the long-stage audit. [#485](https://github.com/supernovae/model-lab/issues/485)
+See the [in-stage trial](#recovery-inside-a-canonical-stage) for recovery
+before the whole stage receipt exists. [#485](https://github.com/supernovae/model-lab/issues/485)
 
 ##### Retained Workshop stage recovery
 
@@ -3167,9 +3167,8 @@ The signed stage receipt covered both reads, and each retry reused
 | Range-local verifier | 133.5 s | 163.50 GB | 79.46 GB |
 | Range-local receipt-backed retry | 0.41 s | 53.9 MB | 24 KiB |
 
-These are single trials under the host's existing cache conditions. The
-unfinished recovery unit is still the complete stage output if interrupted
-before its receipt is signed.
+These are single trials under the host's existing cache conditions. This
+revision could only resume at a completed stage boundary.
 
 Three paired trials per size measured range-local hashing on two
 synthetic ext4 NVMe files. Each trial used four workers and a 1.5 GiB
@@ -3188,6 +3187,48 @@ to the verifier. Peak RSS of any individual test process stayed below
 upgrade, host-local release and source verification receipts refresh
 under the updated verifier authority. Per-file SHA-256 receipts keep their
 existing authority.
+
+##### Recovery inside a canonical stage
+
+For trusted stage outputs of at least 512 MiB, receipt-backed verification
+saves both ordered SHA-256 states, the byte offset and the verified row
+count in a signed cursor. It publishes the cursor at a verified range
+boundary after another 512 MiB. A retry starts parsing and hashing at that
+boundary and still checks the file digest, row count and canonical stage
+identity. When interrupted, the uncommitted suffix includes any ranges
+prefetched by workers.
+
+With sufficient host capacity, the verifier reserves one configured worker
+slot for the file digest while the coordinator computes the ordered row
+digest. At most one file-hash block is in flight. Each block is 4 MiB plus
+any record needed to finish its last line. The coordinator waits for both
+digests before signing each cursor.
+
+The cursor binds the verifier, expected output and exact file generation.
+It stores at most 63 pending bytes per SHA-256 state in the private proof
+directory. If the cursor or native digest state is unavailable, the
+verifier can start at byte zero. An explicit cold audit always starts
+there. Eligible Corpus receipts refresh once under the new authority.
+Published files and their identities can be reused.
+
+The retained 81.54 GB Workshop stage has 20,850,709 rows. An NVMe run
+with an eight-worker limit injected a stop after sealing 25.78 GB and
+6,582,320 rows. Each complete attempt checked the same SHA-256, row count
+and stage identity. These isolated trials used the host's existing page
+cache. The runner reported 471.1 CPU seconds before this change and
+508.7 CPU seconds on the fresh checkpointed pass. Peak coordinator RSS
+rose from 117 to 160 MiB.
+
+| Canonical stage attempt | Wall time | Process reads | Storage reads |
+| --- | ---: | ---: | ---: |
+| Prior full pass | 83.04 s | 163.47 GB | 14.10 GB |
+| Fresh with checkpoints | 75.54 s | 163.46 GB | 13.86 GB |
+| Interrupted pass | 25.20 s | 52.25 GB | 3.49 GB |
+| Retry from signed cursor | 51.61 s | 111.79 GB | 9.92 GB |
+
+The retry skipped both reads of the sealed prefix, accounting for 51.56 GB
+of reused verification work. Actual process reads include range
+discovery and worker lookahead. [#485](https://github.com/supernovae/model-lab/issues/485)
 
 ##### Retained Workshop snapshot recovery
 
@@ -3286,7 +3327,8 @@ each cold trial. The timings cover the source replay phase.
 Process reads fell from 1.432 GB to 1.002 GB in both cache conditions.
 Peak RSS across individual cold runs ranged from 46 to 52 MiB before and
 48 to 49 MiB after. End-to-end release time and HDD behavior remain
-unmeasured. An interruption can still repeat an entire raw file.
+unmeasured. The [file cursor below](#recovery-inside-a-raw-source)
+adds recovery before a completed source receipt exists.
 [#450](https://github.com/supernovae/model-lab/issues/450), [#485](https://github.com/supernovae/model-lab/issues/485)
 
 #### Raw source replay recovery
@@ -3299,8 +3341,7 @@ filesystem generation. A retry at that location resolves the checked
 row index and reuses matching source checks. The progress journal counts
 the size of each skipped raw file as reused bytes. Reviewed and chat
 releases verify source evidence as part of their indexed audit. An explicit
-cold audit replays all source files, and a stop within an uncommitted file
-repeats that file.
+cold audit replays all source files.
 
 On a synthetic NVMe fixture, one worker replayed 180,000 documents from
 two 352 MB JSONL source files with 820 MB of document rows and 93 MB of
@@ -3327,9 +3368,44 @@ committed. The next audit reused all nine and replayed the remaining
 229.68 s from raw replay entry to the lineage boundary, including
 the source summary queries. Both attempts reused the existing row
 indexes under their original verifier revision, `a1f04858`. The input
-and scratch were on NVMe. A stop within a raw file can still repeat
-that file, and reads by active workers at the stop were outside the
-committed-byte count.
+and scratch were on NVMe. These trials recovered completed files. Reads
+by active workers at the stop were outside the committed-byte count.
+
+##### Recovery inside a raw source
+
+For eligible files of at least 512 MiB, receipt-backed raw replay reuses
+a signed snapshot inventory hash for the exact file generation. It still
+checks all required records and spans. An authenticated tail beyond
+the last required row can be skipped. If there is no matching byte proof,
+replay can checkpoint its running SHA-256 and still checks the final digest.
+
+A signed cursor records how many replay rows passed and where the next
+row starts in the checked document index. Replay commits at the next
+safe seam after hashing or consuming another 512 MiB. The seam separates
+ordered rows so a later overlapping span can rewind within the suffix.
+Long rows and overlapping spans can extend the uncommitted interval.
+Retry with the same owned scratch and sealed index. A changed input or
+index generation starts the affected check again. An explicit cold check
+reads and verifies the full source independently.
+
+One NVMe trial used a 7.91 GB pinned JSONL member and 421,456 replay
+rows from the retained Workshop release. The stop was injected after the
+first eligible cursor at 2 GiB, covering 155,355 rows. Each completed run
+verified the same inputs and row count. Logical reads include SQLite access.
+
+| Raw replay attempt | Wall time | Process reads | Source prefix reused |
+| --- | ---: | ---: | ---: |
+| Prior full pass | 48.10 s | 7.98 GB | 0 GB |
+| Fresh with verified byte proof | 46.29 s | 7.98 GB | 0 GB |
+| Retry with verified byte proof | 39.55 s | 5.81 GB | 2.15 GB |
+| Retry with resumable SHA-256 | 35.39 s | 5.81 GB | 2.15 GB |
+
+The byte proof for the fresh run took 4.50 s in the separate snapshot
+inventory phase. The source was read through its last row, so the
+measurement shows prefix recovery. The initial baseline fetched 7.91 GB
+from storage and the following replay runs used cached pages. These
+single trials do not isolate fresh-pass throughput or differences
+between the two retry paths. [#485](https://github.com/supernovae/model-lab/issues/485)
 
 #### Lineage and LM stage range recovery
 

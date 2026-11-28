@@ -82,10 +82,10 @@ class ShardPlan:
     min_parallel_bytes: int | None = None
 
 
-def chunk_ranges(path: Path) -> list[tuple[int, int]]:
+def chunk_ranges(path: Path, *, start: int = 0) -> list[tuple[int, int]]:
     """Split a file into byte ranges that each start and end on a line boundary."""
     size = path.stat().st_size
-    ranges, start = [], 0
+    ranges = []
     with path.open("rb") as stream:
         while start < size:
             stream.seek(min(start + CHUNK_BYTES, size))

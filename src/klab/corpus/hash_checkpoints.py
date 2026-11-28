@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import logging
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from klab.canonical import canonical_digest
 from klab.training.manifest import sha256_file
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 
 CHECKPOINT_BYTES = 512 * 1024**2
 _BLOCK_BYTES = 64
+_LOGGER = logging.getLogger(__name__)
 
 
 @cache
@@ -59,6 +61,33 @@ class _SHA256:
         if self.context.buffered:
             raise ValueError("SHA-256 checkpoint must end on a block boundary")
         return list(self.context.h)
+
+    def checkpoint(self) -> dict[str, Any]:
+        bits = (self.context.bits_high << 32) | self.context.bits_low
+        return {
+            "size": bits // 8,
+            "words": list(self.context.h),
+            "tail": ctypes.string_at(self.context.block, self.context.buffered).hex(),
+        }
+
+    @classmethod
+    def restore(cls, library, state: dict[str, Any]):
+        size, words, tail = state["size"], state["words"], bytes.fromhex(state["tail"])
+        if (
+            type(size) is not int
+            or not 0 <= size < 2**61
+            or len(tail) != size % _BLOCK_BYTES
+            or not isinstance(words, list)
+            or len(words) != 8
+            or any(
+                type(word) is not int or not 0 <= word <= 0xFFFFFFFF for word in words
+            )
+        ):
+            raise ValueError("invalid SHA-256 checkpoint state")
+        digest = cls(library, offset=size - len(tail), words=words)
+        if tail:
+            digest.update(tail)
+        return digest
 
     def hexdigest(self) -> str:
         output = (ctypes.c_ubyte * 32)()
@@ -106,11 +135,112 @@ def checkpoint_backend():
         restored = _SHA256(library, offset=len(prefix), words=state.words())
         tail = b"Corpus SHA-256 canary\0"
         restored.update(tail)
-        if restored.hexdigest() == hashlib.sha256(prefix + tail).hexdigest():
+        continued = _SHA256.restore(library, restored.checkpoint())
+        continued.update(b"end")
+        if continued.hexdigest() == hashlib.sha256(prefix + tail + b"end").hexdigest():
             return library
     except AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError:
         pass
     return None
+
+
+class SemanticCheckpoint:
+    """One signed cursor and its hash states for a verified file prefix."""
+
+    def __init__(
+        self, store: ProofStore, path: Path, kind: str, identity: str, *, inputs=()
+    ):
+        self.store = store
+        self.path = path
+        self.scope = [kind, str(path), identity]
+        self.inputs = list(inputs)
+
+    def open(self, stream: BinaryIO) -> dict[str, Any]:
+        from klab.corpus.release_receipt import verifier_digest
+
+        self.stream = stream
+        self.generation = artifact_fingerprint(stream.fileno())
+        self.receipt = self.store.directory / (
+            "semantic-prefix-" + canonical_digest(self.scope) + ".json"
+        )
+        self.binding = {
+            "scope": self.scope,
+            "inputs": self.inputs,
+            "generation": list(self.generation[0][1:]),
+            "verifier": verifier_digest("release"),
+        }
+        self.backend = checkpoint_backend()
+        self.writable = not self.store.read_only
+        if not self.unchanged():
+            raise ValueError(f"semantic verification input changed: {self.path}")
+        proof = self.store.load(self.receipt)
+        if proof is None or proof.get("binding") != self.binding:
+            return {}
+        return proof["state"]
+
+    def unchanged(self) -> bool:
+        return (
+            artifact_fingerprint(self.path) == self.generation
+            and artifact_fingerprint(self.stream.fileno()) == self.generation
+        )
+
+    def sha256(self, state: dict[str, Any] | None = None):
+        native = (
+            _SHA256.restore(self.backend, state)
+            if state is not None
+            else _SHA256(self.backend)
+        )
+        return _BufferedSHA256(native)
+
+    def commit(self, state: dict[str, Any]) -> None:
+        try:
+            self.writable = self.store.publish(
+                self.receipt,
+                {"binding": self.binding, "state": state},
+                before_replace=self.unchanged,
+            )
+        except OSError as error:
+            self.writable = False
+            _LOGGER.warning(
+                "semantic checkpoint unavailable for %s (%s)", self.path, error
+            )
+        else:
+            if not self.writable:
+                _LOGGER.warning(
+                    "semantic checkpoint store unavailable for %s", self.path
+                )
+
+
+class _BufferedSHA256:
+    """Avoid a native call for every short JSON line or delimiter."""
+
+    _LIMIT = 1024**2
+
+    def __init__(self, digest: _SHA256):
+        self.digest = digest
+        self.buffer = bytearray()
+
+    def update(self, block: bytes) -> None:
+        if len(block) >= self._LIMIT:
+            self.flush()
+            self.digest.update(block)
+        else:
+            self.buffer.extend(block)
+            if len(self.buffer) >= self._LIMIT:
+                self.flush()
+
+    def flush(self) -> None:
+        if self.buffer:
+            self.digest.update(bytes(self.buffer))
+            self.buffer.clear()
+
+    def checkpoint(self) -> dict[str, Any]:
+        self.flush()
+        return self.digest.checkpoint()
+
+    def hexdigest(self) -> str:
+        self.flush()
+        return self.digest.hexdigest()
 
 
 def checkpointed_sha256(
