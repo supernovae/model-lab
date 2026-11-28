@@ -2578,11 +2578,25 @@ The training pass commits its accumulators and byte offset every
 `--checkpoint-every` training documents (default 200,000) and at each
 shard's end. Both use `SCRATCH/near-duplicates`. The key binds the
 release, local file generation, implementation, screen options and
-shard plan for training checkpoints. Retry reads healthy evidence shards,
+shard plan for training checkpoints. Each checkpoint also binds its own
+shard number and exact source byte range. A misplaced checkpoint or an
+invalid cursor causes that range to replay. Each commit syncs the file and
+its directory entry before returning. Retry reads healthy evidence shards,
 regenerates missing or damaged ranges, rebuilds the in-memory index and
 template tables, and resumes unfinished training shards. Checkpoint data is
 reclaimed on success by default. Interrupted generations remain available at
 the same key.
+
+The range-binding update changes the screen identity. Rebuild comparison
+checkpoints and retained shingle evidence created before this update.
+When `--retain-evidence` is enabled, later changes confined to the
+comparison checkpoint reader or writer can reuse the first-pass evidence.
+
+Four paired ZFS trials each wrote 64 retained training comparison accumulator
+states serially. Median writer time was 0.529 s with a file sync and rename,
+and 1.014 s with the additional directory sync. This measures checkpoint
+publication alone, with the production comparison run active on the host.
+
 `--max-heldout-documents` (default 1,000,000) and `--max-heldout-shingles`
 (default 200,000,000) bound the index; passing one stops the command with no
 report, because every document is screened or none is.

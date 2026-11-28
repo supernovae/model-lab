@@ -34,7 +34,6 @@ import os
 import re
 import shutil
 import struct
-import tempfile
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
@@ -47,6 +46,7 @@ import numpy as np
 
 from klab.canonical import canonical_digest, canonical_json
 from klab.corpus.build_stages import implementation_digests
+from klab.corpus.near_duplicate_checkpoints import Checkpoint
 from klab.corpus.normalized_documents import (
     DocumentText,
     document_chunks,
@@ -209,58 +209,6 @@ def _order(pair: dict[str, Any]) -> tuple[str, str]:
 
 def _coverage_key(row: dict[str, Any]) -> tuple[str, str]:
     return row["split"], str(row.get("source_id"))
-
-
-class Checkpoint:
-    """Progress of the training-split pass, saved so a killed screen resumes.
-
-    Each shard of ``documents.jsonl`` has its own file. A file is trusted only
-    when its digest verifies and its key equals the key of this exact screen
-    (release, algorithm, every parameter and the shard plan); anything else is
-    ignored and the shard starts over. The state is every accumulator of the
-    shard, so a resumed screen reports exactly what an uninterrupted one would.
-    """
-
-    def __init__(self, path: Path, key: str, every: int = 200_000) -> None:
-        if every < 1:
-            raise ValueError("checkpoint interval must be at least 1 document")
-        self.path, self.key, self.every = Path(path), key, every
-
-    def shard(self, index: int) -> Checkpoint:
-        name = f"{self.path.stem}-shard-{index:06d}{self.path.suffix}"
-        return Checkpoint(self.path.with_name(name), self.key, self.every)
-
-    def load(self) -> dict[str, Any] | None:
-        try:
-            saved = json.loads(self.path.read_text(encoding="utf-8"))
-            body = saved["state"]
-            if (
-                saved["key"] != self.key
-                or saved["sha256"] != canonical_digest(body)
-                or body["key"] != self.key
-            ):
-                return None
-            return body
-        except OSError, ValueError, KeyError, TypeError:
-            return None
-
-    def save(self, state: dict[str, Any]) -> None:
-        state = {"key": self.key, **state}
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            "wb", dir=self.path.parent, prefix=".checkpoint-", delete=False
-        ) as handle:
-            handle.write(
-                canonical_json(
-                    {"key": self.key, "sha256": canonical_digest(state), "state": state}
-                )
-            )
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(handle.name, self.path)
-
-    def clear(self) -> None:
-        self.path.unlink(missing_ok=True)
 
 
 _COUNTERS = ("documents", "text_bytes", "without_words")
@@ -739,8 +687,8 @@ def _stream(shard: int) -> dict[str, Any]:
     options: _Options = _JOB["options"]
     index: _Index = _JOB["index"]
     checkpoint: Checkpoint | None = _JOB["checkpoint"]
-    checkpoint = checkpoint.shard(shard) if checkpoint is not None else None
     start, end = _JOB["shards"][shard]
+    checkpoint = checkpoint.shard(shard, start, end) if checkpoint is not None else None
     tally = _Tally(options.max_candidates)
     saved = checkpoint.load() if checkpoint is not None else None
     if saved is not None:
@@ -928,8 +876,8 @@ def screen(
     for state in _run(_stream, len(shards), workers):
         base.merge(_Tally.from_state(state, max_candidates))
     if checkpoint is not None:
-        for number in range(len(shards)):
-            checkpoint.shard(number).clear()
+        for number, (start, end) in enumerate(shards):
+            checkpoint.shard(number, start, end).clear()
     _JOB.clear()
 
     base.keep_listed()
@@ -1139,6 +1087,9 @@ def screen_documents(
             "identity": identity,
             "options": options,
             "shards": shards,
+            "checkpoint_implementation": implementation_digests(
+                "near_duplicate_checkpoints.py"
+            ),
         }
         key = canonical_digest(inputs)
         root = Path(checkpoint_dir)

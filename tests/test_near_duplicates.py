@@ -278,6 +278,13 @@ def test_shards_workers_and_a_killed_run_all_give_the_serial_report(
         screen_documents(documents, **options, **resumable)
     saved = sorted(checkpoints.glob("near-duplicates-*.json"))
     assert len(saved) > 1  # shards finished before the kill are kept
+    if not template_aware:
+        # A complete checkpoint can have valid bytes and still belong to
+        # another range. Replaying it here would skip this range's documents.
+        original, misplaced = saved[:2]
+        stored = original.read_bytes()
+        assert json.loads(stored)["state"]["done"]
+        misplaced.write_bytes(stored)
     evidence = sorted(
         checkpoints.glob("near-duplicates-*.evidence/files/shard/*/evidence.bin")
     )
