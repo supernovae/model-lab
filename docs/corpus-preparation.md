@@ -4817,8 +4817,8 @@ indexed-read change below.
 SIGKILL stopped the trainer after it consumed the input iterator's documents
 and before it returned. The retry fed all 16,766,888 selected bytes again.
 The sample and tokenizer digests matched across runs. Observed peak RSS was
-379 MiB on the baseline and 376 MiB with one selection per attempt. Production
-fit, audit and recovery costs remain unmeasured. [#485](https://github.com/supernovae/model-lab/issues/485)
+379 MiB on the baseline and 376 MiB with one selection per attempt.
+[#485](https://github.com/supernovae/model-lab/issues/485)
 
 In a separate publication test on NVMe, SIGKILL stopped fits on an
 8,192-document synthetic release with a 16 MiB quota and a 2,048-token
@@ -4830,6 +4830,34 @@ published the same tokenizer and manifest bytes as an uninterrupted fit.
 | --- | ---: | ---: | ---: |
 | After writing the tokenizer, before its manifest | 120,508 | 1.787 s | 3.276 s |
 | After syncing both files, before publishing | 124,141 | 0 s | 1.372 s |
+
+##### Retained tokenizer fit and audit recovery
+
+The [retained Workshop release](#retained-release-audit-and-receipt-reuse)
+supplied 158,094 selected training documents and 536,669,666 fit bytes for
+its pinned 32,768-token vocabulary. The fresh CLI run took 520.55 s on
+CPU with NVMe input and scratch. It spent 130.2 s refreshing the export
+receipt once, 277.59 s building and reading the first selection, and
+93.87 s in the native BPE call. Peak RSS was 4.28 GB. Later attempts reused
+the export receipt and the stage receipts in 1.7 GiB of sampling scratch.
+
+| Stop point | Next attempt through its measured boundary | BPE time on that attempt |
+| --- | ---: | ---: |
+| Native BPE had consumed all fit input | 123.96 s through the first audit read | 82.85 s |
+| Audit after the fitted tokenizer was sealed | 50.47 s through the audited staged pair | 0 s |
+| Audited pair sealed before publication | 1.48 s inside the CLI through publication | 0 s |
+
+The native stop left no fitted artifact. Its retry fed the full sample again.
+The audit retry reused the fit and spent 9.12 s in the sample audit. Its
+remaining time was chiefly selection and input checks. The final publication
+read 5.24 MB logically and zero device bytes. It skipped selection, data
+replay, BPE and audit. A separate complete CLI reopen took 2.02 s, compared
+with 51.05 s on the prior implementation with warm sampling receipts.
+The timings are single retained-workload runs under the observed host cache.
+The uninterrupted and recovered tokenizer and manifest were byte-identical.
+The tokenizer SHA-256 was
+`2cfae2b54f7c03bacbba4b101f8bb00cb534791c061c8d8ae3e2b80dd93e95a4`.
+[#485](https://github.com/supernovae/model-lab/issues/485)
 
 #### Indexed reads and sequential scans
 
