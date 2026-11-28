@@ -3071,42 +3071,39 @@ def _verify_stage_output(
     generation: list[int],
     progress: BuildProgress | None,
 ) -> None:
-    """Validate canonical rows, then hash the raw file and ordered stage identity."""
-    canonical_count = 0
+    """Fold each verified range into the ordered hashes while it is still in cache."""
     total = generation[2]
-
-    def progress_bytes(size: int) -> None:
-        if progress is not None:
-            progress.update(input_bytes=size)
-
-    def consume(result: tuple[int, int]) -> None:
-        nonlocal canonical_count
-        canonical_count += result[0]
-        progress_bytes(result[1])
-
-    run_tasks(
-        _canonical_lines,
-        ((str(output), start, end) for start, end in chunk_ranges(output)),
-        consume,
-        total_bytes=total,
-    )
     file_digest, identity_digest = hashlib.sha256(), hashlib.sha256()
     identity_digest.update(canonical_json([stage["id"]])[:-1] + b",[")
-    count = size = reported = 0
+    count = size = 0
     with output.open("rb") as stream:
-        for line in stream:
-            file_digest.update(line)
-            size += len(line)
-            if size - reported >= 64 * 1024**2:
-                progress_bytes(size - reported)
-                reported = size
-            if not line.strip():
-                continue
-            if count:
-                identity_digest.update(b",")
-            identity_digest.update(line.rstrip(b"\n"))
-            count += 1
-    progress_bytes(size - reported)
+
+        def consume(result: tuple[int, int]) -> None:
+            nonlocal count, size
+            rows, width = result
+            expected_count = count + rows
+            end = size + width
+            while size < end and (line := stream.readline()):
+                file_digest.update(line)
+                size += len(line)
+                if not line.strip():
+                    continue
+                if count:
+                    identity_digest.update(b",")
+                identity_digest.update(line.rstrip(b"\n"))
+                count += 1
+            if size != end or count != expected_count:
+                raise ValueError("stage receipt does not match output")
+            if progress is not None:
+                progress.update(input_bytes=2 * width)
+
+        run_tasks(
+            _canonical_lines,
+            ((str(output), start, end) for start, end in chunk_ranges(output)),
+            consume,
+            total_bytes=total,
+            ordered=True,
+        )
     identity_digest.update(b"]]")
     if range_file_identity(output) != generation:
         raise ValueError(f"stage output changed during verification: {output}")
@@ -3114,7 +3111,6 @@ def _verify_stage_output(
         size != total
         or file_digest.hexdigest() != stage["output_sha256"]
         or count != stage["output_count"]
-        or count != canonical_count
         or identity_digest.hexdigest() != stage["output_id"]
     ):
         raise ValueError("stage receipt does not match output")
