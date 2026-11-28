@@ -158,6 +158,15 @@ def test_a_check_that_cannot_run_is_a_failure_not_a_skip(setup):
 def test_the_gate_refuses_a_missing_stale_or_unreasoned_preflight(setup, tmp_path):
     assert requires_preflight(setup.config, continuation=False)
     assert not requires_preflight(setup.config, continuation=True)
+    # A config that names its parent is a later stage, however it is launched.
+    child = setup.config.model_copy(
+        update={
+            "training": setup.config.training.model_copy(
+                update={"parent_checkpoint": tmp_path / "parent"}
+            )
+        }
+    )
+    assert not requires_preflight(child, continuation=False)
     with pytest.raises(ValueError, match="needs a preflight"):
         open_gate(None, setup.config)
     with pytest.raises(ValueError, match="needs a reason"):

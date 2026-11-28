@@ -77,7 +77,10 @@ A fresh run on a token mixture needs `--preflight`:
   the run manifest as `preflight.waived`.
 
 Resumes, promotions, recoveries and budget extensions continue a run that was
-admitted when it started and are not gated.
+admitted when it started and are not gated. A config that names a parent in
+`training.parent_checkpoint` is a promotion however it is launched, so a child
+stage on a token mixture needs no `--preflight` from `klab train`, `klab try`
+or `klab sweep`.
 
 ## Basis for the thresholds
 

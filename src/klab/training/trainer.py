@@ -821,17 +821,24 @@ def _train_impl(
                     "requested execution override changes scientific configuration"
                 )
             requested_config = original.model_dump(mode="json")
+        declared_parent = False
         if config.training.parent_checkpoint is not None and not any(
             path is not None for path in (resume, recover, extend_budget)
         ):
             # A config that names its parent starts from it, exactly as
             # --promote does; continuing this run later resumes its own state.
             declared = checkpoint_selection(config.training.parent_checkpoint)
-            if promote is not None and promote.resolve() != declared.resolve():
+            if (
+                promote is not None
+                and checkpoint_selection(promote).resolve() != declared.resolve()
+            ):
                 raise ValueError(
                     "--promote differs from the config's training.parent_checkpoint"
                 )
             promote = declared
+            declared_parent = True
+        elif promote is not None:
+            promote = checkpoint_selection(promote)
         choices = [
             path
             for path in (resume, promote, recover, extend_budget)
@@ -843,9 +850,13 @@ def _train_impl(
             )
         if purpose not in {"training", "smoke", "warmup"}:
             raise ValueError("invalid execution purpose")
-        if purpose != "training" and (choices or stage_bundle is None):
+        # A pilot of a child stage starts from the parent its config names.
+        if purpose != "training" and (
+            stage_bundle is None or (choices and not declared_parent)
+        ):
             raise ValueError(
-                "pilots require immutable staged inputs and fresh initialization"
+                "pilots require immutable staged inputs and either fresh "
+                "initialization or the config's training.parent_checkpoint"
             )
         staged = None
         staged_proofs = {}

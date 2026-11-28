@@ -798,8 +798,16 @@ class Gate:
 
 
 def requires_preflight(config: RunConfig, *, continuation: bool) -> bool:
-    """A fresh run on a token mixture is a pretraining run."""
-    return config.dataset.source == "local_token_mixture" and not continuation
+    """A fresh run on a token mixture is a pretraining run.
+
+    A run that continues another, or whose config names a parent in
+    `training.parent_checkpoint`, is a later stage and is not gated.
+    """
+    return (
+        config.dataset.source == "local_token_mixture"
+        and not continuation
+        and config.training.parent_checkpoint is None
+    )
 
 
 def open_gate(value: str | None, config: RunConfig) -> Gate:

@@ -78,6 +78,12 @@ def _without_rope(settings: dict[str, Any]) -> dict[str, Any]:
     return {"model": model, "attention": attention}
 
 
+def _kernels(config: RunConfig) -> str | list[str]:
+    """The attention kernel, or each block's when blocks differ."""
+    kernels = [attention.implementation for _, attention in config.layer_specs]
+    return kernels[0] if len(set(kernels)) == 1 else kernels
+
+
 def _rope_settings(config: RunConfig) -> dict[str, Any]:
     def one(attention: Any) -> dict[str, Any]:
         scaling = attention.rope_scaling
@@ -109,26 +115,20 @@ def rope_extension_transition(
     tensors load unchanged. Returns ``None`` when the architectures differ in
     anything else.
     """
-    source_settings = source.model_dump(mode="json")
-    target_settings = target.model_dump(mode="json")
-    source_kernel = source_settings.get("attention", {}).get("implementation")
-    target_kernel = target_settings.get("attention", {}).get("implementation")
-    kernel_change = (
-        source_kernel != target_kernel
-        and source.attention_kinds == target.attention_kinds == {"dense"}
+    source_settings = _without_rope(source.model_dump(mode="json"))
+    target_settings = _without_rope(target.model_dump(mode="json"))
+    kernel_change = _kernels(source) != _kernels(target) and (
+        source.attention_kinds == target.attention_kinds == {"dense"}
     )
     if kernel_change:
         # Dense attention computes the same function under every kernel (a
         # full-state resume already admits the change as a runtime
         # optimization); long rows need a kernel that can be recomputed.
-        # The default kernel is left out of a serialized config.
-        if source_kernel is None:
-            target_settings["attention"].pop("implementation", None)
-        else:
-            target_settings["attention"]["implementation"] = source_kernel
-    if architecture_sha256(_without_rope(source_settings)) != architecture_sha256(
-        _without_rope(target_settings)
-    ):
+        for settings in (source_settings, target_settings):
+            settings["attention"].pop("implementation", None)
+            for layer in settings["model"].get("layers") or ():
+                layer["attention"].pop("implementation", None)
+    if architecture_sha256(source_settings) != architecture_sha256(target_settings):
         return None
     if target.model.max_seq_len < source.model.max_seq_len:
         raise ValueError(
@@ -142,8 +142,8 @@ def rope_extension_transition(
     }
     if kernel_change:
         decision["attention_implementation"] = {
-            "source": source.attention.implementation,
-            "target": target.attention.implementation,
+            "source": _kernels(source),
+            "target": _kernels(target),
         }
     return decision
 

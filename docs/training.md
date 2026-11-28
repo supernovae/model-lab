@@ -328,8 +328,15 @@ unchanged. With dense attention it may also change `attention.implementation`:
 every kernel computes the same function, and long recomputed rows need `sdpa`
 where the parent may have pretrained with `flex`. The run's manifest records
 the change as a `rope_extension` decision under `resource_decisions`, with the
-previous and requested kernel under `attention_implementation`. A full-state resume still requires the
-same architecture.
+previous and requested kernel under `attention_implementation`. A full-state
+resume still requires the same architecture.
+
+A child stage is staged and measured like any other run:
+`klab stage CHILD.yaml --through warmup` runs its smoke and warmup pilots from
+the parent the config names, so the pilots measure the speed and memory of the
+long rows on the real weights, and `klab train CHILD.yaml --stage-bundle STAGE`
+then starts from the same parent. A child stage on a token mixture is not a
+pretraining run and needs no [preflight](pretraining-preflight.md#the-training-gate).
 
 Which schedule works best for a model is an experiment. Run each as a `klab
 try` arm from the same parent, on the same long held-out data, and compare
