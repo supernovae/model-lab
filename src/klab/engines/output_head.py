@@ -82,3 +82,93 @@ def chunked_output_head_token_losses(
             )
         )
     return torch.cat(parts).view_as(targets)
+
+
+def weighted_cross_entropy_from_logits(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    ref_losses: torch.Tensor,
+    *,
+    keep_fraction: float,
+    min_weight: float,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Rho-1 excess-loss weighted cross-entropy sum from full ``[B, T, V]`` logits."""
+    from klab.data.rho1 import compute_rho1_token_weights
+
+    per_tok = functional.cross_entropy(
+        logits.float().flatten(0, 1),
+        targets.flatten(),
+        ignore_index=-100,
+        reduction="none",
+    ).view_as(targets)
+    weights, diag = compute_rho1_token_weights(
+        per_tok,
+        ref_losses,
+        targets,
+        keep_fraction=keep_fraction,
+        min_weight=min_weight,
+    )
+    return (per_tok * weights).sum(), {
+        f"rho1/{key.removeprefix('rho1_')}": value for key, value in diag.items()
+    }
+
+
+def chunked_output_head_weighted_cross_entropy(
+    hidden: torch.Tensor,
+    targets: torch.Tensor,
+    weight: torch.Tensor,
+    ref_losses: torch.Tensor,
+    chunk_tokens: int,
+    precision: Callable[[], Any],
+    *,
+    keep_fraction: float,
+    min_weight: float,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Chunked Rho-1 weighted cross-entropy that never holds full microbatch logits."""
+    from klab.data.rho1 import compute_rho1_token_weights
+
+    with torch.no_grad():
+        per_tok_detached = chunked_output_head_token_losses(
+            hidden.detach(), targets, weight.detach(), chunk_tokens, precision
+        )
+        norm_weights, diag = compute_rho1_token_weights(
+            per_tok_detached,
+            ref_losses,
+            targets,
+            keep_fraction=keep_fraction,
+            min_weight=min_weight,
+        )
+
+    def chunk_loss(
+        chunk: torch.Tensor,
+        labels: torch.Tensor,
+        chunk_w: torch.Tensor,
+        projection: torch.Tensor,
+    ) -> torch.Tensor:
+        with precision():
+            logits = functional.linear(chunk, projection)
+        ce = functional.cross_entropy(
+            logits.float(), labels, ignore_index=-100, reduction="none"
+        )
+        return (ce * chunk_w).sum()
+
+    flat_hidden = hidden.flatten(0, 1)
+    flat_targets = targets.flatten()
+    flat_weights = norm_weights.flatten()
+    recompute = torch.is_grad_enabled() and (
+        flat_hidden.requires_grad or weight.requires_grad
+    )
+    total = torch.zeros((), device=hidden.device, dtype=torch.float32)
+    for start in range(0, flat_hidden.shape[0], chunk_tokens):
+        chunk = flat_hidden[start : start + chunk_tokens]
+        labels = flat_targets[start : start + chunk_tokens]
+        chunk_w = flat_weights[start : start + chunk_tokens]
+        if recompute:
+            total = total + checkpoint(
+                chunk_loss, chunk, labels, chunk_w, weight, use_reentrant=False
+            )
+        else:
+            total = total + chunk_loss(chunk, labels, chunk_w, weight)
+    return total, {
+        f"rho1/{key.removeprefix('rho1_')}": value for key, value in diag.items()
+    }

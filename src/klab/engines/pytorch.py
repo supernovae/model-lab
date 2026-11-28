@@ -1132,7 +1132,60 @@ class PyTorchEngine:
                             )
                         diagnostics = architecture_metrics(model)
                         monitor.sample("forward")
-                        if config.runtime.compile_output_head_loss:
+                        if batch.loss_weights is not None:
+                            from klab.engines.output_head import (
+                                chunked_output_head_weighted_cross_entropy,
+                                weighted_cross_entropy_from_logits,
+                            )
+
+                            ref_losses = torch.from_numpy(batch.loss_weights).to(device)
+                            kf = (
+                                batch.rho1_keep_fraction
+                                if batch.rho1_keep_fraction is not None
+                                else 0.70
+                            )
+                            mw = (
+                                batch.rho1_min_weight
+                                if batch.rho1_min_weight is not None
+                                else 0.15
+                            )
+                            if head_chunk is not None:
+                                ce_sum, rho1_diag = (
+                                    chunked_output_head_weighted_cross_entropy(
+                                        logits,
+                                        y,
+                                        model.output.weight,
+                                        ref_losses,
+                                        head_chunk,
+                                        lambda: precision_context(config, device),
+                                        keep_fraction=kf,
+                                        min_weight=mw,
+                                    )
+                                )
+                            elif config.runtime.compile_output_head_loss:
+                                with torch.autocast(
+                                    device_type=device.type, dtype=torch.bfloat16
+                                ):
+                                    projected = functional.linear(
+                                        logits, model.output.weight
+                                    )
+                                ce_sum, rho1_diag = weighted_cross_entropy_from_logits(
+                                    projected,
+                                    y,
+                                    ref_losses,
+                                    keep_fraction=kf,
+                                    min_weight=mw,
+                                )
+                            else:
+                                ce_sum, rho1_diag = weighted_cross_entropy_from_logits(
+                                    logits,
+                                    y,
+                                    ref_losses,
+                                    keep_fraction=kf,
+                                    min_weight=mw,
+                                )
+                            diagnostics = {**diagnostics, **rho1_diag}
+                        elif config.runtime.compile_output_head_loss:
                             ce_sum = self._compiled_output_head_loss(
                                 logits, y, model.output.weight
                             )

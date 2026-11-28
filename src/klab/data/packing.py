@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from bisect import bisect_left
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -122,6 +122,8 @@ class PreparedData:
     manifest: dict[str, object]
     receipt: VerifiedPreparedData
     mixture_schedule: VerifiedSchedule | None = None
+    train_loss_weights: np.ndarray | None = None
+    rho1_metadata: dict[str, object] | None = None
 
     @property
     def train_tokens(self) -> int:
@@ -267,6 +269,7 @@ def preparation_source_identity(inventory: dict[str, str] | None = None) -> str:
             "data/snapshot_writer.py",
             "data/coverage.py",
             "data/loader_benchmark.py",
+            "data/rho1.py",
         }
     )
     names.extend(config_modules)
@@ -469,6 +472,12 @@ def load_prepared_data(
                     memo=memo,
                     portable=portable,
                 )
+    rho1_meta = manifest.get("rho1_loss_weights")
+    train_loss_weights = (
+        np.load(root / rho1_meta["filename"], mmap_mode="r", allow_pickle=False)
+        if isinstance(rho1_meta, dict)
+        else None
+    )
     data = PreparedData(
         root,
         np.load(train, mmap_mode="r", allow_pickle=False)
@@ -490,6 +499,8 @@ def load_prepared_data(
         manifest,
         verified,
         mixture_schedule,
+        train_loss_weights=train_loss_weights,
+        rho1_metadata=rho1_meta if isinstance(rho1_meta, dict) else None,
     )
     if mixture_schedule is not None and mixture_schedule.projection_files:
         from klab.corpus.mixture_projection import verify_projection_replay
@@ -3604,6 +3615,8 @@ class TokenBlockDataset:
         seq_len: int,
         byte_addresses: np.ndarray | None = None,
         supervision: np.ndarray | None = None,
+        loss_weights: np.ndarray | None = None,
+        rho1_metadata: Mapping[str, object] | None = None,
     ) -> None:
         if ids.ndim != 1 or ids.dtype != np.dtype(np.int32):
             raise ValueError("packed IDs must be one-dimensional int32")
@@ -3617,8 +3630,12 @@ class TokenBlockDataset:
             )
         if byte_addresses is not None and len(byte_addresses) != len(ids):
             raise ValueError("byte address array must align with packed IDs")
+        if loss_weights is not None and len(loss_weights) != len(ids):
+            raise ValueError("loss weights array must align with packed IDs")
         self.ids, self.seq_len = ids, seq_len
         self.byte_addresses, self.supervision = byte_addresses, supervision
+        self.loss_weights = loss_weights
+        self.rho1_metadata = rho1_metadata
         candidates = (len(ids) - 1) // seq_len
         self.block_indices = (
             np.arange(candidates, dtype=np.int64)
@@ -3656,7 +3673,12 @@ class TokenBlockDataset:
         kernel reads them while the current update computes. Arrays that are not
         memory-mapped, and platforms without ``madvise``, are left alone.
         """
-        for array in (self.ids, self.supervision, self.byte_addresses):
+        for array in (
+            self.ids,
+            self.supervision,
+            self.byte_addresses,
+            self.loss_weights,
+        ):
             mapped = getattr(array, "_mmap", None)
             if mapped is None or not hasattr(mapped, "madvise"):
                 continue
@@ -3697,6 +3719,20 @@ class TokenBlockDataset:
         self, index: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
         return self.numpy_block(index)
+
+    def numpy_block_loss_weights(self, index: int) -> np.ndarray | None:
+        """Per-target offline reference losses ``[seq_len]`` in float32, or None."""
+        if self.loss_weights is None:
+            return None
+        block = int(self.block_indices[index])
+        start = block * self.seq_len
+        raw = np.asarray(self.loss_weights[start + 1 : start + self.seq_len + 1])
+        if raw.dtype == np.dtype(np.uint8):
+            max_nats = float(
+                (self.rho1_metadata or {}).get("quantization_max_nats") or 16.0
+            )
+            return raw.astype(np.float32) * (max_nats / 255.0)
+        return raw.astype(np.float32)
 
     def __getitem__(
         self, index: int

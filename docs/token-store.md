@@ -379,6 +379,50 @@ one-million-document test with short generated text built a 72 MB index in
 150 MB through 200,000 warm lookups. These are synthetic operator and loader
 measurements. Production I/O and learning effects need separate evaluation.
 
+### Semantic-cluster ordering (`kind: semantic_knn`)
+
+Use the same verified `token_cache: sealed` / `token_output: references` baseline
+(including `segment_dtype: uint16`) and pair it with `kind: semantic_knn` to pack
+semantically related articles and repositories into adjacent context windows:
+
+```yaml
+sequence_order:
+  kind: semantic_knn
+  base_declaration: /work/baseline.yaml
+  base_output: /work/baseline-mixture
+  lsh_bands: 16           # optional, 1–32 (default 16)
+  max_bucket_size: 2048   # optional, 16–65536 (default 2048)
+```
+
+```sh
+klab corpus materialize-mixture SEMANTIC.yaml --output SEMANTIC_MIXTURE_DIR
+klab corpus verify-mixture SEMANTIC.yaml --output SEMANTIC_MIXTURE_DIR --audit
+```
+
+Each stratum uses eligible, kept TRAIN documents from the verified releases
+(never reading held-out splits):
+
+- **Multi-core sketching (`EncoderPool`):** workers read document byte spans
+  directly from `documents.jsonl` and compute deterministic 128-permutation
+  MinHash (`uint32[128]`) and 128-bit TF-weighted SimHash (`uint64[2]`) sketches
+  over word unigram and 3-gram shingles using vectorized NumPy operations.
+- **Coarse LSH bucketing and greedy NN-TSP chaining:** documents are assigned to
+  coarse LSH buckets across `lsh_bands` MinHash bands (oversized buckets split
+  along SimHash Gray-code order to stay within `max_bucket_size`). Buckets are
+  ordered by greedy nearest-neighbor over bucket SimHash centroids, and documents
+  within each bucket are chained by greedy nearest-neighbor TSP maximizing
+  `0.5 * MinHash_Jaccard + 0.5 * SimHash_similarity` with deterministic
+  document-ID tie-breaking.
+- **Exact inventory and cryptographic audit:** within each `(stratum, exposure)`
+  window, exact `(SCHEDULE_RANGE, record_line)` pairs move verbatim in chain
+  order. Document counts, quota cuts, exposure labels, sealed `uint16`/`int32`
+  segment digests, and contiguous supervision masks stay identical to the
+  baseline. The receipt records `semantic_knn_index`,
+  `cluster_transitions_before`/`after`, and
+  `mean_adjacent_similarity_before`/`after`. `verify-mixture --audit` replays
+  both the base selection and the `semantic_knn` index build and requires
+  byte-for-byte schedule and receipt agreement.
+
 ### Source-link ordering
 
 Use the same verified baseline and pair it with `kind: links`. Supply an
