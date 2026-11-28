@@ -201,6 +201,55 @@ def hash_inventory(
             with lock:
                 print(message, file=settings.echo, flush=True)
 
+    def verify_large(path: Path, expected: str, store: ProofStore) -> bool:
+        from klab.corpus.release_receipt import receipt_first, stat_index
+
+        def restore(offset: int) -> None:
+            if progress is not None:
+                with lock:
+                    progress.update(input_bytes_reused=offset)
+            note(f"inventory hash: reused {offset} prefix bytes of {path}")
+
+        def verify() -> bool:
+            backend = hash_checkpoints.checkpoint_backend()
+            if backend is None:
+                note(
+                    "inventory prefix checkpoint unavailable with this SHA-256 provider"
+                )
+                digest = file_manifest.sha256_file(
+                    path,
+                    chunk_size=chunk_size,
+                    hash_chunk=advance if progress is not None else None,
+                )
+            else:
+                digest = hash_checkpoints.checkpointed_sha256(
+                    path,
+                    expected=expected,
+                    store=store,
+                    backend=backend,
+                    chunk_size=chunk_size,
+                    on_read=advance,
+                    on_reuse=restore,
+                    note=note,
+                )
+            if digest != expected:
+                raise ValueError("inventory SHA-256 mismatch")
+            return False
+
+        reused, generation = receipt_first(
+            "inventory_hash",
+            path,
+            expected,
+            [],
+            store,
+            verification_mode,
+            verify,
+            lambda: True,
+        )
+        if stat_index([path], strict=False)[0] != generation:
+            raise ValueError(f"inventory file changed during hashing: {path}")
+        return reused
+
     def check(name: str) -> int | None:
         path = resolve(root, name)
         entry = inventory[name]
@@ -212,75 +261,28 @@ def hash_inventory(
             and verification_mode == "verified_reuse"
             and size >= INVENTORY_RECEIPT_MIN_BYTES
         ):
-            from klab.data.verification import verify_file, verify_file_with_hasher
-            from klab.verification_proofs import file_binding
+            from klab.data.verification import verify_file
 
             try:
-                options = {
-                    "expected_sha256": expected,
-                    "proof_store": proof_store,
-                    "verification_mode": verification_mode,
-                }
-                if size < hash_checkpoints.CHECKPOINT_BYTES:
+                if size >= hash_checkpoints.CHECKPOINT_BYTES and proof_store.trusted(
+                    path
+                ):
+                    reused = verify_large(path, expected, proof_store)
+                else:
                     proof = verify_file(
                         path,
-                        **options,
+                        expected_sha256=expected,
+                        proof_store=proof_store,
+                        verification_mode=verification_mode,
                         chunk_size=chunk_size,
                         hash_chunk=advance if progress is not None else None,
                     )
-                else:
-                    prefix = 0
-
-                    def restore(offset: int) -> None:
-                        nonlocal prefix
-                        prefix = offset
-                        if progress is not None:
-                            with lock:
-                                progress.update(input_bytes_reused=offset)
-                        note(f"inventory hash: reused {offset} prefix bytes of {path}")
-
-                    def hash_member(member: Path) -> str:
-                        if proof_store.trusted(member):
-                            backend = hash_checkpoints.checkpoint_backend()
-                            if backend is not None:
-                                return hash_checkpoints.checkpointed_sha256(
-                                    member,
-                                    expected=expected,
-                                    store=proof_store,
-                                    backend=backend,
-                                    chunk_size=chunk_size,
-                                    on_read=advance,
-                                    on_reuse=restore,
-                                    note=note,
-                                )
-                            note(
-                                "inventory prefix checkpoint unavailable with this SHA-256 provider"
-                            )
-                        return file_manifest.sha256_file(
-                            member,
-                            chunk_size=chunk_size,
-                            hash_chunk=advance if progress is not None else None,
-                        )
-
-                    proof = verify_file_with_hasher(
-                        path,
-                        **options,
-                        hash_file=hash_member,
-                        bytes_hashed=lambda: size - prefix,
-                        binding=file_binding(
-                            path,
-                            expected,
-                            identifier=f"corpus-inventory:{path.name}",
-                            closure={
-                                "sha256_scan": hash_checkpoints.checkpoint_producer()
-                            },
-                        ),
-                    )
+                    if proof.size_bytes != size or proof.sha256 != expected:
+                        raise ValueError("file differs from the inventory")
+                    reused = not proof.cold_verified
             except ValueError as error:
                 raise ValueError(f"{mismatch}: {name}: {error}") from error
-            if proof.size_bytes != size or proof.sha256 != expected:
-                raise ValueError(f"{mismatch}: {name}")
-            if not proof.cold_verified:
+            if reused:
                 if progress is not None:
                     with lock:
                         progress.update(input_bytes_reused=size)

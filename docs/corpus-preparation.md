@@ -3088,10 +3088,18 @@ retain their usual signed verification receipt.
 The checkpoint path uses the OpenSSL loaded by Python when its SHA-256
 context API is available and a restore test succeeds. Other providers,
 FIPS mode and ineligible files use the ordinary file hash. `--cold`
-always hashes from byte zero. This changes verifier authority for cached
-checks. Release and snapshot manifests use the same digest and format.
+always hashes from byte zero. Eligible Corpus receipts refresh under
+the new verifier authority. Prepared-file verification retains its
+existing authority. Release and snapshot manifests use the same digest
+and format.
 Raw source row replay and canonical stage verification have their own
 recovery boundaries. [OpenSSL SHA-256 API](https://docs.openssl.org/3.0/man3/SHA256_Init/)
+
+On a 7.91 GB member of a pinned snapshot from the retained release,
+SIGKILL stopped the scan 504 MiB after a signed 2 GiB prefix. The retry
+reused that prefix, hashed 5.76 GB in 6.56 s and matched the pinned SHA-256.
+This was one file-level trial on the private rotational ZFS copy used for
+the [freeze measurement](#retained-workshop-freeze-recovery).
 
 #### Stage output verification measurements
 

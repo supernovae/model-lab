@@ -51,6 +51,19 @@ def verifier_digest(kind: str) -> str:
     screen, the trainer or the command line does not make a release unverified,
     and editing anything that verification runs does.
     """
+    if kind == "inventory_hash":
+        from klab.corpus.hash_checkpoints import checkpoint_producer
+        from klab.training.manifest import sha256_file
+        from klab.verifier_authority import verifier_authority
+
+        return canonical_digest(
+            [
+                verifier_authority("file", 1),
+                checkpoint_producer(),
+                sha256_file(Path(__file__)),
+                sha256_file(Path(__file__).with_name("release_verify.py")),
+            ]
+        )
     if kind in {
         "stage_output",
         "raw_replay",
