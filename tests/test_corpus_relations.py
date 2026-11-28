@@ -475,6 +475,23 @@ def test_relational_sources_compile_and_train(tmp_path, monkeypatch, capsys):
     matched = budget["coverage"]["splits"]["train"]["matched_groups"]
     assert matched["documents_per_pass"] == compiled["partitions"]["train"]["sequences"]
     assert budget["max_tokens"] == 2 * manifest["train"]["tokens"]
+    coverage_args = (
+        "data",
+        "coverage",
+        "--prepared-root",
+        str(prepared),
+        "--config",
+        str(config),
+        "--json",
+    )
+    with monkeypatch.context() as patch:
+
+        def refuse_rescan(*args, **kwargs):
+            pytest.fail("verified layout counts were computed again")
+
+        patch.setattr("klab.data.story_packing.MatchedStoryDataset", refuse_rescan)
+        assert lab.json(*coverage_args) == budget["coverage"]
+    assert lab.json(*coverage_args, "--cold-verify") == budget["coverage"]
     lab.run("train", str(budgeted), "--run-id", "compiled-smoke", "--require-prepared")
     run_root = Path(run["logging"]["root_dir"]) / "compiled-smoke"
     checkpoint = CheckpointManager(run_root).load(run_root / "checkpoints/latest.json")

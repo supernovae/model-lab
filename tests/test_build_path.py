@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from klab.cli.main import BUILD_COMMANDS, main
+from klab.config.loading import load_config
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples/build-local-text"
 
@@ -56,6 +57,47 @@ def test_local_corpus_builds_a_model_with_only_build_commands(
     assert warm["reused_source_hash_bytes"] == first_hash_bytes
     klab("data", "prepare", "model.yaml", "--cold-verify")
     assert json.loads(receipt.read_text())["source_hash_bytes"] == first_hash_bytes
+    dataset = load_config(model).dataset
+    watched = {
+        dataset.train_path,
+        dataset.validation_path,
+        prepared / "train.npy",
+        prepared / "validation.npy",
+    }
+    reads = set()
+    open_path = Path.open
+
+    def track_reads(path, mode="r", *args, **kwargs):
+        if mode == "rb" and path in watched:
+            reads.add(path)
+        return open_path(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", track_reads)
+        report = (
+            "--prepared-root",
+            str(prepared),
+            "--config",
+            "model.yaml",
+            "--json",
+        )
+        covered = json.loads(klab("data", "coverage", *report))
+        budget = json.loads(
+            klab(
+                "data",
+                "budget",
+                *report,
+                "--passes",
+                "1",
+                "--no-require-full",
+                "--output",
+                str(project / "one-pass.yaml"),
+            )
+        )
+        assert budget["coverage"] == covered
+        assert reads == set()
+        assert json.loads(klab("data", "coverage", *report, "--cold-verify")) == covered
+        assert reads == watched
     klab("train", "model.yaml", "--run-id", "first")
     assert (project / "work/runs/first/checkpoints").is_dir()
     text = klab(
