@@ -37,7 +37,12 @@ from klab.data.verification import (
 )
 from klab.result_publication import sync_directory
 from klab.safe_io import write_canonical_json
-from klab.verification_proofs import ProofStore, VerificationMode, file_binding
+from klab.verification_proofs import (
+    ProofStore,
+    VerificationMode,
+    file_binding,
+    writable_by_others,
+)
 from klab.verifier_authority import verifier_authority
 
 _after_sealed_chunk: Callable[[str, int, Path], None] | None = None
@@ -46,7 +51,7 @@ _ASSEMBLY_WINDOW = 2 * 1024**3
 _LOG = logging.getLogger(__name__)
 
 
-def _document(path: Path) -> dict[str, object]:
+def _load_document(path: Path) -> tuple[dict[str, object], str]:
     if not stat.S_ISREG(path.lstat().st_mode):
         raise ValueError(f"staging entry is not a regular file: {path}")
     raw = path.read_bytes()
@@ -56,15 +61,21 @@ def _document(path: Path) -> dict[str, object]:
     checksum = document.pop("checksum", None)
     if not isinstance(checksum, str) or checksum != canonical_digest(document):
         raise ValueError(f"staging receipt checksum mismatch: {path}")
-    return document
+    return document, checksum
 
 
-def _store_document(path: Path, payload: dict[str, object]) -> None:
-    complete = {**payload, "checksum": canonical_digest(payload)}
+def _document(path: Path) -> dict[str, object]:
+    return _load_document(path)[0]
+
+
+def _store_document(path: Path, payload: dict[str, object]) -> str:
+    checksum = canonical_digest(payload)
+    complete = {**payload, "checksum": checksum}
     temporary = path.with_name(path.name + ".tmp")
     write_canonical_json(temporary, complete, exclusive=True)
     temporary.replace(path)
     sync_directory(path.parent)
+    return checksum
 
 
 def _fingerprint(path: Path) -> tuple[int, int, int, int, int]:
@@ -72,6 +83,76 @@ def _fingerprint(path: Path) -> tuple[int, int, int, int, int]:
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"staging entry is not a regular file: {path}")
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _cleanup_generation(path: Path) -> list[int] | None:
+    info = path.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_nlink != 1
+        or writable_by_others(info)
+    ):
+        return None
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _publication_receipt(store: ProofStore, path: Path) -> Path:
+    key = canonical_digest(str(path.resolve()))
+    return store.directory / f"prepared-publication-{key}.json"
+
+
+class _PublicationProofs(ProofStore):
+    """Expose authenticated publisher generations to the ordinary file verifier."""
+
+    def __init__(self, store: ProofStore, root: Path, arrays: dict) -> None:
+        super().__init__(store.root, read_only=True)
+        self._store = store
+        self._bundle = root.resolve()
+        self._arrays = arrays
+
+    def lookup(self, binding: dict[str, object]) -> bool:
+        path = Path(binding["path"])
+        entry = self._arrays.get(path.name)
+        if (
+            path.parent == self._bundle
+            and entry is not None
+            and binding["sha256"] == entry["sha256"]
+            and binding["members"] == [[".", *entry["generation"]]]
+            and _cleanup_generation(path) is not None
+        ):
+            self._store.hits += 1
+            self._store.record_event(
+                binding, "prepared_publication", bytes_avoided=entry["generation"][3]
+            )
+            return True
+        return self._store.lookup(binding)
+
+    def hashed(self, binding: dict[str, object], size: int) -> None:
+        self._store.hashed(binding, size)
+
+    def record(self, binding: dict[str, object], evidence: object) -> None:
+        self._store.record(binding, evidence)
+
+
+def published_array_proofs(
+    root: Path,
+    manifest_sha256: str | None,
+    store: ProofStore | None,
+    *,
+    cleanup_digest: str | None = None,
+) -> ProofStore | None:
+    """Find the publisher's signed evidence for this manifest and placement."""
+    if store is None or not isinstance(manifest_sha256, str) or not store.trusted(root):
+        return None
+    saved = store.load(_publication_receipt(store, root))
+    if (
+        saved is None
+        or saved.get("manifest_sha256") != manifest_sha256
+        or (cleanup_digest is not None and saved.get("marker") != cleanup_digest)
+    ):
+        return None
+    return _PublicationProofs(store, root, saved["arrays"])
 
 
 class PreparationChunks:
@@ -129,7 +210,10 @@ class PreparationChunks:
             if not root.is_dir():
                 raise ValueError(f"staging root is not a directory: {root}")
             marker = root / "staging.json"
-            if _document(marker) != owner:
+            staged = _document(marker)
+            # No cleanup starts until the atomic directory rename succeeds.
+            staged.pop("cleanup", None)
+            if staged != owner:
                 raise ValueError(f"staging identity or binding mismatch: {root}")
         else:
             root.mkdir(parents=True, exist_ok=False)
@@ -326,17 +410,14 @@ class PreparationChunks:
         if total > self.raw_byte_limit:
             raise ValueError(f"staging chunk exceeds raw-byte limit: {split} {index}")
 
-    def cleanup_published(self, published_root: Path) -> None:
-        """Remove only this ledger's staging artifacts after atomic publication."""
-        if not published_root.is_dir() or published_root.is_symlink():
-            raise ValueError(
-                f"published root is not a regular directory: {published_root}"
-            )
-        if _document(published_root / "staging.json") != self._owner:
-            raise ValueError("published staging owner changed")
-        manifest = published_root / "manifest.json"
-        if not stat.S_ISREG(manifest.lstat().st_mode):
-            raise ValueError("published manifest is missing")
+    def prepare_publication(
+        self,
+        destination: Path,
+        manifest: dict,
+        proofs: dict[str, VerifiedFile],
+    ) -> dict:
+        """Commit deletion intent and verification evidence before directory rename."""
+        root = self.root
         expected = {"manifest.json", "staging.json"}
         owned = set()
         for split in ("train", "validation"):
@@ -349,41 +430,99 @@ class PreparationChunks:
                 owned.add(f"{split}-{index:06d}.receipt.json")
                 owned.update(f"{split}-{index:06d}.{name}.raw" for name in self.arrays)
         expected.update(owned)
-        present = {entry.name for entry in published_root.iterdir()}
-        for entry in published_root.iterdir():
+        present = set()
+        for entry in root.iterdir():
             if (
                 entry.name not in expected | {"staging.json.tmp"}
                 or entry.is_symlink()
                 or not entry.is_file()
             ):
                 raise ValueError(f"unexpected published staging entry: {entry}")
+            present.add(entry.name)
         if present - {"staging.json.tmp"} != expected:
             raise ValueError("published staging inventory is incomplete")
         files = {}
         for split, ledger in self._splits.items():
-            for index, (payload, _) in enumerate(ledger._sealed):
+            for index, (payload, fingerprints) in enumerate(ledger._sealed):
                 receipt_name = f"{split}-{index:06d}.receipt.json"
-                raw = (published_root / receipt_name).read_bytes()
+                receipt = root / receipt_name
+                stamp = _cleanup_generation(receipt) if self.proofs else None
+                raw = receipt.read_bytes()
+                if stamp is not None and _cleanup_generation(receipt) != stamp:
+                    raise ValueError(
+                        f"staging receipt changed during publication: {receipt}"
+                    )
                 files[receipt_name] = {
                     "size_bytes": len(raw),
                     "sha256": hashlib.sha256(raw).hexdigest(),
+                    "generation": stamp,
                 }
                 for name, metadata in payload["arrays"].items():
-                    files[f"{split}-{index:06d}.{name}.raw"] = {
+                    filename = f"{split}-{index:06d}.{name}.raw"
+                    stamp = (
+                        _cleanup_generation(root / filename) if self.proofs else None
+                    )
+                    if stamp is not None and tuple(stamp) != fingerprints[name]:
+                        raise ValueError(
+                            f"sealed staging chunk changed before publication: {filename}"
+                        )
+                    files[filename] = {
                         "size_bytes": metadata["length"],
                         "sha256": metadata["sha256"],
+                        "generation": stamp,
                     }
-        document = json.loads(manifest.read_text(encoding="utf-8"))
-        cleanup = {"manifest_sha256": document["manifest_sha256"], "files": files}
-        (published_root / "staging.json.tmp").unlink(missing_ok=True)
-        # Commit cleanup intent before deleting anything; retain owner LAST.
-        _store_document(
-            published_root / "staging.json", {**self._owner, "cleanup": cleanup}
-        )
-        self._finish_cleanup(published_root, cleanup, cold=False)
+        cleanup = {"manifest_sha256": manifest["manifest_sha256"], "files": files}
+        required = required_arrays(manifest)
+        if set(required) != set(proofs):
+            raise ValueError("prepared manifest does not match written arrays")
+        for name, proof in proofs.items():
+            metadata, _, _ = required[name]
+            path = root / name
+            if (
+                metadata.get("sha256") != proof.sha256
+                or metadata.get("size_bytes") != proof.size_bytes
+                or _verified_fingerprint(path) != proof.fingerprint
+            ):
+                raise ValueError(f"prepared array changed before publication: {path}")
+        (root / "staging.json.tmp").unlink(missing_ok=True)
+        marker = {**self._owner, "cleanup": cleanup}
+        marker_digest = _store_document(root / "staging.json", marker)
+        if self.proofs is not None:
+            arrays = {}
+            for name, proof in proofs.items():
+                path = root / name
+                if _cleanup_generation(path) is not None:
+                    arrays[name] = {
+                        "sha256": proof.sha256,
+                        "generation": list(proof.fingerprint),
+                    }
+            try:
+                saved = self.proofs.publish(
+                    _publication_receipt(self.proofs, destination),
+                    {
+                        "marker": marker_digest,
+                        "manifest_sha256": manifest["manifest_sha256"],
+                        "arrays": arrays,
+                    },
+                )
+            except OSError as error:
+                _LOG.warning("prepared publication receipt unavailable (%s)", error)
+            else:
+                if not saved:
+                    _LOG.warning("prepared publication receipt store unavailable")
+        return cleanup
+
+    def cleanup_published(self, root: Path, cleanup: dict) -> None:
+        """Remove owned scratch after publication by the same live producer."""
+        self._finish_cleanup(root, cleanup, verify_bytes=False)
 
     def _finish_cleanup(
-        self, root: Path, cleanup: dict[str, object], *, cold: bool
+        self,
+        root: Path,
+        cleanup: dict[str, object],
+        *,
+        verify_bytes: bool,
+        reuse_generations: bool = False,
     ) -> None:
         if (
             not isinstance(cleanup, dict)
@@ -404,7 +543,7 @@ class PreparationChunks:
                 raise ValueError("invalid owned cleanup filename")
             if (
                 not isinstance(metadata, dict)
-                or set(metadata) != {"sha256", "size_bytes"}
+                or set(metadata) != {"sha256", "size_bytes", "generation"}
                 or type(metadata["size_bytes"]) is not int
                 or metadata["size_bytes"] < 0
                 or not isinstance(metadata["sha256"], str)
@@ -425,11 +564,27 @@ class PreparationChunks:
         for entry in root.iterdir():
             if entry.is_symlink() or not entry.is_file():
                 raise ValueError(f"unexpected published cleanup entry: {entry}")
-        if cold:
+        if verify_bytes:
             for name in sorted(set(files) & present):
-                proof = verify_file(root / name, expected_sha256=files[name]["sha256"])
-                if proof.size_bytes != files[name]["size_bytes"]:
+                path = root / name
+                metadata = files[name]
+                stamp = metadata["generation"]
+                if (
+                    reuse_generations
+                    and stamp is not None
+                    and _cleanup_generation(path) == stamp
+                ):
+                    if self.telemetry is not None:
+                        self.telemetry.reused_input_bytes += metadata["size_bytes"]
+                    continue
+                started = time.monotonic()
+                proof = verify_file(path, expected_sha256=metadata["sha256"])
+                if proof.size_bytes != metadata["size_bytes"]:
                     raise ValueError("published cleanup raw size mismatch")
+                if self.telemetry is not None:
+                    self.telemetry.add(
+                        "deep_verification_hash_seconds", time.monotonic() - started
+                    )
         for name in sorted(files):
             (root / name).unlink(missing_ok=True)
         (root / "staging.json.tmp").unlink(missing_ok=True)
@@ -466,38 +621,33 @@ class PreparationChunks:
         cache_identity: dict[str, object],
         binding: dict[str, object],
         arrays: dict[str, np.dtype],
-        record_limit: int = 4096,
-        raw_byte_limit: int = 16_777_216,
         telemetry: object | None = None,
+        proof_store: ProofStore | None = None,
+        verification_mode: VerificationMode = "cold",
     ) -> VerifiedPreparedData:
         """Complete cleanup after a crash between atomic publish and cleanup.
 
-        No file is removed until both sealed chunks and published scientific
-        arrays have passed independent cold hash verification.
+        Reuse only exact signed generations. Every other survivor is hashed
+        before any file is removed.
         """
         if root.is_symlink() or not root.is_dir():
             raise ValueError(f"invalid published staging root: {root}")
         owner = cls.__new__(cls)
         owner.root = root
         owner.arrays = {name: np.dtype(dtype) for name, dtype in arrays.items()}
-        owner.record_limit = record_limit
-        owner.raw_byte_limit = raw_byte_limit
         owner.telemetry = telemetry
-        owner.proofs = None
-        owner._splits = {}
         owner._owner = {
             "schema_version": 1,
             "cache_identity": cache_identity,
             "binding": binding,
             "arrays": {name: dtype.str for name, dtype in owner.arrays.items()},
         }
-        marker = _document(root / "staging.json")
-        cleanup = marker.pop("cleanup", None)
-        if marker != owner._owner:
+        marker, marker_digest = _load_document(root / "staging.json")
+        cleanup = marker.get("cleanup")
+        if marker != {**owner._owner, "cleanup": cleanup} or not isinstance(
+            cleanup, dict
+        ):
             raise ValueError("published staging identity or binding mismatch")
-        if cleanup is None:
-            for split in ("train", "validation"):
-                owner.open_split(split)
         manifest_path = root / "manifest.json"
         if not stat.S_ISREG(manifest_path.lstat().st_mode):
             raise ValueError("published manifest is not a regular file")
@@ -521,27 +671,33 @@ class PreparationChunks:
         }
         if set(required) != expected_arrays:
             raise ValueError("published staging arrays do not match owner")
-        if cleanup is not None:
-            if (
-                not isinstance(cleanup, dict)
-                or cleanup.get("manifest_sha256") != signature
-            ):
-                raise ValueError("published cleanup manifest identity mismatch")
-        else:
-            for split in ("train", "validation"):
-                entry = manifest[split]
-                if not isinstance(entry, dict) or any(
-                    entry.get(key) != value
-                    for key, value in owner._splits[split].state.items()
-                ):
-                    raise ValueError(
-                        f"published staging scientific counts mismatch: {split}"
-                    )
+        if cleanup.get("manifest_sha256") != signature:
+            raise ValueError("published cleanup manifest identity mismatch")
+        witness = (
+            published_array_proofs(
+                root, signature, proof_store, cleanup_digest=marker_digest
+            )
+            if verification_mode == "verified_reuse"
+            else None
+        )
         proofs = {}
         for name, (metadata, dtype, ndim) in required.items():
+            path = root / name
             started = time.monotonic()
-            proof = verify_file(root / name, expected_sha256=metadata.get("sha256"))
-            values = np.load(root / name, mmap_mode="r", allow_pickle=False)
+            proof = verify_file(
+                path,
+                expected_sha256=metadata.get("sha256"),
+                proof_store=witness,
+                verification_mode=verification_mode,
+            )
+            if telemetry is not None:
+                if proof.cold_verified:
+                    telemetry.add(
+                        "deep_verification_hash_seconds", time.monotonic() - started
+                    )
+                else:
+                    telemetry.reused_assembly_bytes += proof.size_bytes
+            values = np.load(path, mmap_mode="r", allow_pickle=False)
             if (
                 values.ndim != ndim
                 or values.dtype != np.dtype(dtype)
@@ -550,18 +706,13 @@ class PreparationChunks:
                 or metadata.get("tokens") != values.shape[0]
                 or metadata.get("size_bytes") != proof.size_bytes
                 or values.shape[0] == 0
-                or _verified_fingerprint(root / name) != proof.fingerprint
+                or _verified_fingerprint(path) != proof.fingerprint
             ):
                 raise ValueError(f"published staging array metadata mismatch: {name}")
             proofs[name] = proof
-            if telemetry is not None:
-                telemetry.add(
-                    "deep_verification_hash_seconds", time.monotonic() - started
-                )
-        if cleanup is None:
-            owner.cleanup_published(root)
-        else:
-            owner._finish_cleanup(root, cleanup, cold=True)
+        owner._finish_cleanup(
+            root, cleanup, verify_bytes=True, reuse_generations=witness is not None
+        )
         return _receipt_from_proofs(root, manifest, proofs)
 
     def open_split(self, split: str) -> SplitChunks:
