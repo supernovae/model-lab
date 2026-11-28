@@ -11,6 +11,7 @@
 <p align="center">
   <a href="docs/build.md">Build a model</a> ·
   <a href="docs/lab-mode.md">Test a change</a> ·
+  <a href="#supported-features-matrix">Supported features</a> ·
   <a href="docs/README.md">All guides</a>
 </p>
 
@@ -21,9 +22,10 @@ of every run. When you want to know whether a change helps, Lab trains it
 against a baseline on the same data and shows you what moved: held-out loss,
 behavioral probes, generations and the weights themselves.
 
-Lab builds dense, mixture-of-experts, memory-augmented and sparse-attention
-decoders, from a CPU smoke test to a long multi-GPU run, and takes them through
-instruction tuning, distillation, preference tuning and export to Hugging Face.
+Lab builds dense, mixture-of-experts, UltraMemV2 product-key memory,
+Engram memory-augmented and sparse-attention decoders, from a CPU smoke test to
+a long multi-GPU run, and takes them through instruction tuning, distillation,
+preference tuning and export to Hugging Face.
 
 ## Install
 
@@ -113,13 +115,34 @@ A run uses one host. Several GPUs on that host can share one run, and the
 
 | Area | What you get | Guide |
 | --- | --- | --- |
-| Architecture | Dense, grouped-query, sliding-window, sparse long-context and latent attention; mixture-of-experts; n-gram and byte memory tables; named presets scaled to a parameter count; parts from your own packages | [Architecture](docs/architecture.md) |
+| Architecture | Dense (`sdpa`/`flex`), grouped-query, sliding-window, sparse long-context and latent attention; mixture-of-experts; UltraMemV2 Tucker-core product-key memory; n-gram and byte memory tables; per-layer schedules; named presets scaled to a parameter count; parts from your own packages | [Architecture](docs/architecture.md) |
 | Data | Local text and chat, pinned Hugging Face datasets, a reusable binary token store, and corpus preparation for 10B+ token mixtures | [Datasets](docs/datasets.md) |
-| Training | Checkpoints you can verify, resume and promote; memory planning; activation recomputation and offload; several GPUs per host | [Training](docs/training.md) |
+| Training | Checkpoints you can verify, resume and promote; AdamW, hybrid Muon+AdamW, Adafactor and sparse row-wise Adagrad; pure BF16 master weights with stochastic rounding (`bf16_sr`); memory planning; block and FFN-only activation recomputation and offload; multi-GPU ZeRO-1/2, FSDP and memory parallelism | [Training](docs/training.md) |
 | Post-training | Instruction tuning, distillation, preference optimization, chat templates and Hugging Face export | [Post-training](docs/post-training.md) |
 | Evaluation | Held-out loss, probe tiers with verdicts, standard benchmarks, comparison with public reference models | [Probes](docs/probes.md) |
 | Inspection | Per-token loss, attention maps, expert routing, memory lookups, chat, a local HTTP API and a dashboard | [Models](docs/models.md) |
 | Scheduling | Independent runs, matrices and worker queues on local machines, Colab or rented GPUs | [Experiments](docs/experiments.md) |
+
+See the [supported features matrix](#supported-features-matrix) below for engine,
+backend and multi-GPU compatibility.
+
+## Supported features matrix
+
+| Capability | PyTorch (`cpu` / `cuda` / `rocm` / `xpu`) | PyTorch (`mps`) | MLX (`metal`) | Multi-GPU (`runtime.parallel.mode`) | Guide |
+| --- | --- | --- | --- | --- | --- |
+| Dense, sliding-window & GQA attention | Yes (`sdpa` / `flex` on dense) | Yes (`sdpa` on dense) | Dense & `block_sparse` only (equal Q/KV heads) | `replicated`, `zero1`, `zero2`, `fsdp` | [Architecture](docs/architecture.md#attention) |
+| Latent (`mla`) & sparse (`block_sparse`, `local_selected`) attention | Yes | Yes | `block_sparse` only | `replicated`, `zero1`, `zero2`, `fsdp` | [Sparse attention](docs/sparse-attention.md) |
+| Dense SwiGLU & routed `moe` feed-forward | Yes | Yes | Dense SwiGLU only | `replicated`, `zero1`, `zero2`, `fsdp` | [Architecture](docs/architecture.md#feed-forward) |
+| UltraMemV2 Tucker-core PKM (`ffn.ultramem_v2`, `shared_pool_group`, sparse row-wise Adagrad) | Yes (`torch.compile` static-shape) | Yes | No | Memory parallelism over `zero1`, `zero2`, `fsdp` (`rows_per_rank` `bf16` shards) | [UltraMemV2](docs/architecture.md#ultramemv2-product-key-memory) |
+| Engram lexical memory (`ngram`, `byte`) | Yes | Yes | `ngram` & `byte` | `replicated`, `zero1`, `zero2`, `fsdp` | [Engram memory](docs/engram.md) |
+| Per-layer schedules (`model.layers`) & external `klab.components` | Yes | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [Components](docs/components.md) |
+| `adamw` & `adafactor` optimizers | Yes | Yes | `adamw` only | `adamw`: `replicated`, `zero1`, `zero2`, `fsdp`; `adafactor`: `replicated` | [Memory](docs/memory.md#adafactor) |
+| Hybrid Muon+AdamW (`optimizer.name: muon_adamw`) | Yes (5-step BF16 Newton-Schulz, fused QKV/gate-up splitting) | No | No | `replicated`, `zero1`, `zero2` (whole-matrix rank ownership) | [Training](docs/training.md#shard-the-model-across-the-devices) |
+| Pure BF16 master weights with SR (`runtime.master_weight_dtype: bf16_sr`) | Yes (resume-exact SR in FP32 registers) | Yes | No | `replicated`, `zero1`, `zero2` | [Reduced-precision storage](docs/memory.md#reduced-precision-storage) |
+| BF16 gradients & BF16 optimizer moments (`gradient_dtype: bf16`, `state_dtype: bf16`) | Yes (resume-exact SR) | Yes | No | `state_dtype: bf16`: `replicated`, `zero1`, `zero2`; `gradient_dtype: bf16`: single device | [Reduced-precision storage](docs/memory.md#reduced-precision-storage) |
+| Activation recomputation (`transformer_block`, `transformer_block_and_attention`, `ffn_only`) | Yes (`ffn_only` enables `attention.implementation: flex` + `compile_transformer_blocks`) | Yes | `transformer_block` | `replicated`, `zero1`, `zero2`, `fsdp` | [Activation recomputation](docs/memory.md#activation-recomputation) |
+| Optimizer state offload & activation offload | Yes | Yes | No | `replicated` (single device for activation offload) | [Memory](docs/memory.md#optimizer-state-offload) |
+| Chunked output head (`output_head_chunk_tokens`) & factored head (`output_head_rank`) | Yes | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [Memory](docs/memory.md#chunked-output-head) |
 
 ## Where models live
 
