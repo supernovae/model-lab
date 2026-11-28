@@ -479,9 +479,9 @@ sample used to check source grouping.
 
 ### Acquisition replay measurements
 
-The [replay benchmark](../../tools/benchmark_acquisition_replay.py) injects
-an interruption after the adapter finishes deriving its output and before
-the staged snapshot verifier starts. It retries through the ordinary
+By default, the [replay benchmark](../../tools/benchmark_acquisition_replay.py)
+interrupts after the adapter finishes deriving its output and before the
+staged snapshot verifier starts. It retries through the ordinary
 acquisition entry point and times through publication. Run it in the Lab
 development environment with the command below. Use `--adapter git` to
 run one case or `--scratch-dir` to test another filesystem. Each output line
@@ -577,6 +577,71 @@ derivation reduced payload bytes hashed from 48 MiB to 16 MiB. A retry from
 the body reduced that count from 50.74 MiB to 25.37 MiB. These counters cover
 SHA-256 reads in one source-step call. They exclude extraction reads and
 later verification in a separate command.
+
+#### Interrupted transfer and file selection
+
+On Lab `64c87c6c`, a private copy of the retained Workshop Kubernetes
+documentation repository supplied commit
+`2674d5095a50d781d2f884c83973921f48c5cf28`. The Git declaration selected
+1,722 Markdown files totaling 16,198,722 bytes. A `git archive` of
+`content/en/docs` compressed with `gzip -1 -n` used the same selection.
+The archive body was 4,213,450 bytes, and
+extraction consumed 19,005,440 expanded bytes. Requests were served by
+a local fixture, and the pinned bare Git repository was already cached.
+
+Each stopped process received SIGKILL before publishing a snapshot or lock.
+The body stop left 2,106,725 compressed bytes in staging. The selection
+stops left 861 complete files totaling 4,470,328 bytes before retry.
+
+| Stop | Work repeated by retry |
+| --- | --- |
+| Git file selection | Copied all 1,722 files again with no Git fetch. |
+| Archive body transfer | Requested all 4,213,450 compressed bytes and extracted the whole selection. |
+| Archive file selection | Reused the pinned compressed body with zero requests and extracted the whole selection. |
+
+| Acquisition attempt | NVMe ext4 | Rotational ZFS |
+| --- | ---: | ---: |
+| Uninterrupted Git | 4.27 s | 15.83 s |
+| Git retry after selection stop | 4.26 s | 17.18 s |
+| Uninterrupted archive | 34.06 s | 88.88 s |
+| Archive retry after body stop | 58.04 s | 88.64 s |
+| Archive retry after selection stop | 52.12 s | 93.71 s |
+
+Archive retries after the body and selection stops read 44.33 MB and
+42.22 MB logically in the acquiring process, respectively. Both peaked at
+20.41 MB of staged files and below 93 MiB resident on each filesystem.
+The archive copy path observes staging and syncs its resource journal
+repeatedly while extracting files.
+A separate instrumented tmpfs run of the same archive spent 12.56 s of
+13.50 s in 3,452 staging observations. Each observation walks the current
+staging tree. Walking the growing tree repeatedly makes the entry visits
+quadratic in the file count. These single trials measured local acquisition
+and receipt work, with the host page cache left in place.
+
+The selected file inventory digest matched across adapters. Each retry
+matched its uninterrupted snapshot identity. The selected-file loss unit
+is the full pattern selection for Git and the full extraction for this
+compressed archive. The incomplete-body loss unit is the transfer.
+
+In a separate NVMe fault trial, one byte of the completed archive body
+changed after the selection stop. With the fixture transport unavailable,
+the retry rejected the checkpoint, extracted zero files and published
+neither a snapshot nor a lock. Restoring the pinned response let the retry
+publish the same snapshot as the uninterrupted run.
+
+Use the same benchmark for a repeatable synthetic comparison. The 64 MiB
+tmpfs trials exercised the same boundaries through the public acquisition
+path, with three clean and three interrupted trials per configuration.
+The commands inject recoverable I/O faults and report completed bytes at
+the stop. Archive retries also report the count and time of staging
+observations.
+
+```sh
+uv run --locked --no-sync python tools/benchmark_acquisition_replay.py --interrupt-at mid-body --size-mib 64
+uv run --locked --no-sync python tools/benchmark_acquisition_replay.py --interrupt-at mid-selection --size-mib 64
+```
+
+#### Wikimedia stream and member recovery
 
 Wikimedia uses the same recovery boundary. A retry also checks a completed
 download that was interrupted before promotion. On the 256-page bzip2

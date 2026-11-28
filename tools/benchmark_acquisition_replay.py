@@ -36,6 +36,7 @@ MIB = 1024**2
 CACHE_CASES = {"archive", "mediawiki_dump", "wikimedia_dump", "git", "http_document"}
 DUMP_CASES = ("mediawiki_dump", "wikimedia_dump")
 INDEXED_INTERRUPTS = ("member-checkpoint", "plan-group")
+COPY_INTERRUPTS = ("mid-body", "mid-selection")
 CASES = (
     "archive",
     "mediawiki_dump",
@@ -316,6 +317,23 @@ def benchmark(
         iterparse = ET.iterparse
         run_stage = acquisition.run_stage
         run_plan_stage = wikimedia_ranges.run_stage
+        copy_stream = acquisition._copy_stream
+        observe_staging = acquisition._AcquisitionResources.observe
+        staging_observations = 0
+        staging_observation_seconds = 0.0
+
+        def record_staging_observation(resources):
+            nonlocal staging_observations, staging_observation_seconds
+            started = time.perf_counter()
+            result = observe_staging(resources)
+            staging_observations += 1
+            staging_observation_seconds += time.perf_counter() - started
+            return result
+
+        if kind == "archive":
+            patch.setattr(
+                acquisition._AcquisitionResources, "observe", record_staging_observation
+            )
 
         def interrupt(path, **options):
             if options.get("_staged"):
@@ -344,12 +362,47 @@ def benchmark(
                 raise Interrupted("replay benchmark")
             return result
 
-        modes = (False, True) if kind in CACHE_CASES else (False,)
+        stop_after = "doc-128.txt" if kind == "archive" else "doc-032.txt"
+        selected_bytes = 0
+
+        def interrupt_copy(source, target, *args, **options):
+            nonlocal selected_bytes
+            if interruption == "mid-body" and target.name.endswith(".tar.gz"):
+                read = source.read
+                remaining = pinned_bytes // 2
+
+                def read_prefix(size):
+                    nonlocal remaining
+                    if remaining == 0:
+                        raise Interrupted("archive body benchmark")
+                    block = read(min(size, remaining))
+                    remaining -= len(block)
+                    return block
+
+                with pytest.MonkeyPatch.context() as body_fault:
+                    body_fault.setattr(source, "read", read_prefix)
+                    return copy_stream(source, target, *args, **options)
+            result = copy_stream(source, target, *args, **options)
+            if interruption == "mid-selection" and target.suffix == ".txt":
+                selected_bytes += result[1]
+                if target.name == stop_after:
+                    raise Interrupted("selected file benchmark")
+            return result
+
+        modes = (
+            (False, True)
+            if kind in CACHE_CASES and interruption != "mid-body"
+            else (False,)
+        )
         expected_digest = None
         for cached in modes:
             elapsed = []
+            observations = []
+            observation_times = []
             cold_elapsed = []
             cold_first_member = []
+            interrupted_body_bytes = None
+            interrupted_selected_bytes = None
             for _ in range(trials):
                 with tempfile.TemporaryDirectory(dir=root) as attempt:
                     trial_root = Path(attempt)
@@ -383,6 +436,11 @@ def benchmark(
                             )
                         cold_first_member.append(first)
                         cold_entry = cold_lock["sources"]["one"]
+                    if interruption in COPY_INTERRUPTS:
+                        started = time.perf_counter()
+                        cold_lock = acquisition.acquire(project, trial_root / "cold")
+                        cold_elapsed.append(time.perf_counter() - started)
+                        cold_entry = cold_lock["sources"]["one"]
                     work = trial_root / "work"
                     cache = trial_root / "cache" if cached else None
                     parent = work / "corpora/example"
@@ -396,6 +454,9 @@ def benchmark(
                             fault.setattr(
                                 wikimedia_ranges, "run_stage", interrupt_plan_group
                             )
+                        elif interruption in COPY_INTERRUPTS:
+                            selected_bytes = 0
+                            fault.setattr(acquisition, "_copy_stream", interrupt_copy)
                         else:
                             fault.setattr(acquisition, "verify_snapshot", interrupt)
                         try:
@@ -423,8 +484,19 @@ def benchmark(
                         raise RuntimeError(
                             "interrupted acquisition published a snapshot or lock"
                         )
+                    if interruption == "mid-body":
+                        (parts,) = snapshots.glob(".archive-parts-*")
+                        interrupted_body_bytes = sum(
+                            path.stat().st_size
+                            for path in (parts / "input").iterdir()
+                            if path.is_file()
+                        )
+                    if interruption == "mid-selection":
+                        interrupted_selected_bytes = selected_bytes
                     for calls in (http, hub, fetches, blob_processes):
                         calls.clear()
+                    staging_observations = 0
+                    staging_observation_seconds = 0.0
                     started = time.perf_counter()
                     lock = acquisition.acquire(
                         project,
@@ -435,6 +507,9 @@ def benchmark(
                         wikimedia_checkpoint_members=checkpoint_members,
                     )
                     elapsed.append(time.perf_counter() - started)
+                    if kind == "archive":
+                        observations.append(staging_observations)
+                        observation_times.append(staging_observation_seconds)
                     entry = lock["sources"]["one"]
                     if (
                         cold_entry
@@ -490,11 +565,21 @@ def benchmark(
                         if cold_first_member
                         else None,
                         "median_retry_seconds": round(statistics.median(elapsed), 6),
+                        "median_retry_staging_observations": (
+                            statistics.median(observations) if observations else None
+                        ),
+                        "median_retry_staging_observation_seconds": (
+                            round(statistics.median(observation_times), 6)
+                            if observation_times
+                            else None
+                        ),
                         "trials": trials,
                         "pinned_body_bytes": pinned_bytes or None,
                         "emitted_bytes": sum(
                             file["size"] for file in manifest["files"]
                         ),
+                        "interrupted_body_bytes": interrupted_body_bytes,
+                        "interrupted_selected_bytes": interrupted_selected_bytes,
                         "payload_inventory_sha256": digest,
                         "snapshot_sha256": entry["snapshot_sha256"],
                         "peak_staging_bytes": peak,
@@ -536,14 +621,18 @@ def main() -> None:
     )
     parser.add_argument(
         "--interrupt-at",
-        choices=("prepublish", "mid-xml", *INDEXED_INTERRUPTS),
+        choices=("prepublish", "mid-xml", *INDEXED_INTERRUPTS, *COPY_INTERRUPTS),
         default="prepublish",
-        help="Stop before publication, halfway through XML, or after the first indexed member or plan group",
+        help="Choose a fault boundary during transfer, parsing, or publication",
     )
     args = parser.parse_args()
     allowed = DUMP_CASES if args.interrupt_at == "mid-xml" else CASES
     if args.interrupt_at in INDEXED_INTERRUPTS:
         allowed = ("wikimedia_dump",)
+    elif args.interrupt_at == "mid-body":
+        allowed = ("archive",)
+    elif args.interrupt_at == "mid-selection":
+        allowed = ("archive", "git")
     kinds = args.adapter or allowed
     if any(kind not in allowed for kind in kinds):
         parser.error("--interrupt-at requires an eligible adapter")
