@@ -2941,9 +2941,9 @@ pass still hashed every file. These times cover inventory hashing.
 An unfinished file repeats as a whole, so production restart cost
 still depends on the largest in-flight file. [#450](https://github.com/supernovae/model-lab/issues/450)
 
-##### Retained DevMind inventory recovery
+##### Retained Workshop inventory recovery
 
-On November 28, 2026, the retained Workshop DevMind release
+On November 28, 2026, the retained Workshop pretraining release
 `2bc68a80c4853fbcf9b3362b0d166147fbf41a55e824c8f5bbddfea566decc7a`
 contained 20,869,920 documents and 390.03 GB of declared members. Its pinned
 manifest SHA-256 was
@@ -4688,8 +4688,8 @@ uv run --locked --no-sync python benchmarks/corpus_release_audit.py RELEASE RESU
 
 Pass `--proof-work-root WORK_ROOT` to measure with the release inside its
 owning proof domain. The benchmark creates a private receipt namespace in
-that root and a separate signing key under `RESULTS`. By default the
-results directory is the proof domain, which supports whole-release
+that root and a separate signing key under `RESULTS`. By default
+`RESULTS/proofs` is the proof domain, which supports whole-release
 receipts. File-level receipts require both the proof namespace and the
 file to be inside the selected domain. For interrupted audits, keep the
 same work root and scratch path across attempts and use receipt-backed
