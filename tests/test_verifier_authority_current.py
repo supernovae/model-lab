@@ -47,6 +47,7 @@ def _edited(monkeypatch: pytest.MonkeyPatch, *relative: str) -> None:
     [
         ("source_snapshot", "corpus/retained_subset.py"),
         ("source_snapshot", "corpus/pdf_text.py"),
+        ("source_snapshot", "corpus/split_bundle.py"),
         ("native_mixture", "corpus/mixture_index.py"),
         ("tokenizer", "data/tokenizer.py"),
         ("prepared_data", "data/packing.py"),
@@ -60,12 +61,24 @@ def test_receipt_keys_ignore_unrelated_modules_and_follow_relevant_ones(
     kind: str, relevant: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     before = authority.verifier_authority(kind, 1)["sha256"]
+    builder_only = (
+        (
+            "corpus/split_freeze.py",
+            "corpus/streaming_split_freeze.py",
+            "corpus/completed_preparation.py",
+            "corpus/large_build.py",
+            "corpus/pipeline.py",
+        )
+        if kind == "source_snapshot"
+        else ()
+    )
     _edited(
         monkeypatch,
         "memory.py",
         "engines/base.py",
         "cli/main.py",
         "training/run_reporting.py",
+        *builder_only,
     )
     assert authority.verifier_authority(kind, 1)["sha256"] == before
     _edited(monkeypatch, relevant)

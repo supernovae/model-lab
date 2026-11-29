@@ -5,9 +5,9 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from klab.corpus.bounded_metadata import current_metadata_store
+from klab.corpus.inventory_digest import inventory_digest
 from klab.corpus.project import SPLITS, SplitAssignmentsReference
 from klab.corpus.split_lookup import AssignmentLookup, stamp
-from klab.training.manifest import sha256_file
 
 # The lineage field that identifies a split-policy unit.
 UNIT_FIELDS = {
@@ -32,7 +32,7 @@ def _assignment_member(directory, reference):
 
 def assignment_path(directory, reference):
     path, reference = _assignment_member(directory, reference)
-    if sha256_file(path) != reference["sha256"]:
+    if inventory_digest(path) != reference["sha256"]:
         raise ValueError("split assignment digest mismatch")
     return path
 
@@ -70,9 +70,8 @@ def split_policy(project):
         from klab.corpus.project import project_path
 
         directory = project_path(project.root, project.config.splits).parent
-        policy["assignments"] = Assignments(
-            assignment_path(directory, reference), reference
-        )
+        path, reference = _assignment_member(directory, reference)
+        policy["assignments"] = Assignments(path, reference)
     return policy
 
 

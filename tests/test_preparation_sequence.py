@@ -1927,12 +1927,9 @@ def test_native_inventory_handoff_reuses_completed_proof_and_rejects_changed_loc
     assert proof["mode"] == "historical_signed_native_completion"
     assert report["documents"] > 0
 
-    # The signed execution predates the two consumer-side handoff changes.
-    # Change only the current authority; the recorded proof and producer files
-    # stay real and unchanged, just as they do when continuing R53.
+    # The signed execution predates a consumer-side handoff change. Its
+    # producer code, snapshot authority and input generations are unchanged.
     cache.authority = json.loads(json.dumps(cache.authority))
-    for module in ("split_inventory_adoption", "completed_preparation"):
-        cache.authority["corpus"]["modules"]["corpus." + module] = "f" * 64
     cache.authority["inventory"]["split_inventory_adoption.py"] = "f" * 64
     reused, transition = _native_completion_without_lock_binding(
         cache, consumer, inventory, report, lock, source
@@ -1940,17 +1937,21 @@ def test_native_inventory_handoff_reuses_completed_proof_and_rejects_changed_loc
     assert str(lock) in reused
     assert transition["mode"] == "historical_signed_native_completion"
 
+    with monkeypatch.context() as changed:
+        changed.setitem(
+            cache.authority["inventory"], "document_normalization.py", "e" * 64
+        )
+        with pytest.raises(ValueError, match="producer code changed"):
+            _native_completion_without_lock_binding(
+                cache, consumer, inventory, report, lock, source
+            )
+
     # A different producer checkout or a modified signed proof cannot be used.
     other_source = tmp_path / "changed-producer"
-    for module in ("split_inventory_adoption", "completed_preparation"):
-        relative = Path("src/klab/corpus") / (module + ".py")
-        destination = other_source / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source / relative, destination)
-    with (other_source / "src/klab/corpus/completed_preparation.py").open(
-        "ab"
-    ) as stream:
-        stream.write(b"\n")
+    relative = Path("src/klab/corpus/split_inventory_adoption.py")
+    destination = other_source / relative
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes((source / relative).read_bytes() + b"\n")
     with pytest.raises(ValueError, match="producer code changed"):
         _native_completion_without_lock_binding(
             cache, consumer, inventory, report, lock, other_source

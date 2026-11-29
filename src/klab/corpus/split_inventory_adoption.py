@@ -198,26 +198,18 @@ def _native_completion_without_lock_binding(
         old_corpus.get(k) != new_corpus.get(k) for k in ("schema", "kind", "version")
     ):
         raise ValueError("native inventory verifier domain changed")
-    old_modules, new_modules = dict(old_corpus["modules"]), dict(new_corpus["modules"])
     old_inventory, new_inventory = dict(old["inventory"]), dict(new["inventory"])
     old_adoption = old_inventory.pop("split_inventory_adoption.py", None)
     new_adoption = new_inventory.pop("split_inventory_adoption.py", None)
-    for module in ("split_inventory_adoption", "completed_preparation"):
-        old_hash = old_modules.pop("corpus." + module, None)
-        new_hash = new_modules.pop("corpus." + module, None)
-        producer_file = Path(source) / "src/klab/corpus" / (module + ".py")
-        if (
-            not old_hash
-            or not new_hash
-            or not producer_file.is_file()
-            or sha256_file(producer_file) != old_hash
-            or (
-                module == "split_inventory_adoption"
-                and (old_hash != old_adoption or new_hash != new_adoption)
-            )
-        ):
-            raise ValueError("native inventory producer code changed")
-    if old_modules != new_modules or old_inventory != new_inventory:
+    producer_file = Path(source) / "src/klab/corpus/split_inventory_adoption.py"
+    if (
+        old_corpus != new_corpus
+        or old_inventory != new_inventory
+        or not old_adoption
+        or not new_adoption
+        or not producer_file.is_file()
+        or sha256_file(producer_file) != old_adoption
+    ):
         raise ValueError("native inventory producer code changed")
     normalized = {**binding, "upstream_identities": {**after, "authority": old}}
     normalized["manifest_inventory_sha256"] = canonical_digest(
