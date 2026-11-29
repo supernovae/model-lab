@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -1416,11 +1417,12 @@ def _assembly(parent, name):
     return found
 
 
-@pytest.mark.parametrize("after_commit", [False, True])
+@pytest.mark.parametrize("stop", ["before commit", "after commit", "after emission"])
 def test_mixture_frontier_resumes_without_committed_candidate_replay(
-    tmp_path, monkeypatch, after_commit
+    tmp_path, monkeypatch, stop
 ):
     from klab.corpus.mixture_pipeline import MixtureFrontier
+    from klab.corpus.view_checkpoints import ViewOutput
     from klab.data import encoding
 
     declaration, _, _ = _fixture(tmp_path, monkeypatch)
@@ -1432,10 +1434,12 @@ def test_mixture_frontier_resumes_without_committed_candidate_replay(
     original = MixtureFrontier.commit
 
     def interrupt(self, *args):
-        if self.sequence == 1 and not after_commit:
+        if self.sequence == 1 and stop == "before commit":
             raise InterruptedError("before durable commit")
         original(self, *args)
-        if self.sequence == 2 and after_commit:
+        if (self.sequence == 2 and stop == "after commit") or (
+            self.state.get("final") and stop == "after emission"
+        ):
             raise InterruptedError("after durable commit")
 
     monkeypatch.setattr(MixtureFrontier, "commit", interrupt)
@@ -1469,6 +1473,15 @@ def test_mixture_frontier_resumes_without_committed_candidate_replay(
         raise AssertionError("authenticated preflight must bypass inventory replay")
 
     monkeypatch.setattr(mixture.MixtureIndex, "inventory", unexpected_inventory_replay)
+    if stop == "after emission":
+
+        def unexpected_emission_replay(*args):
+            pytest.fail("final checkpoint should reuse its outputs and skip SQL replay")
+
+        monkeypatch.setattr(ViewOutput, "validated_prefix", unexpected_emission_replay)
+        monkeypatch.setattr(
+            mixture.MixtureIndex, "restore_event", unexpected_emission_replay
+        )
     actual = mixture.materialize_mixture(declaration, output)
     assert actual == expected
     for name in ("train.tokens.ids", "train.records.jsonl"):
@@ -1493,8 +1506,8 @@ def test_mixture_frontier_rejects_changed_checkpoint(tmp_path, monkeypatch, dama
 
     def interrupt(self, *args):
         original(self, *args)
-        if self.state["outputs"]["train.tokens.ids"]["end"]:
-            raise InterruptedError("after durable commit")
+        if self.state.get("final"):
+            raise InterruptedError("after final durable commit")
 
     monkeypatch.setattr(MixtureFrontier, "commit", interrupt)
     with pytest.raises(InterruptedError):
@@ -1505,8 +1518,10 @@ def test_mixture_frontier_rejects_changed_checkpoint(tmp_path, monkeypatch, dama
     entry = json.loads(marker.read_bytes())
     if damage == "committed bytes":
         path = checkpoints / "payload" / "train.tokens.ids"
+        before = path.stat()
         data = path.read_bytes()
         path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
     else:
         entry["state"]["records"] += 1
         marker.write_bytes(canonical_json(entry))

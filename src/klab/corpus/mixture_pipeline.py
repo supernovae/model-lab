@@ -23,6 +23,7 @@ from klab.canonical import canonical_digest, canonical_json
 from klab.corpus.admission_inspection_cache import capture
 from klab.corpus.mixture_index import MAX_ROW_BYTES, rows
 from klab.corpus.split_runs import write_rows
+from klab.corpus.view_checkpoints import ViewFileDigest
 from klab.result_publication import sync_directory
 from klab.safe_io import symlinked
 from klab.training.manifest import sha256_file
@@ -349,22 +350,31 @@ class MixtureFrontier:
         self.event_file = None
         self.output_digests = {}
 
+    def _load_commit(self, marker, sequence):
+        if marker.name != f"commit-{sequence:012d}.json":
+            raise ValueError("mixture checkpoint sequence gap")
+        segment = json.loads(marker.read_bytes())
+        expected = {"identity": self.identity, "sequence": sequence}
+        found = self.cache.load("mixture-frontier", expected, limit=4 * 1024**2)
+        if found is None or found[0] != segment:
+            raise ValueError("mixture checkpoint authentication or corruption failure")
+        return segment
+
     def restore(self, index, outputs, excluded):
-        """Validate the committed files in place and replay narrow index events."""
+        """Verify the checkpoint chain and rebuild only state needed to continue."""
         generations = {
             name: artifact_fingerprint(output.stream.fileno())
             for name, output in outputs.items()
         }
-        for marker in sorted(self.root.glob("commit-*.json")):
-            if marker.name != f"commit-{self.sequence:012d}.json":
-                raise ValueError("mixture checkpoint sequence gap")
-            segment = json.loads(marker.read_bytes())
-            expected = {"identity": self.identity, "sequence": self.sequence}
-            found = self.cache.load("mixture-frontier", expected, limit=4 * 1024**2)
-            if found is None or found[0] != segment:
-                raise ValueError(
-                    "mixture checkpoint authentication or corruption failure"
-                )
+        markers = sorted(self.root.glob("commit-*.json"))
+        last = self._load_commit(markers[-1], len(markers) - 1) if markers else {}
+        final = last.get("final", False)
+        for marker in markers:
+            segment = (
+                last
+                if marker == markers[-1]
+                else self._load_commit(marker, self.sequence)
+            )
             if segment["previous"] != (
                 canonical_digest(self.state) if self.state else None
             ):
@@ -372,27 +382,46 @@ class MixtureFrontier:
             parts = segment["outputs"]
             if parts.keys() != outputs.keys():
                 raise ValueError("mixture checkpoint output inventory mismatch")
-            for name, output in outputs.items():
-                digest = output.validated_prefix(parts[name])
-                if digest is None:
-                    raise ValueError(
-                        f"mixture checkpoint output prefix changed: {name}"
-                    )
-                output.whole = digest
-                output.offset = parts[name]["end"]
             directory = Path(segment["directory"])
-            for event in rows(directory / "index.jsonl"):
-                index.restore_event(event)
+            if not final or marker == markers[-1]:
+                for name, output in outputs.items():
+                    part = parts[name]
+                    if not (
+                        final
+                        and list(generations[name][0]) == part["generation"]
+                        and self.cache.proofs.trusted(Path(output.stream.name))
+                    ):
+                        digest = output.validated_prefix(part)
+                        if digest is None:
+                            raise ValueError(
+                                f"mixture checkpoint output prefix changed: {name}"
+                            )
+                        output.whole = digest
+                    output.offset = part["end"]
+            if not final:
+                for event in rows(directory / "index.jsonl"):
+                    index.restore_event(event)
             excluded.extend(rows(directory / "excluded.jsonl"))
             self.state = segment
             self.sequence += 1
         for name, output in outputs.items():
-            if artifact_fingerprint(output.stream.fileno()) != generations[name]:
+            generation = generations[name]
+            if (
+                artifact_fingerprint(output.stream.fileno()) != generation
+                or artifact_fingerprint(Path(output.stream.name)) != generation
+            ):
                 raise ValueError(f"mixture checkpoint changed during recovery: {name}")
             output.stream.seek(output.offset)
             if os.fstat(output.stream.fileno()).st_size != output.offset:
                 output.stream.truncate()
                 os.fsync(output.stream.fileno())
+                generation = artifact_fingerprint(output.stream.fileno())
+            if final:
+                self.output_digests[name] = ViewFileDigest(
+                    last["outputs"][name]["prefix_sha256"],
+                    output.offset,
+                    generation,
+                )
         self.excluded_offset = len(excluded)
 
     def pending_bytes(self, outputs):
@@ -408,8 +437,17 @@ class MixtureFrontier:
             canonical_json(event) + b"\n"
         )
 
-    def commit(self, state, outputs, excluded, index):
+    def commit(self, state, outputs, excluded, index, final=False):
         parts = {name: output.seal() for name, output in outputs.items()}
+        if final:
+            for name, output in outputs.items():
+                generation = artifact_fingerprint(output.stream.fileno())
+                if (
+                    generation != artifact_fingerprint(Path(output.stream.name))
+                    or generation[0][4] != parts[name]["end"]
+                ):
+                    raise ValueError(f"mixture checkpoint output changed: {name}")
+                parts[name]["generation"] = list(generation[0])
         if self.sequence == 0:
             for directory in {
                 Path(output.stream.name).parent for output in outputs.values()
@@ -426,6 +464,7 @@ class MixtureFrontier:
             "directory": str(self.directory),
             "state": state,
             "outputs": parts,
+            **({"final": True} if final else {}),
         }
         request = {"identity": self.identity, "sequence": self.sequence}
         self.cache.publish(
@@ -445,7 +484,10 @@ class MixtureFrontier:
         for name, output in outputs.items():
             output.offset = parts[name]["end"]
         self.excluded_offset = len(excluded)
-        self.begin(index)
+        if final:
+            index.event_sink = None
+        else:
+            self.begin(index)
 
     def close(self, index):
         index.event_sink = None

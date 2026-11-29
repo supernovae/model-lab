@@ -210,9 +210,20 @@ A mixture defaults to `token_output: contiguous`. Its output directory holds:
 | `train.records.jsonl` | one small row per scheduled record: document, family, source, stratum, exposure and its token count |
 | `receipt.json` | schema version 2; binds both files by SHA-256 and size |
 
-Mixture checkpoints sign prefixes of the staged token and record files. A
-retry verifies each committed byte once, discards any uncommitted tail, and
-appends to the same files. The schedule still journals index events separately.
+Mixture checkpoints sign prefixes of the staged token and record files.
+A retry during emission verifies each committed byte once, discards any
+uncommitted tail, and appends to the same files. The last append checkpoint
+also signs the finished output generations. A retry at that boundary uses
+their recorded digests when the staged files are unchanged and verifies the
+bytes of any changed file. It checks the journal and restores the exclusion
+records without rebuilding the disposable scheduling index. Reference output
+still resolves its binary schedule from the committed records and checks the
+sealed segment closure.
+
+The checkpoint producer change selects a new assembly for unfinished
+mixtures. Published token and record formats are unchanged. On first use,
+native mixture semantic receipts refresh. The compared release, inventory
+hash, tokenizer and prepared-data verification authorities remain stable.
 
 `dataset.train_path` of a `local_token_mixture` run names `train.tokens.ids`.
 Preparing it for training is a checked copy: the packer reads the record rows
@@ -823,3 +834,31 @@ On a rotational ZFS pool at 256 MiB of token payload, median fresh
 write-and-commit time fell from 4.017 s to 2.458 s and cached restore from
 1.817 s to 0.137 s across three trials. File-page advice did not evict the
 ZFS cache, so media-cold restore on rotational storage remains unmeasured.
+
+### Final append checkpoint recovery
+
+A retained Workshop sample contained 334,984,971 targets and 327,494
+records across 1.445 GB of token and record files. Each trial staged those
+bytes through 80 real checkpoints with synthetic seen and family events
+derived from the same records. SIGKILL followed the last durable commit.
+The retry ran the standard checkpoint reader with a fresh temporary
+index. It excludes release verification, encoding, schedule resolution
+and publication. Both payload digests matched the retained sample.
+
+| Retry medium | Wall time, prior → final proof | Logical reads | Logical writes | Device reads |
+| --- | ---: | ---: | ---: | ---: |
+| NVMe ext4 | 4.185 → 0.088 s | 2.527 GB → 9.58 MB | 1.097 GB → 0 | 1.445 GB → 0 |
+| Rotational ZFS | 3.555 → 0.099 s | 2.527 GB → 9.58 MB | 1.097 GB → 0 | 0 in both trials |
+
+The prior retry rehashed the two payloads and rebuilt SQLite's scratch
+state. The new retry verified the checkpoint chain and exclusion metadata.
+File-page eviction was requested for the private staged payloads. The ZFS
+retry used the observed host cache. Fresh write-and-commit CPU time was
+3.36 → 3.37 s on NVMe and 3.75 → 3.67 s on ZFS. These are single paired
+trials. The connected mixture test exercises publication, exact output
+parity, and refusal of a same-size edit with the original modification time.
+
+In a separate NVMe trial, appending an uncommitted tail to the record
+file forced verification of its 105.05 MB committed prefix. Retry took
+0.212 s and read 114.63 MB logically. It truncated the tail, reused the
+unchanged token file, and returned both expected digests.
