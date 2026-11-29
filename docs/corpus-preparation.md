@@ -2265,11 +2265,26 @@ native disk builder. The checkpoint records the input shard and byte
 position for spans and the ordinal and byte position in the sorted
 document references. Retry validates the written prefix and seeks to those
 positions. Earlier documents do not need to be read from their source shards
-again. A signed local receipt binds the finished staging files to their
-generations before rename. Retry can publish those intact files or finish
-recording completion after a stop between rename and the completion record.
-A replacement directory with the same bytes cannot supply that receipt.
-Keep the work root and its verification key available across retries.
+again. Before rendering, the builder makes private verified copies of the
+reviewed admission manifest, frozen assignments when declared, and final
+family inventory. Each copy has its own signed receipt bound to the view
+inputs, expected digest and staged file generation. A retry reuses intact
+copies and writes a new copy of each missing or changed control. The
+manifest uses the authenticated copy hashes. Temporary transfer files stay
+outside the build directory and are discarded on retry. Interruption inside
+one transfer can repeat that file.
+
+A signed local receipt binds the finished staging files to their
+generations before rename. Retry can publish those intact files without
+reopening them for sync, or finish recording completion after a stop between
+rename and the completion record. A replacement directory with the same
+bytes cannot supply that receipt. Keep the work root and its verification key
+available across retries. The completed build producer changes with the
+control-copy implementation. A new build request can reuse independently
+keyed admission, source renders and row phases. Import-based snapshot,
+build, release, export, tokenizer, native mixture and stage-bundle receipts
+refresh on first use. Native build stage keys, file and inventory hashes,
+and prepared-data verification retain their authorities.
 
 Each transform file in the project names one `kind`:
 
@@ -2937,7 +2952,7 @@ specific fault points. [#485](https://github.com/supernovae/model-lab/issues/485
 | Native disk build, normalize | Receipted shard per source file with normalization-specific producer identity. | Verify completed shards and re-normalize unfinished files or shards with changed normalization inputs. | See [native normalization reuse measurements](#native-normalization-reuse-measurements). Historical Workshop normalize took about 25 min for the 6.7M-document workload. [#491](https://github.com/supernovae/model-lab/pull/491) |
 | Native disk build, index and dedup | Verified prepared-file groups and ranges, transactional compact index parts and individual SQL indexes, duplicate-group and member windows, chain compression and ranked component windows, and final decision journals. Reviewed row admission uses indexed file and row numbers. | Repeat the unfinished index group, range, or SQL operation. Signed complete rows can bypass the compact part files. Restore verified binary links and resume the unfinished group window or member suffix. Apply a complete decision journal directly. Partial chain compression and ranked reduction can still reconstruct ordinal state. | See [native compact assembly recovery measurements](#native-compact-assembly-recovery-measurements), [chain compression](#native-chain-compression-measurements), [ranked reduction](#native-ranked-reduction-measurements), and [large duplicate groups](#native-large-duplicate-group-measurements). Historical Workshop indexing took about 30 min for roughly 13M rows. [#485](https://github.com/supernovae/model-lab/issues/485), [#450](https://github.com/supernovae/model-lab/issues/450) |
 | Native disk build, views and publication | Verified span and view append boundaries at 25,000 input rows or 64 MiB, lineage and view measurement checkpoints, a receipted census, and a signed ready receipt before rename. | Publish an intact ready build by rename. On partial retry, reconstruct both stage digests during prefix verification and render the uncommitted tail. Reuse finished census work for matching inputs. Carry view, audit and rejection checksums into the manifest. A stop in the final lineage sort or measurement merge may repeat that step. | See [native build census measurements](#native-build-census-measurements) and [native finalization recovery measurements](#native-finalization-recovery-measurements). [#579](https://github.com/supernovae/model-lab/pull/579) |
-| Completed-preparation build | Authenticated admission and source renders, reusable row phases, view range checkpoints and a signed receipt before publication. | Reuse authenticated upstream phases after downstream changes. Repeat an unfinished phase. View recovery verifies the committed prefix and resumes from stored span and document cursors. Intact staged views can publish directly, and a renamed build can recover completion from the signed receipt. A partial emission retry can recopy the frozen control inputs. | See [completed-preparation input reuse measurements](#completed-preparation-input-reuse-measurements), [row phase measurements](#completed-preparation-row-phase-measurements) and [view recovery measurements](#completed-preparation-view-recovery-measurements). Production restart cost unmeasured. |
+| Completed-preparation build | Authenticated admission and source renders, reusable row phases, view range checkpoints and a signed receipt before publication. | Reuse authenticated upstream phases after downstream changes. Repeat an unfinished phase. View recovery verifies the committed prefix and resumes from stored span and document cursors. Intact staged views can publish directly, and a renamed build can recover completion from the signed receipt. Reuse signed copies of unchanged controls. A stop inside a copy can repeat that file. | See [completed-preparation input reuse measurements](#completed-preparation-input-reuse-measurements), [row phase measurements](#completed-preparation-row-phase-measurements), [view recovery measurements](#completed-preparation-view-recovery-measurements) and [control copy recovery measurements](#completed-preparation-control-copy-recovery). |
 | Freeze | Native staging rename and build tombstone, then the public release. Inline native freeze records a signed handoff after build verification. Completed preparation seals a retained release against its existing build. | Reuse the complete staged receipt or the unchanged verified build after its first rename. Other resumes can reuse eligible file and replay proofs. | See [staged freeze recovery measurements](#staged-freeze-recovery-measurements). [#501](https://github.com/supernovae/model-lab/pull/501) |
 | Native release verification row indexes | Signed checkpoints for span scanning and ordering, document scanning, duplicate decisions and raw replay ordering in explicitly chosen owned scratch. | Reuse completed phases by exact file generation. An interruption during a scan or an SQL reduce or sort repeats that phase. Raw replay and downstream coverage retain their own recovery boundaries. | See [native release row index measurements](#native-release-row-index-measurements). |
 | Streaming LM view verification | Each payload and lineage member has receipted line-boundary scan windows. Paired coverage ranges use both member generations and the sealed document index. | Resume the unfinished boundary scan and coverage ranges. Keep valid offsets for an unchanged member when its counterpart changes. | See [LM stage and view recovery](#lm-stage-and-view-recovery). |
@@ -4169,6 +4184,42 @@ fresh. The retained checkpoint checksum now doubles as the manifest checksum
 at the final boundary. On a separate stop immediately after rename,
 the retry recorded completion in 76 ms, read 8 KiB from storage, and rendered
 zero documents. Production and slower-storage timings remain open.
+
+#### Completed-preparation control copy recovery
+
+The trials combine the retained 4.88 GB Workshop family inventory with
+synthetic admission and assignment files for 4.926 GB of controls in all.
+They time control staging, append checkpoint recovery, manifest writing and
+publication with a short fixture view. Acquisition, review, source renders
+and the row phases are outside the timed interval. The hard stop followed
+all three control copies and the first 2,000 view rows. The manifest bytes
+and all expected control digests matched across trials.
+
+| Retry with intact controls | Wall time, prior → current | Logical reads | Logical writes |
+| --- | ---: | ---: | ---: |
+| NVMe ext4 | 4.049 → 0.050 s | 9.896 GB → 1.12 MB | 4.906 GB → 0.28 MB |
+| Rotational ZFS | 9.360 → 0.217 s | 9.896 GB → 1.12 MB | 4.906 GB → 0.28 MB |
+
+The current retry transferred zero control bytes. A separate NVMe retry
+after a same-size edit replaced only the 22.29 MB admission copy. It took
+0.080 s, read 45.93 MB and wrote 22.58 MB, including view recovery. Fresh
+ext4 used kernel copies. The paired 4.926 GB build took 3.987 → 3.808 s
+and read 9.916 → 9.852 GB. A 1.96 MB control fixture on ext4 took
+0.075 → 0.074 s from staging through publication.
+
+A second NVMe hard stop interrupted the family copy at 2 GiB. Retry
+reused admission, removed the private transfer, and copied the 4.88 GB
+family file from the beginning. It also staged the assignments for the
+first time. That retry took 4.018 s and matched the same manifest digest.
+
+The current ZFS path used reflinks. In two alternating fresh pairs with the
+same pinned source pre-read, elapsed time was 4.06–4.46 s before and
+3.76–4.12 s after.
+Logical reads fell from 9.916 to 4.927 GB, and neither arm recorded device
+reads. A separate fresh pair with unequal cache residency took
+5.212 → 9.258 s and read 0.263 → 1.862 GB from storage. Retry peak RSS
+was about 68–69 MiB before and 80 MiB after on these fixtures. End-to-end
+production and matched cold-media trials remain open.
 
 #### Native dedup recovery measurements
 

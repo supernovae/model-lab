@@ -978,6 +978,18 @@ def test_completed_preparation_recovers_views_and_signed_publication(
             for item in ordered.assigned["files"] + ordered.deduplicated["files"]
         ],
     ]
+    assignment_digest = project.splits.assignment_file.sha256
+    assignment_name = f"assignments-{assignment_digest}.jsonl"
+    family = inventory["files"][0]
+    admission = write_rows(
+        lab.work / "reviewed-admission.json",
+        [{"schema_version": 2, "policy_id": "fixture", "sources": []}],
+    )
+    controls = {
+        build_outputs.ADMISSION_COPY: (Path(admission["path"]), admission["sha256"]),
+        assignment_name: (lab.work / assignment_name, assignment_digest),
+        "family-inventory.jsonl": (Path(family["path"]), family["sha256"]),
+    }
     identity = {
         "implementation_sha256": "a" * 64,
         "completed_preparation": {
@@ -1015,12 +1027,32 @@ def test_completed_preparation_recovers_views_and_signed_publication(
     # Fix the build identity and compare to an uninterrupted renderer.
     reference = lab.work / "reference"
     (reference / "build").mkdir(parents=True)
+    for name, (source, _) in controls.items():
+        shutil.copyfile(source, reference / "build" / name)
     emit(reference / "build", ViewCheckpoints(reference, "reference"))
     expected = tree(reference / "build")
 
+    view_root = stages().root / "view-emission"
+    staging = view_root / "build"
+    copied = []
+    copy_control = completed_preparation.owned_copy
+    manifest_hash = build_outputs.sha256_file
+
+    def observe_control_copy(source, destination, **kwargs):
+        copied.append(destination.name)
+        return copy_control(source, destination, **kwargs)
+
+    def refuse_control_rehash(path):
+        if path.parent == staging and path.name in controls:
+            pytest.fail(f"manifest rehashed a checked control: {path}")
+        return manifest_hash(path)
+
+    monkeypatch.setattr(completed_preparation, "owned_copy", observe_control_copy)
+    monkeypatch.setattr(build_outputs, "sha256_file", refuse_control_rehash)
+
     def run():
         completed_preparation._publish_completed_views(
-            stages(), target, inputs, emit, progress
+            stages(), target, inputs, emit, progress, controls=controls
         )
 
     commit = ViewCheckpoints.commit
@@ -1035,6 +1067,13 @@ def test_completed_preparation_recovers_views_and_signed_publication(
         with pytest.raises(OSError, match="stopped after document checkpoint"):
             run()
     assert not target.exists()
+    assert copied == list(controls)
+    copied.clear()
+    damaged_control = staging / "family-inventory.jsonl"
+    with damaged_control.open("r+b") as stream:
+        stream.write(b"[")
+    orphan = view_root / "control-transfer" / ".interrupted-copy"
+    orphan.write_bytes(b"partial control")
 
     documents = ordered.documents
     read_ids = []
@@ -1047,12 +1086,17 @@ def test_completed_preparation_recovers_views_and_signed_publication(
     monkeypatch.setattr(ordered, "documents", observe_document_reads)
     publish = completed_preparation.publish_staging
 
-    def stop_before_rename(staging, target, *, before_rename):
+    def stop_before_rename(staging, target, *, before_rename, already_synced):
         def stop_after_seal():
             before_rename()
             raise OSError("stopped before rename")
 
-        publish(staging, target, before_rename=stop_after_seal)
+        publish(
+            staging,
+            target,
+            before_rename=stop_after_seal,
+            already_synced=already_synced,
+        )
 
     with monkeypatch.context() as fault:
         fault.setattr(completed_preparation, "publish_staging", stop_before_rename)
@@ -1060,9 +1104,13 @@ def test_completed_preparation_recovers_views_and_signed_publication(
             run()
     assert read_ids == [f"{index:064x}" for index in range(3, 7)]
     assert not target.exists()
+    assert copied == [damaged_control.name]
+    assert not orphan.exists()
+    copied.clear()
     read_ids.clear()
 
     def stop_after_rename(*args, **kwargs):
+        assert kwargs["already_synced"]
         publish(*args, **kwargs)
         raise OSError("stopped after rename")
 
@@ -1085,6 +1133,7 @@ def test_completed_preparation_recovers_views_and_signed_publication(
 
     run()
     assert not read_ids
+    assert not copied
     assert tree(target) == expected
     assert completed_preparation.verify_completed_build(target)["build_id"] == build_id
     assert not (stages().root / "view-emission").exists()
