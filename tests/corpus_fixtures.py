@@ -4,7 +4,7 @@ import io
 import json
 import shutil
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
@@ -382,38 +382,33 @@ def write_acquisition_recipe(
 
 def serve_pinned_acquisition(
     monkeypatch: pytest.MonkeyPatch,
-    bodies: dict[str, bytes],
+    bodies: Mapping[str, bytes | Path],
     *,
     range_body_sizes: list[int] | None = None,
 ) -> list[str]:
-    """Answer pinned HTTPS downloads from memory; record every requested URL."""
+    """Answer pinned HTTPS downloads from local bytes; record each request."""
     calls: list[str] = []
 
-    class Response(io.BytesIO):
-        status = 200
-
-        def __init__(self, body: bytes, url: str):
-            super().__init__(body)
-            self.url = url
-            self.headers = {"Content-Length": str(len(body))}
-
     class Opener:
-        def open(self, request: urllib.request.Request, timeout: float) -> Response:
+        def open(self, request: urllib.request.Request, timeout: float):
             calls.append(request.full_url)
             body = bodies[request.full_url]
+            size = body.stat().st_size if isinstance(body, Path) else len(body)
             header = request.get_header("Range")
-            if range_body_sizes is not None and header:
-                offset = int(header.removeprefix("bytes=").removesuffix("-"))
-                response = Response(body[offset:], request.full_url)
-                response.status = 206
-                response.headers["Content-Range"] = (
-                    f"bytes {offset}-{len(body) - 1}/{len(body)}"
-                )
-            else:
-                response = Response(body, request.full_url)
+            partial = range_body_sizes is not None and bool(header)
+            offset = (
+                int(header.removeprefix("bytes=").removesuffix("-")) if partial else 0
+            )
+            stream = body.open("rb") if isinstance(body, Path) else io.BytesIO(body)
+            stream.seek(offset)
+            stream.url = request.full_url
+            stream.status = 206 if partial else 200
+            stream.headers = {"Content-Length": str(size - offset)}
+            if partial:
+                stream.headers["Content-Range"] = f"bytes {offset}-{size - 1}/{size}"
             if range_body_sizes is not None:
-                range_body_sizes.append(int(response.headers["Content-Length"]))
-            return response
+                range_body_sizes.append(size - offset)
+            return stream
 
     monkeypatch.setattr(urllib.request, "build_opener", lambda *_args: Opener())
     return calls

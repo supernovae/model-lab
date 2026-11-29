@@ -1913,7 +1913,7 @@ def test_archive_retry_reuses_signed_members_through_lock_publication(
 ) -> None:
     from zipfile import ZipFile, ZipInfo
 
-    from klab.corpus import acquisition
+    from klab.corpus import acquisition, acquisition_parts
     from klab.training import manifest
     from klab.verification_proofs import verification_options
 
@@ -1935,7 +1935,9 @@ def test_archive_retry_reuses_signed_members_through_lock_publication(
     _yaml(source_path, source)
     project = load_project(recipe)
     work = tmp_path / "work"
+    work.mkdir()
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "settings"))
+    verification = verification_options(work)
     calls = _serve_pinned(monkeypatch, {_RFC_URL: body})
     copy_stream = acquisition._copy_stream
     hashes = []
@@ -1956,7 +1958,7 @@ def test_archive_retry_reuses_signed_members_through_lock_publication(
     with monkeypatch.context() as fault:
         fault.setattr(acquisition, "_copy_stream", stop)
         with pytest.raises(OSError, match="stop with an uncommitted member"):
-            acquire(project, work)
+            acquire(project, work, **verification)
     assert not (work / "corpora/example/acquisition.json").exists()
     retained = tuple(files)[:128]
     if damage:
@@ -1976,10 +1978,19 @@ def test_archive_retry_reuses_signed_members_through_lock_publication(
 
     copied.clear()
     monkeypatch.setattr(manifest, "sha256_file", count_hash)
+    pinned_hashes = []
+    hash_pinned = acquisition_parts.sha256_file
+
+    def count_pinned_hash(path, *args, **kwargs):
+        pinned_hashes.append(path)
+        return hash_pinned(path, *args, **kwargs)
+
+    monkeypatch.setattr(acquisition_parts, "sha256_file", count_pinned_hash)
     monkeypatch.setattr(acquisition, "_copy_stream", copy)
-    lock = acquire(project, work, **verification_options(work))
+    lock = acquire(project, work, **verification)
     assert calls == [_RFC_URL]
     assert copied == ([retained[0]] if damage else []) + list(files)[128:]
+    assert pinned_hashes == []
     assert hashes == []
     assert _snapshot_payload(lock)[1] == files
     hashes.clear()
@@ -3406,14 +3417,23 @@ def test_wikimedia_download_checks_sha1_even_with_matching_sha256(
 
 @pytest.mark.parametrize(
     "stop",
-    ["before_promote", "partial_download", "extraction", "damaged_body", "sealed"],
+    [
+        "before_promote",
+        "partial_download",
+        "extraction",
+        "cold_retry",
+        "damaged_body",
+        "sealed",
+    ],
 )
 def test_wikimedia_retry_verifies_and_reuses_completed_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
 ) -> None:
     from klab.corpus import acquisition, acquisition_parts
+    from klab.verification_proofs import verification_options
 
     monkeypatch.delenv("KLAB_TRANSPORT_CACHE", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "settings"))
     xml = (
         '<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" xml:lang="en">'
         "<siteinfo><dbname>enwiki</dbname></siteinfo><page><title>Article</title>"
@@ -3430,6 +3450,8 @@ def test_wikimedia_retry_verifies_and_reuses_completed_work(
     assert calls == list(responses)
     calls.clear()
     work = tmp_path / "work"
+    work.mkdir()
+    verification = verification_options(work)
     real_verify = acquisition.verify_snapshot
     real_extract = acquisition._wiki_jsonl
     real_rename = acquisition_parts.rename_noreplace
@@ -3442,7 +3464,10 @@ def test_wikimedia_retry_verifies_and_reuses_completed_work(
 
     def observe_extraction(source, stream, output, resources, **kwargs):
         extractions.append(output)
-        if stop in {"extraction", "damaged_body"} and len(extractions) == 1:
+        if (
+            stop in {"extraction", "cold_retry", "damaged_body"}
+            and len(extractions) == 1
+        ):
             output.write_bytes(b"incomplete output")
             raise OSError("interrupted Wikimedia acquisition")
         return real_extract(source, stream, output, resources, **kwargs)
@@ -3459,7 +3484,7 @@ def test_wikimedia_retry_verifies_and_reuses_completed_work(
         elif stop in {"before_promote", "partial_download"}:
             fault.setattr(acquisition_parts, "rename_noreplace", stop_before_promote)
         with pytest.raises(OSError, match="interrupted Wikimedia acquisition"):
-            acquire(project, work)
+            acquire(project, work, **verification)
     base = work / "corpora/example"
     assert not (base / "acquisition.json").exists()
     assert calls == list(responses)
@@ -3468,15 +3493,41 @@ def test_wikimedia_retry_verifies_and_reuses_completed_work(
     (pinned,) = (parts / "input").iterdir()
     assert pinned.read_bytes() == body
     if stop == "damaged_body":
+        info = pinned.stat()
         pinned.write_bytes(b"!" + body[1:])
+        os.utime(pinned, ns=(info.st_atime_ns, info.st_mtime_ns))
     elif stop == "partial_download":
         pinned.write_bytes(body[: len(body) // 2])
 
-    resumed = acquire(project, work)
+    body_hashes = []
+    sha256_file = acquisition_parts.sha256_file
+
+    def count_hash(path, *args, **kwargs):
+        if path == pinned:
+            body_hashes.append(path)
+        return sha256_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(acquisition_parts, "sha256_file", count_hash)
+    resumed = acquire(
+        project,
+        work,
+        **(
+            verification_options(work, cold=True)
+            if stop == "cold_retry"
+            else verification
+        ),
+    )
     assert calls == (
         list(responses) if stop in {"damaged_body", "partial_download"} else []
     )
-    assert len(extractions) == (2 if stop in {"extraction", "damaged_body"} else 1)
+    assert body_hashes == (
+        [pinned]
+        if stop in {"before_promote", "partial_download", "cold_retry", "damaged_body"}
+        else []
+    )
+    assert len(extractions) == (
+        2 if stop in {"extraction", "cold_retry", "damaged_body"} else 1
+    )
     assert not parts.exists()
     actual = _snapshot_payload(resumed)
     assert actual == _snapshot_payload(control)
