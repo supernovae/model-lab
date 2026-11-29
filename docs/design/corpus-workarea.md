@@ -779,12 +779,60 @@ members and 32 MiB of output with zero requests. The no-cache median was
 0.258 s, with the same snapshot identity as acquisition without a stop.
 Gzip still has to decode earlier input. ZIP can skip opening reused members.
 Interrupted members and completed files in the uncommitted group are the
-remaining rewrite unit. MediaWiki XML replay follows its existing adapter
-boundaries.
+remaining rewrite unit.
 
 Archive snapshots can be reused after upgrading. Affected verification
 receipts refresh on use. Completed-local-preparation workflows can finish
 on their pinned checkout or republish the build using the current producer.
+[#485](https://github.com/supernovae/model-lab/issues/485)
+
+#### Sequential wiki output recovery
+
+Sequential dump selection commits after 128 selected rows, 4,096 scanned
+pages, or 64 MiB of emitted JSONL. The signed receipt binds each output group
+and scan position to the pinned body. On restart, the writer reads each
+eligible output range once to reestablish the running hash. Earlier XML is
+still decompressed and parsed. The selector skips cleaning and serializing
+the pages covered by the last verified checkpoint. An invalid group drops
+its output and the suffix, so selection resumes from the previous group.
+
+A synthetic 256-page MediaWiki fixture emitted 67.18 MB of JSONL. An
+interruption after page 128 left 33.59 MB of committed output. On both
+filesystems the retry cleaned and wrote 128 pages, compared with 256 at
+`2780c144`. Both reproduced the clean output and made zero requests.
+
+| MediaWiki storage | Retry time before / after | Logical reads before / after | Logical writes before / after |
+| --- | ---: | ---: | ---: |
+| NVMe ext4 | 4.29 / 3.50 s | 213.29 / 112.58 MB | 67.27 / 33.70 MB |
+| Rotational ZFS | 3.85 / 2.55 s | 213.29 / 112.58 MB | 67.27 / 33.70 MB |
+
+These are single pairs with warm filesystem caches. Clean MediaWiki
+wall times were 8.75 vs 8.74 s on NVMe and 5.78 vs 5.99 s on ZFS.
+Output reads for staging and lock verification fell from 134.36 MB to
+zero. The retry reads the committed output once in addition to the body
+check and sequential XML scan. An independent audit reads the published
+JSONL. Peak staging grew by 31 KB on the MediaWiki fixture. Attempt
+receipts keep operational resource counts so the recovery path produces
+the same snapshot identity as a clean run.
+
+The synthetic unindexed Wikimedia bzip2 fixture emitted 67.19 MB. Its NVMe
+retry kept 128 pages and 33.60 MB. Time fell from 6.76 to 6.23 s, logical
+reads from 203.28 to 102.55 MB, and logical writes from 67.28 to 33.70 MB.
+The checksum manifest and compressed body were reused without requests.
+The full clean pair took 9.10 and 9.26 s. The existing indexed Wikimedia
+path keeps its physical-member recovery checkpoints.
+
+A larger synthetic MediaWiki trial on NVMe emitted 268.51 MB and stopped
+after 128 of its 256 pages. The retry restored 134.25 MB and matched the
+clean inventory and snapshot identity. Its wall time fell from 10.50 to
+6.90 s, logical reads from 851.16 to 448.46 MB, and logical writes from
+268.66 to 134.44 MB. On the clean pair, logical reads fell from 694.33 to
+157.37 MB and wall time from 20.79 to 20.06 s. The fixture supplied a
+157 MB gzip body from memory and the runs used warm filesystem caches.
+
+Existing published snapshots can be reused. Affected receipts refresh on
+first use. Completed-local-preparation workflows can finish on their pinned
+checkout or republish the build with the current producer.
 [#485](https://github.com/supernovae/model-lab/issues/485)
 
 #### Streaming archive staging accounting

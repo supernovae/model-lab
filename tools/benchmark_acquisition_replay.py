@@ -443,7 +443,7 @@ def benchmark(
                             )
                         cold_first_member.append(first)
                         cold_entry = cold_lock["sources"]["one"]
-                    if interruption in COPY_INTERRUPTS:
+                    if interruption in COPY_INTERRUPTS or interruption == "mid-xml":
                         started = time.perf_counter()
                         cold_lock = acquisition.acquire(project, trial_root / "cold")
                         cold_elapsed.append(time.perf_counter() - started)
@@ -597,6 +597,16 @@ def benchmark(
                         "reused_archive_bytes": manifest["retrieval"].get(
                             "reused_member_bytes"
                         ),
+                        "reused_wiki_scanned_pages": completed[0].get(
+                            "reused_scanned_pages"
+                        )
+                        if completed
+                        else None,
+                        "reused_wiki_output_bytes": completed[0].get(
+                            "reused_output_bytes"
+                        )
+                        if completed
+                        else None,
                         "payload_inventory_sha256": digest,
                         "snapshot_sha256": entry["snapshot_sha256"],
                         "peak_staging_bytes": peak,
