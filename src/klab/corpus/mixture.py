@@ -574,20 +574,59 @@ def _publish_sequence_order(spec: MixtureDeclaration, raw: bytes, output: Path) 
         receipt, _ = _sequence_order_result(spec, raw, staging, audit_base=False)
         if receipt.get("completed_preparation"):
             _require_completed_mixture_storage(spec, output)
-        write_canonical_json(staging / "receipt.json", receipt, exclusive=True)
-        sync_directory(staging)
-        rename_noreplace(staging, output)
-        sync_directory(output.parent)
-    manifest = _verified_members(spec.release_path.resolve()).manifest
-    if receipt.get("completed_preparation"):
-        _seal_completed_mixture(
-            spec, raw, output, manifest, receipt["tokenizer_sha256"], receipt
-        )
-    else:
-        _seal_native_mixture(
-            spec, raw, output, manifest, receipt["tokenizer_sha256"], receipt
+        manifest = _verified_members(spec.release_path.resolve()).manifest
+        _publish_mixture(
+            spec, raw, staging, output, manifest, receipt["tokenizer_sha256"], receipt
         )
     return receipt
+
+
+def _rename_mixture(staging, output):
+    rename_noreplace(staging, output)
+    sync_directory(output.parent)
+    if staging.parent != output.parent:
+        sync_directory(staging.parent)
+
+
+def _publish_mixture(
+    spec, raw, staging, output, manifest, tokenizer_sha, receipt, *, assembly=None
+):
+    write_canonical_json(staging / "receipt.json", receipt, exclusive=True)
+    sync_directory(staging)
+    _seal_mixture(
+        spec,
+        raw,
+        output,
+        manifest,
+        tokenizer_sha,
+        receipt,
+        staging=staging,
+        assembly=assembly,
+    )
+    _rename_mixture(staging, output)
+
+
+def _clean_mixture_assembly(assembly):
+    # The published output and its sealed receipt are the record now.
+    # Keep the request and progress report.
+    for marker in assembly.glob("commit-*.json"):
+        marker.unlink()
+    for segment in assembly.glob("segment-*"):
+        if segment.is_dir() and not segment.is_symlink():
+            shutil.rmtree(segment)
+
+
+def _finish_mixture_rename(output, completion):
+    sync_directory(output.parent)
+    source = completion.get("assembly")
+    if source is not None:
+        name, device, inode = source
+        assembly = output.parent / name
+        if assembly.is_dir() and not assembly.is_symlink():
+            info = assembly.stat()
+            if (info.st_dev, info.st_ino) == (device, inode):
+                sync_directory(assembly)
+                _clean_mixture_assembly(assembly)
 
 
 def _materialize_mixture(
@@ -598,7 +637,7 @@ def _materialize_mixture(
     release = spec.release_path.resolve()
     output = output.resolve()
     if output.exists():
-        return verify_mixture(declaration, output)
+        return _verify_mixture(declaration, output, audit=False, finish_rename=True)[0]
     if spec.sequence_order is not None:
         return _publish_sequence_order(spec, raw, output)
     # Everything that can refuse this output for its own sake refuses now, before
@@ -711,6 +750,35 @@ def _materialize_mixture(
             for path in staging.iterdir()
         ):
             raise ValueError("unsafe mixture checkpoint payload inventory")
+        if (staging / "receipt.json").is_file():
+            try:
+                staged_receipt = _read_mixture_receipt(staging)
+            except ValueError:
+                staged_receipt = None
+            if isinstance(staged_receipt, dict) and _authenticate_mixture_receipt(
+                spec,
+                raw,
+                output,
+                manifest,
+                tokenizer_sha,
+                staged_receipt,
+                artifact=staging,
+            ):
+                schedule = _reference_schedule(
+                    spec,
+                    staging,
+                    staged_receipt,
+                    tokenizer,
+                    tokenizer_sha,
+                    cache_output=output,
+                )
+                if schedule is not None:
+                    schedule.require_unchanged()
+                if current_settings().verification_mode == "cold":
+                    _verify_mixture_bytes(staging, staged_receipt)
+                _rename_mixture(staging, output)
+                _clean_mixture_assembly(assembly)
+                return staged_receipt
         # These directories only contain rebuildable SQL state. A killed writer
         # cannot run TemporaryDirectory cleanup, so reclaim it under the lease.
         for scratch in assembly.glob(".mixture-index-*"):
@@ -852,29 +920,20 @@ def _materialize_mixture(
                 staging, token_cache_root(release, output.parent), receipt, eos
             )
             schedule.require_unchanged()
-        receipt_path = staging / "receipt.json"
         if reuse_tokens:
-            receipt_path.unlink(missing_ok=True)
-        write_canonical_json(receipt_path, receipt, exclusive=True)
-        sync_directory(staging)
-        rename_noreplace(staging, output)
-        sync_directory(output.parent)
-        if staging.parent != output.parent:
-            sync_directory(staging.parent)
-        if completed is not None:
-            _seal_completed_mixture(spec, raw, output, manifest, tokenizer_sha, receipt)
-        else:
-            _seal_native_mixture(spec, raw, output, manifest, tokenizer_sha, receipt)
-        # The published output and its sealed receipt are the record now. The
-        # committed segments and their markers existed only to resume an
-        # interrupted schedule; progress.json and request.json stay.
+            (staging / "receipt.json").unlink(missing_ok=True)
+        _publish_mixture(
+            spec,
+            raw,
+            staging,
+            output,
+            manifest,
+            tokenizer_sha,
+            receipt,
+            assembly=None if frontier is None else frontier.root,
+        )
         if frontier is not None:
-            assembly = frontier.root
-            for marker in sorted(assembly.glob("commit-*.json")):
-                marker.unlink()
-            for segment in assembly.glob("segment-*"):
-                if segment.is_dir() and not segment.is_symlink():
-                    shutil.rmtree(segment)
+            _clean_mixture_assembly(frontier.root)
         return receipt
     except BaseException:
         if not reuse_tokens and staging.exists():
@@ -1415,9 +1474,7 @@ def _completed_mixture_request(spec, raw, output, manifest, tokenizer_sha):
     }
 
 
-def _seal_completed_mixture(
-    spec, raw, output, manifest, tokenizer_sha, receipt, *, output_dependencies=None
-):
+def _completed_mixture_dependencies(spec, manifest):
     from klab.corpus.admission_inspection_cache import capture
     from klab.corpus.completed_preparation import (
         corpus_work_root,
@@ -1425,7 +1482,6 @@ def _seal_completed_mixture(
     )
 
     release = spec.release_path.resolve()
-    cache = _completed_mixture_cache(spec)
     additive_dependencies = []
     for item in spec.additional_releases:
         path = item.release_path.resolve()
@@ -1433,40 +1489,24 @@ def _seal_completed_mixture(
         additive_dependencies.extend(
             [path, *local_dependencies(additive, work_root=corpus_work_root(path))]
         )
-    cache.publish(
-        "completed-mixture",
-        _completed_mixture_request(spec, raw, output, manifest, tokenizer_sha),
-        receipt,
-        (capture([output]) if output_dependencies is None else output_dependencies)
-        | capture(
-            [
-                spec.family_inventory,
-                spec.tokenizer_config,
-                load_tokenizer_config(spec.tokenizer_config).output_dir,
-                release,
-                *local_dependencies(manifest, work_root=corpus_work_root(release)),
-                *additive_dependencies,
-            ]
-        ),
-        limit=MAX_RECEIPT_BYTES,
+    return capture(
+        [
+            spec.family_inventory,
+            spec.tokenizer_config,
+            load_tokenizer_config(spec.tokenizer_config).output_dir,
+            release,
+            *local_dependencies(manifest, work_root=corpus_work_root(release)),
+            *additive_dependencies,
+        ]
     )
 
 
-def _verify_completed_mixture(spec, raw, output, manifest, tokenizer_sha, receipt):
-    from klab.corpus.completed_preparation import local_scope
-
-    if local_scope(manifest) is None:
-        raise ValueError("completed mixture has no matching local preparation scope")
-    cached = _completed_mixture_cache(spec).load(
-        "completed-mixture",
-        _completed_mixture_request(spec, raw, output, manifest, tokenizer_sha),
-        limit=MAX_RECEIPT_BYTES,
+def _is_completed_mixture(receipt):
+    completed = receipt.get("completed_preparation")
+    return (
+        isinstance(completed, dict)
+        and completed.get("policy") == "completed_local_preparation"
     )
-    if cached is None or cached[0] != receipt:
-        raise ValueError(
-            "completed native mixture evidence unavailable; no automatic schedule replay"
-        )
-    return receipt
 
 
 def _native_mixture_request(
@@ -1528,23 +1568,89 @@ def _native_mixture_completion(
     return cache, request
 
 
-def _seal_native_mixture(
-    spec, raw, output, manifest, tokenizer_sha, receipt, *, output_dependencies=None
+def _mixture_completion(
+    spec, raw, output, manifest, tokenizer_sha, receipt, *, family_sha256=None
 ):
+    if _is_completed_mixture(receipt):
+        from klab.corpus.completed_preparation import local_scope
+
+        if local_scope(manifest) is None:
+            raise ValueError(
+                "completed mixture has no matching local preparation scope"
+            )
+        return (
+            _completed_mixture_cache(spec),
+            "completed-mixture",
+            _completed_mixture_request(spec, raw, output, manifest, tokenizer_sha),
+        )
+    cache, request = _native_mixture_completion(
+        spec, raw, output, manifest, tokenizer_sha, family_sha256=family_sha256
+    )
+    return cache, "native-mixture", request
+
+
+def _mixture_completion_payload(artifact, receipt, cache, *, observed=None):
     from klab.corpus.admission_inspection_cache import capture
 
-    cache, request = _native_mixture_completion(
-        spec, raw, output, manifest, tokenizer_sha
+    members = capture([artifact])[str(artifact)]
+    if observed is not None and members != observed[str(artifact)]:
+        raise ValueError("mixture output changed before completion")
+    if not (
+        cache.proofs is not None
+        and artifact.is_dir()
+        and all(cache.proofs.trusted(artifact / row[0]) for row in members)
+    ):
+        return None
+    # Atomic rename can change directory ctime. The directory inode and
+    # every member's full generation must survive the move.
+    return {
+        "receipt_sha256": canonical_digest(receipt),
+        "members": [members[0][:-1], *members[1:]],
+    }
+
+
+def _seal_mixture(
+    spec,
+    raw,
+    output,
+    manifest,
+    tokenizer_sha,
+    receipt,
+    *,
+    staging=None,
+    assembly=None,
+    output_dependencies=None,
+):
+    from klab.corpus.admission_inspection_cache import capture, unchanged
+
+    artifact = output if staging is None else staging
+    observed = (
+        capture([artifact]) if output_dependencies is None else output_dependencies
     )
-    if request["family_inventory_sha256"] != receipt["family_inventory_sha256"]:
+    cache, kind, request = _mixture_completion(
+        spec, raw, output, manifest, tokenizer_sha, receipt
+    )
+    if kind == "native-mixture" and (
+        request["family_inventory_sha256"] != receipt["family_inventory_sha256"]
+    ):
         raise ValueError("family inventory changed before mixture receipt publication")
-    cache.publish(
-        "native-mixture",
-        request,
-        receipt,
-        capture([output]) if output_dependencies is None else output_dependencies,
-        limit=MAX_RECEIPT_BYTES,
+    dependencies = (
+        _completed_mixture_dependencies(spec, manifest)
+        if kind == "completed-mixture"
+        else {}
     )
+    payload = _mixture_completion_payload(artifact, receipt, cache, observed=observed)
+    if payload is not None:
+        completion = {"output": payload}
+        if assembly is not None:
+            info = assembly.stat()
+            completion["assembly"] = [assembly.name, info.st_dev, info.st_ino]
+        cache.publish(kind, request, completion, dependencies, limit=MAX_RECEIPT_BYTES)
+        unchanged(observed)
+    if payload is None or not cache.writable:
+        echo = current_settings().echo
+        if echo is not None:
+            print(f"mixture: completion receipt unavailable for {output}", file=echo)
 
 
 def verify_mixture(
@@ -1628,7 +1734,9 @@ def mixture_train_file(receipt: dict) -> str:
     return TRAIN_SCHEDULE if "token_schedule" in receipt else TRAIN_TOKENS
 
 
-def _reference_schedule(spec, output, receipt, tokenizer, tokenizer_sha, *, memo=None):
+def _reference_schedule(
+    spec, output, receipt, tokenizer, tokenizer_sha, *, memo=None, cache_output=None
+):
     reference = spec.token_output == "references"
     if (
         reference != ("token_schedule" in receipt)
@@ -1640,7 +1748,7 @@ def _reference_schedule(spec, output, receipt, tokenizer, tokenizer_sha, *, memo
         return None
     schedule = verify_schedule(
         output,
-        spec.referenced_cache_root(output),
+        spec.referenced_cache_root(output if cache_output is None else cache_output),
         receipt,
         tokenizer.token_to_id("<eos>"),
         memo=memo,
@@ -1744,29 +1852,15 @@ def _reseal_mixture(
             _verify_records(output, receipt)
             if tokens.result() != receipt["train_tokens_sha256"]:
                 raise ValueError("mixture token export digest mismatch")
-    if (
-        receipt.get("completed_preparation", {}).get("policy")
-        == "completed_local_preparation"
-    ):
-        _seal_completed_mixture(
-            spec,
-            raw,
-            output,
-            manifest,
-            tokenizer_sha,
-            receipt,
-            output_dependencies=checked_output,
-        )
-    else:
-        _seal_native_mixture(
-            spec,
-            raw,
-            output,
-            manifest,
-            tokenizer_sha,
-            receipt,
-            output_dependencies=checked_output,
-        )
+    _seal_mixture(
+        spec,
+        raw,
+        output,
+        manifest,
+        tokenizer_sha,
+        receipt,
+        output_dependencies=checked_output,
+    )
     return receipt, schedule
 
 
@@ -1779,58 +1873,73 @@ def _read_mixture_receipt(output):
 
 
 def _authenticate_mixture_receipt(
-    spec, raw, output, manifest, tokenizer_sha, receipt, *, family_sha256=None
+    spec,
+    raw,
+    output,
+    manifest,
+    tokenizer_sha,
+    receipt,
+    *,
+    family_sha256=None,
+    artifact=None,
 ):
-    if (
-        receipt.get("completed_preparation", {}).get("policy")
-        == "completed_local_preparation"
-    ):
-        _verify_completed_mixture(spec, raw, output, manifest, tokenizer_sha, receipt)
-    else:
-        cache, request = _native_mixture_completion(
-            spec, raw, output, manifest, tokenizer_sha, family_sha256=family_sha256
+    cache, kind, request = _mixture_completion(
+        spec, raw, output, manifest, tokenizer_sha, receipt, family_sha256=family_sha256
+    )
+    cached = cache.load(kind, request, limit=MAX_RECEIPT_BYTES)
+    if cached is not None:
+        payload = _mixture_completion_payload(
+            output if artifact is None else artifact, receipt, cache
         )
-        cached = cache.load("native-mixture", request, limit=MAX_RECEIPT_BYTES)
-        if cached is None or cached[0] != receipt:
-            raise ValueError(
-                "native mixture completion unavailable or changed; run verify-mixture --reseal (cheap) or --audit (full replay)"
-            )
+        if payload is not None and cached[0].get("output") == payload:
+            return cached[0]
+    if artifact is not None:
+        return False
+    if kind == "completed-mixture":
+        raise ValueError(
+            "completed native mixture evidence unavailable; no automatic schedule replay"
+        )
+    raise ValueError(
+        "native mixture completion unavailable or changed; run verify-mixture --reseal (cheap) or --audit (full replay)"
+    )
 
 
-def _verify_mixture(declaration: Path, output: Path, *, audit: bool):
+def _verify_mixture_bytes(output, receipt):
+    if (
+        "token_schedule" not in receipt
+        and sha256_file(output / TRAIN_TOKENS) != receipt["train_tokens_sha256"]
+    ) or (output / TRAIN_RECORDS).stat().st_size != receipt["train_records_bytes"]:
+        raise ValueError("mixture token export digest mismatch")
+    _verify_records(output, receipt)
+
+
+def _verify_mixture(
+    declaration: Path, output: Path, *, audit: bool, finish_rename=False
+):
     from klab.corpus.admission_inspection_cache import capture
 
     output = output.resolve()
     checked_output = capture([output]) if audit else None
     receipt = _read_mixture_receipt(output)
-    reference = "token_schedule" in receipt
-    completed = (
-        receipt.get("completed_preparation", {}).get("policy")
-        == "completed_local_preparation"
-    )
     if receipt.get("schema_version") != 2:
         raise ValueError("mixture token export digest mismatch")
     # Routine verification authenticates the exact output generation below.
     # Cold verification and schedule replay still check the original bytes.
     if audit or current_settings().verification_mode == "cold":
-        if (
-            not reference
-            and sha256_file(output / TRAIN_TOKENS) != receipt["train_tokens_sha256"]
-        ) or (output / TRAIN_RECORDS).stat().st_size != receipt["train_records_bytes"]:
-            raise ValueError("mixture token export digest mismatch")
-        _verify_records(output, receipt)
+        _verify_mixture_bytes(output, receipt)
     raw = declaration.read_bytes()
     spec = MixtureDeclaration.model_validate(yaml.safe_load(raw))
     release = _verified_members(spec.release_path.resolve())
     manifest = release.manifest
     tokenizer, tokenizer_sha = _tokenizer(spec, release)
     if not audit:
-        _authenticate_mixture_receipt(
+        completion = _authenticate_mixture_receipt(
             spec, raw, output, manifest, tokenizer_sha, receipt
         )
-        return receipt, _reference_schedule(
-            spec, output, receipt, tokenizer, tokenizer_sha
-        )
+        schedule = _reference_schedule(spec, output, receipt, tokenizer, tokenizer_sha)
+        if finish_rename:
+            _finish_mixture_rename(output, completion)
+        return receipt, schedule
     if spec.sequence_order:
         memo = _replay_sequence_order(spec, raw, receipt, output, audit_base=True)
         schedule = _reference_schedule(
@@ -1840,26 +1949,15 @@ def _verify_mixture(declaration: Path, output: Path, *, audit: bool):
         schedule = _reference_schedule(spec, output, receipt, tokenizer, tokenizer_sha)
         _replay_selection(declaration, output, receipt, schedule)
     # Explicit audit can recover an unsigned/legacy output without replacing it.
-    if completed:
-        _seal_completed_mixture(
-            spec,
-            raw,
-            output,
-            manifest,
-            tokenizer_sha,
-            receipt,
-            output_dependencies=checked_output,
-        )
-    else:
-        _seal_native_mixture(
-            spec,
-            raw,
-            output,
-            manifest,
-            tokenizer_sha,
-            receipt,
-            output_dependencies=checked_output,
-        )
+    _seal_mixture(
+        spec,
+        raw,
+        output,
+        manifest,
+        tokenizer_sha,
+        receipt,
+        output_dependencies=checked_output,
+    )
     return receipt, schedule
 
 

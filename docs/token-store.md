@@ -220,10 +220,19 @@ records without rebuilding the disposable scheduling index. Reference output
 still resolves its binary schedule from the committed records and checks the
 sealed segment closure.
 
+The materializer signs the completed receipt and member generations
+before the atomic directory rename. On retry, the same host-local proof
+can authorize renaming the intact staged files or reopening the already
+published result. Staged recovery reuses a finished reference schedule
+after checking its segment closure. A retry after rename also clears the
+authenticated assembly journal when it is still present. Explicit cold
+verification still checks payload bytes.
+
 The checkpoint producer change selects a new assembly for unfinished
-mixtures. Published token and record formats are unchanged. On first use,
-native mixture semantic receipts refresh. The compared release, inventory
-hash, tokenizer and prepared-data verification authorities remain stable.
+mixtures. Published token and record formats are unchanged. Published
+mixtures whose old completion proof is no longer current can be verified
+with `verify-mixture --reseal`. The compared release, inventory hash,
+tokenizer and prepared-data verification authorities remain stable.
 
 `dataset.train_path` of a `local_token_mixture` run names `train.tokens.ids`.
 Preparing it for training is a checked copy: the packer reads the record rows
@@ -862,3 +871,26 @@ In a separate NVMe trial, appending an uncommitted tail to the record
 file forced verification of its 105.05 MB committed prefix. Retry took
 0.212 s and read 114.63 MB logically. It truncated the tail, reused the
 unchanged token file, and returned both expected digests.
+
+### Atomic mixture publication recovery
+
+Separate trials reused the same 334,984,971-target contiguous sample
+with 1.445 GB of token and record files. Each stopped immediately after
+the directory rename, before syncing its parent. The prior materializer
+refused the unsigned result and required an explicit reseal. The new
+materializer recovered with the completion proof from before rename.
+Both returned the same token and record digests. These trials isolate the
+publication handoff from release and tokenizer verification, encoding,
+and training.
+
+| Medium | Retry and any reseal, prior → signed before rename | Logical reads | Device reads |
+| --- | ---: | ---: | ---: |
+| NVMe ext4 | 3.575 → 0.515 s | 1.452 GB → 3.52 MB | 1.445 GB → 0 |
+| Rotational ZFS | 1.901 → 0.485 s | 1.452 GB → 3.52 MB | 0 in both trials |
+
+File-page eviction was requested for the private published payloads.
+The ZFS retry used the observed host cache. One fresh publication pair
+took 0.605 → 0.551 s on NVMe and 0.721 → 0.504 s on ZFS. All fresh trials
+read about 3.45 MB, mainly to establish the receipt authority in a fresh
+process. The connected test covers interruptions both before and after
+rename and checks that editing a published member invalidates its proof.

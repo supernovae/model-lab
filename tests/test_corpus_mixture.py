@@ -328,6 +328,55 @@ def test_reseal_rebuilds_lost_completion_without_replay_and_refuses_tampering(
         mixture.verify_mixture(declaration, output)
 
 
+def test_mixture_publication_resumes_on_either_side_of_rename(tmp_path, monkeypatch):
+    declaration, _, _ = _fixture(tmp_path, monkeypatch)
+    output = tmp_path / "output"
+    rename = mixture.rename_noreplace
+
+    def before_rename(source, destination):
+        assert destination == output
+        raise InterruptedError("before mixture rename")
+
+    def after_rename(source, destination):
+        rename(source, destination)
+        raise InterruptedError("after mixture rename")
+
+    def repeated_work(*args, **kwargs):
+        pytest.fail("publication retry repeated completed mixture work")
+
+    with verification_settings(**verification_options(tmp_path)):
+        with monkeypatch.context() as fault:
+            fault.setattr(mixture, "rename_noreplace", before_rename)
+            with pytest.raises(InterruptedError, match="before mixture rename"):
+                mixture.materialize_mixture(declaration, output)
+        assert not output.exists()
+        staging = _assembly(tmp_path, output.name) / "payload"
+        expected = json.loads((staging / "receipt.json").read_bytes())
+        staged = (staging / mixture.TRAIN_TOKENS).stat().st_ino
+        with monkeypatch.context() as retry:
+            retry.setattr(mixture, "rename_noreplace", after_rename)
+            retry.setattr(mixture, "_schedule", repeated_work)
+            retry.setattr(mixture, "_seal_mixture", repeated_work)
+            retry.setattr(mixture, "_verify_mixture_bytes", repeated_work)
+            with pytest.raises(InterruptedError, match="after mixture rename"):
+                mixture.materialize_mixture(declaration, output)
+
+            assert mixture.materialize_mixture(declaration, output) == expected
+            assert mixture.verify_mixture(declaration, output) == expected
+        assert (output / mixture.TRAIN_TOKENS).stat().st_ino == staged
+        assert not list(staging.parent.glob("commit-*.json"))
+        assert not list(staging.parent.glob("segment-*"))
+        records = output / mixture.TRAIN_RECORDS
+        before = records.stat()
+        changed = records.read_bytes().replace(
+            b'"document_id":"g1"', b'"document_id":"x1"', 1
+        )
+        records.write_bytes(changed)
+        os.utime(records, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with pytest.raises(ValueError, match="completion unavailable"):
+            mixture.materialize_mixture(declaration, output)
+
+
 def test_accepted_65_25_10_target_shares_are_realized(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
