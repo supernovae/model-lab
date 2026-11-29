@@ -126,15 +126,36 @@ def test_text_shared_by_two_held_out_splits_still_fails(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setattr(native_dedup, "_DEDUP_GROUP_ROWS", 2)
-    connection = _database(
-        [
-            ("a-train", "train", "r1", "n1"),
-            ("b-valid", "validation", "r1", "n1"),
-            ("c-test", "test", "r1", "n1"),
-        ]
-    )
-    with pytest.raises(ValueError, match="cross-split exact text overlap"):
-        _run(connection, tmp_path)
+    monkeypatch.setattr(native_dedup, "_DEDUP_GROUP_CHECKPOINT_ROWS", 2)
+    rows = [
+        ("a-train", "train", "r1", "n1"),
+        ("b-valid", "validation", "r1", "n1"),
+        ("c-test", "test", "r1", "n1"),
+    ]
+    checkpoint_root = tmp_path / "checkpoints"
+    commit = ViewCheckpoints.commit
+
+    def interrupt(journal, state):
+        commit(journal, state)
+        if state.get("group"):
+            raise InterruptedError("stopped before the conflicting member")
+
+    with (
+        monkeypatch.context() as fault,
+        closing(_database(rows)) as connection,
+        pytest.raises(InterruptedError, match="before the conflicting member"),
+    ):
+        fault.setattr(ViewCheckpoints, "commit", interrupt)
+        _run(
+            connection, tmp_path, checkpoints=ViewCheckpoints(checkpoint_root, "groups")
+        )
+    with (
+        closing(_database(rows)) as connection,
+        pytest.raises(ValueError, match="cross-split exact text overlap"),
+    ):
+        _run(
+            connection, tmp_path, checkpoints=ViewCheckpoints(checkpoint_root, "groups")
+        )
     diagnostics = json.loads((tmp_path / "diagnostics.json").read_bytes())
     assert diagnostics["duplicates"][0]["origins"] == ["a-train", "b-valid", "c-test"]
 
@@ -185,6 +206,30 @@ def test_chain_compression_resumes_inside_a_pass(tmp_path: Path, monkeypatch) ->
 
     monkeypatch.setattr(native_dedup, "_DEDUP_COMPRESSION_ROWS", 3)
     monkeypatch.setattr(native_dedup, "_DEDUP_GROUP_ROWS", 2)
+    monkeypatch.setattr(native_dedup, "_DEDUP_GROUP_CHECKPOINT_ROWS", 2)
+    partial_groups = []
+
+    def stop_inside_group(journal, state):
+        commit(journal, state)
+        if group := state.get("group"):
+            partial_groups.append((group["count"], group["after_id"]))
+            raise InterruptedError("stopped inside duplicate group")
+
+    interrupted = tmp_path / "interrupted-group"
+    interrupted.mkdir()
+    with (
+        monkeypatch.context() as fault,
+        closing(_database(rows)) as connection,
+        pytest.raises(InterruptedError, match="inside duplicate group"),
+    ):
+        fault.setattr(ViewCheckpoints, "commit", stop_inside_group)
+        _run(connection, interrupted, checkpoints=ViewCheckpoints(checkpoints, "chain"))
+    assert partial_groups == [(2, "01")]
+    for name in ("groups.jsonl", "links.bin"):
+        with (checkpoints / "build" / name).open("ab") as stream:
+            stream.write(b"uncommitted tail")
+
+    queries = []
     with monkeypatch.context() as fault:
         fault.setattr(ViewCheckpoints, "commit", stop_after_compression_window)
         for index in range(2):
@@ -196,12 +241,16 @@ def test_chain_compression_resumes_inside_a_pass(tmp_path: Path, monkeypatch) ->
                     InterruptedError, match="stopped after compression window"
                 ),
             ):
+                connection.set_trace_callback(queries.append)
                 _run(
                     connection,
                     interrupted,
                     checkpoints=ViewCheckpoints(checkpoints, "chain"),
                 )
     assert windows == [3, 6]
+    assert [query for query in queries if "AND x.document_id>" in query] == [
+        next(query for query in queries if "AND x.document_id>'01'" in query)
+    ]
     assert not list((checkpoints / "chain-decisions").glob("commit-*.json"))
 
     with closing(_database(rows)) as connection:

@@ -82,7 +82,11 @@ def group_policy_error(method, splits, incompatible_rights, policy):
 
 
 def resolve_group(
-    method: str, members: Iterable[Member], policy: DuplicatePolicy
+    method: str,
+    members: Iterable[Member],
+    policy: DuplicatePolicy,
+    *,
+    accumulator: GroupAccumulator | None = None,
 ) -> Group:
     """Decide one duplicate group with one candidate per split."""
     ranked = policy.resolution == "component_ranked"
@@ -90,6 +94,10 @@ def resolve_group(
     best: dict[str, tuple[tuple[Any, ...], Member]] = {}
     signature = None
     incompatible = False
+    if accumulator is not None:
+        best = accumulator.best
+        signature = accumulator.signature
+        incompatible = accumulator.incompatible
     for member in members:
         split = member.split
         candidate = (
@@ -103,6 +111,8 @@ def resolve_group(
         prior = best.get(split)
         if prior is None or candidate < prior[0]:
             best[split] = (candidate, member)
+    if accumulator is not None:
+        accumulator.signature, accumulator.incompatible = signature, incompatible
     splits = set(best)
     heldout = splits - {"train"}
     contaminated = drops_train_copy(splits, policy)
@@ -120,6 +130,48 @@ def resolve_group(
         )[1].id
     error = group_policy_error(method, splits, incompatible, policy)
     return Group(representative, sorted(splits), error, contaminated)
+
+
+class GroupAccumulator:
+    """Keep the bounded policy state needed to resume a group member scan."""
+
+    def __init__(self, method: str, policy: DuplicatePolicy, state: dict | None = None):
+        self.method = method
+        self.policy = policy
+        self.best: dict[str, tuple[tuple[Any, ...], Member]] = {}
+        self.signature = None
+        self.incompatible = False
+        if state is not None:
+            self._result = resolve_group(
+                method,
+                (Member(*row) for row in state["best"]),
+                policy,
+                accumulator=self,
+            )
+            self.signature = (
+                bytes.fromhex(state["signature"])
+                if state["signature"] is not None
+                else None
+            )
+            self.incompatible = state["incompatible"]
+
+    def consume(self, members: Iterable[Member]) -> None:
+        self._result = resolve_group(
+            self.method, members, self.policy, accumulator=self
+        )
+
+    def result(self) -> Group:
+        return self._result
+
+    def checkpoint(self) -> dict:
+        return {
+            "best": [
+                [member.id, member.split, member.rank, member.kind]
+                for _, member in self.best.values()
+            ],
+            "signature": self.signature.hex() if self.signature is not None else None,
+            "incompatible": self.incompatible,
+        }
 
 
 def drop_reason(

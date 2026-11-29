@@ -1956,15 +1956,21 @@ Use fast storage for `WORK/corpora/<id>/builds/stages`. A symlink works.
 Native dedup checkpoints the ordered group report and a binary file of
 document links. A window covers up to 100,000 duplicate keys and can close
 after 64 MiB of group and link output. Groups through
-4,096 members are resolved in memory. Larger groups stream sorted member
-IDs to the audit and use four bytes of ordinal spool per member. SQLite's
-sort may also use scratch. A group stays atomic and can cross either window
-bound, so a stop inside a large group can repeat that group. Retry verifies
-the append prefixes and restores links in bounded batches directly from the
-binary journal. It scans the index and calls the duplicate policy only for
-the unfinished suffix. The final report is linked into the published stage
-on the same filesystem, and the link file and journal are reclaimed after
-publication.
+4,096 members are resolved in memory. Larger groups stream member IDs to the
+audit in document-ID order and record five bytes per member in the link
+journal. Every 100,000 members or 64 MiB, at the next 4,096-member batch
+boundary, the journal saves the last document ID, report and link prefixes,
+and bounded duplicate-policy state. The final group result follows its
+links so earlier bytes stay append-only. An unfinished report row remains
+private. Its completed receipt can precede replay into the disposable
+decisions database.
+
+Retry verifies the append prefixes and restores completed links in bounded
+batches. It resumes an active group after the last saved ID. SQLite can
+still visit earlier group members to filter the suffix, and an interrupted
+sort may repeat. Previously accepted members skip policy and report
+generation. The final report is linked into the published stage on the same
+filesystem, and the link file and journal are reclaimed after publication.
 The binary link layout is part of the dedup producer identity. After upgrading,
 an unfinished build starts a new dedup checkpoint generation from its verified
 normalization and index stages.
@@ -2914,7 +2920,7 @@ specific fault points. [#485](https://github.com/supernovae/model-lab/issues/485
 | Acquisition and transport cache | Published source snapshot, verified transport body or adapter-specific checkpoint. See [recovery by source adapter](#recovery-by-source-adapter). | Indexed Wikimedia retains committed planning and extraction groups. Eligible pinned archive and wiki bodies reuse their signed pin check. Partial archive and MediaWiki transfers reuse the available prefix when the server supports byte ranges. | On a 287 MiB Wikimedia shard, a stop after 128 planned members avoided 539.88 MiB of retry decompression. [#592](https://github.com/supernovae/model-lab/pull/592) |
 | Snapshot verification | Signed byte checks of eligible files in published snapshots, then a complete snapshot proof. | Reuse completed file hashes or a signed hash prefix for a large file. An explicit cold check reads the bytes again. | Historical Workshop cold pass, about 15 min for 33 snapshots and 108 GB. See [snapshot hash recovery measurements](#snapshot-hash-recovery-measurements). |
 | Native disk build, normalize | Receipted shard per source file with normalization-specific producer identity. | Verify completed shards and re-normalize unfinished files or shards with changed normalization inputs. | See [native normalization reuse measurements](#native-normalization-reuse-measurements). Historical Workshop normalize took about 25 min for the 6.7M-document workload. [#491](https://github.com/supernovae/model-lab/pull/491) |
-| Native disk build, index and dedup | Verified prepared-file groups and ranges, transactional compact index parts and individual SQL indexes, duplicate-group windows, chain compression and ranked component windows, and final decision journals. Reviewed row admission uses indexed file and row numbers. | Repeat the unfinished index group, range, or SQL operation. Signed complete rows can bypass the compact part files. Restore verified binary group links and repeat the unfinished window, which can include an oversized group. Apply a complete decision journal directly. Partial chain compression and ranked reduction can still reconstruct ordinal state. | See [native compact assembly recovery measurements](#native-compact-assembly-recovery-measurements), [chain compression](#native-chain-compression-measurements), [ranked reduction](#native-ranked-reduction-measurements), and [large duplicate groups](#native-large-duplicate-group-measurements). Historical Workshop indexing took about 30 min for roughly 13M rows. [#485](https://github.com/supernovae/model-lab/issues/485), [#450](https://github.com/supernovae/model-lab/issues/450) |
+| Native disk build, index and dedup | Verified prepared-file groups and ranges, transactional compact index parts and individual SQL indexes, duplicate-group and member windows, chain compression and ranked component windows, and final decision journals. Reviewed row admission uses indexed file and row numbers. | Repeat the unfinished index group, range, or SQL operation. Signed complete rows can bypass the compact part files. Restore verified binary links and resume the unfinished group window or member suffix. Apply a complete decision journal directly. Partial chain compression and ranked reduction can still reconstruct ordinal state. | See [native compact assembly recovery measurements](#native-compact-assembly-recovery-measurements), [chain compression](#native-chain-compression-measurements), [ranked reduction](#native-ranked-reduction-measurements), and [large duplicate groups](#native-large-duplicate-group-measurements). Historical Workshop indexing took about 30 min for roughly 13M rows. [#485](https://github.com/supernovae/model-lab/issues/485), [#450](https://github.com/supernovae/model-lab/issues/450) |
 | Native disk build, views and publication | Verified span and view append boundaries at 25,000 input rows or 64 MiB, lineage and view measurement checkpoints, and a receipted census. Final publication by rename. | Verify the committed view prefix, reconstruct its digests and render the uncommitted tail. Reuse finished census work for matching inputs. The manifest hashes ancillary outputs and reuses the view checksums. A stop in the final lineage sort or measurement merge may repeat that step. | A 128 MiB tmpfs append fixture took 0.082 s with two commits and 0.071 s for prefix verification. [Native build census measurements](#native-build-census-measurements) cover the report phase. [#579](https://github.com/supernovae/model-lab/pull/579) |
 | Completed-preparation build | Authenticated admission and source renders, reusable row phases, view range checkpoints and a signed receipt before publication. | Reuse authenticated upstream phases after downstream changes. Repeat an unfinished phase. View recovery verifies the committed prefix and resumes from stored span and document cursors. Intact staged views can publish directly, and a renamed build can recover completion from the signed receipt. A partial emission retry can recopy the frozen control inputs. | See [completed-preparation input reuse measurements](#completed-preparation-input-reuse-measurements), [row phase measurements](#completed-preparation-row-phase-measurements) and [view recovery measurements](#completed-preparation-view-recovery-measurements). Production restart cost unmeasured. |
 | Freeze | Native staging rename and build tombstone, then the public release. Inline native freeze records a signed handoff after build verification. Completed preparation seals a retained release against its existing build. | Reuse the complete staged receipt or the unchanged verified build after its first rename. Other resumes can reuse eligible file and replay proofs. | See [staged freeze recovery measurements](#staged-freeze-recovery-measurements). [#501](https://github.com/supernovae/model-lab/pull/501) |
@@ -4251,8 +4257,43 @@ times and device reads. In a reversed-order pair the single group took
 2.860 → 5.028 s and dense pairs took 10.960 → 4.838 s. A third single-group
 pair with phase timing took 3.317 → 2.637 s and recorded a 567 ms report
 sync in the prior run. Treat the elapsed results as local observations.
-Production-scale group sizes, a stop within a group, and slower storage
-still need measurement.
+These fault trials stopped after a completed group.
+
+#### Recovery within a duplicate group
+
+The retained Workshop build `9517ce232aa5` recorded 13,921 duplicate groups.
+The largest had 938 members. The audit file matched its build manifest's
+SHA-256. A separate synthetic fixture stressed the oversized-group path
+with 400,000 members, including one held-out member. Both the baseline
+and checkpointed implementation stopped after 307,200 members. The
+baseline restarted the group. The checkpointed version restored the
+report and links through that member and encoded the remaining 92,800.
+
+| Resolver and scratch | Retry wall time, prior → checkpointed | Logical reads | Logical writes | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Chain, NVMe ext4 | 2.567 → 2.322 s | 311.82 → 334.35 MB | 349.50 → 326.18 MB | 178 → 139 MiB |
+| Ranked, rotational ZFS | 2.681 → 2.346 s | 186.94 → 209.47 MB | 322.62 → 299.30 MB | 179 → 140 MiB |
+
+The report and ordered decision digests matched in uninterrupted and
+resumed runs. Retry read about 22.5 MB more to authenticate the saved
+prefix and wrote 23.3 MB less. The large-group links grew from 1.6 to
+2.0 MB to record each member's split flag. The source index can still
+visit prefix entries to filter and sort the remaining members. A stop
+after the complete group receipt and before applying links resumed in
+2.044 s on NVMe and 2.128 s on ZFS.
+
+These samples include creating the disposable decisions database and
+running all deduplication passes. They exclude source authentication and
+final stage sealing. Combining the time before the stop with retry gives
+3.51 → 3.52 s on NVMe and 3.50 → 3.75 s on ZFS. Across two alternating
+fresh pairs, NVMe ranged from 2.53–2.54 s before and 2.24–2.69 s after.
+ZFS ranged from 2.59–2.81 s before and 2.85–2.91 s after. Report and link
+syncs occur at each new checkpoint. An NVMe chain control with 400,000
+two-member groups across two key methods took 5.97–6.19 s before and
+5.98–6.17 s after. It read 618.38 MB and wrote 515.85 MB in both arms
+with matching report and decision digests. Filesystem caches served
+nearly all fixture reads. Cold-media and production-scale performance
+remain unmeasured.
 
 #### Native normalization reuse measurements
 
