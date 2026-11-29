@@ -13,7 +13,6 @@ import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 from pydantic import ValidationError
 
 from klab.components import component, is_builtin
@@ -738,10 +737,9 @@ def test_ultramem_v2_memory_parallel_gloo_and_cross_world_resume(
 
 
 def _shared_input_mp_worker(
-    rank: int, world_size: int, store_path: str, queue: Any
+    rank: int, world_size: int, store_path: str, out_path: str
 ) -> None:
     import os
-    import traceback
 
     os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
     torch.set_num_threads(1)
@@ -778,21 +776,17 @@ def _shared_input_mp_worker(
         out = ffn(x)
         (out * grad_y).sum().backward()
         ffn.pool.step_sparse_adagrad(0.05, 1, seed=7, stream_id=0)
-        queue.put(
+        torch.save(
             (
-                "ok",
-                rank,
                 out.detach().clone(),
                 x.grad.detach().clone(),
                 ffn.pool.values.data[1 : 1 + ffn.pool.local_valid_rows]
                 .detach()
                 .clone(),
                 ffn.pool.row_sum_sq[: ffn.pool.local_valid_rows].detach().clone(),
-            )
+            ),
+            out_path,
         )
-    except BaseException:
-        queue.put(("err", rank, traceback.format_exc()))
-        raise
     finally:
         if initialized:
             dist.destroy_process_group()
@@ -800,6 +794,10 @@ def _shared_input_mp_worker(
 
 def test_ultramem_v2_shared_input_single_all_reduce_mp(tmp_path: Path) -> None:
     """Shared-input memory parallelism uses one all_reduce on [B, T, value_dim] and matches 1-rank bit-identically."""
+    import os
+    import subprocess
+    import sys
+
     params = UltraMemV2Params(
         num_heads=2,
         key_dim=8,
@@ -821,33 +819,45 @@ def test_ultramem_v2_shared_input_single_all_reduce_mp(tmp_path: Path) -> None:
     ffn_ref.pool.step_sparse_adagrad(0.05, 1, seed=7, stream_id=0)
 
     store_path = str(tmp_path / "gloo_filestore")
-    ctx = mp.get_context("spawn")
-    q = ctx.Queue()
+    out_paths = [str(tmp_path / f"rank_{r}.pt") for r in range(2)]
+    # Launch isolated Python subprocesses rather than mp.get_context("spawn"),
+    # because pytest-xdist's execnet __main__ script breaks multiprocessing.spawn.
+    env = dict(os.environ)
+    tests_dir = str(Path(__file__).resolve().parent)
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (src_dir, tests_dir, existing_pp) if p
+    )
     procs = [
-        ctx.Process(target=_shared_input_mp_worker, args=(r, 2, store_path, q))
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "from test_ultramem_v2 import _shared_input_mp_worker; "
+                    f"_shared_input_mp_worker({r}, 2, {store_path!r}, {out_paths[r]!r})"
+                ),
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
         for r in range(2)
     ]
-    for p in procs:
-        p.start()
     try:
-        items = [q.get(timeout=120), q.get(timeout=120)]
+        for r, proc in enumerate(procs):
+            stdout, stderr = proc.communicate(timeout=120)
+            assert proc.returncode == 0, f"rank {r} failed:\n{stdout}\n{stderr}"
     finally:
-        for p in procs:
-            p.join(timeout=30)
-            if p.is_alive():
-                p.terminate()
-                p.join(timeout=5)
-    results: dict[int, tuple[Any, ...]] = {}
-    for item in items:
-        status, rank = item[0], item[1]
-        if status != "ok":
-            raise AssertionError(f"worker rank {rank} failed:\n{item[2]}")
-        results[rank] = item[2:]
-    for p in procs:
-        assert p.exitcode == 0
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
 
-    out_0, gx_0, vals_0, sq_0 = results[0]
-    out_1, gx_1, vals_1, sq_1 = results[1]
+    out_0, gx_0, vals_0, sq_0 = torch.load(out_paths[0], weights_only=True)
+    out_1, gx_1, vals_1, sq_1 = torch.load(out_paths[1], weights_only=True)
     assert torch.allclose(out_0, out_ref, atol=1e-5, rtol=1e-5)
     assert torch.allclose(out_1, out_ref, atol=1e-5, rtol=1e-5)
     assert torch.allclose(gx_0, x_ref.grad, atol=1e-5, rtol=1e-5)
