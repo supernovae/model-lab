@@ -1,6 +1,7 @@
 """Tiny real-file exercise of retained build recovery after a closed job."""
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -622,12 +623,29 @@ def test_retained_build_recovers_from_closed_execution(tmp_path, monkeypatch):
     assert "producer_revision" not in publication
 
     from klab.corpus import split_freeze
+    from klab.corpus.hash_checkpoints import checkpoint_backend
+    from klab.corpus.release_verify import verification_settings
     from klab.corpus.view_checkpoints import ViewCheckpoints
+    from klab.verification_proofs import ProofStore, verification_options
 
     finalized = root / "exported-family-inventory.jsonl"
     commit = ViewCheckpoints.commit
     monkeypatch.setattr(split_freeze, "_FAMILY_COPY_WINDOW_BYTES", 32)
     offsets = []
+    publish = ProofStore.publish
+
+    def stop_after_prefix_proof(store, path, payload, **kwargs):
+        saved = publish(store, path, payload, **kwargs)
+        if (
+            saved
+            and path.name.startswith("semantic-prefix-")
+            and payload["state"].get("offset") == next_signed_offset
+        ):
+            raise RuntimeError("stop after signing family inventory prefix")
+        return saved
+
+    def require_signed_prefix(*args):
+        pytest.fail("retry reread a signed inventory prefix")
 
     def stop_after_copy_window(checkpoints, state):
         commit(checkpoints, state)
@@ -645,10 +663,36 @@ def test_retained_build_recovers_from_closed_execution(tmp_path, monkeypatch):
         commit(checkpoints, state)
         offsets.append(state["offset"])
 
-    with monkeypatch.context() as resume:
-        resume.setattr(ViewCheckpoints, "commit", observe_copy)
-        result = finalize_family_inventory(build, splits, finalized)
-    assert offsets[1] == 64
+    signed = checkpoint_backend() is not None
+    with verification_settings(**verification_options(root)):
+        if signed:
+            # Recover the unsigned first window and leave a signed second window.
+            next_signed_offset = 64
+            with monkeypatch.context() as fault:
+                fault.setattr(ProofStore, "publish", stop_after_prefix_proof)
+                with pytest.raises(RuntimeError, match="after signing"):
+                    finalize_family_inventory(build, splits, finalized)
+            assert not finalized.exists()
+            next_signed_offset = 96
+            with monkeypatch.context() as resume:
+                resume.setattr(ProofStore, "publish", stop_after_prefix_proof)
+                resume.setattr(ViewCheckpoints, "restore", require_signed_prefix)
+                with pytest.raises(RuntimeError, match="after signing"):
+                    finalize_family_inventory(build, splits, finalized)
+            # Changing the last window must invalidate the signed generation,
+            # even when its size and modification time still match.
+            (staged,) = root.glob(".inventory-*/build/inventory.jsonl")
+            before = staged.stat()
+            with staged.open("r+b") as stream:
+                stream.seek(95)
+                original = stream.read(1)
+                stream.seek(95)
+                stream.write(bytes([original[0] ^ 1]))
+            os.utime(staged, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with monkeypatch.context() as resume:
+            resume.setattr(ViewCheckpoints, "commit", observe_copy)
+            result = finalize_family_inventory(build, splits, finalized)
+    assert offsets[1] == (96 if signed else 64)
     assert result["kept_documents"] == 1
     assert finalized.read_bytes() == family.read_bytes()
     assert sha256_file(finalized) == result["sha256"]

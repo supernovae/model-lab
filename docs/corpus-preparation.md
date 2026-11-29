@@ -4614,10 +4614,16 @@ An unrelated output or a changed linked payload is refused. Successful
 publication removes the staging directory and ready receipt.
 
 A finalizer using an authenticated completed-preparation inventory copies
-it in 512 MiB windows. The retry verifies the committed output prefix
-and continues from the same byte offset in the source. Its final digest
-must match the retained inventory. An unsigned ready output follows the
-ordinary checkpoint verification path.
+it in 512 MiB windows. Its final digest must match the retained inventory.
+When verified reuse is enabled and a supported OpenSSL SHA-256 backend is
+available, the shared writer signs its hash state after each durable
+append checkpoint. A retry of the exact staged file generation reads the
+last checkpoint record and continues without reading the committed output
+bytes. This also applies to native split inventories and family assembly.
+If the file changed, including when a crash left an uncommitted tail, the
+writer verifies committed ranges from their bytes and discards any
+unverified tail. Cold verification and runs without a signed checkpoint
+use the same byte-verification path.
 
 #### Native family finalization measurements
 
@@ -4665,8 +4671,9 @@ their expected digests.
 | Inside copy, rotational ZFS | 19.053 → 16.997 s | 4.88 GB in both arms | 4.883 → 2.736 GB |
 
 The mid-copy retries saved 2 GiB of writes. Prefix verification still reads
-those bytes. In a separate NVMe pair the prefix was colder and retry took
-3.327 → 4.648 s. The current retry read 2.136 GB from storage. The warm
+those bytes in this earlier checkpoint implementation. In a separate NVMe
+pair the prefix was colder and retry took 3.327 → 4.648 s. The checkpointed
+retry read 2.136 GB from storage. The warm
 NVMe pair had under 1 MB of device reads in either arm. The current
 post-link retries took 2.655 s on NVMe and 3.736 s on ZFS, read 4.884 GB
 to authenticate the linked file, and performed only metadata writes.
@@ -4688,6 +4695,42 @@ The shared writer change advances pending inventory checkpoint generations.
 The standalone snapshot, file, inventory hash and prepared-data authorities
 match the prior revision. Corpus semantic authorities that use the family
 writer refresh on first use.
+
+#### Signed append checkpoint measurements
+
+Paired retained-copy trials used the same 4.883 GB inventory and stopped
+after a durable 2 GiB checkpoint. The prior writer verified the staged
+prefix from its bytes. The signed retry restored the SHA-256 state and
+copied the remaining source bytes. Both produced the published digest
+and wrote 2.736 GB of payload on retry. These timings isolate finalization
+from release verification. Eviction was requested for the private staged
+file only. The ZFS results reflect the observed host cache.
+
+| Retry medium | Wall time, prior → signed | CPU time | Logical reads | Device reads | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NVMe ext4 | 4.125 → 3.454 s | 2.92 → 2.14 s | 4.884 → 2.738 GB | 2.147 GB → 90 kB | 73 → 89 MiB |
+| Rotational ZFS | 15.194 → 12.642 s | 6.00 → 3.31 s | 4.884 → 2.738 GB | 72.1 MB → 0 | 73 → 88 MiB |
+
+Including work before the stop, the NVMe pair took 5.79 → 6.21 s and the
+ZFS pair took 23.22 → 21.13 s. The checkpoint adds a small durable receipt
+to each committed window. These trials measure recovery from the exact
+checkpoint generation. A staged file with an uncommitted tail still
+requires byte verification.
+
+Two alternating fresh copy pairs took 5.15–7.26 → 4.18–4.77 s on NVMe
+and 19.59–21.48 → 20.71–20.90 s on ZFS with warm source bytes. Extra
+logical writes on fresh copies were under 8 kB. On the one-million-row
+reviewed ZFS control, a fresh finalization took 10.60 → 10.80 s
+and 6.97 → 7.85 CPU s. Both versions produced the same 990,000 kept
+rows and inventory digest.
+
+On upgrade, an in-progress inventory uses the new writer identity, so
+its old cursor is rebuilt. Existing published inventory bytes and their
+SHA-256 values are unchanged. The compared standalone file, inventory
+hash, source snapshot and prepared-data authorities stayed stable, as
+did native shard, index and dedup producer keys. Build, release, export,
+mixture, stage bundle and tokenizer semantic receipts refresh when their
+verifier authority changes.
 
 #### Declared family assembly measurements
 
