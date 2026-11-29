@@ -918,6 +918,7 @@ class TieredNVMeEngramStore:
         self._writeback_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="engram-nvme-wb"
         )
+        self._writeback_lock = threading.Lock()
         self._pending_writebacks: list[Future[None]] = []
         self._pending_grads: list[tuple[Tensor, Tensor]] = []
 
@@ -1016,35 +1017,39 @@ class TieredNVMeEngramStore:
         return pinned
 
     def _wait_writebacks(self) -> None:
-        while self._pending_writebacks:
-            fut = self._pending_writebacks.pop(0)
-            fut.result()
+        with self._writeback_lock:
+            while self._pending_writebacks:
+                self._pending_writebacks[0].result()
+                self._pending_writebacks.pop(0)
 
     def _read_from_nvme_or_init(self, global_ids: np.ndarray) -> tuple[Tensor, Tensor]:
         """Load weights [N, D] bf16 and row_sum_sq [N] fp32 for cold rows."""
-        self._wait_writebacks()
         n = len(global_ids)
         weights = torch.empty((n, self.memory_dim), dtype=torch.bfloat16)
         row_sq = torch.full((n,), self.adagrad_init, dtype=torch.float32)
         if n == 0:
             return weights, row_sq
-        inited_mask = self._is_initialized_mask(global_ids)
-        uninit_idx = np.flatnonzero(~inited_mask)
-        init_idx = np.flatnonzero(inited_mask)
-        if len(uninit_idx) > 0:
-            weights[uninit_idx] = self._init_row_values(global_ids[uninit_idx])
-        if len(init_idx) > 0:
-            gids = global_ids[init_idx]
-            w_offsets = gids * self.row_bytes
-            raw_w = self.weights_file.read_rows(w_offsets, self.row_bytes)
-            decoded = decode_engram_rows(
-                torch.from_numpy(raw_w), self.memory_dim, self.storage_dtype
-            )
-            weights[init_idx] = decoded
-            a_offsets = gids * 4
-            raw_a = self.adagrad_file.read_rows(a_offsets, 4)
-            sq_arr = np.frombuffer(raw_a.tobytes(), dtype=np.float32).copy()
-            row_sq[init_idx] = torch.from_numpy(sq_arr)
+        with self._writeback_lock:
+            while self._pending_writebacks:
+                self._pending_writebacks[0].result()
+                self._pending_writebacks.pop(0)
+            inited_mask = self._is_initialized_mask(global_ids)
+            uninit_idx = np.flatnonzero(~inited_mask)
+            init_idx = np.flatnonzero(inited_mask)
+            if len(uninit_idx) > 0:
+                weights[uninit_idx] = self._init_row_values(global_ids[uninit_idx])
+            if len(init_idx) > 0:
+                gids = global_ids[init_idx]
+                w_offsets = gids * self.row_bytes
+                raw_w = self.weights_file.read_rows(w_offsets, self.row_bytes)
+                decoded = decode_engram_rows(
+                    torch.from_numpy(raw_w), self.memory_dim, self.storage_dtype
+                )
+                weights[init_idx] = decoded
+                a_offsets = gids * 4
+                raw_a = self.adagrad_file.read_rows(a_offsets, 4)
+                sq_arr = np.frombuffer(raw_a.tobytes(), dtype=np.float32).copy()
+                row_sq[init_idx] = torch.from_numpy(sq_arr)
         return weights, row_sq
 
     def _flush_slots_sync(
@@ -1271,13 +1276,14 @@ class TieredNVMeEngramStore:
             .reshape(-1, 4)
             .copy()
         )
-        self._mark_initialized(wb_gids)
 
         def _writeback() -> None:
             self.weights_file.write_rows(wb_gids * self.row_bytes, wb_w)
             self.adagrad_file.write_rows(wb_gids * 4, wb_sq)
 
-        self._pending_writebacks.append(self._writeback_executor.submit(_writeback))
+        with self._writeback_lock:
+            self._mark_initialized(wb_gids)
+            self._pending_writebacks.append(self._writeback_executor.submit(_writeback))
         return len(gids_np)
 
     def flush(self) -> None:
