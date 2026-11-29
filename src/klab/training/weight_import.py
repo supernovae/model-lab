@@ -29,7 +29,11 @@ from klab.config.models import RunConfig
 from klab.data.tokenizer import SPECIAL_TOKENS
 from klab.model.inspection import named_tensor_inventory
 from klab.runtime import RuntimeInfo
-from klab.training.checkpoints import CheckpointManager, _fsync_directory
+from klab.training.checkpoints import (
+    CheckpointManager,
+    CheckpointRecord,
+    _fsync_directory,
+)
 from klab.training.manifest import (
     ArtifactIdentity,
     RunManifest,
@@ -382,13 +386,13 @@ def _llama_weights(
     )
 
 
-def _import_runtime() -> RuntimeInfo:
+def offline_runtime_info(label: str = "offline weight import") -> RuntimeInfo:
     return RuntimeInfo(
         engine="pytorch",
         backend="cpu",
         torch_device="cpu",
         device_index=0,
-        device_name="offline weight import",
+        device_name=label,
         physical_device_id=None,
         framework_version=torch.__version__,
         runtime_version=None,
@@ -406,11 +410,15 @@ def _import_runtime() -> RuntimeInfo:
     )
 
 
-def _write_import_checkpoint(
+def write_weights_only_checkpoint(
     run_dir: Path,
     tensors: Mapping[str, torch.Tensor],
     config: RunConfig,
     manifest_sha256: str,
+    *,
+    parent_checkpoint_sha256: str | None = None,
+    engram_nvme_snapshot_src: Path | None = None,
+    write_latest_pointer: bool = False,
 ) -> tuple[Path, str]:
     manager = CheckpointManager(run_dir, manifest_sha256=manifest_sha256)
     root = run_dir / "checkpoints"
@@ -418,8 +426,18 @@ def _write_import_checkpoint(
     final = root / "step_00000000_gen_000001"
     temporary = Path(tempfile.mkdtemp(prefix=".import.", dir=root))
     try:
+        trainability = {
+            name: spec.trainable
+            for name, spec in named_tensor_inventory(
+                config.model,
+                config.attention,
+                trainable_parameters=config.training.trainable_parameters,
+                sparse_engram=config.uses_sparse_engram,
+            ).items()
+            if spec.alias_of is None and spec.offloaded_storage != "tiered_nvme"
+        }
         index, shards = manager._save_weights(
-            temporary, tensors
+            temporary, tensors, trainability=trainability
         )  # canonical checkpoint shard writer
         content: dict[str, object] = {
             "format_version": 2,
@@ -441,9 +459,24 @@ def _write_import_checkpoint(
             "config_sha256": config_sha256(config.model_dump(mode="json")),
             "architecture_sha256": architecture_sha256(config.model_dump(mode="json")),
             "source_identity_sha256": None,
-            "parent_checkpoint_sha256": None,
+            "parent_checkpoint_sha256": parent_checkpoint_sha256,
             "lineage_best": None,
         }
+        if engram_nvme_snapshot_src is not None:
+            from klab.model.engram_nvme import TieredNVMeEngramStore
+
+            nvme_meta = TieredNVMeEngramStore.verify_checkpoint(
+                engram_nvme_snapshot_src
+            )
+            shutil.copytree(
+                engram_nvme_snapshot_src, temporary / "engram_nvme_snapshot"
+            )
+            content["engram_nvme"] = {
+                "directory": "engram_nvme_snapshot",
+                "sha256": nvme_meta["sha256"],
+                "touched_rows": nvme_meta["touched_rows"],
+                "storage_dtype": nvme_meta["storage_dtype"],
+            }
         digest = canonical_digest(content)
         (temporary / "manifest.json").write_bytes(
             canonical_json({**content, "sha256": digest}) + b"\n"
@@ -458,6 +491,22 @@ def _write_import_checkpoint(
                 f"imported checkpoint failed verification: {report.errors}"
             )
         temporary.replace(final)
+        if write_latest_pointer:
+            record = CheckpointRecord(
+                generation_id=1,
+                relative_path=final.name,
+                manifest_sha256=digest,
+                step=0,
+                tokens_seen=0,
+                created_at=str(content["created_at"]),
+                bytes=sum(int(item["bytes"]) for item in shards),
+                validation_loss=None,
+                engine="pytorch",
+                backend="cpu",
+                verification_status="verified",
+                resume_level="weights_only",
+            )
+            manager._project_records([record])
         _fsync_directory(root)
         return final, digest
     finally:
@@ -538,7 +587,7 @@ def import_weights(
         manifest = RunManifest(
             run_id=destination_run_dir.name,
             name=destination_config.name,
-            runtime=_import_runtime(),
+            runtime=offline_runtime_info(),
             requested_config=destination_config.model_dump(mode="json"),
             effective_config=destination_config.model_dump(mode="json"),
             architecture_sha256=architecture_sha256(
@@ -562,7 +611,7 @@ def import_weights(
             ),
         )
         manifest_digest = write_manifest(temporary / "manifest.json", manifest)
-        checkpoint, checkpoint_digest = _write_import_checkpoint(
+        checkpoint, checkpoint_digest = write_weights_only_checkpoint(
             temporary, tensors, destination_config, manifest_digest
         )
         temporary.replace(destination_run_dir)

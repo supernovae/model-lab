@@ -163,9 +163,10 @@ def _translate_allocation_failures(
 
 
 def apply_recomputation_strategy(model: DenseLM, config: RunConfig) -> None:
-    """Configure per-block recomputation (attention chunks or FFN-only)."""
+    """Configure per-block recomputation (attention chunks, FFN-only, or layer cadence)."""
     recomputation = config.runtime.memory.activation_checkpointing
     model._recomputation_strategy = recomputation.strategy
+    model._recomputation_every_n_layers = recomputation.every_n_layers
     chunks = (
         recomputation.enabled
         and recomputation.strategy == "transformer_block_and_attention"
@@ -515,6 +516,7 @@ def evaluate_batches(
             [b.inputs for b in batch_list],
             pin_memory=(device.type in {"cuda", "xpu"}),
             lookahead=config.model.memory_prefetch_lookahead,
+            max_workers=config.model.memory_prefetch_workers,
         )
         if prefetch_bundles is None and tiered_store is not None and batch_list
         else None
@@ -1091,6 +1093,7 @@ class PyTorchEngine:
                     [b.inputs for b, _ in serial_batches],
                     pin_memory=(device.type in {"cuda", "xpu"}),
                     lookahead=config.model.memory_prefetch_lookahead,
+                    max_workers=config.model.memory_prefetch_workers,
                 )
                 if tiered_store is not None and serial_batches
                 else None

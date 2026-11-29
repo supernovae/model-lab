@@ -141,9 +141,13 @@ host RAM limits (for example `MemoryMax=84G`, `MemorySwapMax=0`, and 4x
   `sizing.json` from `klab data engram-sizing --output sizing.json` to pin the
   highest-traffic rows directly in host RAM.
 - **`memory_prefetch_lookahead`:** `true` (default) computes XOR-prime hashes and
-  deduplicated unique `[U, memory_dim]` rows for microbatch `m + 1` on CPU
-  background threads while devices run microbatch `m`, transferring only the
-  compact unique rows and inverse index map over async H2D/D2H streams.
+  deduplicated unique `[U, memory_dim]` rows for upcoming microbatches on CPU
+  background threads while devices execute current microbatches, transferring only
+  the compact unique rows and inverse index map over async H2D/D2H streams.
+- **`memory_prefetch_workers`:** `0` (default) auto-scales the CPU worker pool
+  when prefetching multi-microbatch steps (up to 8 threads on multi-core hosts);
+  set an explicit positive integer (`1..64`, for example `8` on a 24-core
+  Threadripper) to pin exact worker concurrency across all sharded ranks.
 - **Incremental NVMe checkpointing:** checkpoints write only touched rows from
   the NVMe backing files directly into `engram_nvme_snapshot/` in <=32 MiB
   chunks with SHA-256 verification and bit-exact `--resume`, without copying the

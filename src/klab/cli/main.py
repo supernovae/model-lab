@@ -1733,7 +1733,39 @@ def _weights_export(args: argparse.Namespace) -> None:
     print(
         json.dumps(
             export_weights(
-                Path(args.checkpoint), Path(args.output), export_format=args.format
+                Path(args.checkpoint),
+                Path(args.output),
+                export_format=args.format,
+                strip_sparse=bool(args.strip_sparse_memory),
+                default_system_prompt=args.default_system_prompt,
+            ),
+            sort_keys=True,
+        )
+    )
+
+
+def _weights_memory_export(args: argparse.Namespace) -> None:
+    from klab.training.sparse_memory_bundle import export_sparse_memory
+
+    print(
+        json.dumps(
+            export_sparse_memory(Path(args.checkpoint), Path(args.output)),
+            sort_keys=True,
+        )
+    )
+
+
+def _weights_memory_attach(args: argparse.Namespace) -> None:
+    from klab.training.sparse_memory_bundle import attach_sparse_memory
+
+    print(
+        json.dumps(
+            attach_sparse_memory(
+                Path(args.base_checkpoint),
+                Path(args.bundle),
+                Path(args.destination),
+                reset_routers=bool(args.reset_routers),
+                nvme_dir=Path(args.nvme_dir) if args.nvme_dir else None,
             ),
             sort_keys=True,
         )
@@ -2749,7 +2781,48 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         choices=("hf_llama_safetensors", "hf_remote_code"),
         help="default: Llama when the architecture is Llama-shaped, else remote code",
     )
+    weight_export.add_argument(
+        "--strip-sparse-memory",
+        action="store_true",
+        help="Export the pure dense trunk by removing ultramem_v2 PKM and ngram memory",
+    )
+    weight_export.add_argument(
+        "--default-system-prompt",
+        default=None,
+        help="Optional default system identity embedded in chat_template.jinja when callers omit system",
+    )
     weight_export.set_defaults(handler=_weights_export)
+    weight_mem_export = weight_commands.add_parser(
+        "memory-export",
+        help="Export standalone ultramem_v2 PKM and/or ngram Engram orbital memory bundle",
+    )
+    weight_mem_export.add_argument(
+        "checkpoint", help="run directory, checkpoint generation or latest.json"
+    )
+    weight_mem_export.add_argument("output", help="new bundle directory to create")
+    weight_mem_export.set_defaults(handler=_weights_memory_export)
+    weight_mem_attach = weight_commands.add_parser(
+        "memory-attach",
+        help="Attach or transplant a verified sparse-memory bundle onto a compatible checkpoint",
+    )
+    weight_mem_attach.add_argument(
+        "base_checkpoint", help="base dense or hybrid run directory / checkpoint"
+    )
+    weight_mem_attach.add_argument("bundle", help="verified memory-export directory")
+    weight_mem_attach.add_argument(
+        "destination", help="new weights-only run directory to create"
+    )
+    weight_mem_attach.add_argument(
+        "--reset-routers",
+        action="store_true",
+        help="Zero-initialize val_expand and memory.output projections for zero-shock attachment",
+    )
+    weight_mem_attach.add_argument(
+        "--nvme-dir",
+        default=None,
+        help="Live NVMe store path when attaching a tiered_nvme Engram bundle",
+    )
+    weight_mem_attach.set_defaults(handler=_weights_memory_attach)
     weight_quantize = weight_commands.add_parser(
         "quantize",
         help="Weight-only int8/int4 quantization with held-out loss vs the source",

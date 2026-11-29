@@ -76,6 +76,11 @@ def _llama_refusal(config: RunConfig) -> str | None:
             "Llama export does not include instruction-hierarchy role embeddings; "
             f"--format {REMOTE_CODE_FORMAT} exports it with Lab's model code"
         )
+    if model.mtp_heads > 0:
+        return (
+            "Llama export does not include multi-token prediction heads; "
+            f"--format {REMOTE_CODE_FORMAT} exports it with Lab's model code"
+        )
     if (model.hidden_dim // model.num_heads) % 2:
         return "Llama export requires an even attention head width"
     if any(
@@ -189,11 +194,18 @@ def llama_tensors(
 
 
 def export_weights(
-    checkpoint: Path, output: Path, *, export_format: str | None = None
+    checkpoint: Path,
+    output: Path,
+    *,
+    export_format: str | None = None,
+    strip_sparse: bool = False,
+    default_system_prompt: str | None = None,
 ) -> dict[str, Any]:
     """Write ``checkpoint`` to a new directory ``output`` and return its receipt."""
     if export_format is not None and export_format not in EXPORT_FORMATS:
         raise ValueError(f"unsupported export format: {export_format}")
+    if default_system_prompt is not None and not default_system_prompt.strip():
+        raise ValueError("default_system_prompt must not be blank")
     from klab.evaluation.quantization import MANIFEST
 
     if (Path(checkpoint) / MANIFEST).is_file():
@@ -206,6 +218,11 @@ def export_weights(
     if output.exists():
         raise FileExistsError(f"refusing to overwrite export destination: {output}")
     config, snapshot, manifest = read_checkpoint(Path(checkpoint), role="export")
+    model_weights: dict[str, Any] = dict(snapshot.model)
+    if strip_sparse:
+        from klab.training.sparse_memory_bundle import strip_sparse_memory
+
+        config, model_weights = strip_sparse_memory(config, model_weights)
     llama_refusal = _llama_refusal(config)
     if export_format is None:
         export_format = REMOTE_CODE_FORMAT if llama_refusal else EXPORT_FORMAT
@@ -222,11 +239,11 @@ def export_weights(
     stop_ids = template.stop_token_ids(tokenizer)
     code: dict[str, tuple[str, str]] = {}
     if export_format == EXPORT_FORMAT:
-        tensors = llama_tensors(config, dict(snapshot.model))
+        tensors = llama_tensors(config, model_weights)
         model_config = llama_config(config, stop_ids)
     else:
         source_sha256 = str(source_identity()["sha256"])
-        tensors = remote_code_tensors(config, dict(snapshot.model))
+        tensors = remote_code_tensors(config, model_weights)
         model_config = remote_code_config(
             config,
             stop_ids,
@@ -295,7 +312,9 @@ def export_weights(
                         "single_word": False,
                         "special": True,
                     }
-        chat_template_jinja = template.to_jinja()
+        chat_template_jinja = template.to_jinja(
+            default_system_prompt=default_system_prompt
+        )
         (staged / "chat_template.jinja").write_text(
             chat_template_jinja + "\n", encoding="utf-8"
         )
@@ -341,6 +360,8 @@ def export_weights(
                 path.name: sha256_file(path) for path in sorted(staged.iterdir())
             },
         }
+        if strip_sparse:
+            receipt["stripped_sparse_memory"] = True
         if code:
             receipt["code"] = {name: module for name, (module, _) in code.items()}
         (staged / "klab_export.json").write_bytes(canonical_json(receipt) + b"\n")

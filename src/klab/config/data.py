@@ -77,6 +77,10 @@ class DatasetConfig(StrictModel):
     chat_template: str | ChatTemplate = Field(
         default="plain", exclude_if=lambda value: value == "plain"
     )
+    # Optional default system identity injected when a caller omits a system turn.
+    default_system_prompt: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Hugging Face dataset repository, for source=huggingface.
     dataset_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     text_field: str = Field(
@@ -132,10 +136,20 @@ class DatasetConfig(StrictModel):
 
     @property
     def template(self) -> ChatTemplate:
-        return resolve_chat_template(self.chat_template)
+        resolved = resolve_chat_template(self.chat_template)
+        if self.default_system_prompt is not None:
+            return resolved.model_copy(
+                update={"default_system_prompt": self.default_system_prompt}
+            )
+        return resolved
 
     @model_validator(mode="after")
     def validate_source(self) -> DatasetConfig:
+        if (
+            self.default_system_prompt is not None
+            and not self.default_system_prompt.strip()
+        ):
+            raise ValueError("dataset.default_system_prompt must not be blank")
         if self.template.name != "plain" and self.source not in {
             "local_chat",
             "local_preference",

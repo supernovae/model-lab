@@ -1308,6 +1308,22 @@ class TieredNVMeEngramStore:
         self.weights_file.fsync()
         self.adagrad_file.fsync()
 
+    def touched_row_count(self) -> int:
+        """Count initialized rows across all streams via hardware popcount."""
+        if hasattr(np, "bitwise_count"):
+            return int(np.bitwise_count(self.initialized_bitmap).sum(dtype=np.int64))
+        return int(
+            np.unpackbits(self.initialized_bitmap, bitorder="little")[
+                : self.total_rows
+            ].sum(dtype=np.int64)
+        )
+
+    def touched_row_fraction(self) -> float:
+        """Fraction of total NVMe Engram rows initialized so far."""
+        if self.total_rows <= 0:
+            return 0.0
+        return float(self.touched_row_count()) / float(self.total_rows)
+
     def snapshot_checkpoint(self, dest_dir: Path) -> dict[str, Any]:
         """Write a bounded-RAM incremental NVMe snapshot without copying tables to RAM.
 
@@ -1331,6 +1347,10 @@ class TieredNVMeEngramStore:
         with touched_path.open("wb") as handle:
             for start in range(0, self.total_rows, chunk_rows):
                 end = min(self.total_rows, start + chunk_rows)
+                b_start = start >> 3
+                b_end = (end + 7) >> 3
+                if not np.any(self.initialized_bitmap[b_start:b_end]):
+                    continue
                 gids = np.arange(start, end, dtype=np.int64)
                 mask = self._is_initialized_mask(gids)
                 active = gids[mask]
@@ -1615,10 +1635,10 @@ def _hash_port_cpu(spec: _PortHashSpec, input_ids_np: np.ndarray) -> list[np.nda
 class EngramLookaheadPrefetcher:
     """Asynchronous CPU lookahead prefetcher for ``tiered_nvme`` microbatches.
 
-    Hashes microbatch ``m + 1`` on a background CPU thread while the device
-    executes microbatch ``m``, deduplicating touched row IDs and gathering
-    compact ``[U, memory_dim]`` pinned host buffers from the Zipfian Hot Cache
-    and ``O_DIRECT`` NVMe backing files.
+    Hashes upcoming microbatches across a bounded CPU worker pool while the
+    accelerator executes current microbatches, deduplicating touched row IDs and
+    gathering compact ``[U, memory_dim]`` host buffers from the Zipfian Hot
+    Cache and ``O_DIRECT`` NVMe backing files.
     """
 
     def __init__(
@@ -1629,20 +1649,34 @@ class EngramLookaheadPrefetcher:
         *,
         pin_memory: bool = False,
         lookahead: bool = True,
+        max_workers: int = 0,
     ) -> None:
         self._store = store
         self._specs = _collect_port_specs(model)
         self._inputs = list(inputs_list)
         self._pin_memory = pin_memory
         self._lookahead = lookahead
-        self._pool = (
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix="engram-prefetch")
-            if lookahead
-            else None
-        )
+        if not lookahead or not self._inputs:
+            self._workers = 0
+            self._pool = None
+        else:
+            if max_workers > 0:
+                resolved = min(max_workers, len(self._inputs))
+            elif len(self._inputs) <= 4:
+                resolved = 1
+            else:
+                resolved = min(
+                    len(self._inputs),
+                    min(8, max(2, (os.cpu_count() or 4) // 4)),
+                )
+            self._workers = max(1, resolved)
+            self._pool = ThreadPoolExecutor(
+                max_workers=self._workers, thread_name_prefix="engram-prefetch"
+            )
         self._futures: dict[int, Future[dict[str, PortPrefetchBundle]]] = {}
-        if self._pool is not None and self._inputs:
-            self._submit(0)
+        if self._pool is not None:
+            for initial in range(min(self._workers, len(self._inputs))):
+                self._submit(initial)
 
     def _prefetch_one(self, input_ids: np.ndarray) -> dict[str, PortPrefetchBundle]:
         bundles: dict[str, PortPrefetchBundle] = {}
@@ -1692,8 +1726,9 @@ class EngramLookaheadPrefetcher:
             return self._prefetch_one(self._inputs[index])
         if index not in self._futures:
             self._submit(index)
-        # Immediately kick off lookahead prefetch for m + 1 before waiting on m
-        self._submit(index + 1)
+        # Keep the sliding lookahead window full across worker threads
+        for nxt in range(index + 1, index + 1 + self._workers):
+            self._submit(nxt)
         return self._futures.pop(index).result()
 
     def close(self) -> None:

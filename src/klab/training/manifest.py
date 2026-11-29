@@ -45,6 +45,7 @@ _ENGRAM_EXECUTION_ONLY_KEYS = frozenset(
         "memory_hot_cache_sizing_path",
         "memory_io_mode",
         "memory_prefetch_lookahead",
+        "memory_prefetch_workers",
     }
 )
 

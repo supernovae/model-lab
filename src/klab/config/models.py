@@ -443,6 +443,9 @@ class ModelConfig(StrictModel):
     memory_prefetch_lookahead: bool = Field(
         default=True, exclude_if=lambda value: value
     )
+    memory_prefetch_workers: int = Field(
+        default=0, strict=True, ge=0, le=64, exclude_if=lambda value: value == 0
+    )
 
     @property
     def memory_block_sites(self) -> tuple[int, ...]:
@@ -648,6 +651,7 @@ class ModelConfig(StrictModel):
             or self.memory_hot_cache_sizing_path is not None
             or self.memory_io_mode != "o_direct"
             or not self.memory_prefetch_lookahead
+            or self.memory_prefetch_workers != 0
         ):
             raise ValueError(
                 "token table sizes, seed, mapping, storage tiering and independent initialization require ngram memory"
@@ -657,6 +661,10 @@ class ModelConfig(StrictModel):
                 raise ValueError(
                     "model.memory_storage=tiered_nvme requires model.memory_nvme_dir"
                 )
+            if not self.memory_prefetch_lookahead and self.memory_prefetch_workers != 0:
+                raise ValueError(
+                    "model.memory_prefetch_workers requires model.memory_prefetch_lookahead=true"
+                )
         else:
             if (
                 self.memory_nvme_dir is not None
@@ -665,6 +673,7 @@ class ModelConfig(StrictModel):
                 or self.memory_hot_cache_gib != 16.0
                 or self.memory_io_mode != "o_direct"
                 or not self.memory_prefetch_lookahead
+                or self.memory_prefetch_workers != 0
             ):
                 raise ValueError(
                     "NVMe directory, fp8_e4m3_rowscale, hot-cache and IO settings "
@@ -755,6 +764,11 @@ class ActivationCheckpointingConfig(StrictModel):
     strategy: Literal[
         "transformer_block", "transformer_block_and_attention", "ffn_only"
     ] = "transformer_block"
+    # Selective checkpoint cadence when ``enabled=True``: ``1`` checkpoints every
+    # block; ``2`` checkpoints every second block (halving recompute FLOPs), etc.
+    every_n_layers: int = Field(
+        default=1, strict=True, ge=1, exclude_if=lambda value: value == 1
+    )
 
 
 class ActivationOffloadConfig(StrictModel):

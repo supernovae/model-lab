@@ -662,17 +662,54 @@ def estimate_memory(
         )
     ckpt = config.runtime.memory.activation_checkpointing
     if ckpt.enabled and ckpt.strategy == "ffn_only":
+        ckpt_ffn = [
+            val
+            for idx, val in enumerate(ffn_activations)
+            if idx % ckpt.every_n_layers == 0
+        ]
+        unckpt_ffn = [
+            val
+            for idx, val in enumerate(ffn_activations)
+            if idx % ckpt.every_n_layers != 0
+        ]
         activations = (
-            sum(attention_side_activations) + max(ffn_activations) + logits_and_memory
+            sum(attention_side_activations)
+            + sum(unckpt_ffn)
+            + (max(ckpt_ffn) if ckpt_ffn else 0)
+            + logits_and_memory
         )
         attention_working = sum(attention_working_per_block)
     elif ckpt.enabled:
+        ckpt_count = sum(1 for idx in range(l) if idx % ckpt.every_n_layers == 0)
+        ckpt_nonattn = [
+            val
+            for idx, val in enumerate(nonattention)
+            if idx < l and idx % ckpt.every_n_layers == 0
+        ] + nonattention[l:]
+        unckpt_nonattn = [
+            val
+            for idx, val in enumerate(nonattention)
+            if idx < l and idx % ckpt.every_n_layers != 0
+        ]
+        ckpt_attn_work = [
+            val
+            for idx, val in enumerate(attention_working_per_block)
+            if idx < l and idx % ckpt.every_n_layers == 0
+        ] + attention_working_per_block[l:]
+        unckpt_attn_work = [
+            val
+            for idx, val in enumerate(attention_working_per_block)
+            if idx < l and idx % ckpt.every_n_layers != 0
+        ]
         activations = (
-            (l + model.mtp_heads + 1) * 4 * b * t * d
-            + max(nonattention)
+            (ckpt_count + model.mtp_heads + 1) * 4 * b * t * d
+            + sum(unckpt_nonattn)
+            + (max(ckpt_nonattn) if ckpt_nonattn else 0)
             + logits_and_memory
         )
-        attention_working = max(attention_working_per_block)
+        attention_working = sum(unckpt_attn_work) + (
+            max(ckpt_attn_work) if ckpt_attn_work else 0
+        )
     else:
         activations = sum(nonattention) + logits_and_memory
         attention_working = sum(attention_working_per_block)

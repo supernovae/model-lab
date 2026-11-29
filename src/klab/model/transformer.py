@@ -297,6 +297,7 @@ class DenseLM(nn.Module):
         self._recomputation_strategy: Literal[
             "transformer_block", "transformer_block_and_attention", "ffn_only"
         ] = "transformer_block"
+        self._recomputation_every_n_layers: int = 1
         # Called before every block runs, including its recomputation during
         # backward. Training uses it to stop an update that outgrows the device.
         self.before_block: Callable[[], None] | None = None
@@ -370,6 +371,7 @@ class DenseLM(nn.Module):
             "transformer_block", "transformer_block_and_attention", "ffn_only"
         ]
         | None = None,
+        activation_checkpointing_every_n_layers: int | None = None,
         diagnostics: Literal["scalar", "full"] = "scalar",
         return_hidden: bool = False,
         position_mask: Tensor | None = None,
@@ -388,6 +390,13 @@ class DenseLM(nn.Module):
             if activation_checkpointing_strategy is None
             else activation_checkpointing_strategy
         )
+        every_n = (
+            self._recomputation_every_n_layers
+            if activation_checkpointing_every_n_layers is None
+            else activation_checkpointing_every_n_layers
+        )
+        if every_n < 1:
+            raise ValueError("activation_checkpointing_every_n_layers must be >= 1")
         x = self.embedding(input_ids)
         if self.role_embedding is not None:
             if role_ids is None:
@@ -406,7 +415,13 @@ class DenseLM(nn.Module):
         for block_index, block in enumerate(self.blocks):
             if self.before_block is not None:
                 self.before_block()
-            if activation_checkpointing and self.training and torch.is_grad_enabled():
+            checkpoint_block = (
+                activation_checkpointing
+                and (block_index % every_n == 0)
+                and self.training
+                and torch.is_grad_enabled()
+            )
+            if checkpoint_block:
                 if strategy == "ffn_only":
                     self._forward_block_calls += 1
 
@@ -576,6 +591,22 @@ class DenseLM(nn.Module):
                     result[f"engram/{name}"] = torch.stack(
                         [getattr(item, name) for item in diagnostics]
                     ).mean()
+        tiered_store = getattr(self, "_tiered_nvme_engram_store", None)
+        if tiered_store is not None:
+            hits = float(tiered_store.hot_cache_hits)
+            misses = float(tiered_store.hot_cache_misses)
+            total_reqs = hits + misses
+            hit_rate = hits / total_reqs if total_reqs > 0.0 else 1.0
+            touched_frac = tiered_store.touched_row_fraction()
+            result["engram/tiered_hot_cache_hit_rate"] = torch.tensor(
+                hit_rate, dtype=torch.float32
+            )
+            result["engram/tiered_touched_row_fraction"] = torch.tensor(
+                touched_frac, dtype=torch.float32
+            )
+            result["engram/tiered_step_count"] = torch.tensor(
+                float(tiered_store.step_count), dtype=torch.float32
+            )
         for index, block in enumerate(self.blocks):
             for slot, module in (("ffn", block.ffn), ("attention", block.attention)):
                 if not _offers(module, "metric_tensors"):

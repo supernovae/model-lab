@@ -208,12 +208,16 @@ runtime:
     activation_checkpointing:
       enabled: true
       strategy: transformer_block
+      every_n_layers: 1
 ```
 
-Each decoder block keeps only its input during forward and runs again during
-backward. This cuts retained activations for extra compute; it does not reduce
-weights, gradients or optimizer state. `recompute/block_call_ratio` counts the
-extra block calls. MLX supports it too.
+Each checkpointed decoder block keeps only its input during forward and runs
+again during backward. Setting `every_n_layers: 2` (or higher) selectively
+checkpoints every $N$-th block—halving recomputation FLOPs when partial
+activation savings already fit the device memory ceiling. This cuts retained
+activations for extra compute; it does not reduce weights, gradients or
+optimizer state. `recompute/block_call_ratio` counts the extra block calls. MLX
+supports `enabled: true` too.
 
 `strategy: ffn_only` leaves each block's attention sub-block outside
 `torch.utils.checkpoint` and wraps only its feed-forward sub-block (`SwiGLU`,

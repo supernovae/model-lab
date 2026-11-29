@@ -34,6 +34,8 @@ _TOKEN_MEMORY_FIELDS = frozenset(
         "memory_hash_seed",
         "memory_token_mapping",
         "memory_padding_token_id",
+        "memory_boundary_token_ids",
+        "memory_skip_address_token_ids",
         "memory_independent_init",
         "memory_gate_transform",
         "memory_storage",
@@ -43,6 +45,7 @@ _TOKEN_MEMORY_FIELDS = frozenset(
         "memory_hot_cache_sizing_path",
         "memory_io_mode",
         "memory_prefetch_lookahead",
+        "memory_prefetch_workers",
     }
 )
 
