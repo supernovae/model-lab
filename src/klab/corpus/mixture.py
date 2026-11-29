@@ -988,7 +988,8 @@ def _schedule(
                 records = resumed["records"]
                 excluded_bytes = resumed["excluded_bytes"]
                 done = list(resumed["done"])
-            frontier.begin(index)
+            if not frontier.output_digests:
+                frontier.begin(index)
 
         commit_candidates = int(
             os.environ.get("KLAB_MIXTURE_COMMIT_CANDIDATES", "4096")
@@ -1043,6 +1044,7 @@ def _schedule(
                     outputs,
                     excluded,
                     index,
+                    len(done) == len(spec.target_quotas),
                 )
                 committed_at = time.monotonic()
                 committed = frontier.state["state"]
@@ -1150,7 +1152,8 @@ def _schedule(
         # A padded or stand-in tokenizer is encoded here, one text at a time.
         encoder = (
             encoders.enter_context(PreparationEncoder(tokenizer, max_workers=workers))
-            if getattr(tokenizer, "padding", None) is None
+            if len(done) < len(spec.target_quotas)
+            and getattr(tokenizer, "padding", None) is None
             and callable(getattr(tokenizer, "to_str", None))
             else None
         )
@@ -1271,11 +1274,16 @@ def _schedule(
             checkpoint(stratum, available, force=True)
         if frontier is None:
             for output_file in outputs.values():
-                output_file.seal()
-        else:
-            frontier.output_digests = {
+                output_file.offset = output_file.seal()["end"]
+        digests = (
+            frontier.output_digests
+            if frontier is not None and frontier.output_digests
+            else {
                 name: output_file.file_digest() for name, output_file in outputs.items()
             }
+        )
+        if frontier is not None:
+            frontier.output_digests = digests
         policy = receipt_policy(spec)
         summary = _RecordSummary(policy) if policy and reference_output else None
         schedule = (
@@ -1315,11 +1323,11 @@ def _schedule(
         },
         "train_tokens_format": "int32-le",
         "train_tokens_bytes": 4 * sum(totals.values()),
-        "train_records_sha256": outputs[TRAIN_RECORDS].whole.hexdigest(),
-        "train_records_bytes": (staging / TRAIN_RECORDS).stat().st_size,
+        "train_records_sha256": digests[TRAIN_RECORDS].sha256,
+        "train_records_bytes": digests[TRAIN_RECORDS].size,
     }
     if schedule is None:
-        receipt["train_tokens_sha256"] = outputs[TRAIN_TOKENS].whole.hexdigest()
+        receipt["train_tokens_sha256"] = digests[TRAIN_TOKENS].sha256
     else:
         receipt["token_schedule"] = schedule
     if spec.unique_train_content_floors is not None:
