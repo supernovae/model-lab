@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from contextlib import nullcontext
 from pathlib import Path
 
 import huggingface_hub
@@ -28,6 +29,7 @@ from klab.corpus import acquisition, wikimedia_ranges
 from klab.corpus.project import WikimediaDumpAcquisition, load_project
 from klab.corpus.release_verify import verification_settings, worker_count
 from klab.corpus.transport_budget import source_file_name
+from klab.training.manifest import sha256_file
 from klab.verification_proofs import verification_options
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
@@ -63,19 +65,32 @@ def synthetic_records(size: int, count: int) -> list[bytes]:
     ]
 
 
-def archive_body(records: list[bytes]) -> bytes:
-    buffer = io.BytesIO()
+def write_archive(
+    destination: Path, records: list[bytes], *, format: str, excluded_mib: int
+) -> None:
     with (
-        gzip.GzipFile(
-            fileobj=buffer, mode="wb", compresslevel=1, mtime=0
-        ) as compressed,
-        tarfile.open(fileobj=compressed, mode="w|") as archive,
+        destination.open("xb") as raw,
+        (
+            gzip.GzipFile(filename="", fileobj=raw, mode="wb", compresslevel=1, mtime=0)
+            if format == "tar.gz"
+            else nullcontext(raw)
+        ) as stream,
+        tarfile.open(fileobj=stream, mode="w|") as archive,
     ):
+        if excluded_mib:
+            excluded = tarfile.TarInfo("unselected.bin")
+            excluded.size = excluded_mib * MIB
+            # Write real bytes with a fixed, bounded buffer, including on ZFS.
+            block = random.Random(485).randbytes(MIB)
+            with tempfile.TemporaryFile(dir=destination.parent) as payload:
+                for _ in range(excluded_mib):
+                    payload.write(block)
+                payload.seek(0)
+                archive.addfile(excluded, payload)
         for index, record in enumerate(records, 1):
             member = tarfile.TarInfo(f"doc-{index:03d}.txt")
             member.size = len(record)
             archive.addfile(member, io.BytesIO(record))
-    return buffer.getvalue()
 
 
 def wiki_xml(records: list[bytes], dbname: str) -> bytes:
@@ -152,6 +167,8 @@ def fixture(
     pages_per_member: int | None = None,
     selected_pages: int | None = None,
     range_body_sizes: list[int] | None = None,
+    archive_format: str = "tar.gz",
+    archive_excluded_mib: int = 0,
 ):
     records = synthetic_records(size, 256 if kind in CASES[:3] else 64)
     site = "https://fixture.example"
@@ -159,14 +176,21 @@ def fixture(
     bodies: dict[str, bytes | Path] = {}
     hub_calls: list[str] = []
     if kind == "archive":
-        uri = f"{site}/documents.tar.gz"
-        body = bodies[uri] = archive_body(records)
+        name = f"documents.{archive_format}"
+        uri = f"{site}/{name}"
+        body = bodies[uri] = root / name
+        write_archive(
+            body, records, format=archive_format, excluded_mib=archive_excluded_mib
+        )
         spec = {
-            "expected_sha256": hashlib.sha256(body).hexdigest(),
-            "format": "tar.gz",
+            "expected_sha256": sha256_file(body),
+            "format": archive_format,
             "include": ["*.txt"],
-            "max_archive_bytes": len(body),
-            "max_expanded_bytes": size + len(records) * 2048 + 16384,
+            "max_archive_bytes": body.stat().st_size,
+            "max_expanded_bytes": size
+            + archive_excluded_mib * MIB
+            + len(records) * 2048
+            + 16384,
             "max_members": len(records),
             "max_member_bytes": len(records[0]),
             "max_bytes": size,
@@ -281,7 +305,9 @@ def fixture(
         uri=uri,
         license=license_id,
     )
-    return load_project(recipe), http_calls, hub_calls, len(bodies.get(uri, b""))
+    body = bodies.get(uri, b"")
+    body_size = body.stat().st_size if isinstance(body, Path) else len(body)
+    return load_project(recipe), http_calls, hub_calls, body_size
 
 
 def retained_wikimedia_fixture(recipe, inputs, patch):
@@ -339,6 +365,8 @@ def benchmark(
     inputs: Path | None,
     interrupt_after: int,
     drop_replay_cache: bool,
+    archive_format: str,
+    archive_excluded_mib: int,
 ) -> None:
     with pytest.MonkeyPatch.context() as patch:
         indexed = interruption in INDEXED_INTERRUPTS
@@ -355,6 +383,8 @@ def benchmark(
                 ),
                 selected_pages=selected_pages,
                 range_body_sizes=range_body_sizes,
+                archive_format=archive_format,
+                archive_excluded_mib=archive_excluded_mib,
             )
         else:
             project, http, retained_bodies = retained_wikimedia_fixture(
@@ -521,6 +551,8 @@ def benchmark(
                         cold_first_member.append(first)
                         cold_entry = cold_lock["sources"][source.id]
                     if interruption in COPY_INTERRUPTS or interruption == "mid-xml":
+                        if drop_replay_cache and kind == "archive":
+                            advise_drop([root / f"documents.{archive_format}"])
                         before = io_counters()
                         started = time.perf_counter()
                         cold_lock = acquisition.acquire(project, trial_root / "cold")
@@ -646,6 +678,10 @@ def benchmark(
                 json.dumps(
                     {
                         "adapter": kind,
+                        "archive_format": archive_format if kind == "archive" else None,
+                        "archive_excluded_bytes": (
+                            archive_excluded_mib * MIB if kind == "archive" else None
+                        ),
                         "interruption": interruption,
                         "warm_transport_cache": cached,
                         "worker_limit": worker_count(),
@@ -728,6 +764,15 @@ def main() -> None:
         "--trials", type=int, choices=range(1, 11), default=3, metavar="1..10"
     )
     parser.add_argument("--scratch-dir", type=Path, default=None)
+    parser.add_argument("--archive-format", choices=("tar", "tar.gz"), default="tar.gz")
+    parser.add_argument(
+        "--archive-excluded-mib",
+        type=int,
+        choices=range(2049),
+        default=0,
+        metavar="0..2048",
+        help="Add one unselected member of this size to a plain TAR fixture",
+    )
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--wikimedia-prefetch-bytes", type=int, default=0)
     parser.add_argument("--wikimedia-parse-bytes", type=int, default=0)
@@ -775,6 +820,12 @@ def main() -> None:
     kinds = args.adapter or allowed
     if any(kind not in allowed for kind in kinds):
         parser.error("--interrupt-at requires an eligible adapter")
+    if args.archive_excluded_mib and (
+        args.archive_format != "tar" or tuple(kinds) != ("archive",)
+    ):
+        parser.error(
+            "--archive-excluded-mib requires --adapter archive --archive-format tar"
+        )
     if args.selected_pages is not None and args.interrupt_at not in INDEXED_INTERRUPTS:
         parser.error("--selected-pages requires an indexed interruption case")
     if args.interrupt_after < 1 or (
@@ -792,10 +843,11 @@ def main() -> None:
             "a retained recipe requires an indexed case and sets its own limits"
         )
     if args.advise_drop_replay_cache and (
-        args.wikimedia_recipe is None or not hasattr(os, "posix_fadvise")
+        (args.wikimedia_recipe is None and tuple(kinds) != ("archive",))
+        or not hasattr(os, "posix_fadvise")
     ):
         parser.error(
-            "--advise-drop-replay-cache requires retained inputs and posix_fadvise"
+            "--advise-drop-replay-cache requires an archive or retained dump and posix_fadvise"
         )
     if (
         args.workers < 1
@@ -829,6 +881,8 @@ def main() -> None:
                 args.wikimedia_input_dir,
                 args.interrupt_after,
                 args.advise_drop_replay_cache,
+                args.archive_format,
+                args.archive_excluded_mib,
             )
 
 

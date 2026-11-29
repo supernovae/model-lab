@@ -777,9 +777,49 @@ cold audit read the published files and matched the acquisition lock.
 On the 64 MiB synthetic tar fixture, three retries reused the same 128
 members and 32 MiB of output with zero requests. The no-cache median was
 0.258 s, with the same snapshot identity as acquisition without a stop.
-Gzip still has to decode earlier input. ZIP can skip opening reused members.
+Gzip still has to decode earlier input. Plain TAR can seek over unneeded
+payloads and ZIP can skip opening reused members.
 Interrupted members and completed files in the uncommitted group are the
 remaining rewrite unit.
+
+##### Seeking over plain TAR payloads
+
+A 1.141 GB archive fixture had a 1 GiB excluded member followed by 256
+selected files totaling 64 MiB. The benchmark stopped after writing 129
+files, with 128 committed. Both retries reused the verified body and 128
+files, made zero HTTP requests, and matched the clean inventory digest.
+The excluded bytes still count toward the expansion limit. Peak private
+staging was 1.21 GB in both revisions.
+
+| Storage | Retry time before → after | Logical reads before → after |
+| --- | ---: | ---: |
+| NVMe ext4 | 1.83 → 0.90 s | 1.145 GB → 39.14 MB |
+| Rotational ZFS | 4.17 → 3.75 s | 1.145 GB → 39.14 MB |
+
+Each row is one pair with file-cache eviction requested and no transport
+cache. NVMe device reads fell from 1.141 GB to 35.54 MB. ZFS reported zero
+device reads through the process counters for both runs, so its result
+establishes logical I/O savings. Logical writes were about 33.7 MB on
+both filesystems. Fresh NVMe acquisition read 2.282 → 1.209 GB logically,
+including delivery of the full pinned body by the fixture. Fresh wall
+times varied across runs that included body delivery and staging.
+
+On the 118 MB uncompressed form of the retained CPython source, retry
+read 120.31 → 30.30 MB logically and took 0.79 → 0.66 s. The gzip form
+still read 33.42 MB and took 0.93 s in each revision. These warm observations
+selected the same 325 files and matched their inventory digest.
+
+In a separate gzip fixture with 300,325 headers and 325 selected files,
+peak process RSS across clean acquisition, interruption and retry fell
+from 219 to 88 MiB. Both revisions produced the same inventory and read
+about 4.93 MB logically on retry. The fixture isolates retention of parsed
+headers while preserving the sequential decompression cost.
+
+```sh
+uv run --locked --no-sync python tools/benchmark_acquisition_replay.py \
+  --adapter archive --archive-format tar --archive-excluded-mib 1024 \
+  --size-mib 64 --interrupt-at mid-selection --advise-drop-replay-cache --trials 1
+```
 
 Archive snapshots can be reused after upgrading. Affected verification
 receipts refresh on use. Completed-local-preparation workflows can finish

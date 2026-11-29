@@ -2985,22 +2985,37 @@ def _resume_pinned_body(
     )
 
 
-class _CountedStream:
-    """Bound the bytes an archive decompressor returns, before tar parses them."""
+class _BoundedTarInput:
+    """Charge the archive extent traversed, including forward seeks."""
 
-    def __init__(self, stream: Any, limit: int, resources: _AcquisitionResources):
+    def __init__(self, stream: BinaryIO, limit: int, resources: _AcquisitionResources):
         self.stream = stream
         self.limit = limit
-        self.size = 0
+        self.position = 0
         self.resources = resources
 
-    def read(self, size: int = -1) -> bytes:
-        chunk = self.stream.read(min(1024 * 1024, size if size >= 0 else 1024 * 1024))
-        self.size += len(chunk)
-        self.resources.expanded = self.size
-        if self.size > self.limit:
-            raise ValueError("archive expanded bytes exceed max_expanded_bytes")
+    def read(self, size: int) -> bytes:
+        if size < 0:
+            raise ValueError("archive tar read size must be nonnegative")
+        remaining = self.limit - self.position
+        chunk = self.stream.read(min(remaining + 1, size))
+        self._advance(self.position + len(chunk))
         return chunk
+
+    def tell(self) -> int:
+        return self.position
+
+    def seek(self, offset: int) -> int:
+        if offset < self.position:
+            raise ValueError("archive tar cursor moves backward")
+        self._advance(offset)
+        return self.stream.seek(offset)
+
+    def _advance(self, offset: int) -> None:
+        if offset > self.limit:
+            raise ValueError("archive expanded bytes exceed max_expanded_bytes")
+        self.position = offset
+        self.resources.expanded = offset
 
 
 def _archive_member(name: str) -> str | None:
@@ -3152,10 +3167,21 @@ def _acquire_archive(
                         partial(archive.open, info), member, info.file_size, limit
                     )
         else:
-            with body.open("rb") as raw:
-                stream = gzip.GzipFile(fileobj=raw) if spec.format == "tar.gz" else raw
-                counted = _CountedStream(stream, spec.max_expanded_bytes, resources)
-                with tarfile.open(fileobj=counted, mode="r|") as archive:
+            compressed = spec.format == "tar.gz"
+            with (
+                body.open(
+                    "rb", buffering=-1 if compressed else tarfile.RECORDSIZE
+                ) as raw,
+                (
+                    gzip.GzipFile(fileobj=raw, mode="rb")
+                    if compressed
+                    else nullcontext(raw)
+                ) as stream,
+            ):
+                counted = _BoundedTarInput(stream, spec.max_expanded_bytes, resources)
+                with tarfile.open(
+                    fileobj=counted, mode="r|" if compressed else "r:", stream=True
+                ) as archive:
                     for info in archive:
                         scanned += 1
                         member = _archive_member(info.name)
