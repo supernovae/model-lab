@@ -21,9 +21,9 @@ from klab.corpus.admission_inspection_cache import (
     unchanged,
 )
 from klab.corpus.build_outputs import (
+    ADMISSION_COPY,
     publish_staging,
     rights_file_entry,
-    stage_declared_inputs,
 )
 from klab.corpus.completed_build_inputs import (
     materialize_admission,
@@ -46,7 +46,8 @@ from klab.corpus.split_runs import (
     checkpoint_stamp,
 )
 from klab.corpus.streaming_build_rows import StreamBuildRows
-from klab.corpus.view_checkpoints import ViewCheckpoints
+from klab.corpus.view_checkpoints import ViewCheckpoints, ViewFileDigest
+from klab.owned_copy import owned_copy
 from klab.result_publication import sync_directory
 from klab.safe_io import symlinked
 from klab.training.manifest import sha256_file
@@ -201,8 +202,12 @@ def _build_completed(project, root, workspace):
         ],
     ]
     assignment = project.splits.model_dump(mode="json").get("assignment_file")
+    assignment_path = None
     if assignment is not None:
-        inputs.append(split.parent / ("assignments-" + assignment["sha256"] + ".jsonl"))
+        assignment_path = split.parent / (
+            "assignments-" + assignment["sha256"] + ".jsonl"
+        )
+        inputs.append(assignment_path)
     producer_implementation = _producer()
     invocation = {
         "producer": producer_implementation,
@@ -353,11 +358,18 @@ def _build_completed(project, root, workspace):
     for name in stages.reused:
         progress.record("reused_" + name.replace("-", "_"))
 
+    family = families["files"][0]
+    controls = {
+        ADMISSION_COPY: (
+            admission_path,
+            project.release.record_admission.sha256.lower(),
+        ),
+        "family-inventory.jsonl": (Path(family["path"]), family["sha256"]),
+    }
+    if assignment_path is not None:
+        controls[assignment_path.name] = (assignment_path, assignment["sha256"])
+
     def emit(staging, checkpoints):
-        stage_declared_inputs(project, staging, admission_path, resume=True)
-        shutil.copyfile(
-            families["files"][0]["path"], staging / "family-inventory.jsonl"
-        )
         _emit_build(
             connection=None,
             staging=staging,
@@ -384,10 +396,11 @@ def _build_completed(project, root, workspace):
             *rendered_sources,
             *ordered.assigned["files"],
             *ordered.deduplicated["files"],
-            *families["files"],
         )
     ]
-    _publish_completed_views(stages, target, input_files, emit, progress)
+    _publish_completed_views(
+        stages, target, input_files, emit, progress, controls=controls
+    )
     invocation_cache.publish(
         "completed-build-invocation",
         invocation,
@@ -412,13 +425,77 @@ def _clean_completed_views(stages):
         shutil.rmtree(view_root)
 
 
-def _publish_completed_views(stages, target, input_files, emit, progress):
+class _CompletedViewCheckpoints(ViewCheckpoints):
+    """Hand independently authenticated control copies to the shared manifest writer."""
+
+    def __init__(self, root, identity, controls):
+        super().__init__(root, identity)
+        self.controls = controls
+
+    def file_digests(self):
+        return {**super().file_digests(), **self.controls}
+
+
+def _stage_completed_controls(staging, view_root, identity, controls, cache, progress):
+    """Copy and verify missing controls; reuse each intact copy by generation."""
+    scratch = view_root / "control-transfer"
+    if symlinked(scratch):
+        raise ValueError("symlinked completed control transfer directory")
+    # Copy temporaries stay outside the build inventory, including after SIGKILL.
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    cache.directory = view_root / "control-seals"
+    kind = "completed-build-control"
+    limit = 16 * 1024
+    digests = {}
+    for name, (source, expected) in controls.items():
+        target = staging / name
+        if symlinked(target) or (target.exists() and not target.is_file()):
+            raise ValueError(f"unsafe staged build control: {target}")
+        binding = {"views": identity, "member": name, "sha256": expected}
+        target_key = str(target.absolute())
+        prior = cache.load(kind, binding, limit=limit)
+        if prior is not None and (stamp := prior[1].get(target_key)):
+            generation = tuple(tuple(row) for row in stamp)
+            size = generation[0][4]
+            digests[name] = ViewFileDigest(expected, size, generation)
+            progress.update(input_bytes_reused=size)
+            progress.record("reused_completed_build_control")
+            continue
+
+        transfer = scratch / name
+        copied = owned_copy(source, transfer, expected_sha256=expected)
+        os.replace(transfer, target)
+        generation = artifact_fingerprint(target)
+        # Rename can change ctime. The verified copy's inode and content stamp
+        # must match the final staged member.
+        if generation[0][1:-1] != copied.proof.fingerprint[:-1]:
+            raise ValueError(
+                f"completed build control changed during staging: {target}"
+            )
+        sync_directory(staging)
+        cache.publish(
+            kind,
+            binding,
+            {},
+            {target_key: [list(row) for row in generation]},
+            limit=limit,
+        )
+        if not cache.writable:
+            progress.record("completed_build_control_proof_unavailable")
+        digests[name] = ViewFileDigest(expected, copied.logical_bytes, generation)
+        progress.update(input_bytes=copied.logical_bytes)
+        progress.record("staged_completed_build_control")
+    return digests
+
+
+def _publish_completed_views(stages, target, input_files, emit, progress, *, controls):
     view_root = stages.root / "view-emission"
     staging = view_root / "build"
     if symlinked(staging) or symlinked(target):
         raise ValueError("symlinked completed build output")
     inputs = stages.request["inputs"]
-    views = capture(input_files)
+    views = capture([*input_files, *(path for path, _ in controls.values())])
     binding = {"build_path": str(target), "views": canonical_digest(views)}
     kind = "completed-build-ready"
     limit = 4 * 1024**2
@@ -443,18 +520,26 @@ def _publish_completed_views(stages, target, input_files, emit, progress):
             progress.record("recovered_completed_build_publication")
             return ready[0]["result"]
 
-        if (
+        reused = (
             ready is not None
             and staging.is_dir()
             and _build_members(staging) == ready[0]["members"]
-        ):
+        )
+        if reused:
             payload = ready[0]
             progress.record("reused_completed_build_views")
         else:
             staging.mkdir(parents=True, exist_ok=True)
             (staging / "build.json").unlink(missing_ok=True)
+            progress.update(phase="staging_build_controls")
+            identity = canonical_digest(binding)
+            control_digests = _stage_completed_controls(
+                staging, view_root, identity, controls, copy(stages.cache), progress
+            )
             progress.update(phase="writing_views")
-            emit(staging, ViewCheckpoints(view_root, canonical_digest(binding)))
+            emit(
+                staging, _CompletedViewCheckpoints(view_root, identity, control_digests)
+            )
             manifest_path = staging / "build.json"
             manifest = _small(manifest_path)
             outputs = [
@@ -492,7 +577,7 @@ def _publish_completed_views(stages, target, input_files, emit, progress):
                     progress.record("completed_build_ready_proof_unavailable")
 
         progress.update(phase="publishing")
-        publish_staging(staging, target, before_rename=seal)
+        publish_staging(staging, target, before_rename=seal, already_synced=reused)
         return payload["result"]
 
     stages.phase(_PHASE, publish)
