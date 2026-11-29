@@ -10,15 +10,22 @@ import struct
 import tempfile
 from array import array
 from collections.abc import Iterable, Iterator
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from functools import partial
+from itertools import batched
 from itertools import chain as iter_chain
 from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import quote
 
 from klab.canonical import canonical_json
-from klab.corpus.dedup_policy import Member, describe_failure, find_root, resolve_group
+from klab.corpus.dedup_policy import (
+    GroupAccumulator,
+    Member,
+    describe_failure,
+    find_root,
+    resolve_group,
+)
 from klab.corpus.native_index import DEDUP_SCHEMA
 from klab.corpus.progress import BuildProgress
 from klab.corpus.shards import range_file_identity
@@ -92,62 +99,128 @@ def _duplicate_diagnostics(
 _DEDUP_WINDOW_KEYS = 100_000
 _DEDUP_WINDOW_BYTES = 64 * 1024**2
 _DEDUP_GROUP_ROWS = 4096
+_DEDUP_GROUP_CHECKPOINT_ROWS = 100_000
 _DEDUP_LINK = struct.Struct("<I")
 _DEDUP_LINK_HEADER = struct.Struct("<III")
+_LARGE_GROUP_MEMBER = struct.Struct("<I?")
+_LARGE_GROUP_RESULT = struct.Struct("<I?")
 
 
-def _link_numbers(stream: BinaryIO, count: int, journal=None) -> Iterator[int]:
-    """Read or copy one bounded binary member list as it is consumed."""
+def _read_group_records(stream, count: int, layout: struct.Struct):
+    """Read one binary group in bounded batches."""
     while count:
         batch = min(count, _DEDUP_GROUP_ROWS)
-        raw = stream.read(batch * _DEDUP_LINK.size)
-        if len(raw) != batch * _DEDUP_LINK.size:
+        length = batch * layout.size
+        raw = stream.read(length)
+        if len(raw) != length:
             raise ValueError("truncated duplicate group link journal")
-        if journal is not None:
-            journal.write(raw)
-        yield from struct.unpack(f"<{batch}I", raw)
+        yield from layout.iter_unpack(raw)
         count -= batch
 
 
+def _replay_large_links(stream, count: int, apply) -> None:
+    # The result follows the member records so the committed prefix is never patched.
+    first = stream.tell()
+    stream.seek(count * _LARGE_GROUP_MEMBER.size, os.SEEK_CUR)
+    representative, contaminated = _LARGE_GROUP_RESULT.unpack(
+        stream.read(_LARGE_GROUP_RESULT.size)
+    )
+    end = stream.tell()
+    stream.seek(first)
+    apply(
+        representative,
+        contaminated,
+        _read_group_records(stream, count, _LARGE_GROUP_MEMBER),
+        count,
+    )
+    stream.seek(end)
+
+
 def _write_large_duplicate_group(
-    rows, method, digest, policy, target, links, connection, apply, reject, scratch
+    rows,
+    method,
+    digest,
+    policy,
+    target,
+    output,
+    links,
+    connection,
+    apply,
+    reject,
+    scratch,
+    *,
+    members: int,
+    saved: dict | None,
+    commit,
 ):
-    """Write an oversized audit record and its links without holding the group."""
+    """Append a canonical group and its compact links at the saved member cursor."""
     chain = policy.resolution == "chain_smallest_id"
-    target.write(b'{"method":' + canonical_json(method) + b',"origins":[')
+    count = saved["count"] if saved is not None else 0
+    sample = list(saved["sample"]) if saved is not None else []
+    resolver = GroupAccumulator(
+        method, policy, state=saved["policy"] if saved is not None else None
+    )
     with (
-        tempfile.TemporaryFile(dir=scratch) as other,
-        tempfile.TemporaryFile(dir=scratch) as train,
-    ):
-        batch = []
-        sample = []
-        count = train_count = 0
+        nullcontext(links.stream)
+        if links is not None
+        else tempfile.TemporaryFile(dir=scratch)
+    ) as stream:
+        journal = links if links is not None else stream
+        if saved is None:
+            links_start = stream.tell()
+            target.write(b'{"method":' + canonical_json(method) + b',"origins":[')
+            # No ordinary members denotes a large frame with a trailing result.
+            journal.write(_DEDUP_LINK_HEADER.pack(0, 0, members))
+        else:
+            links_start = saved["links_start"]
+            if stream.tell() != (
+                links_start + _DEDUP_LINK_HEADER.size + count * _LARGE_GROUP_MEMBER.size
+            ):
+                raise ValueError("dedup partial group and link cursor disagree")
 
-        def write_ids():
-            if batch:
-                if count > len(batch):
-                    target.write(b",")
-                target.write(canonical_json(batch)[1:-1])
-                batch.clear()
+        last_count = count
+        last_bytes = output.tell() + stream.tell()
+        for batch in batched(rows, _DEDUP_GROUP_ROWS):
+            resolver.consume(
+                Member(identifier, split, rank, kind, signature)
+                for _, identifier, split, rank, kind, signature in batch
+            )
+            ids = [row[1] for row in batch]
+            if count:
+                target.write(b",")
+            target.write(canonical_json(ids)[1:-1])
+            if len(sample) < 5:
+                sample.extend(ids[: 5 - len(sample)])
+            journal.write(
+                b"".join(
+                    _LARGE_GROUP_MEMBER.pack(number, chain and split == "train")
+                    for number, _, split, *_ in batch
+                )
+            )
+            count += len(batch)
+            if (
+                commit is not None
+                and count < members
+                and (
+                    count - last_count >= _DEDUP_GROUP_CHECKPOINT_ROWS
+                    or output.tell() + stream.tell() - last_bytes >= _DEDUP_WINDOW_BYTES
+                )
+            ):
+                commit(
+                    {
+                        "count": count,
+                        "after_id": ids[-1],
+                        "policy": resolver.checkpoint(),
+                        "sample": sample,
+                        "links_start": links_start,
+                    }
+                )
+                last_count = count
+                last_bytes = output.tell() + stream.tell()
+        if count != members:
+            raise ValueError("duplicate group membership differs from the index")
 
-        def members():
-            nonlocal count, train_count
-            for number, identifier, split, rank, kind, signature in rows:
-                count += 1
-                batch.append(identifier)
-                if len(batch) == _DEDUP_GROUP_ROWS:
-                    write_ids()
-                if len(sample) < 5:
-                    sample.append(identifier)
-                if chain and split == "train":
-                    train.write(_DEDUP_LINK.pack(number))
-                    train_count += 1
-                else:
-                    other.write(_DEDUP_LINK.pack(number))
-                yield Member(identifier, split, rank, kind, signature)
-
-        group = resolve_group(method, members(), policy)
-        write_ids()
+        group = resolver.result()
         target.write(
             b'],"representative":'
             + canonical_json(group.representative)
@@ -159,25 +232,21 @@ def _write_large_duplicate_group(
         )
         if group.error:
             reject(group, sample, count)
-        train_links = train_count if group.contaminated else 0
-        if links is not None:
-            number = 0
-            if chain:
-                number = connection.execute(
-                    "SELECT document_number FROM dedup WHERE document_id=?",
-                    (group.representative,),
-                ).fetchone()[0]
-            links.write(
-                _DEDUP_LINK_HEADER.pack(number, count - train_links, train_links)
-            )
-        other.seek(0)
-        train.seek(0)
-        ordinary = _link_numbers(other, count - train_count, links)
-        trainees = _link_numbers(train, train_count, links)
-        if not train_links:
-            ordinary = iter_chain(ordinary, trainees)
-            trainees = ()
-        apply(group.representative, ordinary, trainees, count)
+        representative = (
+            connection.execute(
+                "SELECT document_number FROM dedup WHERE document_id=?",
+                (group.representative,),
+            ).fetchone()[0]
+            if chain
+            else 0
+        )
+        journal.write(_LARGE_GROUP_RESULT.pack(representative, group.contaminated))
+        if commit is not None and (saved is not None or last_count):
+            # The audit and links are complete; the decisions table is disposable.
+            commit(None)
+        stream.flush()
+        stream.seek(links_start + _DEDUP_LINK_HEADER.size)
+        _replay_large_links(stream, members, apply)
 
 
 def _duplicate_key_bounds(connection, method, after):
@@ -419,21 +488,25 @@ def _resolve_duplicate_groups(
         "SELECT x.document_number,x.document_id,x.split,x.source_rank,"
         "x.document_kind,x.rights_signature FROM origins o "
         "JOIN dedup x ON x.document_number=o.document_number "
-        "WHERE o.method=? AND o.origin=? ORDER BY x.document_id"
+        "WHERE o.method=? AND o.origin=?"
     )
     groups = 0
+    link_minimum = (
+        "UPDATE dedup SET representative_id=MIN(representative_id,?) "
+        "WHERE document_number=?"
+    )
+    link_heldout = "UPDATE dedup SET representative_id=? WHERE document_number=?"
 
     def apply(representative, linked, train, count):
         nonlocal groups
         if chain:
             connection.executemany(
-                "UPDATE dedup SET "
-                "representative_id=MIN(representative_id,?) WHERE document_number=?",
+                link_minimum,
                 ((representative, number) for number in linked),
             )
             if train:
                 connection.executemany(
-                    "UPDATE dedup SET representative_id=? WHERE document_number=?",
+                    link_heldout,
                     ((representative, number) for number in train),
                 )
         else:
@@ -442,6 +515,38 @@ def _resolve_duplicate_groups(
             first = find_root(parents, next(members))
             for number in members:
                 parents[find_root(parents, number)] = first
+        groups += 1
+        progress.update(documents=count)
+
+    def representative_id(number):
+        return connection.execute(
+            "SELECT document_id FROM dedup WHERE document_number=?", (number,)
+        ).fetchone()[0]
+
+    def apply_large(number, contaminated, members, count):
+        nonlocal groups
+        if not chain:
+            apply(None, (ordinal for ordinal, _ in members), (), count)
+            return
+        representative = representative_id(number)
+        if contaminated:
+            # A document appears once in a group, so the two disjoint updates
+            # may be batched without depending on their relative order.
+            for batch in batched(members, _DEDUP_GROUP_ROWS):
+                ordinary = [
+                    (representative, ordinal) for ordinal, train in batch if not train
+                ]
+                heldout = [
+                    (representative, ordinal) for ordinal, train in batch if train
+                ]
+                if ordinary:
+                    connection.executemany(link_minimum, ordinary)
+                if heldout:
+                    connection.executemany(link_heldout, heldout)
+        else:
+            connection.executemany(
+                link_minimum, ((representative, ordinal) for ordinal, _ in members)
+            )
         groups += 1
         progress.update(documents=count)
 
@@ -462,7 +567,7 @@ def _resolve_duplicate_groups(
     with ExitStack() as stack:
         output = stack.enter_context(report_path.open("a+b" if checkpoints else "wb"))
         links = None
-        first_method, after = 0, None
+        first_method, after, active = 0, None, None
         if checkpoints is not None:
             links_stream = stack.enter_context(
                 report_path.with_name("links.bin").open("a+b")
@@ -479,32 +584,28 @@ def _resolve_duplicate_groups(
                     if state["after"] is not None
                     else None
                 )
+                active = state.get("group")
                 progress.record("reused_dedup_group_windows")
                 links_stream.seek(0)
                 for _ in range(state["groups"]):
                     number, linked, train = _DEDUP_LINK_HEADER.unpack(
                         links_stream.read(_DEDUP_LINK_HEADER.size)
                     )
-                    representative = None
-                    if chain:
-                        representative = connection.execute(
-                            "SELECT document_id FROM dedup WHERE document_number=?",
-                            (number,),
-                        ).fetchone()[0]
+                    if linked == 0:
+                        _replay_large_links(links_stream, train, apply_large)
+                        continue
+                    representative = representative_id(number) if chain else None
                     count = linked + train
-                    if count <= _DEDUP_GROUP_ROWS:
-                        numbers = struct.unpack(
-                            f"<{count}I", links_stream.read(count * _DEDUP_LINK.size)
+                    numbers = struct.unpack(
+                        f"<{count}I", links_stream.read(count * _DEDUP_LINK.size)
+                    )
+                    apply(representative, numbers[:linked], numbers[linked:], count)
+                if active is not None:
+                    if links_stream.tell() != active["links_start"]:
+                        raise ValueError(
+                            "dedup partial group and completed links disagree"
                         )
-                        apply(representative, numbers[:linked], numbers[linked:], count)
-                    else:
-                        apply(
-                            representative,
-                            _link_numbers(links_stream, linked),
-                            _link_numbers(links_stream, train) if train else (),
-                            count,
-                        )
-                if links_stream.read(1):
+                elif links_stream.read(1):
                     raise ValueError("dedup links and group report disagree")
                 output.seek(0, os.SEEK_END)
                 links_stream.seek(0, os.SEEK_END)
@@ -523,7 +624,41 @@ def _resolve_duplicate_groups(
                 )
             )
 
-        def scan(method, after, end):
+        def large_group(index, method, key, rows, saved=None):
+            def commit(state):
+                checkpoints.commit(
+                    {
+                        "method": index,
+                        "after": key.hex(),
+                        "groups": groups + (state is None),
+                        **({"group": state} if state is not None else {}),
+                    }
+                )
+
+            (count,) = connection.execute(
+                "SELECT members FROM duplicate_groups WHERE method=? AND origin=?",
+                (method, key),
+            ).fetchone()
+            _write_large_duplicate_group(
+                rows,
+                method,
+                hashlib.sha256(key).hexdigest()
+                if method == "canonical_origin"
+                else key.hex(),
+                policy,
+                target,
+                output,
+                links,
+                connection,
+                apply_large,
+                partial(reject, method, key),
+                report_path.parent,
+                members=count,
+                saved=saved,
+                commit=commit if checkpoints is not None else None,
+            )
+
+        def scan(index, method, after, end):
             needs_rights = method == "normalized" and policy.rights_conflict == "error"
             written = 0
             with (
@@ -531,29 +666,13 @@ def _resolve_duplicate_groups(
                 closing(_duplicate_keys(connection, method, after, end)) as keys,
             ):
                 for (key,) in keys:
-                    digest = (
-                        hashlib.sha256(key).hexdigest()
-                        if method == "canonical_origin"
-                        else key.hex()
-                    )
-                    rows = cursor.execute(members_query, (method, key)).fetchmany(
-                        _DEDUP_GROUP_ROWS + 1
-                    )
+                    rows = cursor.execute(
+                        members_query + " ORDER BY x.document_id", (method, key)
+                    ).fetchmany(_DEDUP_GROUP_ROWS + 1)
                     if len(rows) > _DEDUP_GROUP_ROWS:
                         report_start = output.tell()
                         links_start = links_stream.tell() if links is not None else 0
-                        _write_large_duplicate_group(
-                            iter_chain(rows, cursor),
-                            method,
-                            digest,
-                            policy,
-                            target,
-                            links,
-                            connection,
-                            apply,
-                            partial(reject, method, key),
-                            report_path.parent,
-                        )
+                        large_group(index, method, key, iter_chain(rows, cursor))
                         if links is not None:
                             written += output.tell() - report_start
                             written += links_stream.tell() - links_start
@@ -579,7 +698,11 @@ def _resolve_duplicate_groups(
                         canonical_json(
                             {
                                 "method": method,
-                                "sha256": digest,
+                                "sha256": (
+                                    hashlib.sha256(key).hexdigest()
+                                    if method == "canonical_origin"
+                                    else key.hex()
+                                ),
                                 "origins": ids,
                                 "splits": group.splits,
                                 "representative": group.representative,
@@ -619,11 +742,20 @@ def _resolve_duplicate_groups(
         for index in range(first_method, len(methods)):
             method = methods[index]
             if checkpoints is None:
-                scan(method, None, None)
+                scan(index, method, None, None)
                 continue
+            if active is not None:
+                progress.record("reused_dedup_group_members")
+                with closing(connection.cursor()) as cursor:
+                    rows = cursor.execute(
+                        members_query + " AND x.document_id>? ORDER BY x.document_id",
+                        (method, after, active["after_id"]),
+                    )
+                    large_group(index, method, after, rows, saved=active)
+                active = None
             while True:
                 end = _duplicate_key_bounds(connection, method, after)
-                after = scan(method, after, end)
+                after = scan(index, method, after, end)
                 checkpoints.commit(
                     {
                         "method": index if after is not None else index + 1,
