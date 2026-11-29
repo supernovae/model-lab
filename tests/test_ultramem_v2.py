@@ -737,10 +737,19 @@ def test_ultramem_v2_memory_parallel_gloo_and_cross_world_resume(
         eng1_from_2.close()
 
 
-def _shared_input_mp_worker(rank: int, world_size: int, port: int, queue: Any) -> None:
-    store = dist.TCPStore("127.0.0.1", port, world_size, is_master=(rank == 0))
-    dist.init_process_group("gloo", store=store, rank=rank, world_size=world_size)
+def _shared_input_mp_worker(
+    rank: int, world_size: int, store_path: str, queue: Any
+) -> None:
+    import os
+    import traceback
+
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    torch.set_num_threads(1)
+    initialized = False
     try:
+        store = dist.FileStore(store_path, world_size)
+        dist.init_process_group("gloo", store=store, rank=rank, world_size=world_size)
+        initialized = True
         torch.manual_seed(99)
         x = torch.randn(2, 4, 16, requires_grad=True)
         grad_y = torch.randn(2, 4, 16)
@@ -771,6 +780,7 @@ def _shared_input_mp_worker(rank: int, world_size: int, port: int, queue: Any) -
         ffn.pool.step_sparse_adagrad(0.05, 1, seed=7, stream_id=0)
         queue.put(
             (
+                "ok",
                 rank,
                 out.detach().clone(),
                 x.grad.detach().clone(),
@@ -780,11 +790,15 @@ def _shared_input_mp_worker(rank: int, world_size: int, port: int, queue: Any) -
                 ffn.pool.row_sum_sq[: ffn.pool.local_valid_rows].detach().clone(),
             )
         )
+    except BaseException:
+        queue.put(("err", rank, traceback.format_exc()))
+        raise
     finally:
-        dist.destroy_process_group()
+        if initialized:
+            dist.destroy_process_group()
 
 
-def test_ultramem_v2_shared_input_single_all_reduce_mp() -> None:
+def test_ultramem_v2_shared_input_single_all_reduce_mp(tmp_path: Path) -> None:
     """Shared-input memory parallelism uses one all_reduce on [B, T, value_dim] and matches 1-rank bit-identically."""
     params = UltraMemV2Params(
         num_heads=2,
@@ -806,24 +820,30 @@ def test_ultramem_v2_shared_input_single_all_reduce_mp() -> None:
     (out_ref * grad_y).sum().backward()
     ffn_ref.pool.step_sparse_adagrad(0.05, 1, seed=7, stream_id=0)
 
-    # Pick a free TCP port for gloo rendezvous
-    import socket
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-
+    store_path = str(tmp_path / "gloo_filestore")
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     procs = [
-        ctx.Process(target=_shared_input_mp_worker, args=(r, 2, port, q))
+        ctx.Process(target=_shared_input_mp_worker, args=(r, 2, store_path, q))
         for r in range(2)
     ]
     for p in procs:
         p.start()
-    results = {item[0]: item[1:] for item in (q.get(timeout=30), q.get(timeout=30))}
+    try:
+        items = [q.get(timeout=120), q.get(timeout=120)]
+    finally:
+        for p in procs:
+            p.join(timeout=30)
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+    results: dict[int, tuple[Any, ...]] = {}
+    for item in items:
+        status, rank = item[0], item[1]
+        if status != "ok":
+            raise AssertionError(f"worker rank {rank} failed:\n{item[2]}")
+        results[rank] = item[2:]
     for p in procs:
-        p.join(timeout=30)
         assert p.exitcode == 0
 
     out_0, gx_0, vals_0, sq_0 = results[0]
