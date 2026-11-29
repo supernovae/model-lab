@@ -8,7 +8,6 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable
 from contextlib import closing
 from itertools import zip_longest
 from pathlib import Path
@@ -33,6 +32,7 @@ from klab.corpus.jsonl_records import iter_jsonl_records, records_from_path
 from klab.corpus.project import (
     SPLITS,
     Project,
+    SplitDeclaration,
     project_path,
     source_declaration_payload,
 )
@@ -49,6 +49,7 @@ from klab.training.manifest import sha256_file
 from klab.verification_proofs import artifact_fingerprint, verification_options
 
 _WEIGHTS = (8, 1, 1)
+_FAMILY_COPY_WINDOW_BYTES = 512 * 1024**2
 
 
 def _sync_parents(path: Path, root: Path) -> None:
@@ -95,7 +96,6 @@ def publish_frozen_file(
     data: bytes | Path,
     *,
     work_root: Path | None = None,
-    before_publish: Callable[[], None] | None = None,
     expected_sha256: str | None = None,
 ) -> None:
     """Publish a frozen member once and retain its checked byte digest."""
@@ -125,8 +125,6 @@ def publish_frozen_file(
                 stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-            if before_publish is not None:
-                before_publish()
             generation = (
                 artifact_fingerprint(stream.fileno()) if expected_sha256 else None
             )
@@ -681,11 +679,9 @@ def _finalize_family_inventory(
     )
     receipt_path = frozen_splits.with_name(frozen_splits.stem + ".receipt.json")
     dependencies = capture([documents, candidate_path, frozen_splits, receipt_path])
-    _, receipt = load_split_bundle(frozen_splits)
+    split, receipt = load_split_bundle(frozen_splits)
     assert receipt is not None
-    if manifest["build_identity"]["split"] != yaml.safe_load(
-        frozen_splits.read_text(encoding="utf-8")
-    ):
+    if SplitDeclaration.model_validate(manifest["build_identity"]["split"]) != split:
         raise ValueError("family candidates differ from frozen release split")
     identity = canonical_digest(
         {
@@ -801,6 +797,50 @@ def _finalize_family_inventory(
     }
 
 
+def _export_completed_families(release, output, expected, dependencies):
+    source = release.member("family-inventory.jsonl")
+    inputs = {**dependencies, **capture([source])}
+    identity = canonical_digest(
+        {
+            "release": release.manifest["release_id"],
+            "family_sha256": expected,
+            "inputs": inputs,
+            "producer": implementation_digests(
+                "split_freeze.py", "inventory_writer.py", "view_checkpoints.py"
+            ),
+        }
+    )
+    with inventory_writer(output, identity, record_digest=True) as (
+        checkpoints,
+        view,
+        state,
+    ):
+        offset = state.get("offset", 0)
+        echo = current_settings().echo
+        if offset and echo is not None:
+            print(f"family inventory: reused {offset} copied bytes", file=echo)
+        if not state.get("complete"):
+            with source.open("rb") as stream:
+                stream.seek(offset)
+                pending = 0
+                while block := stream.read(
+                    min(1024**2, _FAMILY_COPY_WINDOW_BYTES - pending)
+                ):
+                    view.write(block)
+                    offset += len(block)
+                    pending += len(block)
+                    if pending == _FAMILY_COPY_WINDOW_BYTES:
+                        checkpoints.commit({"offset": offset})
+                        pending = 0
+            checkpoints.commit({"offset": offset, "complete": True})
+        if view.file_digest().sha256 != expected:
+            raise ValueError(
+                "retained family inventory digest differs before publication"
+            )
+        unchanged(inputs)
+        release.require_unchanged()
+
+
 def freeze_splits(
     project: Project,
     work_root: Path,
@@ -851,8 +891,6 @@ def _finalize_verified_inventory(
         )
     scope = local_scope(manifest)
     if scope is not None:
-        from klab.corpus.project import SplitDeclaration
-
         # The executed local build already joined the frozen candidates to each
         # rendered document, checked family isolation, and filtered native dedup.
         # Export that authenticated result instead of reconstructing a RowIndex.
@@ -870,25 +908,14 @@ def _finalize_verified_inventory(
         )
         if manifest["build_identity"]["split"] != split.model_dump(mode="json"):
             raise ValueError("family export split differs from completed build")
-        if output.exists() or output.is_symlink():
-            raise ValueError("final family inventory already exists")
         report = json.loads(release.member("report.json").read_bytes())
-
-        def before_publish():
-            unchanged(dependencies)
-            release.require_unchanged()
-
-        publish_frozen_file(
-            output,
-            release.member("family-inventory.jsonl"),
-            before_publish=before_publish,
-            expected_sha256=manifest["files"]["family-inventory.jsonl"]["sha256"],
-        )
+        expected = manifest["files"]["family-inventory.jsonl"]["sha256"]
+        _export_completed_families(release, output, expected, dependencies)
         return {
             "schema_version": 1,
             "release_id": manifest["release_id"],
             "output": str(output),
-            "sha256": manifest["files"]["family-inventory.jsonl"]["sha256"],
+            "sha256": expected,
             "kept_documents": report["kept_document_count"],
             "duplicate_documents_removed": report["document_count"]
             - report["kept_document_count"],
