@@ -87,19 +87,24 @@ def stage_declared_inputs(
 
 
 def publish_staging(
-    staging: Path, target: Path, *, before_rename: Callable[[], None] | None = None
+    staging: Path,
+    target: Path,
+    *,
+    before_rename: Callable[[], None] | None = None,
+    already_synced: bool = False,
 ) -> None:
     """Make the staged files durable, then rename the directory into place."""
     from klab.result_publication import sync_directory
     from klab.safe_io import rename_noreplace
 
-    for entry in sorted(staging.rglob("*"), reverse=True):
-        if entry.is_file():
-            with entry.open("rb") as handle:
-                os.fsync(handle.fileno())
-        elif entry.is_dir():
-            sync_directory(entry)
-    sync_directory(staging)
+    if not already_synced:
+        for entry in sorted(staging.rglob("*"), reverse=True):
+            if entry.is_file():
+                with entry.open("rb") as handle:
+                    os.fsync(handle.fileno())
+            elif entry.is_dir():
+                sync_directory(entry)
+        sync_directory(staging)
     target.parent.mkdir(parents=True, exist_ok=True)
     if before_rename is not None:
         before_rename()
@@ -524,7 +529,7 @@ def write_release_files(
     stages: list[dict[str, Any]],
     lock: Mapping[str, Any],
     tokenizer_sha256: str | None = None,
-    view_digests: Mapping[str, ViewFileDigest] | None = None,
+    output_digests: Mapping[str, ViewFileDigest] | None = None,
     span_partitions: list[dict[str, Any]] | None = None,
     span_projection: dict[str, Any] | None = None,
 ) -> None:
@@ -543,24 +548,24 @@ def write_release_files(
         + source_ledger_markdown(report["source_ledger"]),
         encoding="utf-8",
     )
-    view_digests = view_digests or {}
+    output_digests = output_digests or {}
     paths = {
         path.relative_to(staging).as_posix(): path
         for path in sorted(staging.rglob("*"))
         if path.is_file()
     }
-    if missing := view_digests.keys() - paths.keys():
+    if missing := output_digests.keys() - paths.keys():
         raise ValueError(
             f"corpus views missing before manifest publication: {sorted(missing)}"
         )
     files = {
         name: {"sha256": sha256_file(path), "size": path.stat().st_size}
         for name, path in paths.items()
-        if name not in view_digests
+        if name not in output_digests
     }
     files.update(
         (name, digest.inventory_entry(paths[name]))
-        for name, digest in view_digests.items()
+        for name, digest in output_digests.items()
     )
     if span_projection is not None:
         if "spans.jsonl" in files:

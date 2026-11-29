@@ -374,7 +374,7 @@ def _view_candidate(
         "checkpoint_records": count,
         "committed_document_rows": rows,
         "verification_candidate_bytes": prefix,
-        "stage_replay_candidate_bytes": outputs[f"stages/{stage_id}.jsonl"]["end"],
+        "stage_replay_candidate_bytes": 0,
         "span_prefix_bytes": outputs.get(SPAN_MEMBER, {}).get("end", 0),
         "uncommitted_tail_bytes": tail,
     }
