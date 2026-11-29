@@ -402,6 +402,12 @@ class ModelConfig(StrictModel):
     memory_boundary_token_ids: tuple[Annotated[int, Field(strict=True, ge=0)], ...] = (
         Field(default=(), exclude_if=lambda value: not value)
     )
+    # Token IDs (e.g., <|think_start|>=8, <|think_end|>=9, <|effort_*|>=14..17)
+    # skipped when forming Engram n-gram address windows so structural tags do
+    # not pollute prime tables and lexical context bridges smoothly across them.
+    memory_skip_address_token_ids: tuple[
+        Annotated[int, Field(strict=True, ge=0)], ...
+    ] = Field(default=(), exclude_if=lambda value: not value)
     # Optional zero-initialized Layer-0 instruction-hierarchy role embeddings
     # (0=system, 1=user, 2=assistant, 3=tool_untrusted).
     role_embeddings: bool = Field(default=False, exclude_if=lambda value: not value)
@@ -529,6 +535,22 @@ class ModelConfig(StrictModel):
             )
         if self.rms_norm_eps <= 0:
             raise ValueError("model.rms_norm_eps must be positive")
+        if any(tid >= self.vocab_size for tid in self.memory_boundary_token_ids):
+            raise ValueError(
+                "model.memory_boundary_token_ids entries must be smaller than model.vocab_size"
+            )
+        if any(tid >= self.vocab_size for tid in self.memory_skip_address_token_ids):
+            raise ValueError(
+                "model.memory_skip_address_token_ids entries must be smaller than model.vocab_size"
+            )
+        overlap = set(self.memory_boundary_token_ids) & set(
+            self.memory_skip_address_token_ids
+        )
+        if overlap:
+            raise ValueError(
+                "model.memory_boundary_token_ids and model.memory_skip_address_token_ids "
+                f"must be disjoint; overlap={sorted(overlap)}"
+            )
         if self.output_head_rank is not None:
             if self.tie_embeddings:
                 raise ValueError(
@@ -1078,7 +1100,7 @@ class AdamWConfig(StrictModel):
         exclude_if=lambda value: value == "sparse_row_adagrad",
     )
     memory_table_lr_multiplier: float = Field(
-        default=1.0, gt=0, allow_inf_nan=False, exclude_if=lambda value: value == 1.0
+        default=1.0, ge=0, allow_inf_nan=False, exclude_if=lambda value: value == 1.0
     )
     memory_table_weight_decay: float | None = Field(
         default=None, ge=0, allow_inf_nan=False, exclude_if=lambda value: value is None
@@ -1133,7 +1155,7 @@ class MuonAdamWConfig(StrictModel):
         exclude_if=lambda value: value == "sparse_row_adagrad",
     )
     memory_table_lr_multiplier: float = Field(
-        default=1.0, gt=0, allow_inf_nan=False, exclude_if=lambda value: value == 1.0
+        default=1.0, ge=0, allow_inf_nan=False, exclude_if=lambda value: value == 1.0
     )
     memory_table_weight_decay: float | None = Field(
         default=None, ge=0, allow_inf_nan=False, exclude_if=lambda value: value is None
@@ -1599,6 +1621,21 @@ class RunConfig(StrictModel):
         ):
             raise ValueError(
                 "model.memory_boundary_token_ids entries must be smaller than model.vocab_size"
+            )
+        if any(
+            tid >= self.model.vocab_size
+            for tid in self.model.memory_skip_address_token_ids
+        ):
+            raise ValueError(
+                "model.memory_skip_address_token_ids entries must be smaller than model.vocab_size"
+            )
+        overlap = set(self.model.memory_boundary_token_ids) & set(
+            self.model.memory_skip_address_token_ids
+        )
+        if overlap:
+            raise ValueError(
+                "model.memory_boundary_token_ids and model.memory_skip_address_token_ids "
+                f"must be disjoint; overlap={sorted(overlap)}"
             )
         if (
             self.training.token_loss_weighting == "rho1"

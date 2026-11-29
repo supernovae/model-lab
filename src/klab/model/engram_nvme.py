@@ -548,7 +548,7 @@ class SparseDeviceEngramTable(nn.Module):
         self.weight_decay = weight_decay
         self.adagrad_eps = adagrad_eps
         self.adagrad_init = adagrad_init
-        self.sparse_trainable = True
+        self.sparse_trainable = float(lr_multiplier) > 0.0
         self.step_count = 0
 
         self.weight = nn.Parameter(
@@ -681,7 +681,7 @@ class SparseDeviceEngramTable(nn.Module):
         *,
         distributed: bool = False,
     ) -> bool:
-        if not self.sparse_trainable:
+        if not self.sparse_trainable or float(lr) * self.lr_multiplier == 0.0:
             self._pending_grads.clear()
             return False
         self.step_count += 1
@@ -866,7 +866,7 @@ class TieredNVMeEngramStore:
         self.adagrad_init = float(adagrad_init)
         self.init_seed = int(init_seed)
         self.step_count = 0
-        self.sparse_trainable = True
+        self.sparse_trainable = self.lr_multiplier > 0.0
 
         self.stream_offsets: list[int] = []
         offset = 0
@@ -1179,7 +1179,7 @@ class TieredNVMeEngramStore:
     @torch.no_grad()
     def step_sparse_adagrad(self, lr: float, update_index: int, seed: int) -> int:
         """Coalesce touched rows on CPU, update Hot Cache & queue NVMe writeback."""
-        if not self.sparse_trainable:
+        if not self.sparse_trainable or float(lr) * self.lr_multiplier == 0.0:
             self._pending_grads.clear()
             return 0
         self.step_count += 1
@@ -1497,6 +1497,8 @@ class _PortHashSpec:
     multipliers: tuple[int, ...]
     padding_id: int
     token_mapping: np.ndarray | None
+    boundary_ids: tuple[int, ...] = ()
+    skip_address_ids: tuple[int, ...] = ()
 
 
 def _collect_port_specs(model: nn.Module) -> list[_PortHashSpec]:
@@ -1530,6 +1532,8 @@ def _collect_port_specs(model: nn.Module) -> list[_PortHashSpec]:
                 multipliers=tuple(mem.multipliers),
                 padding_id=int(mem.padding_id),
                 token_mapping=mapping,
+                boundary_ids=tuple(int(x) for x in mem.boundary_ids),
+                skip_address_ids=tuple(int(x) for x in mem.skip_address_ids),
             )
         )
         stream_cursor += len(mem.table_sizes)
@@ -1542,13 +1546,57 @@ def _hash_port_cpu(spec: _PortHashSpec, input_ids_np: np.ndarray) -> list[np.nda
     if spec.token_mapping is not None:
         ids = spec.token_mapping[ids]
     max_order = max(spec.ngram_orders)
-    length = ids.shape[1]
-    shifts = [ids]
-    for offset in range(1, max_order):
-        shifted = np.full_like(ids, spec.padding_id)
-        if offset < length:
-            shifted[:, offset:] = ids[:, :-offset]
-        shifts.append(shifted)
+    batch, length = ids.shape
+    if length == 0:
+        shifts = [ids] * max_order
+    elif spec.skip_address_ids:
+        is_skip = np.isin(ids, spec.skip_address_ids)
+        pos = np.broadcast_to(
+            np.arange(length, dtype=np.int64)[None, :], (batch, length)
+        )
+        non_skip_pos = np.where(~is_skip, pos, -1)
+        last_non_skip = np.maximum.accumulate(non_skip_pos, axis=1)
+        if spec.boundary_ids:
+            is_boundary = np.isin(ids, spec.boundary_ids)
+            boundary_pos = np.where(is_boundary, pos, -1)
+            last_boundary = np.maximum.accumulate(boundary_pos, axis=1)
+            last_boundary_before = np.full((batch, length), -1, dtype=np.int64)
+            if length > 1:
+                last_boundary_before[:, 1:] = last_boundary[:, :-1]
+        else:
+            last_boundary_before = np.full((batch, length), -1, dtype=np.int64)
+        shifts = [np.where(is_skip, spec.padding_id, ids)]
+        if max_order > 1:
+            idx_1 = np.full((batch, length), -1, dtype=np.int64)
+            if length > 1:
+                idx_1[:, 1:] = last_non_skip[:, :-1]
+            prev = idx_1
+            for offset in range(1, max_order):
+                if offset > 1:
+                    prev = np.where(
+                        prev >= 0,
+                        np.take_along_axis(idx_1, np.maximum(prev, 0), axis=1),
+                        -1,
+                    )
+                valid = (~is_skip) & (prev > last_boundary_before)
+                gathered = np.take_along_axis(ids, np.maximum(prev, 0), axis=1)
+                shifts.append(np.where(valid, gathered, spec.padding_id))
+    else:
+        shifts = [ids]
+        is_boundary = np.isin(ids, spec.boundary_ids) if spec.boundary_ids else None
+        crossed = (
+            np.zeros((batch, length), dtype=bool) if is_boundary is not None else None
+        )
+        for offset in range(1, max_order):
+            shifted = np.full_like(ids, spec.padding_id)
+            if offset < length:
+                shifted[:, offset:] = ids[:, :-offset]
+                if is_boundary is not None and crossed is not None:
+                    step_boundary = np.zeros_like(is_boundary)
+                    step_boundary[:, offset:] = is_boundary[:, :-offset]
+                    crossed = crossed | step_boundary
+                    shifted = np.where(crossed, spec.padding_id, shifted)
+            shifts.append(shifted)
     addresses: list[np.ndarray] = []
     for order_idx, order in enumerate(spec.ngram_orders):
         base_addr = np.zeros_like(ids, dtype=np.int64)

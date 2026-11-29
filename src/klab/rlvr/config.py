@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from klab.config.models import ActivationCheckpointingConfig
 from klab.documents import read_document
 
 
@@ -17,8 +18,15 @@ class _Strict(BaseModel):
 class RLVRRuntimeConfig(_Strict):
     backend: Literal["auto", "cpu", "xpu", "cuda", "rocm", "mps"] = "auto"
     device_index: int = Field(default=0, ge=0)
+    secondary_device_indices: tuple[Annotated[int, Field(strict=True, ge=0)], ...] = (
+        Field(default=(), exclude_if=lambda value: not value)
+    )
     precision: Literal["fp32", "bf16"] = "bf16"
     master_weight_dtype: Literal["fp32", "bf16_sr"] = "bf16_sr"
+    activation_checkpointing: ActivationCheckpointingConfig = Field(
+        default_factory=ActivationCheckpointingConfig,
+        exclude_if=lambda value: not value.enabled,
+    )
 
 
 class GRPOConfig(_Strict):

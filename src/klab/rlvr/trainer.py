@@ -103,6 +103,14 @@ def _build_rlvr_optimizer(model: Any, config: RLVRConfig) -> tuple[Any, int, int
     param_streams: dict[torch.nn.Parameter, int] = {}
     seen: set[int] = set()
 
+    if opt_cfg.freeze_memory_tables:
+        for module in model.modules():
+            if hasattr(module, "sparse_trainable"):
+                module.sparse_trainable = False
+            tiered_store = getattr(module, "_tiered_store", None)
+            if tiered_store is not None and hasattr(tiered_store, "sparse_trainable"):
+                tiered_store.sparse_trainable = False
+
     for stream_idx, (name, param) in enumerate(model.named_parameters()):
         if id(param) in seen:
             continue
@@ -249,6 +257,9 @@ def _completion_token_logprobs(
     comp_ids: list[int],
     device: Any,
     autocast_ctx: Any,
+    *,
+    activation_checkpointing: bool = False,
+    activation_checkpointing_strategy: str | None = None,
 ) -> Any:
     """Compute exact per-token log-probabilities ``log P(y_t | prompt, y_{<t})``."""
     import torch
@@ -263,7 +274,14 @@ def _completion_token_logprobs(
         full_ids = prompt_ids + comp_ids
     inp = torch.tensor([full_ids], dtype=torch.long, device=device)
     with autocast_ctx():
-        logits = model(inp)[0]  # [T, V]
+        if activation_checkpointing and hasattr(model, "forward_with_aux"):
+            logits = model.forward_with_aux(
+                inp,
+                activation_checkpointing=True,
+                activation_checkpointing_strategy=activation_checkpointing_strategy,
+            )[0][0]  # [T, V]
+        else:
+            logits = model(inp)[0]  # [T, V]
     start = len(prompt_ids) - 1
     pred = logits[start : start + len(comp_ids)].float()
     targets = torch.tensor(comp_ids, dtype=torch.long, device=device)
@@ -649,7 +667,13 @@ def run_rlvr(config: RLVRConfig) -> dict[str, Any]:
         if rollout_records and active_tokens > 0:
             for prompt_ids, gen_ids, old_lp, ref_lp, adv in rollout_records:
                 new_lp = _completion_token_logprobs(
-                    policy, prompt_ids, gen_ids, device, autocast_ctx
+                    policy,
+                    prompt_ids,
+                    gen_ids,
+                    device,
+                    autocast_ctx,
+                    activation_checkpointing=config.runtime.activation_checkpointing.enabled,
+                    activation_checkpointing_strategy=config.runtime.activation_checkpointing.strategy,
                 )
                 log_ratio = (new_lp - old_lp).clamp(-20.0, 20.0)
                 ratio = log_ratio.exp()
