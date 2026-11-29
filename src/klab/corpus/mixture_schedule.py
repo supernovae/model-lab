@@ -23,7 +23,7 @@ from klab.data.token_segments import (
     TOKEN_SEGMENT_MANIFEST,
     read_token_segment,
 )
-from klab.data.verification import VerifiedFile, verify_file
+from klab.data.verification import HashingWriter, VerifiedFile, verify_file
 from klab.owned_copy import owned_copy
 from klab.safe_io import read_file_range, symlinked
 from klab.verification_proofs import ProofStore, artifact_fingerprint
@@ -70,14 +70,11 @@ def write_schedule(
     eos: int,
     *,
     observe: Callable[[dict], None] | None = None,
-) -> dict:
+) -> tuple[dict, VerifiedFile]:
     """Resolve committed content keys after the cache's active segment seals."""
-    from os import fsync
-
     segments = {}
-    digest = hashlib.sha256()
-    size = 0
     with path.open("wb") as stream:
+        writer = HashingWriter(stream)
         for row in rows(records):
             segment, offset, available = cache.segment_range(row["content_sha256"])
             count = row["tokens"]
@@ -86,12 +83,8 @@ def write_schedule(
             if observe is not None:
                 observe(row)
             ordinal = segments.setdefault(segment, len(segments))
-            raw = SCHEDULE_RANGE.pack(ordinal, offset, count)
-            stream.write(raw)
-            digest.update(raw)
-            size += len(raw)
-        stream.flush()
-        fsync(stream.fileno())
+            writer.write(SCHEDULE_RANGE.pack(ordinal, offset, count))
+        proof = writer.seal(path)
     # Any index used to resolve a range must have stayed fixed across the pass.
     cache.finish()
     return {
@@ -99,9 +92,9 @@ def write_schedule(
         "encoding": cache.path.name,
         "segments": list(segments),
         "eos": eos,
-        "bytes": size,
-        "sha256": digest.hexdigest(),
-    }
+        "bytes": proof.size_bytes,
+        "sha256": proof.sha256,
+    }, proof
 
 
 def require_schedule_generation(proof: VerifiedFile, descriptor: int | None = None):
