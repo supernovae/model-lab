@@ -397,6 +397,14 @@ class ModelConfig(StrictModel):
     memory_padding_token_id: int = Field(
         default=0, strict=True, ge=0, exclude_if=lambda value: value == 0
     )
+    # Token IDs (e.g., <eos>=3, <|im_end|>=5, <|tool_response_end|>=13) across
+    # which Engram resets its causal n-gram window to memory_padding_token_id.
+    memory_boundary_token_ids: tuple[Annotated[int, Field(strict=True, ge=0)], ...] = (
+        Field(default=(), exclude_if=lambda value: not value)
+    )
+    # Optional zero-initialized Layer-0 instruction-hierarchy role embeddings
+    # (0=system, 1=user, 2=assistant, 3=tool_untrusted).
+    role_embeddings: bool = Field(default=False, exclude_if=lambda value: not value)
     memory_independent_init: bool = Field(
         default=False, strict=True, exclude_if=lambda value: not value
     )
@@ -1584,6 +1592,14 @@ class RunConfig(StrictModel):
             raise ValueError("model.output_head_rank needs the PyTorch engine")
         if self.model.mtp_heads > 0 and self.runtime.engine != "pytorch":
             raise ValueError("model.mtp_heads requires the PyTorch engine")
+        if self.model.role_embeddings and self.runtime.engine != "pytorch":
+            raise ValueError("model.role_embeddings requires the PyTorch engine")
+        if any(
+            tid >= self.model.vocab_size for tid in self.model.memory_boundary_token_ids
+        ):
+            raise ValueError(
+                "model.memory_boundary_token_ids entries must be smaller than model.vocab_size"
+            )
         if (
             self.training.token_loss_weighting == "rho1"
             and self.runtime.engine != "pytorch"

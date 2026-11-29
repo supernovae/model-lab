@@ -291,6 +291,8 @@ def named_tensor_inventory(
     d, v = m.hidden_dim, m.vocab_size
     tensors: dict[str, TensorSpec] = {}
     _add(tensors, "embedding.weight", (v, d))
+    if m.role_embeddings:
+        _add(tensors, "role_embedding.weight", (4, d))
 
     shared_ultramem_pools: dict[str, str] = {}
     for index, (layer, layer_attention) in enumerate(m.layer_specs(attention)):
@@ -470,7 +472,11 @@ def parameter_inventory(config: RunConfig) -> ParameterInventory:
         sparse_engram=config.uses_sparse_engram,
     )
     stored = lambda name, spec: spec.alias_of is None
-    embedding = _sum_specs(tensors, lambda name, spec: name == "embedding.weight")
+    vocab_embedding = _sum_specs(tensors, lambda name, spec: name == "embedding.weight")
+    role_embedding = _sum_specs(
+        tensors, lambda name, spec: name == "role_embedding.weight"
+    )
+    embedding = vocab_embedding + role_embedding
     output = _sum_specs(
         tensors, lambda name, spec: name in {"output.weight", "output_down.weight"}
     )
@@ -519,7 +525,9 @@ def parameter_inventory(config: RunConfig) -> ParameterInventory:
     frozen = total - trainable
     active = total
     if not m.tie_embeddings:
-        active -= embedding - m.hidden_dim
+        active -= vocab_embedding - m.hidden_dim
+    if m.role_embeddings:
+        active -= 3 * m.hidden_dim
     pkm_active = 0
     for layer, _ in config.layer_specs:
         if layer.ffn == "moe":

@@ -175,6 +175,14 @@ def rope_extension_transition(
             settings["attention"].pop("implementation", None)
             for layer in settings["model"].get("layers") or ():
                 layer["attention"].pop("implementation", None)
+    if target.model.role_embeddings and not source.model.role_embeddings:
+        # Zero-initialized Layer-0 role embeddings leave the promoted function
+        # bit-identical on step 0 (role_embedding.weight == 0).
+        for settings in (source_settings, target_settings):
+            settings["model"].pop("role_embeddings", None)
+    if target.model.memory_boundary_token_ids != source.model.memory_boundary_token_ids:
+        for settings in (source_settings, target_settings):
+            settings["model"].pop("memory_boundary_token_ids", None)
     if architecture_sha256(source_settings) != architecture_sha256(target_settings):
         return None
     if target.model.max_seq_len < source.model.max_seq_len:
@@ -196,6 +204,13 @@ def rope_extension_transition(
         decision["attention_kind"] = {
             "source": _attention_kinds_list(source),
             "target": _attention_kinds_list(target),
+        }
+    if target.model.role_embeddings and not source.model.role_embeddings:
+        decision["role_embeddings_added"] = True
+    if target.model.memory_boundary_token_ids != source.model.memory_boundary_token_ids:
+        decision["memory_boundary_token_ids"] = {
+            "source": list(source.model.memory_boundary_token_ids),
+            "target": list(target.model.memory_boundary_token_ids),
         }
     return decision
 
@@ -748,9 +763,21 @@ def load_continuation(
                         ""
                         if promote is None
                         else "; a promoted child may change only attention.rope_base, "
-                        "attention.rope_scaling, model.max_seq_len and, with dense "
-                        "attention, attention.implementation"
+                        "attention.rope_scaling, model.max_seq_len, model.role_embeddings, "
+                        "model.memory_boundary_token_ids and, with dense attention, "
+                        "attention.implementation or weight-identical local_selected"
                     )
+                )
+            if (
+                extension.get("role_embeddings_added")
+                and "role_embedding.weight" not in snapshot.model
+            ):
+                import torch
+
+                emb = snapshot.model["embedding.weight"]
+                snapshot.model["role_embedding.weight"] = torch.zeros(
+                    (4, config.model.hidden_dim),
+                    dtype=emb.dtype,
                 )
             decisions.append(extension)
         if promote is not None:

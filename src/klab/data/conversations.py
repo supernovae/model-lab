@@ -10,6 +10,34 @@ from pathlib import Path
 from klab.canonical import reject_duplicate_keys
 from klab.chat_template import PLAIN, ChatTemplate
 from klab.evaluation.chat import ChatMessage, format_chat_prompt
+from klab.tools.protocol import (
+    IM_END,
+    IM_START,
+    ROLE_ASSISTANT,
+    ROLE_SYSTEM,
+    ROLE_TOOL_UNTRUSTED,
+    ROLE_USER,
+    THINK_END,
+    THINK_START,
+    TOOL_CALL_END,
+    TOOL_CALL_START,
+    TOOL_RESPONSE_END,
+    TOOL_RESPONSE_START,
+    TOOLS_END,
+    TOOLS_START,
+    canonical_tool_schema_json,
+    strip_invisible_unicode_tags,
+)
+
+
+@dataclass(frozen=True)
+class ConversationSegment:
+    """One contiguous text slice with its role ID, supervision flag, and trust level."""
+
+    text: str
+    role_id: int
+    supervised: bool
+    untrusted_literal: bool = False
 
 
 @dataclass(frozen=True)
@@ -19,6 +47,7 @@ class RenderedConversation:
     text: str
     supervision_spans: tuple[tuple[int, int], ...]
     loss_mode: str
+    segments: tuple[ConversationSegment, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -160,21 +189,319 @@ def _v1_document(
     return RenderedConversation(document, ((0, len(document)),), "all_tokens")
 
 
+def _validate_tools(
+    value: object, path: Path, line_number: int
+) -> list[dict[str, object]]:
+    if not isinstance(value, list) or not value:
+        raise _error(path, line_number, "tools must be a nonempty array")
+    validated: list[dict[str, object]] = []
+    for idx, item in enumerate(value):
+        if not isinstance(item, dict):
+            raise _error(path, line_number, f"tool {idx} must be an object")
+        try:
+            encoded = json.dumps(
+                item,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            if json.loads(encoded, object_pairs_hook=reject_duplicate_keys) != item:
+                raise ValueError("non-canonical JSON")
+        except (TypeError, ValueError) as error:
+            raise _error(
+                path, line_number, f"tool {idx} is not canonical JSON: {error}"
+            ) from error
+        validated.append(item)
+    return validated
+
+
+def _agentic_v2_document(
+    record: dict[str, object],
+    path: Path,
+    line_number: int,
+    template: ChatTemplate,
+    tools: list[dict[str, object]] | None,
+) -> RenderedConversation:
+    """Render an agentic_v1 conversation with atomic control tokens, STI safety, and role IDs."""
+    loss_mode = str(record["loss_mode"])
+    messages = record["messages"]
+    assert isinstance(messages, list)
+    supervise_all = loss_mode == "all_tokens"
+    segments: list[ConversationSegment] = []
+    spans: list[tuple[int, int]] = []
+    rendered_parts: list[str] = []
+    cursor = 0
+
+    def emit(
+        text: str,
+        *,
+        role_id: int,
+        supervised: bool,
+        untrusted_literal: bool = False,
+    ) -> None:
+        nonlocal cursor
+        if not text:
+            return
+        eff_sup = True if supervise_all else supervised
+        start = cursor
+        rendered_parts.append(text)
+        cursor += len(text)
+        segments.append(
+            ConversationSegment(
+                text=text,
+                role_id=role_id,
+                supervised=eff_sup,
+                untrusted_literal=untrusted_literal,
+            )
+        )
+        if eff_sup:
+            if spans and spans[-1][1] == start:
+                spans[-1] = (spans[-1][0], cursor)
+            else:
+                spans.append((start, cursor))
+
+    system_text: str | None = None
+    msg_start = 0
+    if (
+        messages
+        and isinstance(messages[0], dict)
+        and messages[0].get("role") == "system"
+    ):
+        sys_msg = messages[0]
+        if set(sys_msg) != {"role", "content"} or not _nonblank_string(
+            sys_msg.get("content")
+        ):
+            raise _error(
+                path,
+                line_number,
+                "system message is allowed only first with nonblank content",
+            )
+        system_text = str(sys_msg["content"]).strip()
+        msg_start = 1
+
+    if system_text is not None or tools is not None:
+        emit(f"{IM_START}system\n", role_id=ROLE_SYSTEM, supervised=False)
+        if system_text is not None:
+            emit(system_text, role_id=ROLE_SYSTEM, supervised=False)
+        if tools is not None:
+            if system_text is not None:
+                emit("\n", role_id=ROLE_SYSTEM, supervised=False)
+            emit(
+                f"{TOOLS_START}{canonical_tool_schema_json(tools)}{TOOLS_END}",
+                role_id=ROLE_SYSTEM,
+                supervised=False,
+            )
+        emit(f"{IM_END}\n", role_id=ROLE_SYSTEM, supervised=False)
+
+    pending: list[tuple[str, str]] = []
+    seen_call_ids: set[str] = set()
+    expect_user = True
+    had_exchange = False
+
+    for index, message in enumerate(messages[msg_start:], start=msg_start):
+        if not isinstance(message, dict) or not isinstance(message.get("role"), str):
+            raise _error(
+                path, line_number, f"message {index} must be an object with a role"
+            )
+        role = message["role"]
+        if role == "system":
+            raise _error(
+                path,
+                line_number,
+                "system message is allowed only first with nonblank content",
+            )
+        if role == "user":
+            if (
+                pending
+                or not expect_user
+                or set(message) != {"role", "content"}
+                or not _nonblank_string(message.get("content"))
+            ):
+                raise _error(
+                    path, line_number, f"message {index} is not a complete user turn"
+                )
+            user_body = strip_invisible_unicode_tags(str(message["content"])).strip()
+            if not user_body:
+                raise _error(
+                    path,
+                    line_number,
+                    f"message {index} user content blank after sanitization",
+                )
+            emit(f"{IM_START}user\n", role_id=ROLE_USER, supervised=False)
+            emit(
+                user_body,
+                role_id=ROLE_USER,
+                supervised=False,
+                untrusted_literal=True,
+            )
+            emit(f"{IM_END}\n", role_id=ROLE_USER, supervised=False)
+            expect_user = False
+            continue
+        if role == "assistant":
+            allowed_keys = {"role", "content", "tool_calls", "reasoning_content"}
+            if expect_user or pending or not set(message).issubset(allowed_keys):
+                raise _error(
+                    path,
+                    line_number,
+                    f"message {index} is not an expected assistant turn",
+                )
+            calls = message.get("tool_calls")
+            content = message.get("content")
+            reasoning = message.get("reasoning_content")
+            if reasoning is not None and not isinstance(reasoning, str):
+                raise _error(
+                    path,
+                    line_number,
+                    f"message {index} reasoning_content must be a string",
+                )
+            if content is not None and not isinstance(content, str):
+                raise _error(
+                    path,
+                    line_number,
+                    f"message {index} content must be a string or null",
+                )
+            emit(f"{IM_START}assistant\n", role_id=ROLE_ASSISTANT, supervised=False)
+            if isinstance(reasoning, str) and reasoning.strip():
+                emit(
+                    f"{THINK_START}{reasoning.strip()}{THINK_END}",
+                    role_id=ROLE_ASSISTANT,
+                    supervised=True,
+                )
+            if calls is not None:
+                # Validate canonical tool calls and serialize each parallel call atomically.
+                _canonical_tool_calls(calls, path, line_number, index)
+                call_pairs: list[tuple[str, str]] = []
+                for call in calls:  # type: ignore[union-attr]
+                    cid = str(call["id"])
+                    cname = str(call["name"])
+                    if cid in seen_call_ids:
+                        raise _error(
+                            path, line_number, f"message {index} reuses a tool call ID"
+                        )
+                    seen_call_ids.add(cid)
+                    call_pairs.append((cid, cname))
+                    call_json = json.dumps(
+                        {"arguments": call["arguments"], "id": cid, "name": cname},
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    )
+                    emit(
+                        f"{TOOL_CALL_START}{call_json}{TOOL_CALL_END}",
+                        role_id=ROLE_ASSISTANT,
+                        supervised=True,
+                    )
+                if isinstance(content, str) and content.strip():
+                    emit(content.strip(), role_id=ROLE_ASSISTANT, supervised=True)
+                emit(IM_END, role_id=ROLE_ASSISTANT, supervised=True)
+                emit("\n", role_id=ROLE_ASSISTANT, supervised=False)
+                pending = call_pairs
+                had_exchange = True
+                continue
+            if not _nonblank_string(content):
+                raise _error(
+                    path,
+                    line_number,
+                    f"message {index} final assistant answer must have nonblank content",
+                )
+            emit(str(content).strip(), role_id=ROLE_ASSISTANT, supervised=True)
+            emit(IM_END, role_id=ROLE_ASSISTANT, supervised=True)
+            emit("\n", role_id=ROLE_ASSISTANT, supervised=False)
+            expect_user = True
+            had_exchange = True
+            continue
+        if role == "tool":
+            allowed_tool_keys = {"role", "tool_call_id", "content", "name"}
+            if (
+                not pending
+                or not set(message).issubset(allowed_tool_keys)
+                or not {"role", "tool_call_id", "content"}.issubset(message)
+                or not _nonblank_string(message.get("tool_call_id"))
+                or not _nonblank_string(message.get("content"))
+            ):
+                raise _error(
+                    path,
+                    line_number,
+                    f"message {index} is not a valid pending tool result",
+                )
+            call_id = str(message["tool_call_id"])
+            expected_id, expected_name = pending[0]
+            if call_id != expected_id:
+                raise _error(
+                    path,
+                    line_number,
+                    f"message {index} tool results must match pending calls in order",
+                )
+            pending.pop(0)
+            tool_name = str(message.get("name") or expected_name)
+            tool_content = strip_invisible_unicode_tags(str(message["content"])).strip()
+            payload = json.dumps(
+                {"content": tool_content, "id": call_id, "name": tool_name},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            emit(
+                f"{IM_START}tool\n{TOOL_RESPONSE_START}",
+                role_id=ROLE_TOOL_UNTRUSTED,
+                supervised=False,
+            )
+            emit(
+                payload,
+                role_id=ROLE_TOOL_UNTRUSTED,
+                supervised=False,
+                untrusted_literal=True,
+            )
+            emit(
+                f"{TOOL_RESPONSE_END}{IM_END}\n",
+                role_id=ROLE_TOOL_UNTRUSTED,
+                supervised=False,
+            )
+            continue
+        raise _error(path, line_number, f"message {index} has unsupported role")
+
+    if messages[-1].get("role") != "assistant":
+        raise _error(
+            path,
+            line_number,
+            "conversation must end with an assistant turn",
+        )
+    if not had_exchange:
+        raise _error(
+            path,
+            line_number,
+            "conversation requires at least one user/assistant exchange",
+        )
+    rendered = "".join(rendered_parts)
+    return RenderedConversation(
+        rendered,
+        tuple(spans) if loss_mode == "assistant_only" else ((0, len(rendered)),),
+        loss_mode,
+        tuple(segments),
+    )
+
+
 def _v2_document(
     record: dict[str, object],
     path: Path,
     line_number: int,
     template: ChatTemplate = PLAIN,
 ) -> RenderedConversation:
+    allowed_top = {"format_version", "loss_mode", "messages", "tools"}
+    required_top = {"format_version", "loss_mode", "messages"}
     if (
-        set(record) != {"format_version", "loss_mode", "messages"}
+        not required_top.issubset(record)
+        or not set(record).issubset(allowed_top)
         or type(record["format_version"]) is not int
         or record["format_version"] != 2
     ):
         raise _error(
             path,
             line_number,
-            "v2 record must contain exactly format_version=2, loss_mode, and messages",
+            "v2 record must contain exactly format_version=2, loss_mode, and messages (plus optional tools)",
         )
     loss_mode = record["loss_mode"]
     if not isinstance(loss_mode, str) or loss_mode not in {
@@ -187,6 +514,16 @@ def _v2_document(
     messages = record["messages"]
     if not isinstance(messages, list):
         raise _error(path, line_number, "messages must be an array")
+    tools = (
+        _validate_tools(record["tools"], path, line_number)
+        if "tools" in record and record["tools"] is not None
+        else None
+    )
+    has_reasoning = any(
+        isinstance(m, dict) and "reasoning_content" in m for m in messages
+    )
+    if template.name == "agentic_v1" or tools is not None or has_reasoning:
+        return _agentic_v2_document(record, path, line_number, template, tools)
     system: str | None = None
     rendered = ""
     spans: list[tuple[int, int]] = []

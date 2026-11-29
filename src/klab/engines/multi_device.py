@@ -114,6 +114,7 @@ def masked_copy(batch: Microbatch) -> Microbatch:
         targets=np.full_like(batch.targets, -100),
         byte_addresses=batch.byte_addresses,
         position_mask=batch.position_mask,
+        role_ids=batch.role_ids,
     )
 
 
@@ -174,6 +175,11 @@ def execute_replica_microbatches(
             if batch.byte_addresses is None
             else torch.from_numpy(batch.byte_addresses).to(device)
         )
+        role_ids = (
+            None
+            if batch.role_ids is None
+            else torch.from_numpy(batch.role_ids).to(device)
+        )
         position_mask, position_count = microbatch_position_mask(
             batch, device, chunk_valid
         )
@@ -196,6 +202,7 @@ def execute_replica_microbatches(
                 return_hidden=config.runtime.compile_output_head_loss
                 or head_chunk is not None,
                 position_mask=position_mask,
+                role_ids=role_ids,
             )
         diagnostics = architecture_metrics(model)
         if batch.loss_weights is not None:

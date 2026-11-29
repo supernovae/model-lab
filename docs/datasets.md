@@ -51,8 +51,11 @@ whole documents, deduplication and a local copy.
 ### Synthetic fixtures
 
 `synthetic_task` picks `stories` (the default), `instruction_reference`,
-`chat_recall`, `engram_recall`, `withheld_facts` or `repeat_token`. The first
-five exist for smoke tests and the probe battery, not for training useful
+`chat_recall`, `engram_recall`, `withheld_facts`, `tool_use_and_injection` or
+`repeat_token`. `tool_use_and_injection` generates deterministic single-call,
+parallel-call, missing-parameter clarification, and indirect-prompt-injection
+conversations in the `agentic_v1` format. The offline fixtures exist for smoke
+tests, tool-safety checks, and the probe battery, not for training useful
 models.
 
 ### Repeated symbols
@@ -159,6 +162,13 @@ limits: {max_rows: 200000, max_record_bytes: 65536}
 
 ShareGPT-style rows use `messages_field: conversations`, `role_field: from`,
 `content_field: value` and `role_map: {human: user, gpt: assistant}`.
+OpenAI / Hermes / SmolTalk2 / MCP multi-turn tool datasets additionally accept
+`tools_field`, `reasoning_field`, `tool_calls_field`, `tool_call_id_field`,
+`tool_name_field`, `role_map` entries mapping `tool` / `observation` / `ipython`
+to `tool`, and `strip_pre_tool_filler: true` (which removes chatty prose from
+assistant turns that emit tool calls). Invisible Unicode tag characters
+(`U+E0000..U+E007F`) are stripped from untrusted `user` and `tool` payloads and
+verified by `klab data verify-conversion`.
 
 Instruction/response pairs, split by a digest of a key column:
 

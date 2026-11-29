@@ -16,6 +16,7 @@ from klab.data.engram_recall import iter_engram_recall
 from klab.data.instruction_reference import iter_instruction_reference
 from klab.data.repeat_token import iter_repeat_token
 from klab.data.synthetic import iter_synthetic
+from klab.data.tool_use_injection import iter_tool_use_and_injection
 from klab.data.withheld_facts import training_documents
 from klab.hf_auth import hub_access_errors, hub_auth_kwargs, raise_for_hub_auth
 from klab.progress import progress_phase
@@ -33,6 +34,7 @@ _SYNTHETIC = {
     "chat_recall": iter_chat_recall,
     "engram_recall": iter_engram_recall,
     "withheld_facts": _withheld_facts,
+    "tool_use_and_injection": iter_tool_use_and_injection,
 }
 
 

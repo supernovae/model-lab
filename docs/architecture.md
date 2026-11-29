@@ -224,6 +224,18 @@ The dense starting shapes in `configs/`, with the vocabulary each config sets:
 | `scale_dense_160m_cuda.yaml` | 162,554,880 |
 | `scale_dense_1b_cuda.yaml` | 950,621,952 |
 
+## Instruction-hierarchy role embeddings
+
+Set `model.role_embeddings: true` to add a zero-initialized `nn.Embedding(4, model.hidden_dim)`
+to token embeddings at Layer 0, distinguishing `0=system`, `1=user`,
+`2=assistant`, and `3=tool_untrusted` tokens (`train_role_ids.npy` /
+`validation_role_ids.npy` produced by `local_chat` preparation; defaults to role
+`0` during plain `local_text` pretraining). Promoting a base checkpoint trained
+with `role_embeddings: false` into a child stage with `role_embeddings: true`
+via `klab train --promote` initializes `role_embedding.weight` to zeros so
+step-0 outputs remain identical. Models with `role_embeddings: true` export via
+`--format hf_remote_code`.
+
 ## Explore a mechanism before training
 
 `klab learn` walks through one mechanism at a time, with no run store:

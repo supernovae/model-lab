@@ -42,6 +42,10 @@ SUBSTITUTES = {"klab.components": "klab.component_builders"}
 VENDORED = ("klab.model", "klab.address_hash", "klab.component_builders")
 NOT_EXPORTED = {
     "klab.model.attention.hip_sparse": "the ROCm block-sparse kernel is not exported",
+    "klab.engines.output_head": "training-only chunked output-head loss is not exported",
+    "klab.model.engram_nvme": "offloaded NVMe Engram training runtime is not exported",
+    "klab.model.ultramem_v2": "sharded UltraMemV2 training runtime is not exported",
+    "klab.ultramem_v2": "sharded UltraMemV2 component schema is not exported",
 }
 THIRD_PARTY = frozenset({"torch", "safetensors", "transformers"})
 _UNSUPPORTED_MEMORY = {
@@ -189,6 +193,10 @@ def remote_code_refusal(config: RunConfig) -> str | None:
     model = config.model
     if model.memory in _UNSUPPORTED_MEMORY:
         return _UNSUPPORTED_MEMORY[model.memory]
+    if model.memory == "ngram" and model.memory_storage == "tiered_nvme":
+        return "tiered_nvme offloaded Engram tables are not exported as hf_remote_code"
+    if "ultramem_v2" in config.ffn_kinds:
+        return "ultramem_v2 memory-parallel blocks are not exported as hf_remote_code"
     external = sorted(
         f"{slot} {kind}"
         for slot, kinds in (

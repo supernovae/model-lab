@@ -165,6 +165,7 @@ class TokenNgramMemory(nn.Module):
         vocab_size: int | None = None,
         layer_id: int = 0,
         padding_token_id: int = 0,
+        boundary_token_ids: tuple[int, ...] = (),
         gate_transform: str = "identity",
         *,
         sparse_row_adagrad: bool = False,
@@ -186,6 +187,14 @@ class TokenNgramMemory(nn.Module):
             token_mapping[padding_token_id]
             if token_mapping is not None
             else padding_token_id
+        )
+        self.boundary_ids: tuple[int, ...] = tuple(
+            sorted(
+                {
+                    (token_mapping[token_id] if token_mapping is not None else token_id)
+                    for token_id in boundary_token_ids
+                }
+            )
         )
         streams = len(self.ngram_orders) * hash_heads
         self.table_sizes = validate_engram_table_sizes(table_sizes, streams)
@@ -261,10 +270,27 @@ class TokenNgramMemory(nn.Module):
             input_ids = self.token_mapping[input_ids]
         length = input_ids.shape[1]
         shifts = [input_ids]
+        if self.boundary_ids:
+            is_boundary = torch.zeros_like(input_ids, dtype=torch.bool)
+            for bid in self.boundary_ids:
+                is_boundary |= input_ids == bid
+        else:
+            is_boundary = None
+        crossed = (
+            torch.zeros_like(input_ids, dtype=torch.bool)
+            if is_boundary is not None
+            else None
+        )
         for offset in range(1, max_order):
             shifted = torch.full_like(input_ids, self.padding_id)
             if offset < length:
                 shifted[:, offset:] = input_ids[:, :-offset]
+                if is_boundary is not None and crossed is not None:
+                    # A boundary at position t - offset breaks every shift >= offset.
+                    step_boundary = torch.zeros_like(is_boundary)
+                    step_boundary[:, offset:] = is_boundary[:, :-offset]
+                    crossed = crossed | step_boundary
+                    shifted = torch.where(crossed, self.padding_id, shifted)
             shifts.append(shifted)
         return shifts
 
@@ -316,25 +342,24 @@ class TokenNgramMemory(nn.Module):
                 raise RuntimeError(
                     "tiered_nvme Engram lookup requires an active store or prefetched bundle"
                 )
-            import numpy as np
-
             global_parts = [
-                addr.detach().cpu().numpy().astype(np.int64, copy=False)
-                + self._tiered_store.stream_offsets[self._tiered_stream_offset + idx]
+                addr.detach().to(device="cpu", dtype=torch.int64)
+                + int(
+                    self._tiered_store.stream_offsets[self._tiered_stream_offset + idx]
+                )
                 for idx, addr in enumerate(addresses)
             ]
-            stacked = np.stack(global_parts, axis=0)
-            unique_gids, inverse = np.unique(stacked.reshape(-1), return_inverse=True)
+            stacked = torch.stack(global_parts, dim=0)
+            unique_gids_cpu, inverse = torch.unique(
+                stacked.reshape(-1), sorted=True, return_inverse=True
+            )
             unique_cpu = self._tiered_store.fetch_unique_rows(
-                unique_gids, pin_memory=(device.type in {"cuda", "xpu"})
+                unique_gids_cpu, pin_memory=(device.type in {"cuda", "xpu"})
             )
             unique_dev = unique_cpu.to(device, non_blocking=True)
-            inv_dev = torch.from_numpy(
-                inverse.astype(np.int64).reshape(
-                    len(addresses), hidden.shape[0], hidden.shape[1]
-                )
+            inv_dev = inverse.reshape(
+                len(addresses), hidden.shape[0], hidden.shape[1]
             ).to(device, non_blocking=True)
-            unique_gids_cpu = torch.from_numpy(unique_gids.astype(np.int64))
 
         sink = (
             self._tiered_grad_sink
@@ -490,7 +515,12 @@ def build_token_memory(
     model: ModelConfig, block_index: int | None = None
 ) -> TokenNgramMemory:
     """Construct token memory from its complete architecture-bound settings."""
-    from klab.model.engram_nvme import current_engram_runtime
+    try:
+        from klab.model.engram_nvme import current_engram_runtime
+
+        runtime = current_engram_runtime() or {}
+    except ImportError:
+        runtime = {}
 
     sites = model.memory_block_sites
     block_index = sites[0] if block_index is None and sites else block_index
@@ -499,7 +529,6 @@ def build_token_memory(
     port = sites.index(block_index) if sites else 0
     streams = (len(model.memory_ngram_orders) or 1) * model.memory_hash_heads
     sizes = model.memory_table_sizes[port * streams : (port + 1) * streams]
-    runtime = current_engram_runtime() or {}
     tiered = model.memory_storage == "tiered_nvme"
     sparse_device = bool(runtime.get("sparse_row_adagrad", False)) and not tiered
     port_key = "memory" if port == 0 else f"extra_memories.{block_index}"
@@ -520,6 +549,7 @@ def build_token_memory(
         vocab_size=model.vocab_size,
         layer_id=block_index or 0,
         padding_token_id=model.memory_padding_token_id,
+        boundary_token_ids=model.memory_boundary_token_ids,
         gate_transform=model.memory_gate_transform,
         sparse_row_adagrad=sparse_device,
         sparse_lr_multiplier=float(runtime.get("lr_multiplier", 5.0)),

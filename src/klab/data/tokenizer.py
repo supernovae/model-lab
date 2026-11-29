@@ -352,6 +352,20 @@ def _verify_tokenizer_manifest(
             "corpus tokenizer verification requires frozen export configuration"
         )
     contract = manifest.get("training_contract", {})
+    if contract.get("control_protocol") == "agentic_v1":
+        from klab.tools.protocol import AGENTIC_V1_TOKENS
+
+        tok = load_tokenizer(path)
+        if vocab_size % 256 != 0:
+            raise ValueError(
+                "agentic_v1 tokenizer requires vocab_size to be a multiple of 256"
+            )
+        if [tok.token_to_id(token) for token in AGENTIC_V1_TOKENS] != list(
+            range(4, 20)
+        ):
+            raise ValueError(
+                "agentic_v1 tokenizer control token IDs are not the required 4..19"
+            )
     if "sampling" in contract:
         if dataset is None or verified_export is None:
             raise ValueError(
@@ -674,6 +688,11 @@ def _training_contract(
             else {}
         ),
         **(
+            {"control_protocol": config.control_protocol}
+            if config.control_protocol != "none"
+            else {}
+        ),
+        **(
             {
                 "sampling": config.sampling.model_dump(mode="json"),
                 "sampling_result": stats["sampling"],
@@ -857,12 +876,20 @@ def _train_bpe(
     tokenizer = Tokenizer(BPE(unk_token="<unk>"))
     tokenizer.pre_tokenizer = ByteLevel(add_prefix_space=False)
     tokenizer.decoder = ByteLevelDecoder()
+    special_tokens = list(SPECIAL_TOKENS)
+    if config.control_protocol == "agentic_v1":
+        from klab.tools.protocol import AGENTIC_V1_TOKENS
+
+        special_tokens.extend(AGENTIC_V1_TOKENS)
+    for token in config.template.special_tokens:
+        if token not in special_tokens:
+            special_tokens.append(token)
     trainer = BpeTrainer(
         vocab_size=config.vocab_size,
         min_frequency=config.min_frequency,
         initial_alphabet=ByteLevel.alphabet(),
-        # The fixed four keep IDs 0..3; a chat template's markers follow them.
-        special_tokens=[*SPECIAL_TOKENS, *config.template.special_tokens],
+        # The fixed four keep IDs 0..3; agentic_v1 occupies 4..19; template markers follow.
+        special_tokens=special_tokens,
     )
     bpe_started = time.monotonic()
     with progress_phase(
@@ -912,6 +939,15 @@ def _train_bpe(
         )
     if [tokenizer.token_to_id(token) for token in SPECIAL_TOKENS] != [0, 1, 2, 3]:
         raise RuntimeError("tokenizer special token IDs are not the required 0..3")
+    if config.control_protocol == "agentic_v1":
+        from klab.tools.protocol import AGENTIC_V1_TOKENS
+
+        if [tokenizer.token_to_id(token) for token in AGENTIC_V1_TOKENS] != list(
+            range(4, 20)
+        ):
+            raise RuntimeError(
+                "tokenizer agentic_v1 control token IDs are not the required 4..19"
+            )
     return tokenizer, replay_stats
 
 

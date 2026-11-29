@@ -73,10 +73,15 @@ klab tokenizer memory-map "$TOKENIZER" --mode deepseek_safe_v1 \
 ```
 
 `identity` keeps every ID distinct. `deepseek_v1` folds case, whitespace and
-accents; `deepseek_safe_v1` does the same but keeps special tokens and partial
-byte sequences apart. The map affects addresses only: embeddings, labels and
-decoding keep the original IDs. Preparation and loading check the map against
-the tokenizer's bytes.
+accents; `deepseek_safe_v1` does the same but keeps special tokens (including
+all `agentic_v1` control IDs `4..19`) and partial byte sequences apart. The map
+affects addresses only: embeddings, labels and decoding keep the original IDs.
+Preparation and loading check the map against the tokenizer's bytes.
+
+Set `memory_boundary_token_ids` (for example `[3, 5, 13]` for `<eos>`,
+`<|im_end|>`, and `<|tool_response_end|>`) to reset causal n-gram windows back
+to `memory_padding_token_id` across turn and untrusted tool-response boundaries
+during both full forward passes and incremental KV-cache decoding.
 
 `memory_independent_init: true` initializes the memory from its own random
 stream, so a model with memory and one without share identical trunk weights at

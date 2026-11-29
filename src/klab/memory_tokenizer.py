@@ -165,11 +165,17 @@ def build_memory_token_map(
                 normalizers.Replace(sentinel, " "),
             ]
         )
+        from klab.tools.protocol import AGENTIC_V1_TOKEN_IDS
+
         special_ids = {
             token_id
             for token_id, added in tokenizer.get_added_tokens_decoder().items()
             if added.special
         }
+        # Guarantee agentic_v1 control IDs 4..19 are never folded under deepseek_safe_v1.
+        for token_str, expected_id in AGENTIC_V1_TOKEN_IDS.items():
+            if tokenizer.token_to_id(token_str) == expected_id:
+                special_ids.add(expected_id)
         keys: dict[object, int] = {}
         mapping = []
         for token_id in range(vocab_size):

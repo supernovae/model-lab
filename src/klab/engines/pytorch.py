@@ -566,6 +566,11 @@ def evaluate_batches(
                     total_targets += targets_in_batch
                     count += 1
                     continue
+                role_ids = (
+                    None
+                    if batch.role_ids is None
+                    else torch.from_numpy(batch.role_ids).to(device)
+                )
                 with (
                     engram_prefetch_context(bundle)
                     if bundle is not None
@@ -573,7 +578,10 @@ def evaluate_batches(
                 ):
                     if config.runtime.output_head_chunk_tokens is not None:
                         hidden, _ = model.forward_with_aux(
-                            x, byte_addresses=addresses, return_hidden=True
+                            x,
+                            byte_addresses=addresses,
+                            return_hidden=True,
+                            role_ids=role_ids,
                         )
                         head = (
                             chunked_output_head_cross_entropy
@@ -588,7 +596,9 @@ def evaluate_batches(
                             lambda: precision_context(config, device),
                         )
                     else:
-                        logits = model.forward_with_aux(x, byte_addresses=addresses)[0]
+                        logits = model.forward_with_aux(
+                            x, byte_addresses=addresses, role_ids=role_ids
+                        )[0]
                         if observer is not None:
                             observer(logits, y)
                         loss = functional.cross_entropy(
@@ -951,6 +961,11 @@ class PyTorchEngine:
                         if batch.byte_addresses is None
                         else torch.from_numpy(batch.byte_addresses).to(device)
                     )
+                    role_ids = (
+                        None
+                        if batch.role_ids is None
+                        else torch.from_numpy(batch.role_ids).to(device)
+                    )
                     position_mask, position_count = microbatch_position_mask(
                         batch, device, chunk_valid
                     )
@@ -965,6 +980,7 @@ class PyTorchEngine:
                             return_hidden=config.runtime.compile_output_head_loss
                             or head_chunk is not None,
                             position_mask=position_mask,
+                            role_ids=role_ids,
                         )
                     diagnostics = architecture_metrics(model)
                     monitor.sample("forward")
@@ -1092,6 +1108,11 @@ class PyTorchEngine:
                         if batch.byte_addresses is None
                         else torch.from_numpy(batch.byte_addresses).to(device)
                     )
+                    role_ids = (
+                        None
+                        if batch.role_ids is None
+                        else torch.from_numpy(batch.role_ids).to(device)
+                    )
                     position_mask, position_count = microbatch_position_mask(
                         batch, device, chunk_valid
                     )
@@ -1164,6 +1185,7 @@ class PyTorchEngine:
                                 return_hidden=config.runtime.compile_output_head_loss
                                 or head_chunk is not None,
                                 position_mask=position_mask,
+                                role_ids=role_ids,
                             )
                         diagnostics = architecture_metrics(model)
                         monitor.sample("forward")

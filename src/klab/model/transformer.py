@@ -188,6 +188,11 @@ class DenseLM(nn.Module):
         super().__init__()
         self.config = model
         self.embedding = nn.Embedding(model.vocab_size, model.hidden_dim)
+        if model.role_embeddings:
+            self.role_embedding: nn.Embedding | None = nn.Embedding(4, model.hidden_dim)
+            self.role_embedding._klab_zero_init = True  # type: ignore[attr-defined]
+        else:
+            self.role_embedding = None
         layer_specs = model.layer_specs(attention)
         has_ultramem = any(
             layer_model.ffn == "ultramem_v2" for layer_model, _ in layer_specs
@@ -368,6 +373,7 @@ class DenseLM(nn.Module):
         diagnostics: Literal["scalar", "full"] = "scalar",
         return_hidden: bool = False,
         position_mask: Tensor | None = None,
+        role_ids: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         if input_ids.ndim != 2 or input_ids.shape[1] == 0:
             raise ValueError("input_ids must have shape [batch, non-empty sequence]")
@@ -383,6 +389,11 @@ class DenseLM(nn.Module):
             else activation_checkpointing_strategy
         )
         x = self.embedding(input_ids)
+        if self.role_embedding is not None:
+            if role_ids is None:
+                x = x + self.role_embedding.weight[0]
+            else:
+                x = x + self.role_embedding(role_ids)
         if self.config.memory_injection == "embedding":
             x = self._apply_memory(
                 x,
@@ -613,6 +624,7 @@ class DenseLM(nn.Module):
         cache_capacity: int | None = None,
         cache: GenerationCache | None = None,
         byte_addresses: Tensor | None = None,
+        role_ids: Tensor | None = None,
     ) -> tuple[Tensor, GenerationCache]:
         """Return logits and bounded, owner-checked inference-only request state.
 
@@ -786,6 +798,11 @@ class DenseLM(nn.Module):
         cache.append_input_ids(input_ids)
         full_ids = cache.input_ids[:, : cache.length]
         x = self.embedding(input_ids)
+        if self.role_embedding is not None:
+            if role_ids is None:
+                x = x + self.role_embedding.weight[0]
+            else:
+                x = x + self.role_embedding(role_ids)
         if self.config.memory_injection == "embedding":
             x = self._apply_memory(x, full_ids, byte_addresses, cache=cache)
         for block_index, (block, layer_cache) in enumerate(
@@ -843,10 +860,12 @@ class DenseLM(nn.Module):
         byte_addresses: Tensor | None = None,
         memory_mask: Tensor | None = None,
         diagnostics: Literal["scalar", "full"] = "scalar",
+        role_ids: Tensor | None = None,
     ) -> Tensor:
         return self.forward_with_aux(
             input_ids,
             byte_addresses=byte_addresses,
             memory_mask=memory_mask,
             diagnostics=diagnostics,
+            role_ids=role_ids,
         )[0]
