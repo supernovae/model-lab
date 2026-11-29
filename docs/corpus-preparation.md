@@ -2285,9 +2285,11 @@ reviewed admission manifest, frozen assignments when declared, and final
 family inventory. Each copy has its own signed receipt bound to the view
 inputs, expected digest and staged file generation. A retry reuses intact
 copies and writes a new copy of each missing or changed control. The
-manifest uses the authenticated copy hashes. Temporary transfer files stay
-outside the build directory and are discarded on retry. Interruption inside
-one transfer can repeat that file.
+manifest uses the authenticated copy hashes. Transfers stay outside the
+build directory. Large same-filesystem controls try a private clone first.
+When cloning is unavailable, the writer keeps durable 512 MiB windows and
+resumes an unchanged signed prefix. Small and cross-filesystem controls use
+the ordinary copier and can repeat the unfinished transfer.
 
 A signed local receipt binds the finished staging files to their
 generations before rename. Retry can publish those intact files without
@@ -2296,10 +2298,11 @@ rename and the completion record. A replacement directory with the same
 bytes cannot supply that receipt. Keep the work root and its verification key
 available across retries. The completed build producer changes with the
 control-copy implementation. A new build request can reuse independently
-keyed admission, source renders and row phases. Import-based snapshot,
-build, release, export, tokenizer, native mixture and stage-bundle receipts
-refresh on first use. Native build stage keys, file and inventory hashes,
-and prepared-data verification retain their authorities.
+keyed admission, source renders and row phases. Build, release, export,
+tokenizer, native mixture and stage-bundle verification authorities
+refresh on first use. The compared standalone snapshot, file, inventory
+hash and prepared-data verification authorities stayed stable, along with
+native normalization, index and dedup producer keys.
 
 Each transform file in the project names one `kind`:
 
@@ -4247,17 +4250,19 @@ and all expected control digests matched across trials.
 | NVMe ext4 | 4.049 → 0.050 s | 9.896 GB → 1.12 MB | 4.906 GB → 0.28 MB |
 | Rotational ZFS | 9.360 → 0.217 s | 9.896 GB → 1.12 MB | 4.906 GB → 0.28 MB |
 
-The current retry transferred zero control bytes. A separate NVMe retry
-after a same-size edit replaced only the 22.29 MB admission copy. It took
+That revision transferred zero control bytes on a retry at this boundary.
+A separate NVMe retry after a same-size edit replaced only the 22.29 MB
+admission copy. It took
 0.080 s, read 45.93 MB and wrote 22.58 MB, including view recovery. Fresh
 ext4 used kernel copies. The paired 4.926 GB build took 3.987 → 3.808 s
 and read 9.916 → 9.852 GB. A 1.96 MB control fixture on ext4 took
 0.075 → 0.074 s from staging through publication.
 
-A second NVMe hard stop interrupted the family copy at 2 GiB. Retry
-reused admission, removed the private transfer, and copied the 4.88 GB
-family file from the beginning. It also staged the assignments for the
-first time. That retry took 4.018 s and matched the same manifest digest.
+A second NVMe hard stop interrupted the family copy at 2 GiB. The retry
+in that revision reused admission, removed the private transfer, and
+copied the 4.88 GB family file from the beginning. It also staged the
+assignments for the first time. That retry took 4.018 s and matched the
+same manifest digest.
 
 The current ZFS path used reflinks. In two alternating fresh pairs with the
 same pinned source pre-read, elapsed time was 4.06–4.46 s before and
@@ -4267,6 +4272,45 @@ reads. A separate fresh pair with unequal cache residency took
 5.212 → 9.258 s and read 0.263 → 1.862 GB from storage. Retry peak RSS
 was about 68–69 MiB before and 80 MiB after on these fixtures. End-to-end
 production and matched cold-media trials remain open.
+
+##### Interrupted large control transfers
+
+On the same filesystem, controls larger than 512 MiB first try a private
+copy-on-write clone. When cloning is unavailable, the shared inventory
+writer copies and hashes 512 MiB windows in place. It reuses the exact
+signed prefix on retry and verifies changed committed bytes before
+resuming. A complete private transfer can supply the staged control
+without copying it again. Recovery of the private hardlink also removes
+the staging alias before the control is added to the manifest.
+
+The paired retries used the same 4.926 GB control fixture, with a hard
+stop at 2 GiB of the family transfer. The new stop followed a durable
+signed window. The prior stop interrupted the copy before its final
+sync. Both retries reused the admission file and staged
+the assignments. All completed builds had identical manifests and
+control digests. Timings include control staging and publication of the
+fixture view.
+
+| Destination | Retry wall time, prior → resumable | Logical reads | Logical writes |
+| --- | ---: | ---: | ---: |
+| NVMe ext4 | 4.860 → 3.196 s | 9.808 → 2.778 GB | 4.904 → 2.756 GB |
+
+Including time before the stop, the NVMe pair took 5.335 → 5.494 s. Most
+reads in these trials used host caches. Two fresh NVMe pairs took
+3.923–4.973 → 3.697–5.293 s. The checkpointed copy read 4.97 GB instead
+of 9.85 GB by hashing each window while writing.
+
+The cross-filesystem prototype moved the same NVMe source to rotational
+ZFS. A 2 GiB stop cut retry reads from 9.788 to 2.759 GB and retry time
+from 17.024 to 11.888 s. Including time before the stop, the pair took
+17.561 → 20.789 s. Fresh copies were 15.401 → 20.567 s with 512 MiB
+windows and 18.518 → 22.496 s with 2 GiB windows. The final path keeps the
+ordinary copier for cross-filesystem transfers. Its fresh repeat took
+18.947 s and matched the prior logical reads and writes. The same-filesystem
+ZFS control still cloned all three files and read 4.927 GB logically in
+both revisions. Its source-pre-read pair took 4.074 → 8.334 s with
+0 → 1.773 GB read from storage. Matched media-cold and end-to-end
+production build trials remain open.
 
 #### Native dedup recovery measurements
 

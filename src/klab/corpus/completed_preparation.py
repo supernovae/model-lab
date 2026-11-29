@@ -30,6 +30,8 @@ from klab.corpus.completed_build_inputs import (
     render_source,
     source_render_stage,
 )
+from klab.corpus.inventory_copy import copy_inventory
+from klab.corpus.inventory_digest import inventory_digest
 from klab.corpus.preparation_inputs import (
     corpus_work_root,
     local_dependencies,
@@ -41,13 +43,14 @@ from klab.corpus.project import (
     project_path,
     source_build_declarations,
 )
+from klab.corpus.release_verify import verification_settings
 from klab.corpus.split_runs import (
     SplitStages,
     checkpoint_stamp,
 )
 from klab.corpus.streaming_build_rows import StreamBuildRows
 from klab.corpus.view_checkpoints import ViewCheckpoints, ViewFileDigest
-from klab.owned_copy import owned_copy
+from klab.owned_copy import CloneUnavailable, owned_copy
 from klab.result_publication import sync_directory
 from klab.safe_io import symlinked
 from klab.training.manifest import sha256_file
@@ -55,6 +58,7 @@ from klab.verification_proofs import artifact_fingerprint
 
 _PHASE = "native-build-publication"
 _POLICY = "completed_local_preparation"
+_CONTROL_COPY_WINDOW_BYTES = 512 * 1024**2
 
 
 def _producer():
@@ -436,6 +440,55 @@ class _CompletedViewCheckpoints(ViewCheckpoints):
         return {**super().file_digests(), **self.controls}
 
 
+def _transfer_completed_control(source, scratch, prefixes, name, binding, cache):
+    expected = binding["sha256"]
+    transfer = scratch / name
+    source_info = source.stat()
+    # Keep the one-sync copy for cross-device transfers. Repeated window
+    # syncs on slower destination storage outweighed the retry benefit.
+    checkpointed = (
+        source_info.st_size > _CONTROL_COPY_WINDOW_BYTES
+        and source_info.st_dev == scratch.parent.stat().st_dev
+    )
+    if symlinked(prefixes):
+        raise ValueError(f"unsafe completed control prefix: {prefixes}")
+    if not checkpointed or not (prefixes.exists() and any(prefixes.iterdir())):
+        try:
+            copied = owned_copy(
+                source, transfer, expected_sha256=expected, require_clone=checkpointed
+            )
+        except CloneUnavailable:
+            pass
+        else:
+            return transfer, ((".", *copied.proof.fingerprint),), 0
+
+    transfer = prefixes / name
+    if symlinked(transfer):
+        raise ValueError(f"unsafe completed control prefix: {transfer}")
+    inputs = capture([source])
+    with verification_settings(
+        proof_store=cache.proofs, verification_mode="verified_reuse"
+    ):
+        # The inventory writer must remove its private alias after an
+        # interrupted link. Moving a two-link transfer would change the
+        # published control's generation when the journal is cleaned.
+        if transfer.is_file() and transfer.stat().st_nlink == 1:
+            generation = artifact_fingerprint(transfer)
+            if inventory_digest(transfer) != expected:
+                transfer.unlink()
+            else:
+                return transfer, generation, generation[0][4]
+        written, reused = copy_inventory(
+            source,
+            transfer,
+            canonical_digest({"control": binding, "inputs": inputs}),
+            expected,
+            window_bytes=_CONTROL_COPY_WINDOW_BYTES,
+            before_publish=lambda: unchanged(inputs),
+        )
+    return transfer, written.generation, reused
+
+
 def _stage_completed_controls(staging, view_root, identity, controls, cache, progress):
     """Copy and verify missing controls; reuse each intact copy by generation."""
     scratch = view_root / "control-transfer"
@@ -463,13 +516,14 @@ def _stage_completed_controls(staging, view_root, identity, controls, cache, pro
             progress.record("reused_completed_build_control")
             continue
 
-        transfer = scratch / name
-        copied = owned_copy(source, transfer, expected_sha256=expected)
+        transfer, stamp, reused = _transfer_completed_control(
+            source, scratch, view_root / "control-prefixes" / name, name, binding, cache
+        )
         os.replace(transfer, target)
         generation = artifact_fingerprint(target)
         # Rename can change ctime. The verified copy's inode and content stamp
         # must match the final staged member.
-        if generation[0][1:-1] != copied.proof.fingerprint[:-1]:
+        if generation[0][:-1] != stamp[0][:-1]:
             raise ValueError(
                 f"completed build control changed during staging: {target}"
             )
@@ -483,8 +537,9 @@ def _stage_completed_controls(staging, view_root, identity, controls, cache, pro
         )
         if not cache.writable:
             progress.record("completed_build_control_proof_unavailable")
-        digests[name] = ViewFileDigest(expected, copied.logical_bytes, generation)
-        progress.update(input_bytes=copied.logical_bytes)
+        size = generation[0][4]
+        digests[name] = ViewFileDigest(expected, size, generation)
+        progress.update(input_bytes=size - reused, input_bytes_reused=reused)
         progress.record("staged_completed_build_control")
     return digests
 

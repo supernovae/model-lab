@@ -31,6 +31,10 @@ class CopyResult:
     logical_bytes: int
 
 
+class CloneUnavailable(OSError):
+    """The filesystem cannot make a private copy-on-write clone."""
+
+
 def _safe_parent(path: Path, *, create: bool = False) -> None:
     """Reject symlink traversal and optionally create owned parent directories."""
     parent = path.parent.absolute()
@@ -119,6 +123,7 @@ def owned_copy(
     proof: VerifiedFile | None = None,
     expected_sha256: str | None = None,
     progress: Callable[[int], None] | None = None,
+    require_clone: bool = False,
 ) -> CopyResult:
     """Authenticate a private copy, then publish exclusively without linking the source.
 
@@ -127,6 +132,8 @@ def owned_copy(
     private destination and check the source generation before publication.
     Neither the destination nor its parent may be a symlink, and an existing
     destination is never replaced (including a broken symlink).
+    A caller with its own bounded transfer can require a clone before
+    entering the ordinary copy fallback.
     """
     source = Path(source).absolute()
     destination = Path(destination).absolute()
@@ -195,6 +202,8 @@ def owned_copy(
                     fd = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
                     os.lseek(incoming, 0, os.SEEK_SET)
             if mechanism is None:
+                if require_clone:
+                    raise CloneUnavailable("private copy-on-write clone unavailable")
                 mechanism, reported = _transfer(
                     incoming, fd, before[3], progress, reported
                 )
