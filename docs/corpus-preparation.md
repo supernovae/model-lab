@@ -2920,8 +2920,10 @@ the verification work by the inputs and outputs each trial exercises.
 
 The [retained 12B-target packing trials](runtime.md#retained-recovery-after-an-appended-block)
 cover checkpoint recovery for exact and changed contiguous array generations.
-They start at the authenticated mixture handoff. Full-size referenced packing,
-the complete upstream handoff and slower-storage trials remain open.
+The [referenced trial](runtime.md#retained-referenced-packing-recovery) covers
+the packing stage at the same scale using a schedule over the retained
+contiguous IDs. The native multi-segment workflow, complete upstream handoff
+and slower-storage trials remain open.
 
 | Batch | Remaining validation | Acceptance evidence |
 | --- | --- | --- |

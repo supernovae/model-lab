@@ -544,8 +544,9 @@ syncs the staged bytes while packing continues. At most one additional
 window can advance before the pending sync finishes, bounding target replay
 to two windows of up to 576 MiB each. A retry starts at the signed target
 cursor and continues the ordinary SHA-256 of the arrays. Inline input seeks
-to the cursor. A referenced input validates the schedule metadata and opens
-token ranges only for remaining records.
+to the cursor. A referenced input validates the whole schedule in bounded
+pages. It decodes individual ranges and opens token payloads only for the
+remaining records.
 
 A file at the exact saved generation needs no prefix read. If a later write
 changed the generation, the retry verifies the committed prefix once before
@@ -653,7 +654,34 @@ boundaries. The four prepared array and mask digests and the token and
 label digest of 4,096 sampled loader blocks matched. The measured
 prefix-read cost grows with the committed prefix, while repeated packing
 work depends on the uncommitted interval. Reference packing at this
-scale and media-cold recovery on slower storage still need measurements.
+scale is measured below. Media-cold recovery on slower storage still needs
+measurements.
+
+##### Retained referenced packing recovery
+
+A stage-level trial mapped all 12,305,811 retained records to the 12B-target
+contiguous export using the [benchmark schedule](token-store.md#retained-12b-target-loader-open).
+The referenced packer on NVMe wrote a supervision array and computed the
+logical training digest. Two SIGKILL trials stopped at the signed cursor of
+11,013,938,004 targets and after appending a further 16,777,137 targets.
+The harness requested page eviction for the private mask before the tailed
+retry. Upstream verification, control-file copies and prepared-bundle
+publication are outside the timed packing stage.
+
+| Referenced packing retry | Exact generation | Appended block |
+| --- | ---: | ---: |
+| Wall time | 7.00 s | 18.38 s |
+| Staged-prefix verification | 0 s | 12.10 s |
+| Logical reads | 4.24 GB | 15.25 GB |
+| Device reads | 1.64 GB | 11.11 GB |
+| Logical writes | 986.07 MB | 986.07 MB |
+| Peak RSS | 627 MiB | 627 MiB |
+
+Both retries reused all record boundaries and the committed 11.01 GB
+mask. The logical training and supervision digests matched each other
+and the contiguous trial. The appended block required verifying the mask
+prefix. The checkpoint restored the logical ID digest directly. Native
+multi-segment packing and cold storage still need full-scale trials.
 
 #### Validation-mixture packing recovery
 

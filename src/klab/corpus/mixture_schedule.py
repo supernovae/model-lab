@@ -8,9 +8,8 @@ import struct
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path
 
 import numpy as np
@@ -33,25 +32,16 @@ PORTABLE_SEGMENTS = "token-segments"
 SCHEDULE_RANGE = struct.Struct(
     "<IQI"
 )  # segment ordinal, token offset, targets including EOS
+_RANGE_DTYPE = np.dtype([("segment", "<u4"), ("offset", "<u8"), ("count", "<u4")])
 _SHA256 = re.compile("[0-9a-f]{64}")
 _FORMAT = "int32-segment-ranges"
 
 
 def schedule_token_counts(raw: bytes) -> np.ndarray:
     """View the final uint32 field in a page of fixed-width schedule ranges."""
-    count, trailing = divmod(len(raw), SCHEDULE_RANGE.size)
-    if trailing:
+    if len(raw) % SCHEDULE_RANGE.size:
         raise ValueError("partial mixture schedule range")
-    if not count:
-        return np.empty(0, dtype="<u4")
-    dtype = np.dtype("<u4")
-    return np.ndarray(
-        count,
-        dtype=dtype,
-        buffer=raw,
-        offset=SCHEDULE_RANGE.size - dtype.itemsize,
-        strides=(SCHEDULE_RANGE.size,),
-    )
+    return np.frombuffer(raw, dtype=_RANGE_DTYPE)["count"]
 
 
 def token_cache_root(release: Path, output_parent: Path) -> Path:
@@ -182,24 +172,49 @@ class VerifiedSchedule:
         ):
             require_schedule_generation(proof)
 
-    def ranges(self):
+    def range_batches(self, batch_records=4096):
+        """Yield bounded pages of schedule bytes after validating their ranges."""
         total = 0
-        seen = set()
         width = self.token_dtype.itemsize
+        bounds = np.array(
+            [file.size_bytes // width for file in self.tokens], dtype=np.uint64
+        )
+        seen = np.zeros(len(bounds), dtype=bool)
         with open_verified_schedule_member(self.schedule) as stream:
-            while raw := stream.read(SCHEDULE_RANGE.size * 4096):
-                for segment, offset, count in SCHEDULE_RANGE.iter_unpack(raw):
-                    if (
-                        segment >= len(self.tokens)
-                        or not 1 <= count <= MAX_ROW_BYTES // 4
-                        or offset + count - 1 > self.tokens[segment].size_bytes // width
-                    ):
-                        raise ValueError("invalid mixture token range")
-                    total += count
-                    seen.add(segment)
-                    yield segment, offset, count
-        if total != self.target_count or len(seen) != len(self.tokens):
+            while raw := stream.read(SCHEDULE_RANGE.size * batch_records):
+                if len(raw) % SCHEDULE_RANGE.size:
+                    raise ValueError("partial mixture schedule range")
+                records = np.frombuffer(raw, dtype=_RANGE_DTYPE)
+                segments, offsets, counts = (
+                    records["segment"],
+                    records["offset"],
+                    records["count"],
+                )
+                if (
+                    (segments >= len(bounds)).any()
+                    or (counts == 0).any()
+                    or (counts > MAX_ROW_BYTES // 4).any()
+                ):
+                    raise ValueError("invalid mixture token range")
+                limits = bounds[segments]
+                if (offsets > limits).any() or (counts - 1 > limits - offsets).any():
+                    raise ValueError("invalid mixture token range")
+                total += int(counts.sum(dtype=np.uint64))
+                seen[segments] = True
+                yield raw
+        if total != self.target_count or not seen.all():
             raise ValueError("mixture schedule totals or segment inventory differ")
+
+    def ranges(self, *, start_record=0):
+        if start_record < 0:
+            raise ValueError("mixture schedule record offset must be nonnegative")
+        with closing(self.range_batches()) as batches:
+            for raw in batches:
+                if start_record:
+                    skip = min(start_record, len(raw) // SCHEDULE_RANGE.size)
+                    start_record -= skip
+                    raw = raw[skip * SCHEDULE_RANGE.size :]
+                yield from SCHEDULE_RANGE.iter_unpack(raw)
 
     def validate_counts(self, lengths):
         for (_, _, count), expected in zip(self.ranges(), lengths, strict=True):
@@ -209,7 +224,7 @@ class VerifiedSchedule:
     def blocks(
         self, block_bytes: int, *, lengths=None, start_record=0, checkpoint_safe=False
     ):
-        """Read scheduled ranges with bounded open files and append one EOS each."""
+        """Read ranges and optional record lengths starting at `start_record`."""
         width = self.token_dtype.itemsize
         limit = block_bytes // 4 * width
         eos = self.eos.to_bytes(width, "little")
@@ -235,15 +250,14 @@ class VerifiedSchedule:
 
         with ExitStack() as closing:
             closing.callback(close_streams)
-            ranges = self.ranges()
+            ranges = self.ranges(start_record=start_record)
             closing.callback(ranges.close)
             # Retain whole-schedule range validation without rereading the
             # committed token payloads. Packing frontiers end on record boundaries.
-            remaining = islice(ranges, start_record, None) if start_record else ranges
             entries = (
-                ((item, item[2]) for item in remaining)
+                ((item, item[2]) for item in ranges)
                 if lengths is None
-                else zip(remaining, islice(lengths, start_record, None), strict=True)
+                else zip(ranges, lengths, strict=True)
             )
             for (segment, offset, count), expected in entries:
                 if count != expected:
