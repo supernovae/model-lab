@@ -622,8 +622,8 @@ def test_role_embeddings_training_and_zero_cost_promote(tmp_path: Path) -> None:
     assert TOOL_RESPONSE_START in rendered
     assert rendered.endswith(
         (
-            f"{IM_START}assistant\n{THINK_START}\n{THINK_END}\n\n",
-            f"{IM_START}assistant\n{THINK_START}\n{THINK_END}\n",
+            f"{IM_START}assistant\n<|effort_none|>\n",
+            f"{IM_START}assistant\n<|effort_none|>",
         )
     )
 

@@ -25,7 +25,7 @@ import tempfile
 from collections.abc import Iterator
 from functools import cache
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -139,6 +139,10 @@ class ChatMapping(_Model):
     strip_pre_tool_filler: bool = Field(
         default=False, exclude_if=lambda value: not value
     )
+    auto_effort_labels: bool = Field(default=False, exclude_if=lambda value: not value)
+    effort_tokenizer_path: Path | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class InstructionMapping(_Model):
@@ -223,6 +227,22 @@ def load_declaration(path: str | Path) -> tuple[ConversionDeclaration, dict | No
             split: str((path.parent / file).resolve())
             for split, file in declaration.source.files.items()
         }
+    if (
+        isinstance(declaration.mapping, ChatMapping)
+        and declaration.mapping.effort_tokenizer_path is not None
+        and not declaration.mapping.effort_tokenizer_path.is_absolute()
+    ):
+        declaration = declaration.model_copy(
+            update={
+                "mapping": declaration.mapping.model_copy(
+                    update={
+                        "effort_tokenizer_path": (
+                            path.parent / declaration.mapping.effort_tokenizer_path
+                        ).resolve()
+                    }
+                )
+            }
+        )
     return declaration, locations
 
 
@@ -436,9 +456,18 @@ def _chat_record(
     return record, key
 
 
-def _record(mapping, row: object, origin: str) -> tuple[dict, str]:
+def _record(
+    mapping, row: object, origin: str, *, effort_tokenizer: Any = None
+) -> tuple[dict, str]:
     """The output record for one source row and its cross-split identity text."""
-    from klab.tools.protocol import strip_invisible_unicode_tags
+    from klab.tools.protocol import (
+        EFFORT_LEVELS,
+        THINK_END,
+        THINK_START,
+        classify_thinking_effort,
+        estimate_thinking_tokens,
+        strip_invisible_unicode_tags,
+    )
 
     if not isinstance(row, dict):
         raise _Excluded("malformed")
@@ -582,6 +611,27 @@ def _record(mapping, row: object, origin: str) -> tuple[dict, str]:
                 if not isinstance(raw_content, str) or not raw_content.strip():
                     raise _Excluded("empty")
                 assistant_msg["content"] = raw_content
+            raw_effort = message.get("effort")
+            if raw_effort is not None:
+                if not isinstance(raw_effort, str) or raw_effort not in EFFORT_LEVELS:
+                    raise _Excluded("malformed")
+                assistant_msg["effort"] = raw_effort
+            elif mapping.auto_effort_labels:
+                think_text = ""
+                if has_reasoning:
+                    think_text = str(raw_reasoning).strip()
+                elif (
+                    isinstance(raw_content, str)
+                    and THINK_START in raw_content
+                    and THINK_END in raw_content
+                ):
+                    start = raw_content.index(THINK_START) + len(THINK_START)
+                    end = raw_content.index(THINK_END, start)
+                    think_text = raw_content[start:end].strip()
+                think_tokens = estimate_thinking_tokens(
+                    think_text, tokenizer=effort_tokenizer
+                )
+                assistant_msg["effort"] = classify_thinking_effort(think_tokens)
             messages.append(assistant_msg)
     return _chat_record(mapping.loss_mode, messages, origin, tools=tools)
 
@@ -685,6 +735,15 @@ def _convert(
     excluded_rows = 0
     handles = {name: (work / f"{name}.jsonl").open("xb") for name in OUTPUTS}
     excluded = (work / "excluded.jsonl").open("xb")
+    effort_tokenizer = None
+    if (
+        isinstance(declaration.mapping, ChatMapping)
+        and declaration.mapping.effort_tokenizer_path is not None
+    ):
+        from klab.data.tokenizer import load_tokenizer
+
+        tok_path = declaration.mapping.effort_tokenizer_path
+        effort_tokenizer = load_tokenizer(tok_path)
     try:
         for index, upstream in enumerate(declaration.upstream_splits()):
             fixed = (
@@ -699,7 +758,10 @@ def _convert(
                 try:
                     split = fixed or _hash_split(declaration.splits, row)
                     record, key = _record(
-                        declaration.mapping, row, f"{upstream}:{ordinal}"
+                        declaration.mapping,
+                        row,
+                        f"{upstream}:{ordinal}",
+                        effort_tokenizer=effort_tokenizer,
                     )
                     line = canonical_json(record) + b"\n"
                     if len(line) > declaration.limits.max_record_bytes:

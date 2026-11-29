@@ -165,10 +165,14 @@ ShareGPT-style rows use `messages_field: conversations`, `role_field: from`,
 OpenAI / Hermes / SmolTalk2 / MCP multi-turn tool datasets additionally accept
 `tools_field`, `reasoning_field`, `tool_calls_field`, `tool_call_id_field`,
 `tool_name_field`, `role_map` entries mapping `tool` / `observation` / `ipython`
-to `tool`, and `strip_pre_tool_filler: true` (which removes chatty prose from
-assistant turns that emit tool calls). Invisible Unicode tag characters
+to `tool`, `strip_pre_tool_filler: true` (which removes chatty prose from
+assistant turns that emit tool calls), and `auto_effort_labels: true` (optionally
+with `effort_tokenizer_path`) to tag each assistant turn with its matching
+`<|effort_*|>` budget tier (`none`, `low`, `med`, `high`) based on thinking
+token length. Invisible Unicode tag characters
 (`U+E0000..U+E007F`) are stripped from untrusted `user` and `tool` payloads and
-verified by `klab data verify-conversion`.
+verified by `klab data verify-conversion`. For student-aligned distillation
+traces, see [Reverse Speculative Decoding](post-training.md#reverse-speculative-decoding-klab-data-distill-rsd).
 
 Instruction/response pairs, split by a digest of a key column:
 

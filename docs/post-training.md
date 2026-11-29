@@ -108,7 +108,7 @@ dataset:
 | `plain` | `System: ...`, `User: ...`, `Assistant: ...` separated by blank lines | none |
 | `chatml` | `<\|im_start\|>role\n...<\|im_end\|>`, as used by Qwen and SmolLM | `<\|im_start\|>`, `<\|im_end\|>` |
 | `llama3` | `<\|start_header_id\|>role<\|end_header_id\|>\n\n...<\|eot_id\|>` | the three header and end-of-turn markers |
-| `agentic_v1` | Day-0 atomic tool/thinking protocol reserving IDs `4..19` (`<\|im_start\|>`, `<\|im_end\|>`, `<\|tools_start\|>`, `<\|tools_end\|>`, `<\|think_start\|>`, `<\|think_end\|>`, `<\|tool_call_start\|>`, `<\|tool_call_end\|>`, `<\|tool_response_start\|>`, `<\|tool_response_end\|>`, `<\|reserved_agent_0..5\|>`) | 16 atomic control tokens (`control_protocol: agentic_v1`, `vocab_size % 256 == 0`) |
+| `agentic_v1` | Day-0 atomic tool/thinking protocol reserving IDs `4..19` (`<\|im_start\|>`, `<\|im_end\|>`, `<\|tools_start\|>`, `<\|tools_end\|>`, `<\|think_start\|>`, `<\|think_end\|>`, `<\|tool_call_start\|>`, `<\|tool_call_end\|>`, `<\|tool_response_start\|>`, `<\|tool_response_end\|>`, `<\|effort_none\|>`, `<\|effort_low\|>`, `<\|effort_med\|>`, `<\|effort_high\|>`, `<\|reserved_agent_4..5\|>`) | 16 atomic control tokens (`control_protocol: agentic_v1`, `vocab_size % 256 == 0`) |
 
 ### Agentic tool calling and security hardening (`agentic_v1`)
 
@@ -117,6 +117,18 @@ tokenizer config from day 0 so IDs `4..19` are permanently reserved atomic
 control tokens while `0..3` remain `<pad>`, `<unk>`, `<bos>`, `<eos>` and
 `vocab_size` stays an exact multiple of 256 (`uint16`-safe for sealed stores).
 
+- **Discrete thinking-budget tokens (`14..17`):** `<|effort_none|>` (`0` think
+  tokens; immediate answer or `<|tool_call_start|>`), `<|effort_low|>`
+  (`<= 256`), `<|effort_med|>` (`<= 1024`), and `<|effort_high|>` (`<= 4096`).
+  Set `auto_effort_labels: true` on `mapping.kind: chat` in `klab data convert`
+  to label each assistant turn automatically from its thinking length; during
+  `local_chat` preparation, `<|effort_*|>` is emitted as an unsupervised
+  assistant control prefix.
+- **Interleaved Thinking history retention:** both `chat_template.jinja` and
+  `klab chat` preserve `<|think_start|>...<|think_end|>` across all intermediate
+  `assistant -> tool -> assistant` steps within the *active* user turn (keeping
+  KV-cache prefixes append-only inside multi-step tool loops) and strip
+  `<|think_start|>...<|think_end|>` only from completed *prior* user turns.
 - **Special Token Injection (STI) & Unicode defense:** `klab data convert`
   strips invisible Unicode tag characters (`U+E0000..U+E007F`) from `user` and
   `tool` payloads and `klab data verify-conversion` verifies their absence.
@@ -132,15 +144,18 @@ control tokens while `0..3` remain `<pad>`, `<unk>`, `<bos>`, `<eos>` and
   Preparation writes dense `uint8` `train_role_ids.npy` and
   `validation_role_ids.npy` (`0=system`, `1=user`, `2=assistant`,
   `3=tool_untrusted`) for [instruction-hierarchy role embeddings](architecture.md#instruction-hierarchy-role-embeddings).
-- **Constrained decoding and evaluation:** pass `--tools tools.json` to
-  `klab generate` or `klab chat` to enable the finite-state
-  `ToolCallLogitsProcessor`, which hard-masks `<|tool_call_start|>` inside
-  unclosed `<|think_start|>` blocks and constrains `<|tool_call_start|>...<|tool_call_end|>`
-  to declared tool names and valid JSON Schema arguments. Score a checkpoint on
-  the offline `tool_use_and_injection` suite with:
+- **Constrained decoding, budget enforcement, and evaluation:** pass
+  `--tools tools.json`, `--effort none|low|med|high`, or `--max-think-tokens N`
+  to `klab generate` or `klab chat` to enable the finite-state
+  `ToolCallLogitsProcessor`. It hard-masks `<|tool_call_start|>` inside
+  unclosed `<|think_start|>` blocks, masks `<|think_start|>` under
+  `--effort none`, force-closes active thinking cleanly with `\n<|think_end|>\n`
+  at the token cap, and constrains `<|tool_call_start|>...<|tool_call_end|>` to
+  declared tool names and valid JSON Schema arguments. Score a checkpoint on the
+  offline `tool_use_and_injection` suite with:
 
 ```sh
-klab chat my-run --tools tools.json --message "What is the weather in Austin?"
+klab chat my-run --tools tools.json --effort low --message "What is the weather in Austin?"
 klab eval my-run --tool-use
 ```
 
@@ -224,8 +239,8 @@ The objective is direct preference optimization (Rafailov et al., 2023). The
 parent checkpoint is loaded a second time as the frozen reference. Each update
 minimizes `-log σ(beta * margin)`, where `margin` is how much more the policy
 raised the chosen reply's log-likelihood than the rejected reply's, both
-measured against the reference. Rollout-based methods (PPO, GRPO) are not
-implemented.
+measured against the reference. For verifiable-reward rollout RL, see
+[Verifiable-reward GRPO (RLVR)](#verifiable-reward-grpo-rlvr).
 
 - **`beta`** sets how far the policy may move. A small value with a high
   learning rate can satisfy every pair by damaging fluency: in the example,
@@ -246,6 +261,49 @@ covers the chosen replies only, so `objective: next_token` on a
 `local_preference` dataset is instruction tuning on the chosen replies. That is
 the natural baseline for a preference run, and it is why `klab try`, probes and
 `klab eval` score a preference run by the held-out loss of the chosen replies.
+
+## Reverse Speculative Decoding (`klab data distill-rsd`)
+
+Following Kim et al. ([In Their Own Words](https://arxiv.org/abs/2509.22230)),
+`klab data distill-rsd` generates student-aligned reasoning and tool traces so
+high-surprisal teacher tokens do not degrade a smaller backbone:
+
+```sh
+klab data distill-rsd --prompts prompts.jsonl --student-run my-student \
+  --teacher-run my-teacher --threshold 0.02 --output work/rsd-chat --json
+```
+
+- **Interactive mode (`--teacher-run`):** steps Teacher and Student together
+  with KV caches; any Teacher token with `P_student(y_t | context) < threshold`
+  (default `0.02`) is rejected and resampled directly from `P_student`.
+- **Score-and-reject mode (`--teacher-endpoint` or embedded `teacher_responses`):**
+  computes exact `P_student(y_t | context)` over candidate traces and selects
+  the lowest-surprisal verifier-passing trajectory per prompt.
+- **Verified output:** writes atomically published `local_chat` v2 splits
+  (`train.jsonl`, `validation.jsonl` with automatic `<|effort_*|>` labels and
+  STI sanitization), `excluded.jsonl`, and a sealed `receipt.json`.
+
+## Verifiable-reward GRPO (RLVR)
+
+`klab rlvr` runs Group Relative Policy Optimization (`G = 8` rollouts per
+prompt by default) over deterministic math (`numeric`), code unit test
+(`python_test`), exact/substring, and `tool_ast` verifiers:
+
+```sh
+klab rlvr rlvr.yaml --json
+```
+
+- **MTP rollout acceleration:** when the parent checkpoint includes
+  `model.mtp_heads >= 1`, `grpo.use_mtp_speculation: true` uses lossless
+  `MTPSpeculation` self-speculative drafting on anchor rollouts.
+- **Memory-table protection & precision:** runs `BF16+SR` with `Muon/AdamW` and
+  defaults to `optimizer.freeze_memory_tables: true` (or scales table LR via
+  `memory_table_lr_scale`) so RLVR sharpens routing and reasoning without
+  catastrophic forgetting in `40B` Engram or `18B` `ultramem_v2` tables.
+- **Decoupled post-solution overthinking penalty:** penalizes only redundant
+  `<|think_start|>` tokens generated *after* the verified answer or required
+  tool call has already been determined (beyond `overthinking_grace_tokens`),
+  leaving early exploratory reasoning unpenalized.
 
 ## Compare settings in lab mode
 
