@@ -246,13 +246,13 @@ the ledger.
 | Hugging Face with `include` | The Hub client's download cache can supply files at the pinned revision. | Resolve the file set through the Hub client, validate selected rows and copy the selected files again. |
 | Hugging Face retained subset | The verified local parent snapshot. | Replay the bounded selection from the parent. Cold verification also checks the derivative against its parent. |
 | PDF documents | Verified originals and receipted extracted text. | Transfer or extract unfinished and damaged documents as needed. Cold verification also re-extracts the published text. |
-| Tar, compressed tar or ZIP archive | A staged download prefix, complete body, signed member groups, or verified staged derivation. The optional transport cache can supply a missing body. | Request the remaining bytes from a range-capable server. Scan the archive and extract damaged or uncommitted members. Tar streams advance through the earlier input. A finished derivation is verified and published. |
+| Tar, compressed tar or ZIP archive | A staged download prefix, complete body, signed member groups, or verified staged derivation. The optional transport cache can supply a missing body. | Request the remaining bytes from a range-capable server. Scan headers and extract damaged or uncommitted members. Plain TAR seeks over unneeded payloads, gzip TAR decodes the preceding stream, and ZIP uses its directory. A finished derivation is verified and published. |
 | MediaWiki dump | A staged download prefix, complete body, signed output prefix, or verified staged derivation. The optional transport cache can supply a missing body. | Request the remaining bytes from a range-capable server. Read the retained JSONL prefix once, scan earlier XML, and render the remaining pages. A finished derivation is verified and published. |
 | Wikimedia dump | A verified staged body, signed sequential output prefix, or completed derivation. With `multistream_index`, verified range groups, the complete range plan, and member outputs also survive a stop. | An indexed retry decodes unfinished range groups or extraction members as needed. A sequential retry verifies the output prefix, scans earlier XML, and renders the remaining pages. Without a verified staged body or cache entry, acquisition fetches the checksum manifest and dump. |
 | Deterministic or recorded-response generator | Acquisition records the declared generator identity without producing documents. | Recreate the metadata-only snapshot if it was unfinished. Generation follows the build workflow. |
 
 The [retained acquisition replay trials](design/corpus-workarea.md#interrupted-transfer-and-file-selection)
-measure the selected-file and transfer restart boundaries for Git and gzip tar.
+measure selected-file and transfer restart boundaries for Git and archives.
 
 A hard kill can leave a transient `.acquire-*` directory containing an
 entire staged payload. On the next staging attempt for that source, Lab
@@ -560,7 +560,7 @@ acquisition:
   include: ["rfc*.txt"]
   exclude: ["rfc-index.txt"]
   max_archive_bytes: 700000000   # the downloaded body
-  max_expanded_bytes: 2000000000 # bytes decompressed while scanning
+  max_expanded_bytes: 2000000000 # archive extent scanned, including plain TAR seeks
   max_members: 12000
   max_member_bytes: 5000000
   max_bytes: 1500000000          # all selected members together
@@ -571,6 +571,10 @@ absolute path or `..` refuses the whole archive; a selected member that is a
 symbolic link, hard link, device, sparse or encrypted file is refused, and two
 selected members may not share or nest inside one path. The snapshot records
 each member's path, size and SHA-256 and the archive's digest and size.
+Extraction from a pinned plain TAR seeks past excluded and intact staged
+members. Their extents still count against `max_expanded_bytes`. Gzip TAR
+decodes the sequential prefix. Both TAR readers process member headers
+without retaining the parsed header history.
 Extraction counts staging bytes and inodes as files grow and checks the
 completed staging tree before publication. During extraction it persists
 diagnostic resource counters when 128 more members have been opened or

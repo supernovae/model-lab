@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bz2
 import fcntl
+import gzip
 import hashlib
 import io
 import json
@@ -1907,7 +1908,9 @@ def test_interrupted_archive_transfer_uses_only_verified_body(
     assert TransportBudget(ledger, project).receipt()["source_actual"] == expected_bytes
 
 
-@pytest.mark.parametrize("format,damage", [("tar.gz", False), ("zip", True)])
+@pytest.mark.parametrize(
+    "format,damage", [("tar", False), ("tar.gz", False), ("zip", True)]
+)
 def test_archive_retry_reuses_signed_members_through_lock_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, format: str, damage: bool
 ) -> None:
@@ -1928,6 +1931,8 @@ def test_archive_retry_reuses_signed_members_through_lock_publication(
         body = buffer.getvalue()
     else:
         body = _tar_gz([(name, data, None) for name, data in files.items()])
+        if format == "tar":
+            body = gzip.decompress(body)
     recipe = _archive_recipe(tmp_path, body)
     source_path = recipe.parent / "sources/one.yaml"
     source = yaml.safe_load(source_path.read_text())
@@ -1996,6 +2001,28 @@ def test_archive_retry_reuses_signed_members_through_lock_publication(
     hashes.clear()
     assert verify_acquisition(project, work) == lock
     assert sorted(hashes) == sorted(files)
+
+
+def test_plain_tar_charges_excluded_extent_to_expansion_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = gzip.decompress(
+        _tar_gz(
+            [("excluded.bin", b"x" * 16_000, None), ("rfc1.txt", b"RFC text", None)]
+        )
+    )
+    recipe = _archive_recipe(tmp_path, body)
+    source_path = recipe.parent / "sources/one.yaml"
+    source = yaml.safe_load(source_path.read_text())
+    source["acquisition"].update(format="tar", max_expanded_bytes=4096)
+    _yaml(source_path, source)
+    _serve_pinned(monkeypatch, {_RFC_URL: body})
+    work = tmp_path / "work"
+    with pytest.raises(
+        ValueError, match="archive expanded bytes exceed max_expanded_bytes"
+    ):
+        acquire(load_project(recipe), work)
+    assert not (work / "corpora/example/acquisition.json").exists()
 
 
 def test_archive_retry_reclaims_body_left_after_snapshot_rename(
