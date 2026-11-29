@@ -19,7 +19,6 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache, partial, wraps
-from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -109,6 +108,7 @@ if TYPE_CHECKING:
 
 PACKING_VERSION = "contiguous-eos-v6"
 _MIXTURE_COPY_BYTES = 64 * 1024**2
+_MIXTURE_RECORD_PLAN = "train-record-plan.npy"
 _VALIDATION_CHECKPOINT_BYTES = 16 * 1024**2
 _VALIDATION_CHECKPOINT_DOCUMENTS = 4096
 
@@ -1033,6 +1033,72 @@ def _collect_pairs(
     )
 
 
+def _build_mixture_record_plan(path, receipt, seq_len):
+    from array import array
+
+    from klab.data.row_layout import packed_mixture_records
+
+    records = receipt["records"]
+    if (
+        type(records) is not int
+        or not 0 < records <= sum(receipt["actual_target_tokens"].values())
+        or records > path.stat().st_size
+    ):
+        raise ValueError("token mixture record count differs from verified receipt")
+    ends = np.empty(records, dtype=np.int64)
+    gaps = array("q")
+    scheduled = 0
+    for ordinal, (count, gap) in enumerate(
+        packed_mixture_records(path, receipt, seq_len)
+    ):
+        if ordinal >= records:
+            raise ValueError("token mixture record count differs from verified receipt")
+        if gap:
+            gaps.extend((scheduled, gap))
+        scheduled += count
+        ends[ordinal] = scheduled
+    return np.concatenate((ends, np.asarray(gaps, dtype=np.int64))) if gaps else ends
+
+
+def _mixture_record_plan(path, receipt, seq_len, plan_file, checkpoint):
+    if plan_file is None:
+        return _build_mixture_record_plan(path, receipt, seq_len), False
+    frontier = checkpoint.packing_frontier("train-records", path.resolve(strict=True))
+    expected = {
+        "records_sha256": receipt["train_records_sha256"],
+        "records": receipt["records"],
+        "row_layout": receipt.get("row_layout"),
+        "seq_len": seq_len,
+    }
+    with path.open("rb") as stream:
+        saved = frontier.open(stream)
+        if (
+            saved.get("layout") == expected
+            and plan_file.is_file()
+            and frontier.store.trusted(plan_file)
+            and list(artifact_fingerprint(plan_file)[0]) == saved["generation"]
+        ):
+            plan = np.load(plan_file, allow_pickle=False)
+            if (
+                list(artifact_fingerprint(plan_file)[0]) != saved["generation"]
+                or not frontier.unchanged()
+            ):
+                raise ValueError("mixture record plan changed during recovery")
+            return plan, True
+        plan = _build_mixture_record_plan(path, receipt, seq_len)
+        if not frontier.unchanged():
+            raise ValueError("mixture records changed during planning")
+        if frontier.writable:
+            plan_file.with_name(plan_file.stem + ".tmp.npy").unlink(missing_ok=True)
+            proof = _atomic_array(plan_file, plan)
+            sync_directory(plan_file.parent)
+            if frontier.store.trusted(plan_file):
+                frontier.commit(
+                    {"layout": expected, "generation": [".", *proof.fingerprint]}
+                )
+    return plan, False
+
+
 def collect_token_mixture(
     config: RunConfig,
     tokenizer: Tokenizer,
@@ -1056,36 +1122,32 @@ def collect_token_mixture(
     assert dataset.train_path is not None
     target_count = sum(receipt["actual_target_tokens"].values())
     seq_len = config.training.seq_len
-    # Raw target offsets where filler goes, and its length.
-    gap_offsets: list[int] = []
-    gap_lengths: list[int] = []
-    scheduled = 0
+    records = receipt["records"]
     bos = tokenizer.token_to_id("<bos>")
     eos = tokenizer.token_to_id("<eos>")
     pad = tokenizer.token_to_id("<pad>")
     if any(value is None for value in (bos, eos, pad)):
         raise ValueError("token mixture tokenizer requires BOS, EOS and PAD")
-    from klab.data.row_layout import packed_mixture_records
-
-    lengths: list[int] = []
-    for count, gap in packed_mixture_records(
-        dataset.train_path.with_name("train.records.jsonl"), receipt, seq_len
-    ):
-        if gap:
-            gap_offsets.append(scheduled)
-            gap_lengths.append(gap)
-        scheduled += count
-        lengths.append(count)
-    records = len(lengths)
-    filler = sum(gap_lengths)
-    padded_targets = -(-(target_count + filler) // seq_len) * seq_len
-    ends = np.cumsum(np.asarray(lengths, dtype=np.int64))
     if schedule is None and dataset.train_path.stat().st_size != 4 * target_count:
         raise ValueError("token mixture target count differs from verified receipt")
     if checkpoint is not None and _mixture_packing_members(target_count, store_train):
         frontier = checkpoint.packing_frontier("train", dataset.train_path)
     else:
         frontier = None
+    plan_file = root / _MIXTURE_RECORD_PLAN if frontier is not None else None
+    plan, reused_plan = _mixture_record_plan(
+        dataset.train_path.with_name("train.records.jsonl"),
+        receipt,
+        seq_len,
+        plan_file,
+        checkpoint,
+    )
+    ends = plan[:records]
+    gap_offsets, gap_lengths = plan[records:].reshape(-1, 2).T
+    filler = int(gap_lengths.sum())
+    padded_targets = -(-(target_count + filler) // seq_len) * seq_len
+    if telemetry is not None and reused_plan:
+        telemetry.shards.setdefault("train", {})["reused_mixture_records"] = records
     if schedule is not None and frontier is not None:
         from klab.corpus.mixture_schedule import open_verified_schedule_member
 
@@ -1113,7 +1175,7 @@ def collect_token_mixture(
             )
         )
         packed = (
-            1 + position + sum(islice(gap_lengths, bisect_left(gap_offsets, position)))
+            1 + position + int(gap_lengths[: bisect_left(gap_offsets, position)].sum())
         )
         restored = saved.get("arrays", {})
         ids_state = restored.get("ids")
@@ -1148,10 +1210,10 @@ def collect_token_mixture(
         )
         spools = (ids, mask) if store_train else (mask,)
         if telemetry is not None and saved:
-            telemetry.shards["train"] = {
-                "reused_mixture_targets": position,
-                "mixture_targets_to_pack": target_count - position,
-            }
+            telemetry.shards.setdefault("train", {}).update(
+                reused_mixture_targets=position,
+                mixture_targets_to_pack=target_count - position,
+            )
         if not saved:
             ids.append([bos])
             mask.append([False])
@@ -1164,7 +1226,7 @@ def collect_token_mixture(
                 closing(
                     schedule.blocks(
                         _MIXTURE_COPY_BYTES,
-                        lengths=lengths,
+                        lengths=np.diff(ends, prepend=0),
                         start_record=record,
                         checkpoint_safe=frontier is not None,
                     )
@@ -1208,7 +1270,7 @@ def collect_token_mixture(
                         ids.append_bytes(block)
                     else:
                         ids.append_array(values[cursor:cut])
-                    mask.append_bytes(b"\x01" * (cut - cursor))
+                    mask.append_bytes(b"\x01" * int(cut - cursor))
                 if gap:
                     # Masked filler; its final EOS is the context a row-start
                     # document is read after, as in a contiguous stream.
@@ -1261,6 +1323,8 @@ def collect_token_mixture(
             proof = spool.finish()
             if proofs is not None:
                 proofs[spool.path.name] = proof
+        if plan_file is not None:
+            plan_file.unlink(missing_ok=True)
     stats = {
         "acquired_documents": records,
         "retained_documents": records,
@@ -1283,11 +1347,8 @@ def collect_token_mixture(
 def _mixture_packing_members(targets: int, store_train: bool) -> tuple[str, ...]:
     if 4 * targets <= MIXTURE_CHECKPOINT_BYTES or checkpoint_backend() is None:
         return ()
-    return (
-        ("train.npy", "train_supervision.npy")
-        if store_train
-        else ("train_supervision.npy",)
-    )
+    members = ("train.npy",) if store_train else ()
+    return (*members, "train_supervision.npy", _MIXTURE_RECORD_PLAN)
 
 
 def _validation_packing_members(
@@ -3132,6 +3193,15 @@ def _prepare_data(
         include_train="train" not in restored_splits,
         include_validation="validation" not in restored_splits,
     )
+    if (
+        mixture_proof_store is not None
+        and "train" not in restored_splits
+        and _mixture_packing_members(
+            config.dataset.train_max_tokens, not reference_storage
+        )
+    ):
+        bytes_per_record = 24 if "row_layout" in token_mixture else 8
+        projected_bytes += bytes_per_record * token_mixture["records"] + 128
     require_storage(
         [
             check_storage(

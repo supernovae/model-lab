@@ -355,9 +355,11 @@ class PreparedMixtureCheckpoint:
         packing_members: tuple[str, ...] = (),
     ) -> int:
         """Discard only uncommitted files inside this signed private directory."""
-        scratch = {"manifest.json", *members}
+        scratch = {"manifest.json", *members, *packing_members}
         scratch.update(
-            f"{Path(name).stem}.tmp.npy" for name in members if name.endswith(".npy")
+            f"{Path(name).stem}.tmp.npy"
+            for name in (*members, *packing_members)
+            if name.endswith(".npy")
         )
         copies = tuple(f".{name}." for name in members if not name.endswith(".npy"))
         uncommitted = {}

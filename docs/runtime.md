@@ -554,12 +554,21 @@ prefix is refused. Reference storage resumes the logical ID digest while
 keeping only the mask on disk. Both layouts write their final arrays in
 place and need no second training-sized scratch copy.
 
+Before packing starts, large receipt-backed mixtures save a signed record
+plan with one 8-byte end offset per record and two more offsets per filler
+gap. The plan binds the record generation, digest and row layout. Retry
+loads the compact plan when those inputs and the plan file still match.
+A changed or missing plan is rebuilt from the verified records. The plan
+is private scratch and is removed when training packing finishes.
+
 `data_mixture_packing` progress reports targets and starts at the restored
 cursor. The preparation receipt records `reused_mixture_targets` under
-`shards.train` when a retry restores a cursor. If source generations change
-or receipt reuse is unavailable, packing starts from the input. The existing
-preparation-code fingerprint selects the cache entry. The release and token
-mixture remain reusable.
+`shards.train` when a retry restores a cursor, and
+`reused_mixture_records` when it restores the plan. If source generations
+change or receipt reuse is unavailable, packing starts from the input.
+The changed preparation-code fingerprint selects a new prepared-cache
+entry. Previously packed caches need preparation under the new code.
+The release and token mixture remain reusable.
 
 ##### Retained packing fault trials
 
@@ -589,7 +598,35 @@ fell from 1.68 GB to 337 MB on both filesystems, and ZFS reference device
 writes fell from 560 MB to 258 MB. Training and validation array and mask
 digests matched across all runs. The four NVMe retries also produced
 identical hashes across 4,096 sampled loader blocks. Media-cold retry and
-larger mixtures remain to be measured.
+larger reference mixtures remain to be measured.
+
+##### Full retained record-plan recovery
+
+One NVMe ext4 pair used the complete retained Workshop contiguous mixture
+with 12 billion targets, 48 GB of raw IDs and 12,305,811 records in
+2.936 GB of JSONL. Both runs used 512-target rows and the same 1,024
+held-out documents. A SIGKILL followed the durable checkpoint at
+11,005,853,696 targets. The timed path uses the retained receipt and
+includes byte authentication during packing, validation encoding and
+prepared-bundle publication. It excludes upstream release and mixture
+verification and training.
+
+| Exact-generation retry | Prior | Signed record plan |
+| --- | ---: | ---: |
+| Wall time | 30.60 s | 11.00 s |
+| Logical reads | 6.94 GB | 4.10 GB |
+| Device reads | 6.92 GB | 4.08 GB |
+| Logical writes | 4.98 GB | 4.98 GB |
+| Peak RSS | 1,002 MiB | 644 MiB |
+
+Both retries reused 55.03 GB of staged arrays and returned identical
+training and validation array and mask digests. Token and label hashes
+also matched across 4,096 sampled loader blocks. The new retry reused
+all 12.31 million record boundaries from its 98.45 MB plan and made no
+JSONL record pass. The run up to the stop took 107.13 → 105.20 s, with
+one extra 98.45 MB plan write. These are individual observations with
+the host cache as observed. Reference packing at this scale and recovery
+from a changed array generation remain outside this measurement.
 
 #### Validation-mixture packing recovery
 
