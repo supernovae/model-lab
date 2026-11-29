@@ -10,24 +10,117 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from klab.canonical import canonical_digest
+from klab.corpus.hash_checkpoints import SemanticCheckpoint, checkpoint_backend
 from klab.corpus.inventory_digest import record_published_inventory
 from klab.corpus.release_verify import current_settings
 from klab.corpus.view_checkpoints import ViewCheckpoints, ViewFileDigest
-from klab.result_publication import sync_directory
+from klab.result_publication import read_canonical, sync_directory
 from klab.training.manifest import sha256_file
 from klab.verification_proofs import artifact_fingerprint, writable_by_others
 
 INVENTORY_WINDOW_BYTES = 64 * 1024**2
 
 
+class _InventoryDigest:
+    """Use the existing portable hash state without finalizing the live digest."""
+
+    def __init__(self, checkpoint, state=None):
+        self.signer = checkpoint
+        self.digest = checkpoint.sha256(state)
+
+    def update(self, data):
+        self.digest.update(data)
+
+    def checkpoint(self):
+        return self.digest.checkpoint()
+
+    def copy(self):
+        return _InventoryDigest(self.signer, self.checkpoint())
+
+    def hexdigest(self):
+        return self.copy().digest.hexdigest()
+
+
 class _InventoryCheckpoints(ViewCheckpoints):
+    def __init__(self, root, identity, prefix=None):
+        super().__init__(root, identity)
+        self.prefix = prefix
+
     def restore(self):
+        if self.prefix is not None:
+            ((name, view),) = self.outputs.items()
+            saved = self.prefix.open(view.stream)
+            self.view = view
+            view.whole = _InventoryDigest(self.prefix)
+            if saved and self._restore_prefix(name, view, saved):
+                echo = current_settings().echo
+                if echo is not None:
+                    print(
+                        f"inventory: reused {view.offset} signed prefix bytes",
+                        file=echo,
+                    )
+                return self.state
         self.state = super().restore()
         return self.state
+
+    def _restore_prefix(self, name, view, saved):
+        try:
+            sequence, offset = saved["sequence"], saved["offset"]
+            if (
+                type(sequence) is not int
+                or sequence < 1
+                or type(offset) is not int
+                or offset != os.fstat(view.stream.fileno()).st_size
+                or saved["hash"]["size"] != offset
+            ):
+                return False
+            last = self.root / f"commit-{sequence - 1:012d}.json"
+            entry = read_canonical(last)
+            body = entry["body"]
+            if (
+                canonical_digest(body) != saved["previous"]
+                or entry["sha256"] != saved["previous"]
+                or body["identity"] != self.identity
+                or body["outputs"][name]["end"] != offset
+                or not isinstance(body["state"], dict)
+            ):
+                return False
+            digest = _InventoryDigest(self.prefix, saved["hash"])
+        except OSError, ValueError, KeyError, TypeError:
+            return False
+        if not self.prefix.unchanged():
+            raise ValueError("inventory changed during prefix recovery")
+        # A later cursor-only commit can survive without its signed receipt.
+        # Resume from the signed cursor and regenerate that metadata if needed.
+        for path in self.root.glob("commit-*.json"):
+            if path.name > last.name:
+                path.unlink()
+        self.sequence = sequence
+        self.previous = saved["previous"]
+        self.state = body["state"]
+        view.whole = digest
+        view.offset = offset
+        view.stream.seek(offset)
+        return True
 
     def commit(self, state):
         super().commit(state)
         self.state = dict(state)
+        if self.prefix is not None and self.prefix.writable:
+            view = self.view
+            self.prefix.open(view.stream)
+            if os.fstat(
+                view.stream.fileno()
+            ).st_size != view.offset or not self.prefix.store.trusted(self.prefix.path):
+                raise ValueError("inventory prefix became untrusted while writing")
+            self.prefix.commit(
+                {
+                    "sequence": self.sequence,
+                    "offset": view.offset,
+                    "previous": self.previous,
+                    "hash": view.whole.checkpoint(),
+                }
+            )
 
 
 @dataclass(frozen=True)
@@ -36,6 +129,14 @@ class _ReadyInventory:
 
     def file_digest(self) -> ViewFileDigest:
         return self.written
+
+
+def _remove_receipt(receipt, echo):
+    try:
+        receipt.unlink(missing_ok=True)
+    except OSError:
+        if echo is not None:
+            print(f"inventory: unable to remove receipt {receipt}", file=echo)
 
 
 def _ready_inventory(store, receipt, payload, output, stream, published):
@@ -122,10 +223,20 @@ def inventory_writer(output: Path, identity: str, *, record_digest: bool = False
             else None
         )
         with payload.open("rb" if published else "a+b") as stream:
-            checkpoints = _InventoryCheckpoints(directory, identity)
             ready = _ready_inventory(store, receipt, payload, output, stream, published)
             if published and ready is None:
                 raise ValueError(f"inventory output already exists: {output}")
+            prefix = None
+            if (
+                ready is None
+                and store is not None
+                and store.trusted(payload)
+                and checkpoint_backend() is not None
+            ):
+                prefix = SemanticCheckpoint(
+                    store, payload.absolute(), "inventory-append", identity
+                )
+            checkpoints = _InventoryCheckpoints(directory, identity, prefix)
             if ready is None:
                 view = checkpoints.add(payload.name, stream)
                 state = checkpoints.restore()
@@ -165,6 +276,10 @@ def inventory_writer(output: Path, identity: str, *, record_digest: bool = False
                         f"inventory: ready receipt unavailable for {output}",
                         file=settings.echo,
                     )
+            if saved and prefix is not None:
+                # The complete payload receipt now covers this generation.
+                _remove_receipt(prefix.receipt, settings.echo)
+                prefix = None
             if not published:
                 os.link(payload, output)
             sync_directory(output.parent)
@@ -175,13 +290,8 @@ def inventory_writer(output: Path, identity: str, *, record_digest: bool = False
                     output, written.sha256, written.generation, stream.fileno()
                 )
             if saved:
-                try:
-                    receipt.unlink(missing_ok=True)
-                except OSError:
-                    if settings.echo is not None:
-                        print(
-                            f"inventory: ready receipt cleanup unavailable for {output}",
-                            file=settings.echo,
-                        )
+                _remove_receipt(receipt, settings.echo)
+            if prefix is not None:
+                _remove_receipt(prefix.receipt, settings.echo)
     finally:
         os.close(descriptor)
