@@ -1,8 +1,7 @@
 """Bounded synthetic retained-mixture benchmark; no pytest, downloads or training.
 
-Run this same file with each pinned Lab interpreter. This exercises the actual
-retained index and schedule, with explicitly synthetic release evidence. It is
-not a release-verification benchmark or scientific acceptance evidence.
+Run each revision's benchmark with its pinned Lab interpreter. This exercises
+the retained index and schedule with synthetic inputs.
 """
 
 from __future__ import annotations
@@ -218,6 +217,174 @@ def benchmark_projection(root, schedule, receipt, records, *, seq_len):
     }
 
 
+def benchmark_packing_recovery(root, schedule, receipt, *, seq_len):
+    """Time recovery through the real packing cursor with and without a tail."""
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import patch
+
+    import psutil
+
+    from klab.data import packing
+    from klab.data.preparation_chunks import PreparedMixtureCheckpoint
+    from klab.data.preparation_telemetry import PreparationTelemetry
+    from klab.verification_proofs import ProofStore
+
+    if packing.checkpoint_backend() is None:
+        raise ValueError(
+            "packing recovery benchmark requires the native checkpoint backend"
+        )
+    root.mkdir()
+    store = ProofStore(root)
+    configuration = SimpleNamespace(
+        dataset=SimpleNamespace(train_path=schedule.schedule.path),
+        training=SimpleNamespace(seq_len=seq_len),
+        model=SimpleNamespace(vocab_size=260),
+    )
+    tokenizer = SimpleNamespace(token_to_id={"<bos>": 2, "<pad>": 1, "<eos>": 3}.get)
+    targets = sum(receipt["actual_target_tokens"].values())
+    checkpoint_bytes = min(16 * 1024**2, 4 * (targets // 4))
+    process = psutil.Process()
+    counters = getattr(process, "io_counters", lambda: None)
+
+    class StoppedAfterCheckpoint(Exception):
+        pass
+
+    def pack(path, layout, checkpoint=None):
+        proofs = {}
+        telemetry = PreparationTelemetry(root)
+        before, started = counters(), time.monotonic()
+        train, _, _ = packing.collect_token_mixture(
+            configuration,
+            tokenizer,
+            receipt,
+            path,
+            proofs=proofs,
+            schedule=schedule,
+            store_train=layout == "contiguous",
+            checkpoint=checkpoint,
+            telemetry=telemetry,
+        )
+        after = counters()
+        observation = telemetry.snapshot()
+        return {
+            "seconds": time.monotonic() - started,
+            "logical_reads": after.read_chars - before.read_chars
+            if hasattr(after, "read_chars")
+            else None,
+            "device_reads": after.read_bytes - before.read_bytes
+            if hasattr(after, "read_bytes")
+            else None,
+            "logical_writes": after.write_chars - before.write_chars
+            if hasattr(after, "write_chars")
+            else None,
+            "device_writes": after.write_bytes - before.write_bytes
+            if hasattr(after, "write_bytes")
+            else None,
+            "prefix_verification_seconds": observation[
+                "deep_verification_hash_seconds"
+            ],
+            "reused_array_bytes": observation["reused_assembly_bytes"],
+            **observation["shards"].get("train", {}),
+            "train_sha256": proofs["train.npy"].sha256
+            if layout == "contiguous"
+            else train.metadata()["sha256"],
+            "mask_sha256": proofs["train_supervision.npy"].sha256,
+        }
+
+    submit = ThreadPoolExecutor.submit
+    results = []
+    digests = ("train_sha256", "mask_sha256")
+    clean_digests = None
+    with patch.multiple(
+        packing,
+        MIXTURE_CHECKPOINT_BYTES=checkpoint_bytes,
+        _MIXTURE_COPY_BYTES=checkpoint_bytes,
+    ):
+        for layout in ("contiguous", "references"):
+            layout_root = root / layout
+            clean = layout_root / "clean"
+            clean.mkdir(parents=True)
+            expected = pack(clean, layout)
+            layout_digests = tuple(expected[key] for key in digests)
+            if clean_digests is not None and layout_digests != clean_digests:
+                raise ValueError("packing layouts produced different training data")
+            clean_digests = layout_digests
+            for mode in ("exact", "tailed"):
+                staged = layout_root / f".{mode}-packing"
+                staged.mkdir(mode=0o700)
+                destination = layout_root / mode
+                checkpoint = PreparedMixtureCheckpoint.start(
+                    store, destination, mode, staged
+                )
+                if checkpoint is None:
+                    raise ValueError(
+                        "benchmark packing directory failed the trust check"
+                    )
+                committed = 0
+
+                def interrupt(executor, function, *args, **kwargs):
+                    nonlocal committed
+                    future = submit(executor, function, *args, **kwargs)
+                    if function is packing._commit_mixture_packing:
+                        future.result()
+                        committed = args[2]["targets"]
+                        raise StoppedAfterCheckpoint
+                    return future
+
+                with patch.object(ThreadPoolExecutor, "submit", interrupt):
+                    try:
+                        pack(staged, layout, checkpoint)
+                    except StoppedAfterCheckpoint:
+                        pass
+                    else:
+                        raise ValueError(
+                            "benchmark packing finished before a checkpoint"
+                        )
+                tail_bytes = 0
+                if mode == "tailed":
+                    tail_targets = min(checkpoint_bytes // 4, targets - committed)
+                    for spool in staged.glob("train*.tmp.npy"):
+                        size = tail_targets * (
+                            4 if spool.name == "train.tmp.npy" else 1
+                        )
+                        with spool.open("ab") as stream:
+                            stream.write(bytes(size))
+                        tail_bytes += size
+                    if tail_bytes == 0:
+                        raise ValueError("benchmark did not append a packing tail")
+                restored = PreparedMixtureCheckpoint.load(store, destination, mode)
+                if restored is None:
+                    raise ValueError("benchmark lost the packing checkpoint")
+                restored.clear_uncommitted(
+                    {},
+                    (),
+                    packing_members=packing._mixture_packing_members(
+                        targets, layout == "contiguous"
+                    ),
+                )
+                resumed = pack(staged, layout, restored)
+                if (
+                    resumed.get("reused_mixture_targets") != committed
+                    or resumed.get("reused_mixture_records") != receipt["records"]
+                    or tuple(resumed[key] for key in digests) != layout_digests
+                    or (resumed["prefix_verification_seconds"] > 0)
+                    != (mode == "tailed")
+                ):
+                    raise ValueError(
+                        "packing retry failed checkpoint reuse or digest parity"
+                    )
+                results.append(
+                    {
+                        "layout": layout,
+                        "fault": mode,
+                        "tail_bytes": tail_bytes,
+                        "clean": expected,
+                        "retry": resumed,
+                    }
+                )
+    return {"checkpoint_bytes": checkpoint_bytes, "rows": results}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
@@ -231,6 +398,7 @@ def main():
     )
     parser.add_argument("--loader-blocks", type=int, default=0)
     parser.add_argument("--loader-row-tokens", type=int, default=1024)
+    parser.add_argument("--packing-recovery", action="store_true")
     parser.add_argument("--portable-segments", action="store_true")
     parser.add_argument("--transfer-plan", action="store_true")
     parser.add_argument("--project-selected", action="store_true")
@@ -256,6 +424,8 @@ def main():
         parser.error("bounds: loader-blocks 0..16384, loader-row-tokens 16..8192")
     if args.loader_blocks and args.token_output != "references":
         parser.error("loader comparison requires reference token output")
+    if args.packing_recovery and args.token_output != "references":
+        parser.error("packing recovery comparison requires reference token output")
     if args.portable_segments and args.token_output != "references":
         parser.error("portable segment packaging requires reference token output")
     if args.transfer_plan and args.token_output != "references":
@@ -316,6 +486,7 @@ def main():
     evidence.write_text("{}\n")
     origins.write_bytes(b"")
     inventory.write_bytes(b"synthetic-only\n")
+    family_sha256 = sha256_file(inventory)
     topic_words = (
         "metallurgy",
         "horticulture",
@@ -450,7 +621,7 @@ def main():
                 root / f".{name}.assembly", cache, pipeline_request(request, index)
             )
             with verification_settings(workers=args.workers):
-                receipt = _schedule(
+                receipt, written_schedule = _schedule(
                     spec,
                     declaration,
                     members,
@@ -459,15 +630,26 @@ def main():
                     3,
                     index,
                     staging,
+                    family_sha256=family_sha256,
                     frontier=frontier,
                 )
         scheduled_at = time.monotonic()
         if args.token_output == "references":
+            assert written_schedule is not None
             with verification_settings(
                 workers=args.workers, verification_mode="verified_reuse"
             ):
                 schedule = verify_schedule(
-                    staging, token_cache_root(release, root), receipt, 3
+                    staging,
+                    token_cache_root(release, root),
+                    receipt,
+                    3,
+                    memo={
+                        (
+                            written_schedule.path,
+                            written_schedule.fingerprint,
+                        ): written_schedule
+                    },
                 )
             verified_at = time.monotonic()
             digest = hashlib.sha256()
@@ -536,6 +718,13 @@ def main():
             receipt,
             staging / "train.records.jsonl",
             blocks=args.loader_blocks,
+            seq_len=args.loader_row_tokens,
+        )
+    if args.packing_recovery:
+        result["packing_recovery"] = benchmark_packing_recovery(
+            root / "packing-recovery",
+            schedule,
+            receipt,
             seq_len=args.loader_row_tokens,
         )
     orders = []

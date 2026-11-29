@@ -2918,6 +2918,11 @@ Completed stage measurements below establish which boundaries already have
 evidence and where a new fault run is needed. Three remaining batches group
 the verification work by the inputs and outputs each trial exercises.
 
+The [retained 12B-target packing trials](runtime.md#retained-recovery-after-an-appended-block)
+cover checkpoint recovery for exact and changed contiguous array generations.
+They start at the authenticated mixture handoff. Full-size referenced packing,
+the complete upstream handoff and slower-storage trials remain open.
+
 | Batch | Remaining validation | Acceptance evidence |
 | --- | --- | --- |
 | Acquisition through release | Extend the [measured Git and archive restart trials](design/corpus-workarea.md#interrupted-transfer-and-file-selection) to wider dump ranges. Run the outstanding native index, duplicate-group, family split and finalization faults on the retained workload, including remaining unmeasured verification and publication boundaries. Profile the held-out template screen and the biggest replay units. Include slower storage where practical. | State the largest replayed range, group, sort, transfer or publication step. Compare the resumed release and audit outputs with an uninterrupted run and retain the corrupt-checkpoint refusals. |
@@ -6325,6 +6330,28 @@ timings and output hashes, for comparing two Lab revisions on one host.
 Set `--token-cache sealed` to compare immutable cache segments with the
 default append cache. With that cache, `--token-output references`
 separates schedule time, dependency verification and logical target scans.
+
+Add `--packing-recovery` to measure clean packing and retry from a signed
+checkpoint for both prepared storage layouts. The benchmark uses smaller
+checkpoint intervals for the synthetic fixture. It stops once at a durable
+checkpoint and once at the same cursor with an artificial tail. It checks
+target and record-plan reuse and compares the training ID and supervision
+digests with the clean run. The report includes prefix verification time
+and logical and device I/O.
+
+```sh
+uv run --locked python tools/benchmark_mixture.py --root /path/to/new/scratch/packing-benchmark \
+  --documents 8192 --text-bytes 1024 --token-cache sealed --token-output references \
+  --loader-row-tokens 512 --packing-recovery
+```
+
+In the 8,192-document fixture, each retry reused 2,096,074 of 4,194,304
+targets and all 4,081 record boundaries. Both layouts matched the clean
+training digests. On NVMe and ZFS, logical reads rose from 4.85 to 15.34 MB
+for a contiguous tail and from 4.59 to 6.68 MB for a referenced tail.
+Referenced packing stores training IDs by reference and materializes
+supervision. These cached fixture runs isolate layout and checkpoint
+behavior on each filesystem.
 
 #### Mixture handoff measurements
 
