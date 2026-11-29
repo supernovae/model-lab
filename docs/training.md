@@ -225,6 +225,7 @@ see both took about 37 GiB of host RAM.
 klab inspect CONFIG --estimate-runtime --json
 klab stage CONFIG --through warmup --output "$WORK/stages/warmup"
 klab train CONFIG --stage-bundle "$WORK/stages/warmup"
+klab runtime status RUN_ID --runs-dir "$RUNS"
 klab runtime status RUN_ID --runs-dir "$RUNS" --json
 ```
 
@@ -234,7 +235,11 @@ same runtime and device; without one it reports the forecast as unavailable.
 without advancing training. While training, progress counts completed
 supervised targets, and `optimizer_only_eta` estimates the remaining optimizer
 work, not the whole job. Progress is emitted as JSON lines on stderr;
-`runtime status` and the dashboard read the latest snapshot. See
+`runtime status` and the dashboard read the latest snapshot, alongside
+`telemetry_summary` and structured `advisories` (`warn` regressions and `pivot`
+milestones). Long offline phases (`score-rho1`, `engram-sizing --output`,
+`distill-rsd`, `rlvr` and `stage`) also write atomic status files inspectable
+with `klab runtime status PATH`. See
 [metrics](metrics.md#forecasts-and-progress).
 
 `klab stage` also prints one line a minute to stderr while it prepares data or

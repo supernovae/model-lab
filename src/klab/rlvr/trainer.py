@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,12 +14,14 @@ from typing import Any
 
 from klab.canonical import canonical_digest, canonical_json
 from klab.data.rsd import RSDPromptItem, _render_rsd_prompt, load_rsd_prompts
+from klab.progress import ProgressReporter
 from klab.result_publication import sync_directory
 from klab.rlvr.config import RLVRConfig
 from klab.rlvr.rewards import (
     compute_group_advantages,
     score_rollout_with_overthinking_penalty,
 )
+from klab.runtime_advisories import evaluate_rlvr_advisories, write_phase_status
 from klab.safe_io import write_canonical_json
 from klab.tools.protocol import IM_END
 from klab.training.manifest import (
@@ -524,196 +527,272 @@ def run_rlvr(config: RLVRConfig) -> dict[str, Any]:
 
     output_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = output_dir / "metrics.jsonl"
+    progress_path = output_dir / "progress.json"
     step_logs: list[dict[str, Any]] = []
+    zero_var_history: list[float] = []
     total_tokens_seen = 0
     total_mtp_drafted = 0
     total_mtp_accepted = 0
     grpo = config.grpo
+    phase_started = time.monotonic()
+    reporter = ProgressReporter(
+        "rlvr",
+        operation_id=config.name,
+        run_id=config.name,
+        completed_work=0,
+        total_work=grpo.max_steps,
+        unit="steps",
+    )
 
-    for step in range(1, grpo.max_steps + 1):
-        # Deterministic prompt selection for this GRPO update.
-        batch_prompts = [
-            prompts[((step - 1) * grpo.prompts_per_step + i) % len(prompts)]
-            for i in range(grpo.prompts_per_step)
-        ]
+    def _publish_rlvr_progress(
+        state: str, completed_steps: int, latest_metrics: dict[str, Any] | None
+    ) -> None:
+        elapsed = max(time.monotonic() - phase_started, 1e-9)
+        rate = completed_steps / elapsed if completed_steps > 0 else None
+        rem = max(grpo.max_steps - completed_steps, 0)
+        eta = (
+            0.0 if state == "COMPLETE" else (rem / rate if rate and rate > 0 else None)
+        )
+        post_think = float(
+            (latest_metrics or {}).get("rlvr/mean_post_solution_think_tokens", 0.0)
+        )
+        advisories = evaluate_rlvr_advisories(
+            zero_variance_history=zero_var_history,
+            mean_post_solution_think_tokens=post_think,
+        )
+        write_phase_status(
+            progress_path,
+            {
+                "schema_version": 1,
+                "phase": "rlvr",
+                "run_id": config.name,
+                "state": state,
+                "status": state.lower(),
+                "observed_at_utc": datetime.now(UTC).isoformat(timespec="milliseconds"),
+                "elapsed_seconds": round(elapsed, 3),
+                "step": completed_steps,
+                "max_steps": grpo.max_steps,
+                "completed_work": completed_steps,
+                "total_work": grpo.max_steps,
+                "unit": "steps",
+                "tokens_seen": total_tokens_seen,
+                "steps_per_second": round(rate, 4) if rate is not None else None,
+                "eta_seconds": round(eta, 2) if eta is not None else None,
+                "latest_metrics": latest_metrics,
+                "advisories": advisories,
+            },
+        )
 
-        policy.eval()
-        rollout_records: list[
-            tuple[list[int], list[int], torch.Tensor, torch.Tensor, float]
-        ] = []
-        rewards_all: list[float] = []
-        pass_count = 0
-        overthink_penalties: list[float] = []
-        post_think_counts: list[int] = []
-        total_think_counts: list[int] = []
-        zero_var_groups = 0
+    _publish_rlvr_progress("RUNNING", 0, None)
+    try:
+        for step in range(1, grpo.max_steps + 1):
+            # Deterministic prompt selection for this GRPO update.
+            batch_prompts = [
+                prompts[((step - 1) * grpo.prompts_per_step + i) % len(prompts)]
+                for i in range(grpo.prompts_per_step)
+            ]
 
-        for p_idx, item in enumerate(batch_prompts):
-            effort = item.effort or grpo.effort
-            prompt_item = RSDPromptItem(
-                identifier=item.identifier,
-                messages=item.messages,
-                verifier=item.verifier,
-                tools=item.tools,
-                effort=effort,
-            )
-            prompt_text = _render_rsd_prompt(prompt_item)
-            prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=False).ids
-            if not prompt_ids:
-                bos = tokenizer.token_to_id("<bos>")
-                prompt_ids = [bos if bos is not None else 0]
+            policy.eval()
+            rollout_records: list[
+                tuple[list[int], list[int], torch.Tensor, torch.Tensor, float]
+            ] = []
+            rewards_all: list[float] = []
+            pass_count = 0
+            overthink_penalties: list[float] = []
+            post_think_counts: list[int] = []
+            total_think_counts: list[int] = []
+            zero_var_groups = 0
 
-            group_completions: list[tuple[str, list[int]]] = []
-            group_rewards: list[float] = []
-
-            for g_idx in range(grpo.group_size):
-                rollout_seed = config.seed * 100_003 + step * 1_009 + p_idx * 97 + g_idx
-                is_greedy_anchor = (
-                    grpo.greedy_anchor and g_idx == 0
-                ) or grpo.temperature == 0.0
-                # Use MTP self-speculation on the greedy anchor when model.mtp_heads >= 1
-                # and no incompatible logits_processor is needed (or unconstrained anchor).
-                use_mtp = (
-                    mtp_available
-                    and is_greedy_anchor
-                    and not (grpo.constrain_tools and item.tools)
-                    and grpo.max_think_tokens is None
-                    and effort is None
-                )
-                spec = (
-                    MTPSpeculation(policy, device, blocked_ids=blocked_ids)
-                    if use_mtp
-                    else None
-                )
-                processor = (
-                    ToolCallLogitsProcessor(
-                        tokenizer,
-                        item.tools,
-                        effort=effort,
-                        max_think_tokens=grpo.max_think_tokens,
-                    )
-                    if (
-                        not use_mtp
-                        and (
-                            grpo.constrain_tools
-                            or effort is not None
-                            or grpo.max_think_tokens is not None
-                        )
-                    )
-                    else None
-                )
-                full_text, gen_ids = generate_with_token_ids(
-                    policy,
-                    tokenizer,
-                    prompt_text,
-                    int(parent_config.model.max_seq_len),
-                    grpo.max_new_tokens,
-                    device,
-                    temperature=0.0 if is_greedy_anchor else grpo.temperature,
-                    top_k=0 if is_greedy_anchor else grpo.top_k,
-                    seed=rollout_seed,
-                    stop_sequences=(IM_END,),
-                    stop_token_ids=stop_token_ids,
-                    use_cache=True,
-                    speculation=spec,
-                    logits_processor=processor,
-                    skip_special_tokens=False,
-                )
-                if spec is not None:
-                    total_mtp_drafted += spec.drafted_tokens
-                    total_mtp_accepted += spec.accepted_tokens
-                completion_text = full_text[len(prompt_text) :]
-                total_tokens_seen += len(gen_ids)
-
-                r = score_rollout_with_overthinking_penalty(
-                    completion_text,
-                    item.verifier,
+            for p_idx, item in enumerate(batch_prompts):
+                effort = item.effort or grpo.effort
+                prompt_item = RSDPromptItem(
+                    identifier=item.identifier,
+                    messages=item.messages,
+                    verifier=item.verifier,
                     tools=item.tools,
-                    tokenizer=tokenizer,
-                    overthinking_penalty_weight=grpo.overthinking_penalty_weight,
-                    overthinking_grace_tokens=grpo.overthinking_grace_tokens,
-                    overthinking_max_penalty=grpo.overthinking_max_penalty,
+                    effort=effort,
                 )
-                group_completions.append((completion_text, gen_ids))
-                group_rewards.append(r.total_reward)
-                rewards_all.append(r.total_reward)
-                if r.passed:
-                    pass_count += 1
-                overthink_penalties.append(r.overthinking_penalty)
-                post_think_counts.append(r.post_solution_think_tokens)
-                total_think_counts.append(r.total_think_tokens)
+                prompt_text = _render_rsd_prompt(prompt_item)
+                prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=False).ids
+                if not prompt_ids:
+                    bos = tokenizer.token_to_id("<bos>")
+                    prompt_ids = [bos if bos is not None else 0]
 
-            advantages, is_zero_var = compute_group_advantages(group_rewards)
-            if is_zero_var:
-                zero_var_groups += 1
-            for (_, gen_ids), adv in zip(group_completions, advantages, strict=True):
-                if not gen_ids:
-                    continue
-                with torch.inference_mode():
-                    old_lp = _completion_token_logprobs(
-                        policy, prompt_ids, gen_ids, device, autocast_ctx
-                    ).detach()
-                    ref_lp = _completion_token_logprobs(
-                        ref_policy, prompt_ids, gen_ids, device, autocast_ctx
-                    ).detach()
-                rollout_records.append((prompt_ids, gen_ids, old_lp, ref_lp, adv))
+                group_completions: list[tuple[str, list[int]]] = []
+                group_rewards: list[float] = []
 
-        # Policy update with clipped GRPO surrogate + Schulman k3 KL penalty.
-        policy.train()
-        optimizer.zero_grad(set_to_none=True)
-        step_loss_val = 0.0
-        step_kl_val = 0.0
-        active_tokens = sum(len(rec[1]) for rec in rollout_records)
-        if rollout_records and active_tokens > 0:
-            for prompt_ids, gen_ids, old_lp, ref_lp, adv in rollout_records:
-                new_lp = _completion_token_logprobs(
-                    policy,
-                    prompt_ids,
-                    gen_ids,
-                    device,
-                    autocast_ctx,
-                    activation_checkpointing=config.runtime.activation_checkpointing.enabled,
-                    activation_checkpointing_strategy=config.runtime.activation_checkpointing.strategy,
+                for g_idx in range(grpo.group_size):
+                    rollout_seed = (
+                        config.seed * 100_003 + step * 1_009 + p_idx * 97 + g_idx
+                    )
+                    is_greedy_anchor = (
+                        grpo.greedy_anchor and g_idx == 0
+                    ) or grpo.temperature == 0.0
+                    # Use MTP self-speculation on the greedy anchor when model.mtp_heads >= 1
+                    # and no incompatible logits_processor is needed (or unconstrained anchor).
+                    use_mtp = (
+                        mtp_available
+                        and is_greedy_anchor
+                        and not (grpo.constrain_tools and item.tools)
+                        and grpo.max_think_tokens is None
+                        and effort is None
+                    )
+                    spec = (
+                        MTPSpeculation(policy, device, blocked_ids=blocked_ids)
+                        if use_mtp
+                        else None
+                    )
+                    processor = (
+                        ToolCallLogitsProcessor(
+                            tokenizer,
+                            item.tools,
+                            effort=effort,
+                            max_think_tokens=grpo.max_think_tokens,
+                        )
+                        if (
+                            not use_mtp
+                            and (
+                                grpo.constrain_tools
+                                or effort is not None
+                                or grpo.max_think_tokens is not None
+                            )
+                        )
+                        else None
+                    )
+                    full_text, gen_ids = generate_with_token_ids(
+                        policy,
+                        tokenizer,
+                        prompt_text,
+                        int(parent_config.model.max_seq_len),
+                        grpo.max_new_tokens,
+                        device,
+                        temperature=0.0 if is_greedy_anchor else grpo.temperature,
+                        top_k=0 if is_greedy_anchor else grpo.top_k,
+                        seed=rollout_seed,
+                        stop_sequences=(IM_END,),
+                        stop_token_ids=stop_token_ids,
+                        use_cache=True,
+                        speculation=spec,
+                        logits_processor=processor,
+                        skip_special_tokens=False,
+                    )
+                    if spec is not None:
+                        total_mtp_drafted += spec.drafted_tokens
+                        total_mtp_accepted += spec.accepted_tokens
+                    completion_text = full_text[len(prompt_text) :]
+                    total_tokens_seen += len(gen_ids)
+
+                    r = score_rollout_with_overthinking_penalty(
+                        completion_text,
+                        item.verifier,
+                        tools=item.tools,
+                        tokenizer=tokenizer,
+                        overthinking_penalty_weight=grpo.overthinking_penalty_weight,
+                        overthinking_grace_tokens=grpo.overthinking_grace_tokens,
+                        overthinking_max_penalty=grpo.overthinking_max_penalty,
+                    )
+                    group_completions.append((completion_text, gen_ids))
+                    group_rewards.append(r.total_reward)
+                    rewards_all.append(r.total_reward)
+                    if r.passed:
+                        pass_count += 1
+                    overthink_penalties.append(r.overthinking_penalty)
+                    post_think_counts.append(r.post_solution_think_tokens)
+                    total_think_counts.append(r.total_think_tokens)
+
+                advantages, is_zero_var = compute_group_advantages(group_rewards)
+                if is_zero_var:
+                    zero_var_groups += 1
+                for (_, gen_ids), adv in zip(
+                    group_completions, advantages, strict=True
+                ):
+                    if not gen_ids:
+                        continue
+                    with torch.inference_mode():
+                        old_lp = _completion_token_logprobs(
+                            policy, prompt_ids, gen_ids, device, autocast_ctx
+                        ).detach()
+                        ref_lp = _completion_token_logprobs(
+                            ref_policy, prompt_ids, gen_ids, device, autocast_ctx
+                        ).detach()
+                    rollout_records.append((prompt_ids, gen_ids, old_lp, ref_lp, adv))
+
+            # Policy update with clipped GRPO surrogate + Schulman k3 KL penalty.
+            policy.train()
+            optimizer.zero_grad(set_to_none=True)
+            step_loss_val = 0.0
+            step_kl_val = 0.0
+            active_tokens = sum(len(rec[1]) for rec in rollout_records)
+            if rollout_records and active_tokens > 0:
+                for prompt_ids, gen_ids, old_lp, ref_lp, adv in rollout_records:
+                    new_lp = _completion_token_logprobs(
+                        policy,
+                        prompt_ids,
+                        gen_ids,
+                        device,
+                        autocast_ctx,
+                        activation_checkpointing=config.runtime.activation_checkpointing.enabled,
+                        activation_checkpointing_strategy=config.runtime.activation_checkpointing.strategy,
+                    )
+                    log_ratio = (new_lp - old_lp).clamp(-20.0, 20.0)
+                    ratio = log_ratio.exp()
+                    clipped = ratio.clamp(1.0 - grpo.clip_eps, 1.0 + grpo.clip_eps)
+                    surr = torch.minimum(ratio * adv, clipped * adv)
+                    # Schulman k3 unbiased non-negative KL estimator.
+                    ref_diff = (ref_lp - new_lp).clamp(-20.0, 20.0)
+                    kl_k3 = ref_diff.exp() - ref_diff - 1.0
+                    token_loss = -(surr - grpo.kl_beta * kl_k3)
+                    micro_loss = token_loss.sum() / active_tokens
+                    micro_loss.backward()
+                    step_loss_val += float(micro_loss.detach().item())
+                    step_kl_val += float(kl_k3.sum().detach().item()) / active_tokens
+
+                trainable = [p for p in policy.parameters() if p.requires_grad]
+                torch.nn.utils.clip_grad_norm_(
+                    trainable, config.optimizer.grad_clip_norm
                 )
-                log_ratio = (new_lp - old_lp).clamp(-20.0, 20.0)
-                ratio = log_ratio.exp()
-                clipped = ratio.clamp(1.0 - grpo.clip_eps, 1.0 + grpo.clip_eps)
-                surr = torch.minimum(ratio * adv, clipped * adv)
-                # Schulman k3 unbiased non-negative KL estimator.
-                ref_diff = (ref_lp - new_lp).clamp(-20.0, 20.0)
-                kl_k3 = ref_diff.exp() - ref_diff - 1.0
-                token_loss = -(surr - grpo.kl_beta * kl_k3)
-                micro_loss = token_loss.sum() / active_tokens
-                micro_loss.backward()
-                step_loss_val += float(micro_loss.detach().item())
-                step_kl_val += float(kl_k3.sum().detach().item()) / active_tokens
+                optimizer.step()
 
-            trainable = [p for p in policy.parameters() if p.requires_grad]
-            torch.nn.utils.clip_grad_norm_(trainable, config.optimizer.grad_clip_norm)
-            optimizer.step()
-
-        n_rollouts = max(1, len(rewards_all))
-        row_metrics: dict[str, Any] = {
-            "step": step,
-            "tokens_seen": total_tokens_seen,
-            "rlvr/loss": step_loss_val,
-            "rlvr/kl": step_kl_val,
-            "rlvr/mean_reward": sum(rewards_all) / n_rollouts,
-            "rlvr/pass_rate": pass_count / n_rollouts,
-            "rlvr/mean_overthinking_penalty": sum(overthink_penalties) / n_rollouts,
-            "rlvr/mean_post_solution_think_tokens": sum(post_think_counts) / n_rollouts,
-            "rlvr/mean_think_tokens": sum(total_think_counts) / n_rollouts,
-            "rlvr/zero_variance_group_rate": zero_var_groups / len(batch_prompts),
-            "rlvr/mtp_drafted_tokens": total_mtp_drafted,
-            "rlvr/mtp_accepted_tokens": total_mtp_accepted,
-            "rlvr/trainable_params": trainable_params,
-            "rlvr/frozen_memory_params": frozen_memory_params,
-        }
-        step_logs.append(row_metrics)
-        with metrics_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(row_metrics, sort_keys=True) + "\n")
+            n_rollouts = max(1, len(rewards_all))
+            zero_var_rate = zero_var_groups / len(batch_prompts)
+            zero_var_history.append(zero_var_rate)
+            row_metrics: dict[str, Any] = {
+                "step": step,
+                "tokens_seen": total_tokens_seen,
+                "rlvr/loss": step_loss_val,
+                "rlvr/kl": step_kl_val,
+                "rlvr/mean_reward": sum(rewards_all) / n_rollouts,
+                "rlvr/pass_rate": pass_count / n_rollouts,
+                "rlvr/mean_overthinking_penalty": sum(overthink_penalties) / n_rollouts,
+                "rlvr/mean_post_solution_think_tokens": sum(post_think_counts)
+                / n_rollouts,
+                "rlvr/mean_think_tokens": sum(total_think_counts) / n_rollouts,
+                "rlvr/zero_variance_group_rate": zero_var_rate,
+                "rlvr/mtp_drafted_tokens": total_mtp_drafted,
+                "rlvr/mtp_accepted_tokens": total_mtp_accepted,
+                "rlvr/trainable_params": trainable_params,
+                "rlvr/frozen_memory_params": frozen_memory_params,
+            }
+            step_logs.append(row_metrics)
+            with metrics_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row_metrics, sort_keys=True) + "\n")
+            reporter.update(
+                completed_work=step,
+                total_work=grpo.max_steps,
+                raw_counters={"step": step, "tokens_seen": total_tokens_seen},
+                emit=False,
+            )
+            _publish_rlvr_progress("RUNNING", step, row_metrics)
+    except BaseException:
+        _publish_rlvr_progress(
+            "FAILED", len(step_logs), step_logs[-1] if step_logs else None
+        )
+        reporter.close(failed=True, state="FAILED")
+        raise
 
     final_metrics = step_logs[-1] if step_logs else {}
+    _publish_rlvr_progress("COMPLETE", grpo.max_steps, final_metrics or None)
+    reporter.close(state="COMPLETE")
     ckpt_dir, ckpt_digest = _save_rlvr_run_checkpoint(
         output_dir,
         parent_config,

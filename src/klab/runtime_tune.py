@@ -39,6 +39,17 @@ _FUSED = {"optimizer": {"fused": True}}
 _COMPILED_HEAD = {
     "runtime": {"compile_output_head_loss": True, "output_head_chunk_tokens": None}
 }
+_FFN_ONLY_EVERY_2 = {
+    "runtime": {
+        "memory": {
+            "activation_checkpointing": {
+                "enabled": True,
+                "strategy": "ffn_only",
+                "every_n_layers": 2,
+            }
+        }
+    }
+}
 
 # Each variant is a named change to the config it is given. The grid is small
 # on purpose: levers measured to matter on the first device families.
@@ -52,6 +63,11 @@ LEVER_GRID: tuple[tuple[str, tuple[dict[str, Any], ...]], ...] = (
         "recompute_off+flex+fused_adamw+compiled_head",
         (_RECOMPUTE_OFF, _FLEX, _FUSED, _COMPILED_HEAD),
     ),
+    (
+        "recompute_off+flex+compiled_head",
+        (_RECOMPUTE_OFF, _FLEX, _COMPILED_HEAD),
+    ),
+    ("ffn_only_every_2+flex", (_FFN_ONLY_EVERY_2, _FLEX)),
 )
 
 
