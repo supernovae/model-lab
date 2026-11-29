@@ -90,6 +90,11 @@ from klab.corpus.transport_cache import (
     git_blob_hasher,
     resolve_transport_cache,
 )
+from klab.corpus.wiki_checkpoints import (
+    WikiCheckpoints,
+    WrittenWiki,
+    wiki_checkpoint_limit,
+)
 from klab.hf_auth import hub_access_errors, hub_auth_kwargs, raise_for_hub_auth
 from klab.result_publication import sync_directory
 from klab.safe_io import rename_noreplace, symlinked, write_canonical_json
@@ -129,6 +134,7 @@ class _AcquisitionResources:
         self.journal: Path | None = None
         self.journal_parent = journal_parent or root.parent
         self.binding: dict[str, Any] = {}
+        self.recovery: dict[str, int] = {}
         self.status = "started"
 
     def retain(self, source: SourceDeclaration, shard_path: str | None = None) -> None:
@@ -233,11 +239,14 @@ class _AcquisitionResources:
             "expanded_bytes": self.expanded,
             "peak_staging_bytes": self.peak_bytes,
             "peak_staging_inodes": self.peak_inodes,
+            **self.recovery,
         }
 
     @contextmanager
-    def output(self, target: Path) -> Iterator[Any]:
-        with target.open("wb") as output:
+    def output(
+        self, target: Path, recovery: WikiCheckpoints | None = None
+    ) -> Iterator[Any]:
+        with target.open("wb") if recovery is None else recovery.open(target) as output:
             try:
                 yield output
             finally:
@@ -1943,6 +1952,7 @@ def _wiki_jsonl(
     *,
     limits: tuple[int, int, int, int] | None = None,
     boundaries: list[tuple[int, int]] | None = None,
+    recovery: WikiCheckpoints | None = None,
 ) -> tuple[list[dict[str, str]], int, int, str]:
     """Stream pages from a decompressed XML export into bounded JSONL rows."""
     spec = source.acquisition
@@ -1958,8 +1968,24 @@ def _wiki_jsonl(
     rows: list[dict[str, str]] = []
     into_file = isinstance(output_path, Path)
     with (
-        resources.output(output_path) if into_file else nullcontext(output_path)
+        resources.output(output_path, recovery)
+        if into_file
+        else nullcontext(output_path)
     ) as output:
+        restored_scanned = 0
+        if recovery is not None:
+            recovery.restore(
+                output, rows, (expanded_limit, scan_limit, row_limit, output_limit)
+            )
+            restored_scanned = recovery.scanned
+            emitted = recovery.output.offset
+            digest = recovery.output.whole
+            if restored_scanned:
+                resources.recovery = {
+                    "reused_scanned_pages": restored_scanned,
+                    "reused_selected_pages": len(rows),
+                    "reused_output_bytes": emitted,
+                }
         guarded = _BoundedXML(decompressed, expanded_limit, resources)
         context = ET.iterparse(guarded, events=("start", "end"))
         root: ET.Element | None = None
@@ -1992,6 +2018,10 @@ def _wiki_jsonl(
                 continue
             if not site_verified:
                 raise ValueError("Wikimedia dump lacks English siteinfo")
+            if scanned < restored_scanned:
+                scanned += 1
+                root.clear()
+                continue
             if scanned >= scan_limit or len(rows) >= row_limit:
                 break
             scanned += 1
@@ -2012,10 +2042,16 @@ def _wiki_jsonl(
                         "row_sha256": hashlib.sha256(line).hexdigest(),
                     }
                 )
+            if recovery is not None:
+                recovery.commit(scanned, rows, emitted)
             root.clear()
+        if scanned < restored_scanned:
+            raise ValueError("wiki input ended before its checkpoint frontier")
         if into_file:
             output.flush()
             os.fsync(output.fileno())
+        if recovery is not None:
+            recovery.finish(rows, emitted)
         resources.expanded = guarded.size
     if not rows and limits is None:
         raise ValueError("Wikimedia bounded selection produced no pages")
@@ -2547,6 +2583,7 @@ def _acquire_wikimedia(
     prefetch_bytes: int,
     parse_bytes: int,
     checkpoint_members: int,
+    recovery: WikiCheckpoints | None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     spec = source.acquisition
     assert isinstance(spec, WikimediaDumpAcquisition)
@@ -2557,9 +2594,9 @@ def _acquire_wikimedia(
     if spec.multistream_index is None:
         with bz2.open(parts.body, "rb") as decompressed:
             rows, scanned, emitted, digest = _wiki_jsonl(
-                source, decompressed, output_path, resources
+                source, decompressed, output_path, resources, recovery=recovery
             )
-        evidence = {"resources": resources.receipt()}
+        evidence = {}
     else:
         rows, scanned, emitted, digest, indexed = _extract_indexed_wikimedia(
             source,
@@ -3407,6 +3444,7 @@ def _acquire_mediawiki(
     body: Path,
     compressed_bytes: int,
     resources: _AcquisitionResources,
+    recovery: WikiCheckpoints,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     spec = source.acquisition
     assert isinstance(spec, MediaWikiDumpAcquisition)
@@ -3415,7 +3453,7 @@ def _acquire_mediawiki(
     opener = {"bz2": bz2.open, "gzip": gzip.open, "none": open}[spec.compression]
     with opener(body, "rb") as decompressed:
         rows, scanned, emitted, digest = _wiki_jsonl(
-            source, decompressed, output_path, resources
+            source, decompressed, output_path, resources, recovery=recovery
         )
     return [{"path": output_name, "sha256": digest, "size": emitted}], {
         "source_uri": source.canonical_uri,
@@ -3428,7 +3466,10 @@ def _acquire_mediawiki(
 
 
 def _verify_wikimedia_receipt(
-    path: Path, source: AcquisitionIdentity, manifest: dict[str, Any]
+    path: Path,
+    source: AcquisitionIdentity,
+    manifest: dict[str, Any],
+    written: WrittenWiki | None = None,
 ) -> None:
     receipt = manifest["retrieval"]
     spec = source.acquisition
@@ -3471,11 +3512,20 @@ def _verify_wikimedia_receipt(
     ):
         raise ValueError("Wikimedia receipt mismatch")
     entry = manifest["files"][0]
+    output = path / "files" / receipt["output_path"]
+    if written is not None:
+        if (
+            written.file.value != dict(entry)
+            or written.pages != receipt["selected_pages"]
+            or not written.file.matches(output.absolute())
+        ):
+            raise ValueError(f"snapshot byte mismatch: {entry['path']}")
+        return
     observed_size = 0
     digest = hashlib.sha256()
     pages = iter(receipt["selected_pages"])
     missing = object()
-    with (path / "files" / receipt["output_path"]).open("rb") as handle:
+    with output.open("rb") as handle:
         for line in handle:
             observed_size += len(line)
             digest.update(line)
@@ -3515,6 +3565,7 @@ def verify_snapshot(
     verification_mode: VerificationMode = "cold",
     _domain_cold: bool = False,
     _written_members: dict[str, CheckedCheckpoint] | None = None,
+    _written_wiki: WrittenWiki | None = None,
 ) -> dict[str, Any]:
     """Authenticate a snapshot; trusted receipts are optional for published roots."""
     path = Path(path)
@@ -3540,6 +3591,7 @@ def verify_snapshot(
         proof_store=None if _staged else proof_store,
         verification_mode=verification_mode,
         written_members=_written_members if _staged else None,
+        written_wiki=_written_wiki if _staged else None,
     )
 
 
@@ -3589,6 +3641,7 @@ def _verify_snapshot_cold(
     proof_store: ProofStore | None = None,
     verification_mode: VerificationMode = "cold",
     written_members: dict[str, CheckedCheckpoint] | None = None,
+    written_wiki: WrittenWiki | None = None,
 ) -> dict[str, Any]:
     path = Path(path)
     try:
@@ -3636,7 +3689,7 @@ def _verify_snapshot_cold(
             for name, entry in inventory.items():
                 if resolve_file(directory, name).stat().st_size != entry["size"]:
                     raise ValueError(f"snapshot byte mismatch: {name}")
-            _verify_wikimedia_receipt(path, source, manifest)
+            _verify_wikimedia_receipt(path, source, manifest, written_wiki)
         elif written_members is not None:
             if source.kind != "archive" or written_members.keys() != inventory.keys():
                 raise ValueError("staged archive member inventory mismatch")
@@ -3748,6 +3801,7 @@ def _capture_snapshot(
     proof_store: ProofStore | None = None,
     verification_mode: VerificationMode = "cold",
     written_members: dict[str, CheckedCheckpoint] | None = None,
+    written_wiki: WrittenWiki | None = None,
 ) -> CheckedCheckpoint[_CheckedSnapshot]:
     def verify(candidate: Path) -> _CheckedSnapshot:
         manifest = verify_snapshot(
@@ -3756,6 +3810,7 @@ def _capture_snapshot(
             proof_store=proof_store,
             verification_mode=verification_mode,
             _written_members=written_members,
+            _written_wiki=written_wiki,
         )
         return _CheckedSnapshot(
             manifest, sha256_file(candidate / "manifest.json"), staged=staged
@@ -3923,6 +3978,20 @@ def _acquisition_parts(
     return pinned_body_parts(parent, source, budget) or bounded_hf_parts(
         parent, source, budget, receipt_limit=receipt_limit
     )
+
+
+def _checkpoint_storage_limit(
+    limit: int, budget: TransportBudget | None, parts: PinnedBodyParts, source_id: str
+) -> int:
+    if not limit or budget is None or budget.observes_storage:
+        return limit
+    projected = budget.projected_disk_bytes(source_id=source_id)
+    headroom = min(
+        budget.spec.max_disk_bytes - projected,
+        shutil.disk_usage(parts.root).free - projected + parts.max_bytes,
+    )
+    # A replacement may briefly hold both signed receipts.
+    return min(limit, max(0, headroom) // 2)
 
 
 def prune_acquisition_staging(
@@ -4227,7 +4296,12 @@ def acquire(
             try:
                 sealed = None
                 archive_members = None
-                archive_publication = None
+                derived_publication = None
+                wiki_recovery = None
+                sequential_wiki = source.kind == "mediawiki_dump" or (
+                    source.kind == "wikimedia_dump"
+                    and source.acquisition.multistream_index is None
+                )
                 planned_pin = step["pinned_checkpoint_reuse"] if step else None
                 if pinned is not None:
                     if budget is not None:
@@ -4243,7 +4317,9 @@ def acquire(
                             raise ValueError(
                                 f"pinned derivation changed after admission: {source.id}"
                             )
-                        pinned.reset_derivation(keep_members=source.kind == "archive")
+                        pinned.reset_derivation(
+                            keep_members=source.kind == "archive" or sequential_wiki
+                        )
                 (staging / "files").mkdir(exist_ok=True)
                 if pinned is not None or source.kind in PINNED_FILE_KINDS:
                     resources = _AcquisitionResources(
@@ -4251,7 +4327,10 @@ def acquire(
                         budget,
                         journal_parent=parent,
                     )
-                    if budget is None:
+                    if budget is None or source.kind in {
+                        "mediawiki_dump",
+                        "wikimedia_dump",
+                    }:
                         resources.retain(source)
                 retrieval: dict[str, Any] = {}
                 if sealed is not None:
@@ -4270,6 +4349,17 @@ def acquire(
                         previous=checked_body,
                         prefix=checked_prefix,
                     )
+                    if sequential_wiki:
+                        wiki_recovery = WikiCheckpoints(
+                            pinned,
+                            body,
+                            _checkpoint_storage_limit(
+                                wiki_checkpoint_limit(source.acquisition),
+                                budget,
+                                pinned,
+                                source.id,
+                            ),
+                        )
                     if source.kind == "wikimedia_dump":
                         files, retrieval = _acquire_wikimedia(
                             source,
@@ -4281,27 +4371,21 @@ def acquire(
                             wikimedia_prefetch_bytes,
                             wikimedia_parse_bytes,
                             wikimedia_checkpoint_members,
+                            wiki_recovery,
                         )
                     elif source.kind == "archive":
-                        checkpoint_limit = archive_checkpoint_limit(
-                            source.acquisition.max_members, source.acquisition.max_bytes
-                        )
-                        if budget is not None and not budget.observes_storage:
-                            projected = budget.projected_disk_bytes(source_id=source.id)
-                            headroom = min(
-                                budget.spec.max_disk_bytes - projected,
-                                shutil.disk_usage(pinned.root).free
-                                - projected
-                                + pinned.max_bytes,
-                            )
-                            # A replacement may briefly hold both signed receipts.
-                            checkpoint_limit = min(
-                                checkpoint_limit, max(0, headroom) // 2
-                            )
                         checkpoints = ArchiveCheckpoints(
                             pinned,
                             body,
-                            checkpoint_limit,
+                            _checkpoint_storage_limit(
+                                archive_checkpoint_limit(
+                                    source.acquisition.max_members,
+                                    source.acquisition.max_bytes,
+                                ),
+                                budget,
+                                pinned,
+                                source.id,
+                            ),
                         )
                         files, retrieval, archive_members = _acquire_archive(
                             source,
@@ -4312,8 +4396,14 @@ def acquire(
                             checkpoints,
                         )
                     else:
+                        assert wiki_recovery is not None
                         files, retrieval = _acquire_mediawiki(
-                            source, staging, pinned.body, body.value.size, resources
+                            source,
+                            staging,
+                            pinned.body,
+                            body.value.size,
+                            resources,
+                            wiki_recovery,
                         )
                 elif source.kind == "local":
                     files, retrieval = _acquire_local(source, project.root, staging)
@@ -4360,8 +4450,11 @@ def acquire(
                 publication_check = sealed
                 if sealed is not None:
                     identity = sealed.value["snapshot_sha256"]
-                    if source.kind == "archive" and step is None:
-                        archive_publication = CheckedCheckpoint(
+                    if (
+                        source.kind in {"archive", "mediawiki_dump", "wikimedia_dump"}
+                        and step is None
+                    ):
+                        derived_publication = CheckedCheckpoint(
                             sealed.path,
                             _CheckedSnapshot(
                                 sealed.value,
@@ -4399,12 +4492,21 @@ def acquire(
                     write_canonical_json(staging / "manifest.json", manifest)
                     if pinned is not None:
                         _sync_snapshot_directories(staging)
-                        if archive_members is not None:
-                            archive_publication = _capture_snapshot(
-                                staging, staged=True, written_members=archive_members
+                        if source.kind in {
+                            "archive",
+                            "mediawiki_dump",
+                            "wikimedia_dump",
+                        }:
+                            derived_publication = _capture_snapshot(
+                                staging,
+                                staged=True,
+                                written_members=archive_members,
+                                written_wiki=wiki_recovery.written
+                                if wiki_recovery is not None
+                                else None,
                             )
-                            staged = archive_publication.value.manifest
-                            publication_check = archive_publication
+                            staged = derived_publication.value.manifest
+                            publication_check = derived_publication
                         else:
                             publication_check = check_checkpoint(
                                 staging,
@@ -4438,11 +4540,11 @@ def acquire(
                             proof_store=proof_store,
                             verification_mode=verification_mode,
                         )
-                    elif archive_publication is not None and step is None:
+                    elif derived_publication is not None and step is None:
                         checks = _snapshot_checks.get()
                         assert checks is not None
                         checks[destination.absolute()] = (
-                            archive_publication.after_rename(destination.absolute())
+                            derived_publication.after_rename(destination.absolute())
                         )
                 entries[source.id] = {
                     "declaration_sha256": declared_digest,

@@ -158,6 +158,13 @@ candidate lock against both the origins and the copies before publication.
   are rebuilt from the pinned body. Acquisition carries the checked member
   digests through lock publication. An independent cold audit reads the
   published output files.
+  Sequential MediaWiki and Wikimedia dumps retain signed output prefixes.
+  A checkpoint binds the JSONL bytes, selected-page receipts, and XML
+  position to the pinned dump. Retry verifies the retained prefix once and
+  scans earlier XML to reach that position. It resumes page selection and
+  writing at the first unfinished page. If a group is damaged, retry keeps
+  the last verified prefix and rebuilds the rest. The attempt's resource
+  receipt reports reused pages and output bytes.
   Archive and MediaWiki downloads can continue a partial body with an HTTP
   byte range. Lab reads the retained prefix once into the running hash,
   validates the response's byte range, and verifies the full SHA-256 pin
@@ -235,8 +242,8 @@ the ledger.
 | Hugging Face retained subset | The verified local parent snapshot. | Replay the bounded selection from the parent. Cold verification also checks the derivative against its parent. |
 | PDF documents | Verified originals and receipted extracted text. | Transfer or extract unfinished and damaged documents as needed. Cold verification also re-extracts the published text. |
 | Tar, compressed tar or ZIP archive | A staged download prefix, complete body, signed member groups, or verified staged derivation. The optional transport cache can supply a missing body. | Request the remaining bytes from a range-capable server. Scan the archive and extract damaged or uncommitted members. Tar streams advance through the earlier input. A finished derivation is verified and published. |
-| MediaWiki dump | A staged download prefix, complete body, or verified staged derivation. The optional transport cache can supply a missing body. | Request the remaining bytes from a range-capable server. An unfinished derivation replays the XML stream from the start. A finished derivation is verified and published. |
-| Wikimedia dump | A verified staged body or derivation. With `multistream_index`, verified range groups, the complete range plan and member outputs also survive a stop. | An indexed retry rechecks the pins and decodes unfinished range groups or extraction members as needed. Other unfinished derivations replay the XML stream from the start. Without a verified staged body or cache entry, acquisition fetches the checksum manifest and dump. |
+| MediaWiki dump | A staged download prefix, complete body, signed output prefix, or verified staged derivation. The optional transport cache can supply a missing body. | Request the remaining bytes from a range-capable server. Read the retained JSONL prefix once, scan earlier XML, and render the remaining pages. A finished derivation is verified and published. |
+| Wikimedia dump | A verified staged body, signed sequential output prefix, or completed derivation. With `multistream_index`, verified range groups, the complete range plan, and member outputs also survive a stop. | An indexed retry decodes unfinished range groups or extraction members as needed. A sequential retry verifies the output prefix, scans earlier XML, and renders the remaining pages. Without a verified staged body or cache entry, acquisition fetches the checksum manifest and dump. |
 | Deterministic or recorded-response generator | Acquisition records the declared generator identity without producing documents. | Recreate the metadata-only snapshot if it was unfinished. Generation follows the build workflow. |
 
 The [retained acquisition replay trials](design/corpus-workarea.md#interrupted-transfer-and-file-selection)

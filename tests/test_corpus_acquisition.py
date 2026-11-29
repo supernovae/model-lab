@@ -3440,12 +3440,12 @@ def test_wikimedia_retry_verifies_and_reuses_completed_work(
             raise OSError("interrupted Wikimedia acquisition")
         return real_verify(path, **options)
 
-    def observe_extraction(source, stream, output, resources):
+    def observe_extraction(source, stream, output, resources, **kwargs):
         extractions.append(output)
         if stop in {"extraction", "damaged_body"} and len(extractions) == 1:
             output.write_bytes(b"incomplete output")
             raise OSError("interrupted Wikimedia acquisition")
-        return real_extract(source, stream, output, resources)
+        return real_extract(source, stream, output, resources, **kwargs)
 
     def stop_before_promote(source, target):
         if source.name == ".download":
@@ -3481,6 +3481,122 @@ def test_wikimedia_retry_verifies_and_reuses_completed_work(
     actual = _snapshot_payload(resumed)
     assert actual == _snapshot_payload(control)
     assert actual[0]["retrieval"]["source_sha256"] == hashlib.sha256(body).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "kind,damage", [("wikimedia_dump", False), ("mediawiki_dump", True)]
+)
+def test_sequential_wiki_retry_keeps_only_verified_output_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, damage: bool
+) -> None:
+    import gzip
+
+    from klab.corpus import acquisition
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "settings"))
+    total = 360
+    pages = [
+        f"<page><title>Archived chapter {n}</title><ns>{4 if n % 5 == 0 else 0}</ns>"
+        f"<id>{n}</id><revision><id>{n + 1000}</id>"
+        f"<timestamp>2026-10-01T00:00:00Z</timestamp>"
+        f"<text>Technical reference for chapter {n}.</text></revision></page>"
+        for n in range(1, total + 1)
+    ]
+    xml = (
+        '<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.11/" xml:lang="en">'
+        "<siteinfo><dbname>enwiki</dbname></siteinfo>" + "".join(pages) + "</mediawiki>"
+    ).encode()
+    limits = {
+        "max_decompressed_bytes": len(xml),
+        "max_scanned_pages": total,
+        "max_selected_pages": total,
+        "max_emitted_bytes": 1 << 20,
+    }
+    if kind == "wikimedia_dump":
+        body = bz2.compress(xml)
+        recipe, responses = _wikimedia_fixture(
+            tmp_path, body, sha1=hashlib.sha1(body).hexdigest(), last_page=total
+        )
+        declaration = recipe.parent / "sources/one.yaml"
+        source = yaml.safe_load(declaration.read_text())
+        source["acquisition"].update(limits)
+        _yaml(declaration, source)
+    else:
+        uri = "https://example.test/pinned.xml.gz"
+        body = gzip.compress(xml)
+        responses = {uri: body}
+        recipe = _fixture(
+            tmp_path,
+            kind=kind,
+            uri=uri,
+            revision="20261101",
+            license="CC-BY-SA-4.0",
+            acquisition={
+                "compression": "gzip",
+                "dbname": "enwiki",
+                "language": "en",
+                "site_url": "https://example.test/wiki/index.php",
+                "expected_sha256": hashlib.sha256(body).hexdigest(),
+                "max_compressed_bytes": len(body),
+                **limits,
+            },
+        )
+    project = load_project(recipe)
+    calls = _serve_pinned(monkeypatch, responses)
+    control = _snapshot_payload(acquire(project, tmp_path / "control"))
+    work = tmp_path / "work"
+    render = acquisition._wiki_row
+    rendered = 0
+
+    def stop(*args):
+        nonlocal rendered
+        rendered += 1
+        if rendered == 335:
+            raise InterruptedError("stop within wiki output group")
+        return render(*args)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(acquisition, "_wiki_row", stop)
+        with pytest.raises(InterruptedError, match="within wiki output"):
+            acquire(project, work)
+    base = work / "corpora/example"
+    assert not (base / "acquisition.json").exists()
+    (staged,) = (base / "snapshots/one").glob(
+        ".*-parts-*/snapshot/files/*.sample.jsonl"
+    )
+    if damage:
+        damaged = bytearray(staged.read_bytes())
+        second_group = sum(
+            len(line) for line in damaged.splitlines(keepends=True)[:128]
+        )
+        damaged[second_group] ^= 1
+        staged.write_bytes(damaged)
+
+    def count(*args):
+        nonlocal rendered
+        rendered += 1
+        return render(*args)
+
+    readbacks = []
+    open_file = Path.open
+
+    def observe(path, mode="r", *args, **kwargs):
+        if path.name.endswith(".sample.jsonl") and mode == "rb":
+            readbacks.append(path)
+        return open_file(path, mode, *args, **kwargs)
+
+    rendered = 0
+    calls.clear()
+    with monkeypatch.context() as observed:
+        observed.setattr(acquisition, "_wiki_row", count)
+        observed.setattr(Path, "open", observe)
+        resumed = acquire(project, work)
+        assert readbacks == []
+        assert verify_acquisition(project, work) == resumed
+    assert len(readbacks) == 1
+    assert calls == []
+    assert rendered == total - (159 if damage else 319)
+    assert _snapshot_payload(resumed) == control
 
 
 def test_http_document_cache_replays_the_recorded_retrieval(

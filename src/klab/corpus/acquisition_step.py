@@ -16,6 +16,7 @@ from klab.corpus.transport_budget import (
     TransportBudget,
     pinned_transfers,
 )
+from klab.corpus.wiki_checkpoints import wiki_checkpoint_limit
 
 MANIFEST_BYTES = 256 * 1024**2
 LEDGER_BYTES = 32 * 1024**2
@@ -247,6 +248,10 @@ def prepare(
                         * archive_checkpoint_limit(
                             source.acquisition.max_members, source.acquisition.max_bytes
                         )
+                    )
+                elif source.kind == "mediawiki_dump":
+                    checkpoint_bytes = checkpoint_peak_bytes = (
+                        2 * wiki_checkpoint_limit(source.acquisition)
                     )
                 checked_body = pinned.checked_body() or pinned.checked_previous_body()
                 if checked_body is None:
