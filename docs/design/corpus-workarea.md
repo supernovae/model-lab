@@ -871,11 +871,21 @@ The compressed input was 300,985,503 bytes and the JSONL output was
 extraction commit, with three decode workers and 64 MiB of lookahead.
 Both paths reuse completed plan groups and extraction groups.
 
-In an NVMe pair with per-file eviction advised, the retry's logical reads
-fell from 1.122 GB to 0.828 GB and process-accounted storage reads fell
-from 512.11 MB to 285.45 MB. Retry time was 22.00 s and 21.37 s. Both
-attempts decoded 562.43 MB, wrote about 370.15 MB logically and made
-zero requests. Complete and retried runs produced the same output bytes.
+Each row compares one run on `891ced21` with one run using the
+signed body check. Values are baseline / signed.
+
+| Storage | Fresh acquisition | Retry | Logical retry reads | Process-accounted storage reads on retry |
+| --- | ---: | ---: | ---: | ---: |
+| NVMe ext4 | 83.57 / 73.28 s | 21.72 / 21.37 s | 1.129 / 0.828 GB | 512.10 / 285.45 MB |
+| Rotational ZFS | 83.18 / 87.41 s | 20.58 / 20.17 s | 1.129 / 0.828 GB | 0 / 0 MB |
+
+Both pairs saved 300.97 MB of logical reads on retry. The retries decoded
+562.43 MB, wrote about 370.16 MB logically, and made zero requests. Clean
+and resumed acquisitions matched snapshot IDs within each revision.
+The emitted files matched across revisions. Peak staging was about
+877.67 MB and peak process RSS ranged from 279 to 293 MiB across the
+complete benchmark invocations. The elapsed times are individual
+observations on a shared workstation.
 
 Run the retained-input replay with a one-source indexed Wikimedia recipe
 and its original dump, SHA-1 manifest and multistream index in a private
@@ -1047,8 +1057,8 @@ members remain on the resumability checklist. [Performance review](https://githu
 Indexed acquisition now checkpoints whole-dump verification every 64
 physical members. Each receipt binds the dump and index digests, range
 bounds, and XML context at the group boundary. The temporary payloads
-are range metadata. On retry, acquisition verifies the dump pins in one
-pass. The planner reuses that check if the file fingerprint still matches,
+are range metadata. A retry uses the signed body proof or checks both
+dump pins in one pass. The planner uses the checked body generation
 and reads the entire index. It can restore the parser with the bounded
 XML header and skip decoding verified groups. The public range planner
 continues to run read-only.

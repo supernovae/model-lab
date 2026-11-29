@@ -1936,8 +1936,8 @@ def test_archive_retry_reuses_signed_members_through_lock_publication(
     project = load_project(recipe)
     work = tmp_path / "work"
     work.mkdir()
-    verification = verification_options(work)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "settings"))
+    verification = verification_options(work)
     calls = _serve_pinned(monkeypatch, {_RFC_URL: body})
     copy_stream = acquisition._copy_stream
     hashes = []
