@@ -27,16 +27,32 @@ class ChatMessage:
             raise ValueError("user chat messages must not be blank")
 
 
+def _system_with_tools(
+    system: str | None, tools: Sequence[dict[str, Any]] | None
+) -> str | None:
+    if not tools:
+        return system
+    from klab.tools.protocol import TOOLS_END, TOOLS_START, canonical_tool_schema_json
+
+    block = f"{TOOLS_START}{canonical_tool_schema_json(tools)}{TOOLS_END}"
+    if system and system.strip():
+        return f"{system.strip()}\n{block}"
+    return block
+
+
 def format_chat_prompt(
     history: Sequence[ChatMessage],
     message: str,
     *,
     system: str | None = None,
     template: ChatTemplate = PLAIN,
+    tools: Sequence[dict[str, Any]] | None = None,
 ) -> str:
     """Render a transcript that ends where the assistant's reply begins."""
     return template.prompt(
-        [(item.role, item.content) for item in history], message, system=system
+        [(item.role, item.content) for item in history],
+        message,
+        system=_system_with_tools(system, tools),
     )
 
 
@@ -57,6 +73,7 @@ def prepare_chat_prompt(
     *,
     system: str | None = None,
     template: ChatTemplate = PLAIN,
+    tools: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[str, int]:
     """Return a completion-reserved chat prompt and dropped complete-turn count.
 
@@ -77,7 +94,11 @@ def prepare_chat_prompt(
     dropped = 0
     while True:
         prompt = format_chat_prompt(
-            turns[dropped * 2 :], message, system=system, template=template
+            turns[dropped * 2 :],
+            message,
+            system=system,
+            template=template,
+            tools=tools,
         )
         if len(tokenizer.encode(prompt, add_special_tokens=False).ids) <= budget:
             return prompt, dropped
@@ -115,6 +136,9 @@ def chat_turn(
     seed: int = 0,
     engine: MLXEngine | None = None,
     template: ChatTemplate = PLAIN,
+    tools: Sequence[dict[str, Any]] | None = None,
+    logits_processor: Any = None,
+    skip_special_tokens: bool | None = None,
 ) -> tuple[str, str]:
     """Generate one bounded assistant turn and return its prompt and reply."""
     from klab.evaluation.generation import generate
@@ -127,7 +151,12 @@ def chat_turn(
         max_new_tokens,
         system=system,
         template=template,
+        tools=tools,
     )
+    if skip_special_tokens is None and (
+        tools or logits_processor is not None or template.name == "agentic_v1"
+    ):
+        skip_special_tokens = False
     completion = generate(
         model,
         tokenizer,
@@ -142,5 +171,7 @@ def chat_turn(
         stop_token_ids=template.stop_token_ids(tokenizer),
         strict_context=True,
         engine=engine,
+        logits_processor=logits_processor,
+        skip_special_tokens=skip_special_tokens,
     )
     return prompt, assistant_reply(completion, prompt, template)

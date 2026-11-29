@@ -127,6 +127,8 @@ class PreparedData:
     mixture_schedule: VerifiedSchedule | None = None
     train_loss_weights: np.ndarray | None = None
     rho1_metadata: dict[str, object] | None = None
+    train_role_ids: np.ndarray | None = None
+    validation_role_ids: np.ndarray | None = None
 
     @property
     def train_tokens(self) -> int:
@@ -481,6 +483,17 @@ def load_prepared_data(
         if isinstance(rho1_meta, dict)
         else None
     )
+    has_roles = isinstance(manifest.get("role_ids"), dict)
+    train_role_ids = (
+        np.load(root / "train_role_ids.npy", mmap_mode="r", allow_pickle=False)
+        if has_roles
+        else None
+    )
+    validation_role_ids = (
+        np.load(root / "validation_role_ids.npy", mmap_mode="r", allow_pickle=False)
+        if has_roles
+        else None
+    )
     data = PreparedData(
         root,
         np.load(train, mmap_mode="r", allow_pickle=False)
@@ -504,6 +517,8 @@ def load_prepared_data(
         mixture_schedule,
         train_loss_weights=train_loss_weights,
         rho1_metadata=rho1_meta if isinstance(rho1_meta, dict) else None,
+        train_role_ids=train_role_ids,
+        validation_role_ids=validation_role_ids,
     )
     if mixture_schedule is not None and mixture_schedule.projection_files:
         from klab.corpus.mixture_projection import verify_projection_replay
@@ -588,6 +603,7 @@ def _collect(
     frontier: SemanticCheckpoint | None = None,
     input_file: SourceFile | None = None,
     telemetry: PreparationTelemetry | None = None,
+    role_ids_sink: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, dict[str, int]]:
     with ExitStack() as packing:
         max_documents = (
@@ -773,31 +789,78 @@ def _collect(
                 source_digest.update(encoded_bytes)
                 source_digest.update(b"\0")
                 encode_started = time.monotonic()
-                encoding = tokenizer.encode(document, add_special_tokens=False)
-                encoding_seconds += time.monotonic() - encode_started
-                encoded_tokens += len(encoding.ids)
-                remaining = max_tokens - len(values)
-                if remaining <= 1:
-                    break
-                selected_count = min(len(encoding.ids), remaining - 1)
-                selected = encoding.ids[:selected_count] + [eos]
-                selected_supervision = _supervision_for_encoding(
-                    rendered, encoding.offsets, selected_count
-                )
-                selected_supervision.append(
-                    rendered.loss_mode == "all_tokens"
-                    or (
-                        selected_count == len(encoding.ids)
-                        and bool(rendered.supervision_spans)
+                if rendered.segments:
+                    from klab.tools.protocol import encode_untrusted_literal
+
+                    doc_ids: list[int] = []
+                    doc_sup: list[bool] = []
+                    doc_roles: list[int] = []
+                    for seg in rendered.segments:
+                        seg_ids = (
+                            encode_untrusted_literal(tokenizer, seg.text)
+                            if seg.untrusted_literal
+                            else tokenizer.encode(
+                                seg.text, add_special_tokens=False
+                            ).ids
+                        )
+                        doc_ids.extend(seg_ids)
+                        doc_sup.extend([seg.supervised] * len(seg_ids))
+                        doc_roles.extend([seg.role_id] * len(seg_ids))
+                    encoding_seconds += time.monotonic() - encode_started
+                    encoded_tokens += len(doc_ids)
+                    remaining = max_tokens - len(values)
+                    if remaining <= 1:
+                        break
+                    selected_count = min(len(doc_ids), remaining - 1)
+                    selected = doc_ids[:selected_count] + [eos]
+                    selected_supervision = doc_sup[:selected_count]
+                    selected_supervision.append(
+                        rendered.loss_mode == "all_tokens"
+                        or (
+                            selected_count == len(doc_ids)
+                            and bool(rendered.supervision_spans)
+                        )
                     )
-                )
-                if selected_count < len(encoding.ids):
-                    stats["truncated_documents"] += 1
+                    if role_ids_sink is not None:
+                        eos_role = (
+                            doc_roles[selected_count - 1] if selected_count else 0
+                        )
+                        role_ids_sink.append(
+                            np.asarray(
+                                doc_roles[:selected_count] + [eos_role],
+                                dtype=np.uint8,
+                            )
+                        )
+                    if selected_count < len(doc_ids):
+                        stats["truncated_documents"] += 1
+                    raw_ids_for_bytes = doc_ids
+                else:
+                    encoding = tokenizer.encode(document, add_special_tokens=False)
+                    encoding_seconds += time.monotonic() - encode_started
+                    encoded_tokens += len(encoding.ids)
+                    remaining = max_tokens - len(values)
+                    if remaining <= 1:
+                        break
+                    selected_count = min(len(encoding.ids), remaining - 1)
+                    selected = encoding.ids[:selected_count] + [eos]
+                    selected_supervision = _supervision_for_encoding(
+                        rendered, encoding.offsets, selected_count
+                    )
+                    selected_supervision.append(
+                        rendered.loss_mode == "all_tokens"
+                        or (
+                            selected_count == len(encoding.ids)
+                            and bool(rendered.supervision_spans)
+                        )
+                    )
+                    if selected_count < len(encoding.ids):
+                        stats["truncated_documents"] += 1
+                    raw_ids_for_bytes = encoding.ids
                 if byte_addresses is not None:
                     assert byte_ngram_size is not None
                     prefix = bytearray()
                     for token_piece in _encoded_token_bytes(
-                        tokenizer, encoding.ids, document
+                        tokenizer, raw_ids_for_bytes, document
                     )[:selected_count]:
                         prefix.extend(token_piece)
                         byte_addresses.append(
@@ -3143,6 +3206,8 @@ def _prepare_data(
         if byte_enabled
         else {}
     )
+    train_role_arr: np.ndarray | None = None
+    validation_role_arr: np.ndarray | None = None
     if token_stores is not None:
         results = {}
         for split, (store, documents, tokens) in token_stores.items():
@@ -3357,6 +3422,7 @@ def _prepare_data(
                     validation_stats,
                 )
     elif config.dataset.source == "local_preference":
+        train_role_arr = validation_role_arr = None
         train, train_supervision, train_byte, train_stats = _collect_pairs(
             config.dataset, tokenizer, "train", config.training.seq_len
         )
@@ -3366,12 +3432,38 @@ def _prepare_data(
             )
         )
     else:
+        train_role_chunks: list[np.ndarray] = []
+        validation_role_chunks: list[np.ndarray] = []
+        collect_roles = config.dataset.source == "local_chat"
         train, train_supervision, train_byte, train_stats = _collect(
-            config.dataset, tokenizer, "train", **settings
+            config.dataset,
+            tokenizer,
+            "train",
+            role_ids_sink=train_role_chunks if collect_roles else None,
+            **settings,
         )
         validation, validation_supervision, validation_byte, validation_stats = (
-            _collect(config.dataset, tokenizer, "validation", **settings)
+            _collect(
+                config.dataset,
+                tokenizer,
+                "validation",
+                role_ids_sink=validation_role_chunks if collect_roles else None,
+                **settings,
+            )
         )
+        train_role_arr = (
+            np.concatenate(train_role_chunks)
+            if train_role_chunks
+            and sum(len(c) for c in train_role_chunks) == len(train)
+            else None
+        )
+        validation_role_arr = (
+            np.concatenate(validation_role_chunks)
+            if validation_role_chunks
+            and sum(len(c) for c in validation_role_chunks) == len(validation)
+            else None
+        )
+    roles_enabled = train_role_arr is not None and validation_role_arr is not None
     unpadded = (
         config.training.matched_stories is not None
         and config.training.matched_stories.unpadded_documents
@@ -3430,6 +3522,14 @@ def _prepare_data(
             )
             proofs["validation_byte_addresses.npy"] = _atomic_array(
                 temporary_root / "validation_byte_addresses.npy", validation_byte
+            )
+        if roles_enabled:
+            assert train_role_arr is not None and validation_role_arr is not None
+            proofs["train_role_ids.npy"] = _atomic_array(
+                temporary_root / "train_role_ids.npy", train_role_arr
+            )
+            proofs["validation_role_ids.npy"] = _atomic_array(
+                temporary_root / "validation_role_ids.npy", validation_role_arr
             )
     attributions = {
         "huggingface": {
@@ -3545,6 +3645,22 @@ def _prepare_data(
             "train": metadata(temporary_root / "train_byte_addresses.npy"),
             "validation": metadata(temporary_root / "validation_byte_addresses.npy"),
         },
+        **(
+            {
+                "role_ids": {
+                    "kind": "role-ids-v1",
+                    "train": metadata(
+                        temporary_root / "train_role_ids.npy", dtype=np.dtype(np.uint8)
+                    ),
+                    "validation": metadata(
+                        temporary_root / "validation_role_ids.npy",
+                        dtype=np.dtype(np.uint8),
+                    ),
+                }
+            }
+            if roles_enabled
+            else {}
+        ),
     }
     manifest["manifest_sha256"] = hashlib.sha256(canonical_json(manifest)).hexdigest()
     if resource_envelope is not None:
@@ -3792,6 +3908,7 @@ class TokenBlockDataset:
         supervision: np.ndarray | None = None,
         loss_weights: np.ndarray | None = None,
         rho1_metadata: Mapping[str, object] | None = None,
+        role_ids: np.ndarray | None = None,
     ) -> None:
         if ids.ndim != 1 or ids.dtype != np.dtype(np.int32):
             raise ValueError("packed IDs must be one-dimensional int32")
@@ -3807,10 +3924,13 @@ class TokenBlockDataset:
             raise ValueError("byte address array must align with packed IDs")
         if loss_weights is not None and len(loss_weights) != len(ids):
             raise ValueError("loss weights array must align with packed IDs")
+        if role_ids is not None and len(role_ids) != len(ids):
+            raise ValueError("role_ids array must align with packed IDs")
         self.ids, self.seq_len = ids, seq_len
         self.byte_addresses, self.supervision = byte_addresses, supervision
         self.loss_weights = loss_weights
         self.rho1_metadata = rho1_metadata
+        self.role_ids = role_ids
         candidates = (len(ids) - 1) // seq_len
         self.block_indices = (
             np.arange(candidates, dtype=np.int64)
@@ -3908,6 +4028,14 @@ class TokenBlockDataset:
             )
             return raw.astype(np.float32) * (max_nats / 255.0)
         return raw.astype(np.float32)
+
+    def numpy_block_role_ids(self, index: int) -> np.ndarray | None:
+        """Per-input instruction-hierarchy role IDs ``[seq_len]`` in int64, or None."""
+        if self.role_ids is None:
+            return None
+        block = int(self.block_indices[index])
+        start = block * self.seq_len
+        return np.asarray(self.role_ids[start : start + self.seq_len], dtype=np.int64)
 
     def __getitem__(
         self, index: int

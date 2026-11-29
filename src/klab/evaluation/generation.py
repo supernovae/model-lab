@@ -84,10 +84,13 @@ def _next_token(
     top_k: int,
     blocked_ids: set[int],
     generator: torch.Generator,
+    logits_processor: Any = None,
 ) -> int:
     if not torch.isfinite(logits).all():
         raise ValueError("generation logits must be finite")
     scores = logits.float().clone()
+    if logits_processor is not None:
+        scores = logits_processor(scores)
     for token_id in blocked_ids:
         if 0 <= token_id < scores.numel():
             scores[token_id] = -torch.inf
@@ -173,6 +176,8 @@ def generate(
     use_cache: bool = True,
     engine: MLXEngine | None = None,
     speculation: Drafter | None = None,
+    logits_processor: Any = None,
+    skip_special_tokens: bool | None = None,
 ) -> str:
     """Continue ``prompt`` using locally seeded sampled decoding."""
     text, _ = generate_with_token_ids(
@@ -191,6 +196,8 @@ def generate(
         use_cache=use_cache,
         engine=engine,
         speculation=speculation,
+        logits_processor=logits_processor,
+        skip_special_tokens=skip_special_tokens,
     )
     return text
 
@@ -212,6 +219,8 @@ def generate_with_token_ids(
     use_cache: bool = True,
     engine: MLXEngine | None = None,
     speculation: Drafter | None = None,
+    logits_processor: Any = None,
+    skip_special_tokens: bool | None = None,
 ) -> tuple[str, list[int]]:
     """Continue ``prompt`` using locally seeded sampled decoding.
 
@@ -235,8 +244,21 @@ def generate_with_token_ids(
             raise ValueError(
                 "native MLX generation requires its model and device='metal'"
             )
+        if logits_processor is not None:
+            raise ValueError(
+                "logits_processor is only supported on the PyTorch backend"
+            )
     elif not isinstance(device, torch.device):
         raise TypeError("PyTorch generation requires a torch.device")
+    if logits_processor is not None and speculation is not None:
+        raise ValueError(
+            "logits_processor cannot be combined with speculative decoding"
+        )
+    decode_skip_special = (
+        (logits_processor is None)
+        if skip_special_tokens is None
+        else skip_special_tokens
+    )
     mx = engine._mx if engine is not None else None
     ids = tokenizer.encode(prompt, add_special_tokens=False).ids
     byte_memory = engine is None and getattr(model.config, "memory", "none") == "byte"
@@ -391,6 +413,8 @@ def generate_with_token_ids(
 
     was_training = model.training
     model.eval()
+    if logits_processor is not None:
+        logits_processor.reset(ids)
     try:
         with preserve_rng_state() if engine is not None else torch.inference_mode():
             key = mx.random.key(seed) if mx is not None else None
@@ -415,11 +439,14 @@ def generate_with_token_ids(
                         top_k=top_k,
                         blocked_ids=blocked_ids,
                         generator=generator,
+                        logits_processor=logits_processor,
                     )
                 if token == eos or token in stop_token_ids:
                     break
                 generated.append(token)
                 ids.append(token)
+                if logits_processor is not None:
+                    logits_processor.observe(token)
                 if addresses is not None:
                     assert source_bytes is not None
                     source_bytes.extend(token_bytes(tokenizer, token))
@@ -430,7 +457,9 @@ def generate_with_token_ids(
                         )
                     )
                 if stop_sequences:
-                    decoded = tokenizer.decode(generated, skip_special_tokens=True)
+                    decoded = tokenizer.decode(
+                        generated, skip_special_tokens=decode_skip_special
+                    )
                     if any(stop in decoded for stop in stop_sequences):
                         break
                 if len(generated) == max_new_tokens:
@@ -466,7 +495,7 @@ def generate_with_token_ids(
     finally:
         model.train(was_training)
 
-    completion = tokenizer.decode(generated, skip_special_tokens=True)
+    completion = tokenizer.decode(generated, skip_special_tokens=decode_skip_special)
     for stop in stop_sequences:
         completion = completion.split(stop, 1)[0]
     return prompt + completion, generated

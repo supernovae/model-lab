@@ -97,6 +97,7 @@ class DatasetConfig(StrictModel):
         "engram_recall",
         "withheld_facts",
         "repeat_token",
+        "tool_use_and_injection",
     ] = Field(default="stories", exclude_if=lambda value: value == "stories")
     # Tokens per document for synthetic_task=repeat_token.
     synthetic_repeat_length: int | None = Field(
@@ -322,6 +323,10 @@ class TokenizerTrainConfig(StrictModel):
     chat_template: str | ChatTemplate | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # Opt-in atomic control vocabulary reserving IDs 4..19 for agentic/tool use.
+    control_protocol: Literal["none", "agentic_v1"] = Field(
+        default="none", exclude_if=lambda value: value == "none"
+    )
 
     @property
     def template(self) -> ChatTemplate:
@@ -338,6 +343,10 @@ class TokenizerTrainConfig(StrictModel):
     @model_validator(mode="after")
     def authenticated_sampling(self):
         _ = self.template
+        if self.control_protocol == "agentic_v1" and self.vocab_size % 256 != 0:
+            raise ValueError(
+                "control_protocol=agentic_v1 requires vocab_size to be an exact multiple of 256"
+            )
         if self.sampling is not None and (
             self.dataset.source != "local_text"
             or self.dataset.corpus_release_path is None

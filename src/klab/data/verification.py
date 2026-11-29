@@ -298,6 +298,17 @@ def required_arrays(
             ):
                 raise ValueError("byte address shape differs from token IDs")
             result[f"{split}_byte_addresses.npy"] = (entry, "int32", 1)
+    role_ids = manifest.get("role_ids")
+    if role_ids is not None:
+        if not isinstance(role_ids, dict) or role_ids.get("kind") != "role-ids-v1":
+            raise ValueError("invalid role_ids descriptor")
+        for split in ("train", "validation"):
+            entry = role_ids.get(split)
+            if not isinstance(entry, dict) or entry.get("shape") != manifest[split].get(
+                "shape"
+            ):
+                raise ValueError("role_ids shape differs from token IDs")
+            result[f"{split}_role_ids.npy"] = (entry, "uint8", 1)
     return result
 
 

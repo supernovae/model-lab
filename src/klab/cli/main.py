@@ -1154,6 +1154,27 @@ def _eval(args: argparse.Namespace) -> None:
         path = write_inference_result(loaded.run, "answers", result)
         print(json.dumps({**result, "output": str(path)}, indent=2))
         return
+    if args.tool_use:
+        from klab.tools.eval import evaluate_tool_use_run
+
+        loaded = load_run(
+            args.run_id,
+            Path(args.runs_dir),
+            args.checkpoint,
+            args.backend,
+            authorization=args.runtime_authorization,
+            hash_training_state=False,
+            hash_run_data=False,
+        )
+        result = evaluate_tool_use_run(
+            loaded,
+            max_cases=args.tool_use_max_cases,
+            max_new_tokens=args.tool_use_max_new_tokens,
+            constrained=not args.tool_use_unconstrained,
+        )
+        path = write_inference_result(loaded.run, "tool_use", result)
+        print(json.dumps({**result, "output": str(path)}, indent=2))
+        return
     from klab.evaluation.rankings import read_ranking, score_ranking
 
     ranking = read_ranking(args.ranking) if args.ranking is not None else None
@@ -1273,6 +1294,15 @@ def _generate(args: argparse.Namespace) -> None:
             authorization=args.runtime_authorization,
             max_draft_tokens=args.draft_tokens,
         )
+    tools: list[dict[str, Any]] | None = None
+    logits_processor = None
+    if args.tools is not None:
+        from klab.tools.constrained import ToolCallLogitsProcessor
+        from klab.tools.parser import load_tools_schema
+
+        tools = load_tools_schema(args.tools)
+        logits_processor = ToolCallLogitsProcessor(loaded.tokenizer, tools)
+        settings["tools_path"] = str(args.tools)
     if args.show_prompt:
         print(json.dumps({"format": "raw", "prompt": args.prompt}), file=sys.stderr)
     started = time.perf_counter()
@@ -1291,8 +1321,22 @@ def _generate(args: argparse.Namespace) -> None:
         strict_context=args.strict_context,
         engine=loaded.engine,
         speculation=speculation,
+        logits_processor=logits_processor,
+        skip_special_tokens=(False if tools is not None else None),
     )
     wall_seconds = time.perf_counter() - started
+    parsed_tool_turn = None
+    if tools is not None:
+        from klab.tools.parser import parse_assistant_output
+
+        parsed = parse_assistant_output(text[len(args.prompt) :])
+        parsed_tool_turn = {
+            "reasoning": parsed.reasoning,
+            "content": parsed.content,
+            "tool_calls": [call.to_dict() for call in parsed.tool_calls],
+            "think_leakage": parsed.think_leakage,
+            "invalid_tool_blocks": list(parsed.invalid_tool_blocks),
+        }
     speculation_report: dict[str, object] | None = None
     if speculation is not None:
         speculation_report = {
@@ -1341,6 +1385,11 @@ def _generate(args: argparse.Namespace) -> None:
                     **(
                         {"speculation": speculation_report}
                         if speculation_report is not None
+                        else {}
+                    ),
+                    **(
+                        {"parsed": parsed_tool_turn}
+                        if parsed_tool_turn is not None
                         else {}
                     ),
                 },
@@ -1441,6 +1490,14 @@ def _chat(args: argparse.Namespace) -> None:
             "Verified checkpoint: " + json.dumps(loaded.identity, sort_keys=True),
             file=sys.stderr,
         )
+    tools: list[dict[str, Any]] | None = None
+    logits_processor = None
+    if args.tools is not None:
+        from klab.tools.constrained import ToolCallLogitsProcessor
+        from klab.tools.parser import load_tools_schema
+
+        tools = load_tools_schema(args.tools)
+        logits_processor = ToolCallLogitsProcessor(loaded.tokenizer, tools)
     history: list[ChatMessage] = []
     turns = []
     settings = {
@@ -1452,6 +1509,7 @@ def _chat(args: argparse.Namespace) -> None:
         "use_cache": not args.no_cache,
         "context_length": context,
         "strict_context": True,
+        **({"tools_path": str(args.tools)} if args.tools is not None else {}),
     }
     if args.transcript and Path(args.transcript).exists():
         raise FileExistsError(f"transcript already exists: {args.transcript}")
@@ -1465,6 +1523,7 @@ def _chat(args: argparse.Namespace) -> None:
             args.max_new_tokens,
             system=args.system,
             template=template,
+            tools=tools,
         )
         if args.show_prompt:
             print(
@@ -1486,9 +1545,13 @@ def _chat(args: argparse.Namespace) -> None:
             stop_token_ids=template.stop_token_ids(loaded.tokenizer),
             use_cache=not args.no_cache,
             engine=loaded.engine,
+            logits_processor=logits_processor,
+            skip_special_tokens=(
+                False if (tools is not None or template.name == "agentic_v1") else None
+            ),
         )
         reply = assistant_reply(completion, prompt, template)
-        turn = {
+        turn: dict[str, Any] = {
             "format": "chat_transcript_v1",
             "user": message,
             "prompt": prompt,
@@ -1498,6 +1561,14 @@ def _chat(args: argparse.Namespace) -> None:
                 loaded.tokenizer.encode(prompt, add_special_tokens=False).ids
             ),
         }
+        parsed_turn = None
+        if tools is not None or template.name == "agentic_v1":
+            from klab.tools.parser import parse_assistant_output
+
+            parsed_turn = parse_assistant_output(reply)
+            turn["tool_calls"] = [call.to_dict() for call in parsed_turn.tool_calls]
+            turn["reasoning"] = parsed_turn.reasoning
+            turn["think_leakage"] = parsed_turn.think_leakage
         turns.append(turn)
         if args.json:
             print(
@@ -1513,6 +1584,15 @@ def _chat(args: argparse.Namespace) -> None:
                     file=sys.stderr,
                 )
             print(f"Assistant: {reply}")
+            if parsed_turn is not None and parsed_turn.tool_calls:
+                print(
+                    "[ToolCalls: "
+                    + json.dumps(
+                        [call.to_dict() for call in parsed_turn.tool_calls],
+                        sort_keys=True,
+                    )
+                    + "]"
+                )
         history.extend((ChatMessage("user", message), ChatMessage("assistant", reply)))
 
     try:
@@ -3071,6 +3151,28 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     evaluation_kind.add_argument(
         "--ranking", type=Path, help="Score declared answer choices from JSON"
     )
+    evaluation_kind.add_argument(
+        "--tool-use",
+        action="store_true",
+        help="Run the offline tool_use_and_injection schema and indirect-injection suite",
+    )
+    evaluation.add_argument(
+        "--tool-use-max-cases",
+        type=int,
+        default=16,
+        help="Maximum cases for --tool-use (default 16)",
+    )
+    evaluation.add_argument(
+        "--tool-use-max-new-tokens",
+        type=int,
+        default=96,
+        help="Maximum generated tokens per case for --tool-use (default 96)",
+    )
+    evaluation.add_argument(
+        "--tool-use-unconstrained",
+        action="store_true",
+        help="Disable ToolCallLogitsProcessor during --tool-use evaluation",
+    )
     evaluation.add_argument(
         "--gradient-against",
         type=Path,
@@ -3198,6 +3300,12 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         help="Draft x_{t+2} using the target model's built-in MTP head (requires model.mtp_heads >= 1)",
     )
     generation.add_argument(
+        "--tools",
+        type=Path,
+        metavar="FILE",
+        help="JSON or YAML tool definitions for constrained agentic tool calling",
+    )
+    generation.add_argument(
         "--show-prompt",
         action="store_true",
         help="Print the exact serialized prompt as JSON to stderr",
@@ -3225,6 +3333,12 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     chat.add_argument("run_id")
     chat.add_argument("--message")
     chat.add_argument("--system")
+    chat.add_argument(
+        "--tools",
+        type=Path,
+        metavar="FILE",
+        help="JSON or YAML tool definitions for constrained agentic tool calling",
+    )
     chat.add_argument("--max-new-tokens", type=int, default=16)
     chat.add_argument(
         "--runs-dir",

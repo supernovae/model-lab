@@ -37,6 +37,7 @@ class Microbatch:
     loss_weights: np.ndarray | None = None
     rho1_keep_fraction: float | None = None
     rho1_min_weight: float | None = None
+    role_ids: np.ndarray | None = None
 
 
 @dataclass(frozen=True)

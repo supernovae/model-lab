@@ -113,7 +113,7 @@ class ChatMapping(_Model):
     messages_field: str
     role_field: str = "role"
     content_field: str = "content"
-    role_map: dict[str, Literal["system", "user", "assistant"]] = Field(
+    role_map: dict[str, Literal["system", "user", "assistant", "tool"]] = Field(
         default_factory=lambda: {
             "system": "system",
             "user": "user",
@@ -121,6 +121,24 @@ class ChatMapping(_Model):
         }
     )
     loss_mode: Literal["assistant_only", "all_tokens"]
+    tools_field: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    reasoning_field: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    tool_calls_field: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    tool_call_id_field: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    tool_name_field: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    strip_pre_tool_filler: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
 
 class InstructionMapping(_Model):
@@ -305,26 +323,123 @@ def _normalized(text: str) -> str:
     return " ".join(text.split())
 
 
+def _normalize_tool_call(raw: object, index: int) -> dict[str, object]:
+    """Normalize OpenAI/Hermes/SmolTalk2/MCP tool call dicts into {id, name, arguments}."""
+    if not isinstance(raw, dict):
+        raise _Excluded("malformed")
+    fn = raw.get("function") if isinstance(raw.get("function"), dict) else raw
+    name = fn.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise _Excluded("malformed")
+    raw_id = raw.get("id")
+    call_id = (
+        raw_id.strip()
+        if isinstance(raw_id, str) and raw_id.strip()
+        else f"call_{index}"
+    )
+    raw_args = fn.get("arguments", {})
+    if isinstance(raw_args, str):
+        try:
+            args = json.loads(raw_args, object_pairs_hook=reject_duplicate_keys)
+        except ValueError:
+            raise _Excluded("malformed") from None
+    else:
+        args = raw_args
+    if not isinstance(args, dict):
+        raise _Excluded("malformed")
+    return {"id": call_id, "name": name.strip(), "arguments": args}
+
+
+def _normalize_tools_list(raw: object) -> list[dict[str, object]] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            raw = json.loads(stripped, object_pairs_hook=reject_duplicate_keys)
+        except ValueError:
+            raise _Excluded("malformed") from None
+    if not isinstance(raw, list):
+        raise _Excluded("malformed")
+    if not raw:
+        return None
+    out: list[dict[str, object]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise _Excluded("malformed")
+        # Canonicalize key order recursively via JSON round-trip.
+        try:
+            canonical = json.loads(
+                json.dumps(
+                    item,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ),
+                object_pairs_hook=reject_duplicate_keys,
+            )
+        except TypeError, ValueError:
+            raise _Excluded("malformed") from None
+        out.append(canonical)
+    return out
+
+
 def _chat_record(
-    loss_mode: str, messages: list[dict[str, str]], origin: str
+    loss_mode: str,
+    messages: list[dict[str, object]],
+    origin: str,
+    *,
+    tools: list[dict[str, object]] | None = None,
 ) -> tuple[dict, str]:
+    from klab.chat_template import resolve as resolve_chat_template
     from klab.data.conversations import render_conversation
 
-    if any(not message["content"].strip() for message in messages):
+    record: dict[str, object] = {
+        "format_version": 2,
+        "loss_mode": loss_mode,
+        "messages": messages,
+    }
+    if tools is not None:
+        record["tools"] = tools
+    use_agentic = tools is not None or any(
+        "reasoning_content" in m or "tool_calls" in m or m.get("role") == "tool"
+        for m in messages
+    )
+    if not use_agentic and any(
+        not isinstance(m.get("content"), str) or not str(m["content"]).strip()
+        for m in messages
+    ):
         raise _Excluded("empty")
-    record = {"format_version": 2, "loss_mode": loss_mode, "messages": messages}
+    template = resolve_chat_template("agentic_v1" if use_agentic else "plain")
     try:
-        render_conversation(record, origin)
+        render_conversation(record, origin, template=template)
     except ValueError:
         raise _Excluded("malformed") from None
-    key = canonical_json(
-        [[message["role"], _normalized(message["content"])] for message in messages]
-    ).decode()
+    key_items: list[object] = []
+    if tools is not None:
+        key_items.append(["tools", tools])
+    for message in messages:
+        entry: list[object] = [message["role"]]
+        content = message.get("content")
+        entry.append(_normalized(content) if isinstance(content, str) else "")
+        if "reasoning_content" in message:
+            entry.append(_normalized(str(message["reasoning_content"])))
+        if "tool_calls" in message:
+            entry.append(message["tool_calls"])
+        if "tool_call_id" in message:
+            entry.append(message["tool_call_id"])
+        key_items.append(entry)
+    key = canonical_json(key_items).decode()
     return record, key
 
 
 def _record(mapping, row: object, origin: str) -> tuple[dict, str]:
     """The output record for one source row and its cross-split identity text."""
+    from klab.tools.protocol import strip_invisible_unicode_tags
+
     if not isinstance(row, dict):
         raise _Excluded("malformed")
     if isinstance(mapping, TextMapping):
@@ -333,13 +448,18 @@ def _record(mapping, row: object, origin: str) -> tuple[dict, str]:
             raise _Excluded("empty")
         return {"text": text}, _normalized(text)
     if isinstance(mapping, InstructionMapping):
-        messages = []
+        messages: list[dict[str, object]] = []
         if mapping.system is not None:
             system = _render(mapping.system, row).strip()
             if system:
                 messages.append({"role": "system", "content": system})
         messages.append(
-            {"role": "user", "content": _render(mapping.prompt, row).strip()}
+            {
+                "role": "user",
+                "content": strip_invisible_unicode_tags(
+                    _render(mapping.prompt, row)
+                ).strip(),
+            }
         )
         messages.append(
             {"role": "assistant", "content": _render(mapping.response, row).strip()}
@@ -352,18 +472,118 @@ def _record(mapping, row: object, origin: str) -> tuple[dict, str]:
         raise _Excluded("null_field")
     if not isinstance(source, list) or not source:
         raise _Excluded("malformed")
+    tools = (
+        _normalize_tools_list(row.get(mapping.tools_field))
+        if mapping.tools_field is not None
+        else None
+    )
+    tool_calls_col = mapping.tool_calls_field or "tool_calls"
+    reasoning_col = mapping.reasoning_field or "reasoning_content"
+    tool_call_id_col = mapping.tool_call_id_field or "tool_call_id"
+    tool_name_col = mapping.tool_name_field or "name"
     messages = []
+    pending_call_ids: list[tuple[str, str]] = []
     for message in source:
         if not isinstance(message, dict):
             raise _Excluded("malformed")
         role = message.get(mapping.role_field)
-        content = message.get(mapping.content_field)
-        if not isinstance(role, str) or not isinstance(content, str):
+        if not isinstance(role, str):
             raise _Excluded("malformed")
         if role not in mapping.role_map:
             raise _Excluded("unmapped_role")
-        messages.append({"role": mapping.role_map[role], "content": content})
-    return _chat_record(mapping.loss_mode, messages, origin)
+        mapped_role = mapping.role_map[role]
+        raw_content = message.get(mapping.content_field)
+        if mapped_role == "user":
+            if not isinstance(raw_content, str):
+                raise _Excluded("malformed")
+            clean_user = strip_invisible_unicode_tags(raw_content)
+            if not clean_user.strip():
+                raise _Excluded("empty")
+            messages.append({"role": "user", "content": clean_user})
+        elif mapped_role == "system":
+            if not isinstance(raw_content, str):
+                raise _Excluded("malformed")
+            if not raw_content.strip():
+                raise _Excluded("empty")
+            messages.append({"role": "system", "content": raw_content})
+        elif mapped_role == "tool":
+            if raw_content is None:
+                raise _Excluded("malformed")
+            content_str = (
+                raw_content
+                if isinstance(raw_content, str)
+                else json.dumps(
+                    raw_content,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+            )
+            clean_tool = strip_invisible_unicode_tags(content_str)
+            if not clean_tool.strip():
+                raise _Excluded("empty")
+            cid = message.get(tool_call_id_col) or message.get("id")
+            if not isinstance(cid, str) or not cid.strip():
+                if pending_call_ids:
+                    cid = pending_call_ids[0][0]
+                else:
+                    raise _Excluded("malformed")
+            tname = message.get(tool_name_col)
+            if pending_call_ids and pending_call_ids[0][0] == cid.strip():
+                _, default_name = pending_call_ids.pop(0)
+                if not isinstance(tname, str) or not tname.strip():
+                    tname = default_name
+            tool_msg: dict[str, object] = {
+                "role": "tool",
+                "tool_call_id": cid.strip(),
+                "content": clean_tool,
+            }
+            if isinstance(tname, str) and tname.strip():
+                tool_msg["name"] = tname.strip()
+            messages.append(tool_msg)
+        else:
+            # assistant turn
+            raw_calls = message.get(tool_calls_col)
+            raw_reasoning = message.get(reasoning_col)
+            if raw_content is not None and not isinstance(raw_content, str):
+                raise _Excluded("malformed")
+            if raw_reasoning is not None and not isinstance(raw_reasoning, str):
+                raise _Excluded("malformed")
+            has_reasoning = isinstance(raw_reasoning, str) and bool(
+                raw_reasoning.strip()
+            )
+            norm_calls: list[dict[str, object]] | None = None
+            if raw_calls is not None:
+                if not isinstance(raw_calls, list):
+                    raise _Excluded("malformed")
+                if raw_calls:
+                    norm_calls = [
+                        _normalize_tool_call(item, idx)
+                        for idx, item in enumerate(raw_calls)
+                    ]
+                    pending_call_ids.extend(
+                        (str(c["id"]), str(c["name"])) for c in norm_calls
+                    )
+            assistant_msg: dict[str, object] = {"role": "assistant"}
+            if has_reasoning:
+                assistant_msg["reasoning_content"] = str(raw_reasoning).strip()
+            if norm_calls is not None:
+                assistant_msg["tool_calls"] = norm_calls
+                if mapping.strip_pre_tool_filler:
+                    assistant_msg["content"] = None
+                else:
+                    assistant_msg["content"] = (
+                        raw_content
+                        if isinstance(raw_content, str) and raw_content.strip()
+                        else None
+                    )
+            else:
+                if not isinstance(raw_content, str) or not raw_content.strip():
+                    raise _Excluded("empty")
+                assistant_msg["content"] = raw_content
+            messages.append(assistant_msg)
+    return _chat_record(mapping.loss_mode, messages, origin, tools=tools)
 
 
 def _hash_split(splits: HashSplits, row: object) -> str:
@@ -610,6 +830,24 @@ def verify_conversion(directory: str | Path, cache_dir: str | Path) -> dict:
         path = directory / entry["path"]
         if path.is_symlink() or sha256_file(path) != entry["sha256"]:
             raise ValueError(f"conversion output changed: {name}")
+    if receipt.get("output_kind") == "local_chat":
+        from klab.tools.protocol import has_invisible_unicode_tags
+
+        for split_name in OUTPUTS:
+            split_path = directory / outputs[split_name]["path"]
+            with split_path.open("rb") as handle:
+                for line_no, raw_line in enumerate(handle, start=1):
+                    row = json.loads(raw_line, object_pairs_hook=reject_duplicate_keys)
+                    for msg in row.get("messages", ()):
+                        if (
+                            msg.get("role") in {"user", "tool"}
+                            and isinstance(msg.get("content"), str)
+                            and has_invisible_unicode_tags(msg["content"])
+                        ):
+                            raise ValueError(
+                                f"STI sanitization failure at {split_path}:{line_no}: "
+                                "untrusted message contains invisible Unicode tag characters"
+                            )
     declaration = ConversionDeclaration.model_validate(receipt["declaration"])
     with tempfile.TemporaryDirectory(prefix="klab-conversion-verify-") as temporary:
         replayed = _convert(

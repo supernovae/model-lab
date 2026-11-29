@@ -28,6 +28,7 @@ from safetensors.torch import save_file
 
 from klab.config.models import RunConfig
 from klab.data.tokenizer import SPECIAL_TOKENS, load_tokenizer
+from klab.tools.protocol import AGENTIC_V1_TOKENS, has_agentic_v1_tokens
 from klab.training.manifest import canonical_json, sha256_file, source_identity
 from klab.training.objectives import read_checkpoint
 from klab.training.remote_code import (
@@ -68,6 +69,11 @@ def _llama_refusal(config: RunConfig) -> str | None:
             "this run uses "
             f"attention {sorted(config.attention_kinds)}, "
             f"feed-forward {sorted(config.ffn_kinds)}, memory {model.memory}; "
+            f"--format {REMOTE_CODE_FORMAT} exports it with Lab's model code"
+        )
+    if model.role_embeddings:
+        return (
+            "Llama export does not include instruction-hierarchy role embeddings; "
             f"--format {REMOTE_CODE_FORMAT} exports it with Lab's model code"
         )
     if (model.hidden_dim // model.num_heads) % 2:
@@ -255,17 +261,71 @@ def export_weights(
                 strict=True,
             )
         )
+        agentic = has_agentic_v1_tokens(tokenizer)
+        added_tokens_decoder: dict[str, dict[str, Any]] = {
+            str(idx): {
+                "content": token,
+                "lstrip": False,
+                "normalized": False,
+                "rstrip": False,
+                "single_word": False,
+                "special": True,
+            }
+            for idx, token in enumerate(SPECIAL_TOKENS)
+        }
+        if agentic:
+            for idx, token in enumerate(AGENTIC_V1_TOKENS, start=4):
+                added_tokens_decoder[str(idx)] = {
+                    "content": token,
+                    "lstrip": False,
+                    "normalized": False,
+                    "rstrip": False,
+                    "single_word": False,
+                    "special": True,
+                }
+        else:
+            for token in template.special_tokens:
+                tid = tokenizer.token_to_id(token)
+                if tid is not None and str(tid) not in added_tokens_decoder:
+                    added_tokens_decoder[str(tid)] = {
+                        "content": token,
+                        "lstrip": False,
+                        "normalized": False,
+                        "rstrip": False,
+                        "single_word": False,
+                        "special": True,
+                    }
+        chat_template_jinja = template.to_jinja()
+        (staged / "chat_template.jinja").write_text(
+            chat_template_jinja + "\n", encoding="utf-8"
+        )
+        extra_special_tokens = (
+            list(AGENTIC_V1_TOKENS)
+            if agentic
+            else [
+                tok
+                for tok in template.special_tokens
+                if tokenizer.token_to_id(tok) is not None
+            ]
+        )
+        special_tokens_map: dict[str, Any] = dict(special)
+        if extra_special_tokens:
+            special_tokens_map["additional_special_tokens"] = extra_special_tokens
+        tokenizer_config: dict[str, Any] = {
+            "tokenizer_class": "PreTrainedTokenizerFast",
+            "model_max_length": config.model.max_seq_len,
+            "clean_up_tokenization_spaces": False,
+            "chat_template": chat_template_jinja,
+            "added_tokens_decoder": added_tokens_decoder,
+            **special,
+        }
+        if extra_special_tokens:
+            tokenizer_config["additional_special_tokens"] = extra_special_tokens
         documents: dict[str, dict[str, Any]] = {
             "config.json": model_config,
             "generation_config.json": generation,
-            "tokenizer_config.json": {
-                "tokenizer_class": "PreTrainedTokenizerFast",
-                "model_max_length": config.model.max_seq_len,
-                "clean_up_tokenization_spaces": False,
-                "chat_template": template.to_jinja(),
-                **special,
-            },
-            "special_tokens_map.json": special,
+            "tokenizer_config.json": tokenizer_config,
+            "special_tokens_map.json": special_tokens_map,
         }
         for name, document in documents.items():
             (staged / name).write_text(

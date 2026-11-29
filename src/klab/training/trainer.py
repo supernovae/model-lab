@@ -182,10 +182,10 @@ def _check_training_storage(
 
 
 def _stack_optional(
-    records: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]],
+    records: list[tuple[np.ndarray, ...]],
     field: int,
 ) -> np.ndarray | None:
-    values = [record[field] for record in records]
+    values = [record[field] if len(record) > field else None for record in records]
     if all(value is None for value in values):
         return None
     if any(value is None for value in values):
@@ -1206,6 +1206,7 @@ def _train_impl(
             data.train_supervision,
             loss_weights=data.train_loss_weights if rho1_enabled else None,
             rho1_metadata=data.rho1_metadata if rho1_enabled else None,
+            role_ids=data.train_role_ids,
         )
         matched = config.training.matched_stories
         if matched is not None:
@@ -1260,6 +1261,7 @@ def _train_impl(
             config.training.seq_len,
             data.validation_byte_addresses,
             data.validation_supervision,
+            role_ids=data.validation_role_ids,
         )
         if matched is not None and matched.unpadded_documents:
             if any(
@@ -2278,16 +2280,25 @@ def _train_impl(
                     break
                 if wall_expired():
                     raise _WallTimeExpired
-                records = [
-                    selected.numpy_microblock(index)
-                    for index in range(
-                        offset,
-                        min(
-                            offset + batch_size,
-                            len(selected),
-                        ),
-                    )
+                batch_indices = range(
+                    offset,
+                    min(
+                        offset + batch_size,
+                        len(selected),
+                    ),
+                )
+                records = [selected.numpy_microblock(index) for index in batch_indices]
+                val_roles = [
+                    selected.numpy_block_role_ids(index)
+                    if isinstance(selected, TokenBlockDataset)
+                    else None
+                    for index in batch_indices
                 ]
+                stacked_val_roles = (
+                    np.stack(val_roles)
+                    if all(r is not None for r in val_roles)
+                    else None
+                )
                 inputs = np.stack([record[0] for record in records])
                 if AttemptBudget.forward_allocation_active_from_environment():
                     AttemptBudget.reserve_forward_from_environment(
@@ -2299,6 +2310,7 @@ def _train_impl(
                     inputs,
                     np.stack([record[1] for record in records]),
                     _stack_optional(records, 2),
+                    role_ids=stacked_val_roles,
                 )
                 if progress_total:
                     emit_pilot_progress(
@@ -2572,13 +2584,18 @@ def _train_impl(
                             if rho1_enabled and isinstance(dataset, TokenBlockDataset)
                             else None
                         )
+                        role_row = (
+                            dataset.numpy_block_role_ids(index)
+                            if isinstance(dataset, TokenBlockDataset)
+                            else None
+                        )
                         labels = targets.copy()
                         available = int(np.count_nonzero(labels != -100))
                         allowed = min(remaining - valid_targets, available)
                         if allowed < available:
                             flat = labels.reshape(-1)
                             flat[np.flatnonzero(flat != -100)[allowed:]] = -100
-                        records.append((inputs, labels, addresses, loss_w))
+                        records.append((inputs, labels, addresses, loss_w, role_row))
                         committed_cursor = candidate_cursor
                         valid_targets += allowed
                         if valid_targets == remaining:
@@ -2635,6 +2652,12 @@ def _train_impl(
                             if rho1_enabled
                             else None,
                             rho1_min_weight=rho1_min_weight if rho1_enabled else None,
+                            role_ids=_stack_optional(
+                                records[
+                                    offset : offset + config.training.micro_batch_size
+                                ],
+                                4,
+                            ),
                         )
                         for offset in range(
                             0, len(records), config.training.micro_batch_size

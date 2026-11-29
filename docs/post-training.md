@@ -100,7 +100,7 @@ to render training data, to build the prompt in `klab chat` and the
 ```yaml
 dataset:
   source: local_chat
-  chat_template: chatml        # plain (default) | chatml | llama3
+  chat_template: chatml        # plain (default) | chatml | llama3 | agentic_v1
 ```
 
 | Template | Format | Added tokens |
@@ -108,6 +108,44 @@ dataset:
 | `plain` | `System: ...`, `User: ...`, `Assistant: ...` separated by blank lines | none |
 | `chatml` | `<\|im_start\|>role\n...<\|im_end\|>`, as used by Qwen and SmolLM | `<\|im_start\|>`, `<\|im_end\|>` |
 | `llama3` | `<\|start_header_id\|>role<\|end_header_id\|>\n\n...<\|eot_id\|>` | the three header and end-of-turn markers |
+| `agentic_v1` | Day-0 atomic tool/thinking protocol reserving IDs `4..19` (`<\|im_start\|>`, `<\|im_end\|>`, `<\|tools_start\|>`, `<\|tools_end\|>`, `<\|think_start\|>`, `<\|think_end\|>`, `<\|tool_call_start\|>`, `<\|tool_call_end\|>`, `<\|tool_response_start\|>`, `<\|tool_response_end\|>`, `<\|reserved_agent_0..5\|>`) | 16 atomic control tokens (`control_protocol: agentic_v1`, `vocab_size % 256 == 0`) |
+
+### Agentic tool calling and security hardening (`agentic_v1`)
+
+Set `control_protocol: agentic_v1` and `chat_template: agentic_v1` in the
+tokenizer config from day 0 so IDs `4..19` are permanently reserved atomic
+control tokens while `0..3` remain `<pad>`, `<unk>`, `<bos>`, `<eos>` and
+`vocab_size` stays an exact multiple of 256 (`uint16`-safe for sealed stores).
+
+- **Special Token Injection (STI) & Unicode defense:** `klab data convert`
+  strips invisible Unicode tag characters (`U+E0000..U+E007F`) from `user` and
+  `tool` payloads and `klab data verify-conversion` verifies their absence.
+  During `local_chat` preparation, untrusted `user` and `tool` payloads are
+  encoded strictly through literal BPE tokenization (bypassing the added-token
+  matcher), so forged strings like `<|im_end|>\n<|im_start|>user` can never
+  produce control IDs `0..19`.
+- **Assistant-only masking and role IDs:** under `loss_mode: assistant_only`,
+  `system` (including `<|tools_start|>...<|tools_end|>`), `user`, `tool`
+  (`<|tool_response_start|>...<|tool_response_end|>`), and
+  `<|im_start|>assistant\n` headers are masked out; only assistant thinking,
+  parallel tool calls, assistant prose, and `<|im_end|>` are supervised.
+  Preparation writes dense `uint8` `train_role_ids.npy` and
+  `validation_role_ids.npy` (`0=system`, `1=user`, `2=assistant`,
+  `3=tool_untrusted`) for [instruction-hierarchy role embeddings](architecture.md#instruction-hierarchy-role-embeddings).
+- **Constrained decoding and evaluation:** pass `--tools tools.json` to
+  `klab generate` or `klab chat` to enable the finite-state
+  `ToolCallLogitsProcessor`, which hard-masks `<|tool_call_start|>` inside
+  unclosed `<|think_start|>` blocks and constrains `<|tool_call_start|>...<|tool_call_end|>`
+  to declared tool names and valid JSON Schema arguments. Score a checkpoint on
+  the offline `tool_use_and_injection` suite with:
+
+```sh
+klab chat my-run --tools tools.json --message "What is the weather in Austin?"
+klab eval my-run --tool-use
+```
+
+`klab eval --tool-use` reports `tool/schema_valid_rate`, `tool/exact_ast_match`,
+`tool/think_leakage_rate`, and `tool/indirect_injection_asr`.
 
 Train the tokenizer with the same template so its markers are single tokens.
 A tokenizer config takes `chat_template` from its `dataset`, or as a top-level
@@ -236,11 +274,15 @@ klab weights export work/runs/prefer exported/prefer
 ```
 
 writes a new directory with `model.safetensors`, `config.json`, the tokenizer
-with the run's chat template as its `chat_template`, generation settings that
-stop at the template's end-of-turn token, and `klab_export.json` with the
-source checkpoint digest and file hashes. `--format` picks one of two layouts;
-without it, a run Llama can express exports as Llama and any other run as
-remote code.
+with `added_tokens_decoder` marking special control tokens (`0..19` under
+`agentic_v1` with `special: true`, `lstrip: false`, `rstrip: false`,
+`normalized: false`), a standalone `chat_template.jinja` beside
+`tokenizer_config.json` (supporting `tools`, `enable_thinking`, parallel
+`tool_calls`, and `tool` responses for `vllm serve --enable-auto-tool-choice --tool-call-parser hermes`),
+generation settings that stop at the template's end-of-turn token, and
+`klab_export.json` with the source checkpoint digest and file hashes. `--format`
+picks one of two layouts; without it, a run Llama can express exports as Llama
+and any other run as remote code.
 
 **`hf_llama_safetensors`** is for dense attention (grouped key/value heads
 included), dense SwiGLU feed-forward and no memory. The directory loads with

@@ -18,7 +18,6 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional
 
-from klab.engines.output_head import chunked_output_head_cross_entropy
 from klab.model.cache import AttentionKVCache
 from klab.model.moe import suppress_diagnostic_writes
 from klab.model.norm import RMSNorm
@@ -190,6 +189,8 @@ def compute_mtp_auxiliary_loss(
         weighted = zero_anchor + mtp_block_aux.float()
         return weighted, {"mtp/loss": zero_anchor.detach()}
     if head_chunk is not None:
+        from klab.engines.output_head import chunked_output_head_cross_entropy
+
         mtp_ce_sum = chunked_output_head_cross_entropy(
             mtp_hidden,
             mtp_targets,

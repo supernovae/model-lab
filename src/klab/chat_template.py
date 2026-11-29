@@ -117,6 +117,8 @@ class ChatTemplate(BaseModel):
 
     def to_jinja(self) -> str:
         """The same rendering as a Hugging Face ``chat_template`` string."""
+        if self.name == "agentic_v1":
+            return agentic_v1_jinja_template()
 
         def literal(text: str) -> str:
             return "{{ " + json.dumps(text) + " }}" if text else ""
@@ -142,6 +144,62 @@ class ChatTemplate(BaseModel):
             + literal(self.separator + self.generation_prompt)
             + "{%- endif -%}"
         )
+
+
+def agentic_v1_jinja_template() -> str:
+    """Drop-in Hugging Face / vLLM (hermes + XGrammar-2) Jinja2 chat template.
+
+    Supports top-level ``tools``, ``enable_thinking`` (default true),
+    ``reasoning_content``, parallel ``tool_calls``, and ``tool`` responses.
+    """
+    return (
+        "{%- set has_system = messages and messages[0]['role'] == 'system' -%}"
+        "{%- if has_system or tools -%}"
+        "<|im_start|>system{{ '\n' }}"
+        "{%- if has_system -%}{{ messages[0]['content'] | trim }}{%- endif -%}"
+        "{%- if tools -%}"
+        "{%- if has_system -%}{{ '\n' }}{%- endif -%}"
+        "<|tools_start|>{{ tools | tojson }}<|tools_end|>"
+        "{%- endif -%}"
+        "<|im_end|>{{ '\n' }}"
+        "{%- endif -%}"
+        "{%- for message in messages -%}"
+        "{%- if loop.first and message['role'] == 'system' -%}"
+        "{%- elif message['role'] == 'user' -%}"
+        "<|im_start|>user{{ '\n' }}{{ message['content'] | trim }}<|im_end|>{{ '\n' }}"
+        "{%- elif message['role'] == 'assistant' -%}"
+        "<|im_start|>assistant{{ '\n' }}"
+        "{%- if message.get('reasoning_content') -%}"
+        "<|think_start|>{{ message['reasoning_content'] | trim }}<|think_end|>"
+        "{%- endif -%}"
+        "{%- if message.get('tool_calls') -%}"
+        "{%- for call in message['tool_calls'] -%}"
+        "{%- set fn = call.get('function', call) -%}"
+        "{%- set args = fn.get('arguments', {}) -%}"
+        '<|tool_call_start|>{"arguments":{{ args if args is string else (args | tojson) }},'
+        "\"id\":{{ (call.get('id', 'call_' ~ loop.index0)) | tojson }},"
+        "\"name\":{{ fn['name'] | tojson }}}<|tool_call_end|>"
+        "{%- endfor -%}"
+        "{%- endif -%}"
+        "{%- if message.get('content') -%}"
+        "{{ message['content'] | trim }}"
+        "{%- endif -%}"
+        "<|im_end|>{{ '\n' }}"
+        "{%- elif message['role'] == 'tool' -%}"
+        "<|im_start|>tool{{ '\n' }}"
+        "<|tool_response_start|>{\"content\":{{ (message['content'] | string | trim) | tojson }},"
+        "\"id\":{{ (message.get('tool_call_id', message.get('id', ''))) | tojson }},"
+        "\"name\":{{ (message.get('name', '')) | tojson }}}<|tool_response_end|>"
+        "<|im_end|>{{ '\n' }}"
+        "{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}"
+        "<|im_start|>assistant{{ '\n' }}"
+        "{%- if enable_thinking is defined and not enable_thinking -%}"
+        "<|think_start|>{{ '\n' }}<|think_end|>{{ '\n' }}"
+        "{%- endif -%}"
+        "{%- endif -%}"
+    )
 
 
 BUILTIN: dict[str, ChatTemplate] = {
@@ -178,6 +236,33 @@ BUILTIN: dict[str, ChatTemplate] = {
             generation_prompt="<|start_header_id|>assistant<|end_header_id|>\n\n",
             stop=("<|eot_id|>",),
             special_tokens=("<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"),
+        ),
+        # Day-0 atomic agentic_v1 control protocol (IDs 4..19).
+        ChatTemplate(
+            name="agentic_v1",
+            system="<|im_start|>system\n{content}<|im_end|>\n",
+            user="<|im_start|>user\n{content}<|im_end|>\n",
+            assistant="<|im_start|>assistant\n{content}<|im_end|>\n",
+            generation_prompt="<|im_start|>assistant\n",
+            stop=("<|im_end|>",),
+            special_tokens=(
+                "<|im_start|>",
+                "<|im_end|>",
+                "<|tools_start|>",
+                "<|tools_end|>",
+                "<|think_start|>",
+                "<|think_end|>",
+                "<|tool_call_start|>",
+                "<|tool_call_end|>",
+                "<|tool_response_start|>",
+                "<|tool_response_end|>",
+                "<|reserved_agent_0|>",
+                "<|reserved_agent_1|>",
+                "<|reserved_agent_2|>",
+                "<|reserved_agent_3|>",
+                "<|reserved_agent_4|>",
+                "<|reserved_agent_5|>",
+            ),
         ),
     )
 }
