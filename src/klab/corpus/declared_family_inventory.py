@@ -159,7 +159,7 @@ def _write_inventory(
                 checkpoints.commit({"ranges": number, "kept": kept})
                 if disposable:
                     shutil.rmtree(directory)
-        if not plan.tasks:
+        if not plan.tasks and not state:
             checkpoints.commit({"ranges": 0, "kept": 0})
         if range_file_identity(documents) != verified_input:
             raise ValueError("release documents changed during family inventory")

@@ -1,7 +1,6 @@
 """Tiny real-file exercise of retained build recovery after a closed job."""
 
 import json
-import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -622,21 +621,46 @@ def test_retained_build_recovers_from_closed_execution(tmp_path, monkeypatch):
     assert publication["declared_revision"] == rev
     assert "producer_revision" not in publication
 
+    from klab.corpus import split_freeze
+    from klab.corpus.view_checkpoints import ViewCheckpoints
+
     finalized = root / "exported-family-inventory.jsonl"
-    result = finalize_family_inventory(build, splits, finalized)
+    commit = ViewCheckpoints.commit
+    monkeypatch.setattr(split_freeze, "_FAMILY_COPY_WINDOW_BYTES", 32)
+    offsets = []
+
+    def stop_after_copy_window(checkpoints, state):
+        commit(checkpoints, state)
+        if state.get("offset") == 32:
+            offsets.append(state["offset"])
+            raise InterruptedError("stop inside family inventory copy")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(ViewCheckpoints, "commit", stop_after_copy_window)
+        with pytest.raises(InterruptedError, match="inside family inventory copy"):
+            finalize_family_inventory(build, splits, finalized)
+    assert not finalized.exists() and offsets == [32]
+
+    def observe_copy(checkpoints, state):
+        commit(checkpoints, state)
+        offsets.append(state["offset"])
+
+    with monkeypatch.context() as resume:
+        resume.setattr(ViewCheckpoints, "commit", observe_copy)
+        result = finalize_family_inventory(build, splits, finalized)
+    assert offsets[1] == 64
     assert result["kept_documents"] == 1
     assert finalized.read_bytes() == family.read_bytes()
     assert sha256_file(finalized) == result["sha256"]
 
-    copy = shutil.copyfileobj
-
-    def change_receipt_after_copy(source, destination):
-        copy(source, destination)
-        split_receipt.write_bytes(split_receipt.read_bytes())
+    def change_receipt_after_copy(checkpoints, state):
+        commit(checkpoints, state)
+        if state.get("complete"):
+            split_receipt.write_bytes(split_receipt.read_bytes())
 
     interrupted = root / "changed-family-inventory.jsonl"
     with monkeypatch.context() as fault:
-        fault.setattr(shutil, "copyfileobj", change_receipt_after_copy)
+        fault.setattr(ViewCheckpoints, "commit", change_receipt_after_copy)
         with pytest.raises(ValueError, match="inputs changed"):
             finalize_family_inventory(build, splits, interrupted)
     assert not interrupted.exists()

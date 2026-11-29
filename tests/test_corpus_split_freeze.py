@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -512,9 +513,47 @@ def test_finalized_family_inventory_matches_kept_release_documents(
         assert stream.tell() > 0
         return parse(stream, **options)
 
-    with monkeypatch.context() as resumed:
-        resumed.setattr(split_freeze, "iter_jsonl_records", check_seek)
-        result = split_freeze.finalize_family_inventory(release, split_path, final)
+    link = os.link
+
+    def stop_before_link(source, target, **kwargs):
+        if target == final:
+            raise InterruptedError("stop before linking inventory")
+        link(source, target, **kwargs)
+
+    def stop_after_link(source, target, **kwargs):
+        link(source, target, **kwargs)
+        if target == final:
+            raise InterruptedError("stop after linking inventory")
+
+    def no_replay(*args, **kwargs):
+        pytest.fail("replayed the ready family merge or its committed windows")
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    with verification_settings(**verification_options(tmp_path)):
+        with monkeypatch.context() as resumed:
+            resumed.setattr(split_freeze, "iter_jsonl_records", check_seek)
+            resumed.setattr(os, "link", stop_before_link)
+            with pytest.raises(InterruptedError, match="before linking inventory"):
+                split_freeze.finalize_family_inventory(release, split_path, final)
+        assert not final.exists()
+        with monkeypatch.context() as ready:
+            ready.setattr(ViewCheckpoints, "restore", no_replay)
+            ready.setattr(os, "link", stop_after_link)
+            with pytest.raises(InterruptedError, match="after linking inventory"):
+                split_freeze.finalize_family_inventory(release, split_path, final)
+        original = final.read_bytes()
+        stamp = final.stat()
+        final.write_bytes(b"[" + original[1:])
+        os.utime(final, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        with pytest.raises(ValueError, match="output already exists"):
+            split_freeze.finalize_family_inventory(release, split_path, final)
+        final.write_bytes(original)
+        os.utime(final, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        with monkeypatch.context() as linked:
+            linked.setattr(ViewCheckpoints, "restore", no_replay)
+            result = split_freeze.finalize_family_inventory(release, split_path, final)
+        with pytest.raises(ValueError, match="output already exists"):
+            split_freeze.finalize_family_inventory(release, split_path, final)
     assert final.read_bytes() == b"".join(
         canonical_json(row) + b"\n" for row in candidates[1:]
     )

@@ -4586,7 +4586,7 @@ duplicates remain open.
 | Source split inventory | Receipted append windows at verified source-file boundaries, then the native completion evidence. | Verify committed inventory bytes. Resume at the next file in the ordered snapshot inventory. An unfinished window can include up to 64 MiB or 128 files, plus the file that crosses the byte bound. | The connected preparation fixture interrupts after one committed file and matches the clean inventory while skipping that file on retry. |
 | `freeze-splits` | Verified final split bundle. Completed preparation also commits external-sort and join phases plus export chunks. | The ordinary path repeats unfinished assignment work. The completed-preparation route resumes at the last authenticated phase and reuses intact export chunks. | Production restart cost unmeasured. |
 | `derive-family-inventory` | Verified file-backed range segments and an ordered assembly receipt per appended range. | Verify the assembled prefix and continue at the next range. Validate cached segments for the unfinished suffix, and regenerate missing or damaged segments. | See [declared family assembly measurements](#declared-family-assembly-measurements). |
-| `finalize-family-inventory` | Receipted native merge windows at 64 MiB of combined input, with document and candidate offsets. Completed preparation can reuse the release's authenticated family inventory. | Verify the frozen candidate bundle and committed output prefix. Resume the ordered merge from the saved offsets, or republish the authenticated retained inventory. | See [native family finalization measurements](#native-family-finalization-measurements). |
+| `finalize-family-inventory` | Receipted native merge windows at 64 MiB of combined input, 512 MiB retained copy windows, and a signed ready receipt before linking. | Resume the ordered merge or retained copy from the verified output boundary. An intact ready receipt can publish without rereading the prefix. An interrupted link can recover after one inventory hash. | See [native family finalization measurements](#native-family-finalization-measurements) and [family inventory publication recovery](#family-inventory-publication-recovery). |
 | Near-duplicate screen | Verified held-out and sample shingle evidence per range, plus training offsets and accumulators every 200,000 training records by default. | Reuse evidence and rebuild the in-memory tables. Read source ranges with missing or damaged evidence and screen the uncommitted training suffixes. | See [near-duplicate evidence measurements](#near-duplicate-evidence-measurements). The historical 6.7M-document Workshop screen took 1–2 h on one core. [#491](https://github.com/supernovae/model-lab/pull/491) |
 | Seeded tokenizer sample and verification | TRAIN lineage, rank histogram, and candidate range receipts with `--scratch-dir` on `tokenizer train` and `tokenizer verify`. | Reuse completed ranges and scan missing or damaged ranges. Reassemble the sample and read its selected payloads. A run without scratch does its own selection scans. | 13 s at 12 workers on a warm-page-cache synthetic 11.9 GB, 2M-document release with a 32 MiB fit quota. This measures selection. [#499](https://github.com/supernovae/model-lab/pull/499) |
 | Tokenizer fit and bakeoff | Signed fitted tokenizer, then the complete audited artifact pair, or completed bakeoff artifacts. | Repeat an unfinished native fit or audit. A receipt-backed retry reuses an unchanged fitted tokenizer, then publishes the audited pair. Concurrent fits coordinate on the destination and publication preserves an existing destination. | A 16 MiB synthetic fit took 1.04 s, and its retry after a stop inside BPE spent 1.03 s in the trainer call. See [the fitting measurements](#tokenizer-fit-timings). |
@@ -4605,7 +4605,19 @@ in document-ID order and checks each pair's split, content digest and
 stratum, including dropped documents. The join runs in one ordered pass
 and keeps one input pair in memory. These operations bind receipts to the
 input generations and producer code. Each completed inventory is linked
-into place atomically. Its stage directory is removed after publication.
+into place atomically. With a trusted host-local proof store, the writer
+signs the ready inventory before linking. An unchanged staged generation
+can publish directly on retry. If a stop left both the public and private
+links, retry checks the exact shared inode and hashes the inventory once
+because linking changes its generation. It can then finish publication.
+An unrelated output or a changed linked payload is refused. Successful
+publication removes the staging directory and ready receipt.
+
+A finalizer using an authenticated completed-preparation inventory copies
+it in 512 MiB windows. The retry verifies the committed output prefix
+and continues from the same byte offset in the source. Its final digest
+must match the retained inventory. An unsigned ready output follows the
+ordinary checkpoint verification path.
 
 #### Native family finalization measurements
 
@@ -4635,6 +4647,47 @@ Both inventories matched the fixture digest for 990,000 kept rows. The
 fixture assigned each family to one split, including held-out families.
 These timings isolate the finalizer from release verification and use the
 host cache as observed.
+
+#### Family inventory publication recovery
+
+The retained-copy trials used the 4.883 GB Workshop family inventory with
+its published digest. They isolate copying and publication after release
+verification. A separate reviewed finalizer trial used the million-row
+fixture above. Fault injection stopped the producing process before link,
+after link, or after copying 2 GiB. All completed inventories matched
+their expected digests.
+
+| Retained copy retry | Wall time, prior → current | Logical reads | Logical writes |
+| --- | ---: | ---: | ---: |
+| Before link, NVMe ext4 | 3.015 → 0.101 s | 4.88 GB → 185 kB | 4.883 GB → 534 bytes |
+| Before link, rotational ZFS | 17.929 → 0.141 s | 4.88 GB → 185 kB | 4.883 GB → 521 bytes |
+| Inside copy, NVMe ext4 with warm inputs and prefix | 4.420 → 4.143 s | 4.88 GB in both arms | 4.883 → 2.736 GB |
+| Inside copy, rotational ZFS | 19.053 → 16.997 s | 4.88 GB in both arms | 4.883 → 2.736 GB |
+
+The mid-copy retries saved 2 GiB of writes. Prefix verification still reads
+those bytes. In a separate NVMe pair the prefix was colder and retry took
+3.327 → 4.648 s. The current retry read 2.136 GB from storage. The warm
+NVMe pair had under 1 MB of device reads in either arm. The current
+post-link retries took 2.655 s on NVMe and 3.736 s on ZFS, read 4.884 GB
+to authenticate the linked file, and performed only metadata writes.
+
+Two alternating fresh copy pairs took 4.24–5.40 s before and 4.04–4.56 s
+after on NVMe, and 18.17–23.40 s before and 21.72–24.61 s after on ZFS.
+Including time before the mid-copy stop, the warm NVMe pair took
+5.71 → 6.79 s and the ZFS pair took 20.70 → 25.09 s. The new copy syncs
+each committed window. These are local measurements with varying device
+reads and filesystem writeback.
+
+The million-row reviewed finalizer on ZFS wrote 990,000 kept rows and a
+182.49 MB inventory. After a stop before link, retry dropped from
+182.91 MB to 0.42 MB of logical reads and from 0.207 to 0.061 s. Both
+retries returned the same output digest. The trial excludes release
+verification.
+
+The shared writer change advances pending inventory checkpoint generations.
+The standalone snapshot, file, inventory hash and prepared-data authorities
+match the prior revision. Corpus semantic authorities that use the family
+writer refresh on first use.
 
 #### Declared family assembly measurements
 
