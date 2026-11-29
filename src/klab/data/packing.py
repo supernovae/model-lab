@@ -40,7 +40,7 @@ from klab.data.conversations import (
     iter_preference_pairs,
     iter_rendered_conversations,
 )
-from klab.data.datasets import iter_documents
+from klab.data.datasets import iter_documents, iter_local_text
 from klab.data.encoding import (
     TOKENIZER_BATCH_DOCUMENTS,
     TOKENIZER_BATCH_SOURCE_BYTES,
@@ -49,6 +49,7 @@ from klab.data.encoding import (
 )
 from klab.data.local_sources import (
     LocalSources,
+    SourceFile,
     audit_local_sources,
     require_isolated_splits,
 )
@@ -108,6 +109,8 @@ if TYPE_CHECKING:
 
 PACKING_VERSION = "contiguous-eos-v6"
 _MIXTURE_COPY_BYTES = 64 * 1024**2
+_VALIDATION_CHECKPOINT_BYTES = 16 * 1024**2
+_VALIDATION_CHECKPOINT_DOCUMENTS = 4096
 
 
 @dataclass(frozen=True)
@@ -582,171 +585,300 @@ def _collect(
     proofs: dict[str, VerifiedFile] | None = None,
     byte_table_size: int | None = None,
     byte_ngram_size: int | None = None,
+    frontier: SemanticCheckpoint | None = None,
+    input_file: SourceFile | None = None,
+    telemetry: PreparationTelemetry | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, dict[str, int]]:
-    max_documents = (
-        config.train_max_documents
-        if split == "train"
-        else config.validation_max_documents
-    )
-    max_tokens = (
-        config.train_max_tokens if split == "train" else config.validation_max_tokens
-    )
-    eos = tokenizer.token_to_id("<eos>")
-    if eos is None:
-        raise ValueError("tokenizer has no <eos> special token")
-    values = (
-        [] if root is None else _ArraySpool(root / f"{split}.npy", np.dtype(np.int32))
-    )
-    supervision = (
-        []
-        if root is None
-        else _ArraySpool(root / f"{split}_supervision.npy", np.dtype(bool))
-    )
-    byte_addresses = (
-        (
-            []
-            if root is None
-            else _ArraySpool(root / f"{split}_byte_addresses.npy", np.dtype(np.int32))
+    with ExitStack() as packing:
+        max_documents = (
+            config.train_max_documents
+            if split == "train"
+            else config.validation_max_documents
         )
-        if byte_table_size is not None
-        else None
-    )
-    stats = {
-        "acquired_documents": 0,
-        "retained_documents": 0,
-        "skipped_documents": 0,
-        "truncated_documents": 0,
-    }
-    documents = iter(
-        _source_documents(
-            config,
-            split,
-            local_text_source_bytes=TOKENIZER_BATCH_SOURCE_BYTES
-            if root is not None
-            else None,
-            tokenizer=tokenizer,
+        max_tokens = (
+            config.train_max_tokens
+            if split == "train"
+            else config.validation_max_tokens
         )
-    )
-    source_wait_seconds = 0.0
-    encoding_seconds = 0.0
-    source_bytes = 0
-    encoded_tokens = 0
-    source_digest = hashlib.sha256()
-    started = time.monotonic()
-    with progress_phase(
-        f"data_{split}_document_iteration_and_collection",
-        completed_work=0,
-        unit="documents",
-        raw_counters={**stats, "source_bytes": 0, "encoded_tokens": 0},
-    ) as progress:
-        while stats["acquired_documents"] < max_documents and len(values) < max_tokens:
-            read_started = time.monotonic()
-            try:
-                rendered = next(documents)
-            except StopIteration:
-                break
-            finally:
-                source_wait_seconds += time.monotonic() - read_started
-            stats["acquired_documents"] += 1
-            document = rendered.text
-            if not document:
-                stats["skipped_documents"] += 1
-                continue
-            encoded_bytes = document.encode("utf-8")
-            source_bytes += len(encoded_bytes)
-            source_digest.update(encoded_bytes)
-            source_digest.update(b"\0")
-            encode_started = time.monotonic()
-            encoding = tokenizer.encode(document, add_special_tokens=False)
-            encoding_seconds += time.monotonic() - encode_started
-            encoded_tokens += len(encoding.ids)
-            remaining = max_tokens - len(values)
-            if remaining <= 1:
-                break
-            selected_count = min(len(encoding.ids), remaining - 1)
-            selected = encoding.ids[:selected_count] + [eos]
-            selected_supervision = _supervision_for_encoding(
-                rendered, encoding.offsets, selected_count
+        eos = tokenizer.token_to_id("<eos>")
+        if eos is None:
+            raise ValueError("tokenizer has no <eos> special token")
+        saved = {}
+        if frontier is not None:
+            assert (
+                input_file is not None and root is not None and byte_table_size is None
             )
-            selected_supervision.append(
-                rendered.loss_mode == "all_tokens"
-                or (
-                    selected_count == len(encoding.ids)
-                    and bool(rendered.supervision_spans)
+            stream = packing.enter_context(input_file.resolved.open("rb"))
+            saved = frontier.open(stream)
+            if (
+                frontier.generation != input_file.generation
+                or not input_file.unchanged()
+            ):
+                raise ValueError("mixture validation source changed after verification")
+        positions = saved.get("positions", 0)
+        arrays = saved.get("arrays", {})
+        if root is None:
+            values, supervision = [], []
+        else:
+            values = _mixture_spool(
+                packing,
+                root / f"{split}.npy",
+                np.dtype(np.int32),
+                None,
+                frontier,
+                arrays.get("ids"),
+                positions,
+                telemetry,
+            )
+            supervision = _mixture_spool(
+                packing,
+                root / f"{split}_supervision.npy",
+                np.dtype(bool),
+                None,
+                frontier,
+                arrays.get("mask"),
+                positions,
+                telemetry,
+            )
+        byte_addresses = (
+            (
+                []
+                if root is None
+                else _ArraySpool(
+                    root / f"{split}_byte_addresses.npy", np.dtype(np.int32)
                 )
             )
-            if selected_count < len(encoding.ids):
-                stats["truncated_documents"] += 1
-            if byte_addresses is not None:
-                assert byte_ngram_size is not None
-                prefix = bytearray()
-                for token_piece in _encoded_token_bytes(
-                    tokenizer, encoding.ids, document
-                )[:selected_count]:
-                    prefix.extend(token_piece)
-                    byte_addresses.append(
-                        table_address(bytes(prefix[-byte_ngram_size:]), byte_table_size)
-                    )
-                byte_addresses.append(0)
-            values.extend(selected)
-            supervision.extend(selected_supervision)
-            stats["retained_documents"] += 1
-            if stats["acquired_documents"] % 500 == 0:
-                progress.update(
-                    completed_work=stats["acquired_documents"],
-                    unit="documents",
-                    raw_counters={
-                        **stats,
-                        "source_bytes": source_bytes,
-                        "encoded_tokens": encoded_tokens,
-                        "retained_tokens": len(values),
-                    },
-                )
-        elapsed = max(time.monotonic() - started, 1e-9)
-        construction_seconds = max(
-            0.0, elapsed - source_wait_seconds - encoding_seconds
+            if byte_table_size is not None
+            else None
         )
-        progress.update(
-            completed_work=stats["acquired_documents"],
+        if isinstance(byte_addresses, _ArraySpool):
+            packing.callback(byte_addresses.stream.close)
+        stats = saved.get(
+            "stats",
+            {
+                "acquired_documents": 0,
+                "retained_documents": 0,
+                "skipped_documents": 0,
+                "truncated_documents": 0,
+            },
+        )
+        reused_documents = stats["acquired_documents"]
+        source_offset = saved.get("source_offset", 0)
+        reused_offset = source_offset
+        if frontier is not None:
+            records = iter_local_text(
+                input_file.resolved,
+                source_bytes=TOKENIZER_BATCH_SOURCE_BYTES,
+                offset=source_offset,
+                number=reused_documents + 1,
+                stream=stream,
+            )
+            documents = (
+                (RenderedConversation(text, (), "all_tokens"), end)
+                for text, end in records
+            )
+        else:
+            documents = (
+                (document, 0)
+                for document in _source_documents(
+                    config,
+                    split,
+                    local_text_source_bytes=TOKENIZER_BATCH_SOURCE_BYTES
+                    if root is not None
+                    else None,
+                    tokenizer=tokenizer,
+                )
+            )
+        if telemetry is not None and saved:
+            telemetry.reused_input_bytes += reused_offset
+            telemetry.shards[split] = {
+                "reused_validation_documents": reused_documents,
+                "reused_validation_source_bytes": reused_offset,
+                "reused_validation_positions": positions,
+            }
+        checkpoint_io = (
+            packing.enter_context(ThreadPoolExecutor(max_workers=1))
+            if frontier is not None and frontier.writable
+            else None
+        )
+        pending_checkpoint = None
+        last_checkpoint = (reused_offset, reused_documents)
+        source_wait_seconds = 0.0
+        encoding_seconds = 0.0
+        source_bytes = reused_source_bytes = saved.get("source_bytes", 0)
+        encoded_tokens = reused_encoded_tokens = saved.get("encoded_tokens", 0)
+        source_digest = _packing_digest(frontier, saved.get("source_hash"))
+        started = time.monotonic()
+        with progress_phase(
+            f"data_{split}_document_iteration_and_collection",
+            completed_work=reused_documents,
             unit="documents",
             raw_counters={
                 **stats,
                 "source_bytes": source_bytes,
                 "encoded_tokens": encoded_tokens,
-                "source_content_sha256": source_digest.hexdigest(),
-                "encoded_tokens_per_second": encoded_tokens
-                / max(encoding_seconds, 1e-9),
-                "construction_tokens_per_second": len(values)
-                / max(construction_seconds, 1e-9),
-                "output_tokens": len(values),
-                "source_iteration_seconds": source_wait_seconds,
-                "tokenizer_encoding_seconds": encoding_seconds,
-                "python_array_construction_seconds": construction_seconds,
-                "documents_per_second": stats["acquired_documents"] / elapsed,
-                "source_bytes_per_second": source_bytes / elapsed,
-                "output_tokens_per_second": len(values) / elapsed,
+                "reused_documents": reused_documents,
             },
-        )
-    if root is not None:
-        for spool in (values, supervision, byte_addresses):
-            if spool is not None:
-                proof = spool.finish()
-                if proofs is not None:
-                    proofs[spool.path.name] = proof
+        ) as progress:
+            while (
+                stats["acquired_documents"] < max_documents and len(values) < max_tokens
+            ):
+                if (
+                    checkpoint_io is not None
+                    and frontier.writable
+                    and (
+                        source_offset - last_checkpoint[0]
+                        >= _VALIDATION_CHECKPOINT_BYTES
+                        or stats["acquired_documents"] - last_checkpoint[1]
+                        >= _VALIDATION_CHECKPOINT_DOCUMENTS
+                    )
+                ):
+                    if pending_checkpoint is not None:
+                        pending_checkpoint.result()
+                    output_state = {
+                        "ids": values.checkpoint(),
+                        "mask": supervision.checkpoint(),
+                    }
+                    if not last_checkpoint[0]:
+                        sync_directory(root)
+                    pending_checkpoint = checkpoint_io.submit(
+                        _commit_mixture_packing,
+                        frontier,
+                        (values.stream.fileno(), supervision.stream.fileno()),
+                        {
+                            "source_offset": source_offset,
+                            "stats": stats.copy(),
+                            "positions": len(values),
+                            "arrays": output_state,
+                            "source_bytes": source_bytes,
+                            "encoded_tokens": encoded_tokens,
+                            "source_hash": {"hash": source_digest.checkpoint()},
+                        },
+                    )
+                    last_checkpoint = (source_offset, stats["acquired_documents"])
+                read_started = time.monotonic()
+                try:
+                    rendered, source_offset = next(documents)
+                except StopIteration:
+                    break
+                finally:
+                    source_wait_seconds += time.monotonic() - read_started
+                stats["acquired_documents"] += 1
+                document = rendered.text
+                if not document:
+                    stats["skipped_documents"] += 1
+                    continue
+                encoded_bytes = document.encode("utf-8")
+                source_bytes += len(encoded_bytes)
+                source_digest.update(encoded_bytes)
+                source_digest.update(b"\0")
+                encode_started = time.monotonic()
+                encoding = tokenizer.encode(document, add_special_tokens=False)
+                encoding_seconds += time.monotonic() - encode_started
+                encoded_tokens += len(encoding.ids)
+                remaining = max_tokens - len(values)
+                if remaining <= 1:
+                    break
+                selected_count = min(len(encoding.ids), remaining - 1)
+                selected = encoding.ids[:selected_count] + [eos]
+                selected_supervision = _supervision_for_encoding(
+                    rendered, encoding.offsets, selected_count
+                )
+                selected_supervision.append(
+                    rendered.loss_mode == "all_tokens"
+                    or (
+                        selected_count == len(encoding.ids)
+                        and bool(rendered.supervision_spans)
+                    )
+                )
+                if selected_count < len(encoding.ids):
+                    stats["truncated_documents"] += 1
+                if byte_addresses is not None:
+                    assert byte_ngram_size is not None
+                    prefix = bytearray()
+                    for token_piece in _encoded_token_bytes(
+                        tokenizer, encoding.ids, document
+                    )[:selected_count]:
+                        prefix.extend(token_piece)
+                        byte_addresses.append(
+                            table_address(
+                                bytes(prefix[-byte_ngram_size:]), byte_table_size
+                            )
+                        )
+                    byte_addresses.append(0)
+                values.extend(selected)
+                supervision.extend(selected_supervision)
+                stats["retained_documents"] += 1
+                if stats["acquired_documents"] % 500 == 0:
+                    progress.update(
+                        completed_work=stats["acquired_documents"],
+                        unit="documents",
+                        raw_counters={
+                            **stats,
+                            "source_bytes": source_bytes,
+                            "encoded_tokens": encoded_tokens,
+                            "retained_tokens": len(values),
+                        },
+                    )
+            if pending_checkpoint is not None:
+                pending_checkpoint.result()
+            if frontier is not None and (
+                not frontier.unchanged() or not input_file.unchanged()
+            ):
+                raise ValueError("mixture validation source changed during packing")
+            elapsed = max(time.monotonic() - started, 1e-9)
+            construction_seconds = max(
+                0.0, elapsed - source_wait_seconds - encoding_seconds
+            )
+            progress.update(
+                completed_work=stats["acquired_documents"],
+                unit="documents",
+                raw_counters={
+                    **stats,
+                    "source_bytes": source_bytes,
+                    "encoded_tokens": encoded_tokens,
+                    "source_content_sha256": source_digest.hexdigest(),
+                    "encoded_tokens_per_second": (
+                        encoded_tokens - reused_encoded_tokens
+                    )
+                    / max(encoding_seconds, 1e-9),
+                    "construction_tokens_per_second": (len(values) - positions)
+                    / max(construction_seconds, 1e-9),
+                    "output_tokens": len(values),
+                    "source_iteration_seconds": source_wait_seconds,
+                    "tokenizer_encoding_seconds": encoding_seconds,
+                    "python_array_construction_seconds": construction_seconds,
+                    "documents_per_second": (
+                        stats["acquired_documents"] - reused_documents
+                    )
+                    / elapsed,
+                    "source_bytes_per_second": (source_bytes - reused_source_bytes)
+                    / elapsed,
+                    "output_tokens_per_second": (len(values) - positions) / elapsed,
+                },
+            )
+        if root is not None:
+            for spool in (values, supervision, byte_addresses):
+                if spool is not None:
+                    proof = spool.finish()
+                    if proofs is not None:
+                        proofs[spool.path.name] = proof
+            return (
+                np.load(values.path, mmap_mode="r", allow_pickle=False),
+                np.load(supervision.path, mmap_mode="r", allow_pickle=False),
+                None
+                if byte_addresses is None
+                else np.load(byte_addresses.path, mmap_mode="r", allow_pickle=False),
+                stats,
+            )
         return (
-            np.load(values.path, mmap_mode="r", allow_pickle=False),
-            np.load(supervision.path, mmap_mode="r", allow_pickle=False),
+            np.asarray(values, dtype=np.int32),
+            np.asarray(supervision, dtype=bool),
             None
             if byte_addresses is None
-            else np.load(byte_addresses.path, mmap_mode="r", allow_pickle=False),
+            else np.asarray(byte_addresses, dtype=np.int32),
             stats,
         )
-    return (
-        np.asarray(values, dtype=np.int32),
-        np.asarray(supervision, dtype=bool),
-        None if byte_addresses is None else np.asarray(byte_addresses, dtype=np.int32),
-        stats,
-    )
 
 
 def _collect_pairs(
@@ -888,7 +1020,7 @@ def collect_token_mixture(
     if schedule is None and dataset.train_path.stat().st_size != 4 * target_count:
         raise ValueError("token mixture target count differs from verified receipt")
     if checkpoint is not None and _mixture_packing_members(target_count, store_train):
-        frontier = checkpoint.packing_frontier(dataset.train_path)
+        frontier = checkpoint.packing_frontier("train", dataset.train_path)
     else:
         frontier = None
     if schedule is not None and frontier is not None:
@@ -1095,6 +1227,17 @@ def _mixture_packing_members(targets: int, store_train: bool) -> tuple[str, ...]
     )
 
 
+def _validation_packing_members(
+    config: DatasetConfig, source: SourceFile
+) -> tuple[str, ...]:
+    if checkpoint_backend() is None or (
+        config.validation_max_documents <= _VALIDATION_CHECKPOINT_DOCUMENTS
+        and source.generation[0][4] <= _VALIDATION_CHECKPOINT_BYTES
+    ):
+        return ()
+    return ("validation.npy", "validation_supervision.npy")
+
+
 def _commit_mixture_packing(
     frontier: SemanticCheckpoint, descriptors: tuple[int, ...], state: dict
 ) -> None:
@@ -1131,7 +1274,7 @@ def _mixture_spool(
     stack: ExitStack,
     path: Path,
     dtype: np.dtype,
-    positions: int,
+    positions: int | None,
     frontier: SemanticCheckpoint | None,
     saved: dict | None,
     count: int,
@@ -1146,7 +1289,7 @@ def _mixture_spool(
         dtype,
         telemetry if saved is not None else None,
         positions=positions,
-        digest=_packing_digest(frontier, saved),
+        digest=_packing_digest(frontier, saved) if frontier is not None else None,
         saved=saved,
         count=count if saved is not None else 0,
     )
@@ -1234,29 +1377,36 @@ class _ArraySpool:
             else self._restore(saved, positions, count)
         )
         self.positions = positions
+        # Variable-length arrays replace the header at finish. Their resumable
+        # digest covers the payload, while fixed-length arrays hash the header too.
         self.writer = (
-            HashingWriter(self.stream) if positions is not None else self.stream
+            HashingWriter(self.stream)
+            if positions is not None or digest is not None
+            else self.stream
         )
         if digest is not None:
             self.writer.digest = digest
         if saved is None:
             _npy_header(
-                self.writer, self.dtype, positions if positions is not None else 0
+                self.writer if positions is not None else self.stream,
+                self.dtype,
+                positions if positions is not None else 0,
             )
         self.header_bytes = self.stream.tell() - count * self.dtype.itemsize
         self.buffer: list[int | bool] = []
         self.count = count
 
-    def _restore(self, saved: dict, positions: int, count: int):
+    def _restore(self, saved: dict, positions: int | None, count: int):
         source = self.temporary if self.temporary.exists() else self.path
         if not source.is_file():
             raise ValueError(f"missing prepared packing checkpoint: {source}")
         stream = source.open("r+b")
         try:
             generation = artifact_fingerprint(stream.fileno())
-            end = saved["hash"]["size"]
             header = io.BytesIO()
-            _npy_header(header, self.dtype, positions)
+            _npy_header(header, self.dtype, positions if positions is not None else 0)
+            offset = header.tell() if positions is None else 0
+            end = offset + saved["hash"]["size"]
             if (
                 generation != artifact_fingerprint(source)
                 or end != header.tell() + count * self.dtype.itemsize
@@ -1266,6 +1416,7 @@ class _ArraySpool:
             if list(generation[0]) != saved["generation"]:
                 started = time.monotonic()
                 output = ViewOutput(stream)
+                output.offset = offset
                 candidate = output.validated_prefix(
                     {"end": end, "prefix_sha256": saved["sha256"]}
                 )
@@ -1372,7 +1523,7 @@ class _ArraySpool:
             staged = artifact_fingerprint(self.stream.fileno())
         if self.telemetry is not None:
             self.telemetry.add("finalize_fsync_seconds", time.monotonic() - started)
-        if isinstance(self.writer, HashingWriter):
+        if self.positions is not None:
             digest = self.writer.digest.hexdigest()
         else:
             hash_started = time.monotonic()
@@ -2541,15 +2692,21 @@ def _prepare_data(
     generic_snapshot = None
     token_mixture = None
     mixture_schedule = None
+    validation_input = None
     reference_storage = config.training.mixture_prepared_storage == "references"
     if config.dataset.source == "local_token_mixture":
         from klab.corpus.mixture import verified_mixture_dataset
 
         if config.model.memory == "byte":
             raise ValueError("token-ID mixture has no verified byte-address sidecar")
+        if config.dataset.validation_path is None:
+            raise ValueError("token mixture requires a validation source")
+        validation_input = SourceFile.capture(config.dataset.validation_path)
         token_mixture, mixture_schedule = verified_mixture_dataset(
             config.dataset, config.tokenizer.path, config.model.vocab_size
         )
+        if not validation_input.unchanged():
+            raise ValueError("mixture validation source changed during verification")
         if config.training.mixture_loader == "references" and mixture_schedule is None:
             raise ValueError(
                 "training.mixture_loader=references requires a reference mixture schedule"
@@ -2867,6 +3024,11 @@ def _prepare_data(
         else ("train_supervision.npy", "train.npy")
     )
     validation_members = ("validation.npy", "validation_supervision.npy")
+    validation_packing = (
+        _validation_packing_members(config.dataset, validation_input)
+        if validation_input is not None and verification_mode == "verified_reuse"
+        else ()
+    )
     retained_packing_bytes = 0
     mixture_proof_store = (
         proof_store
@@ -2896,7 +3058,8 @@ def _prepare_data(
                     )
                     if "train" not in restored_splits
                     else ()
-                ),
+                )
+                + (validation_packing if "validation" not in restored_splits else ()),
             )
             telemetry.reused_assembly_bytes += sum(
                 proof.size_bytes for proof in proofs.values()
@@ -2953,6 +3116,7 @@ def _prepare_data(
             verification_mode=verification_mode,
         )
     elif token_mixture is not None:
+        assert validation_input is not None
         if mixture_checkpoint is not None:
             temporary_root = mixture_checkpoint.root
         else:
@@ -3172,9 +3336,20 @@ def _prepare_data(
                     "validation",
                     root=temporary_root,
                     proofs=proofs,
+                    frontier=(
+                        mixture_checkpoint.packing_frontier(
+                            "validation", validation_input.resolved
+                        )
+                        if mixture_checkpoint is not None and validation_packing
+                        else None
+                    ),
+                    input_file=validation_input,
+                    telemetry=telemetry,
                     **settings,
                 )
             )
+            if not validation_input.unchanged():
+                raise ValueError("mixture validation source changed during packing")
             if mixture_checkpoint is not None:
                 mixture_checkpoint.seal(
                     "validation",

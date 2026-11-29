@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from datasets import load_dataset
 
@@ -61,15 +62,17 @@ def iter_local_text(
     source_bytes: int | None = None,
     offset: int = 0,
     number: int = 1,
+    stream: BinaryIO | None = None,
 ) -> Iterator[tuple[str, int]]:
     """Yield ``(text, end_offset)`` for each ``{"text": ...}`` line of a JSONL file.
 
     ``offset`` and ``number`` resume after an earlier record: the byte offset
-    that record ended at and the line number of the next one.
+    that record ended at and the line number of the next one. A supplied
+    stream stays open so a caller can verify its generation across iteration.
     """
     # Escaped JSON may need six raw bytes per decoded UTF-8 byte.
     limit = 6 * source_bytes + 1024 if source_bytes is not None else -1
-    with path.open("rb") as handle:
+    with path.open("rb") if stream is None else nullcontext(stream) as handle:
         handle.seek(offset)
         for line_number in range(number, 2**63):
             line = handle.readline(limit + 1) if limit >= 0 else handle.readline()
