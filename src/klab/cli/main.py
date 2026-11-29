@@ -1296,13 +1296,27 @@ def _generate(args: argparse.Namespace) -> None:
         )
     tools: list[dict[str, Any]] | None = None
     logits_processor = None
-    if args.tools is not None:
+    if (
+        args.tools is not None
+        or args.effort is not None
+        or args.max_think_tokens is not None
+    ):
         from klab.tools.constrained import ToolCallLogitsProcessor
         from klab.tools.parser import load_tools_schema
 
-        tools = load_tools_schema(args.tools)
-        logits_processor = ToolCallLogitsProcessor(loaded.tokenizer, tools)
-        settings["tools_path"] = str(args.tools)
+        if args.tools is not None:
+            tools = load_tools_schema(args.tools)
+            settings["tools_path"] = str(args.tools)
+        if args.effort is not None:
+            settings["effort"] = args.effort
+        if args.max_think_tokens is not None:
+            settings["max_think_tokens"] = args.max_think_tokens
+        logits_processor = ToolCallLogitsProcessor(
+            loaded.tokenizer,
+            tools or (),
+            effort=args.effort,
+            max_think_tokens=args.max_think_tokens,
+        )
     if args.show_prompt:
         print(json.dumps({"format": "raw", "prompt": args.prompt}), file=sys.stderr)
     started = time.perf_counter()
@@ -1322,7 +1336,7 @@ def _generate(args: argparse.Namespace) -> None:
         engine=loaded.engine,
         speculation=speculation,
         logits_processor=logits_processor,
-        skip_special_tokens=(False if tools is not None else None),
+        skip_special_tokens=(False if logits_processor is not None else None),
     )
     wall_seconds = time.perf_counter() - started
     parsed_tool_turn = None
@@ -1492,12 +1506,22 @@ def _chat(args: argparse.Namespace) -> None:
         )
     tools: list[dict[str, Any]] | None = None
     logits_processor = None
-    if args.tools is not None:
+    if (
+        args.tools is not None
+        or args.effort is not None
+        or args.max_think_tokens is not None
+    ):
         from klab.tools.constrained import ToolCallLogitsProcessor
         from klab.tools.parser import load_tools_schema
 
-        tools = load_tools_schema(args.tools)
-        logits_processor = ToolCallLogitsProcessor(loaded.tokenizer, tools)
+        if args.tools is not None:
+            tools = load_tools_schema(args.tools)
+        logits_processor = ToolCallLogitsProcessor(
+            loaded.tokenizer,
+            tools or (),
+            effort=args.effort,
+            max_think_tokens=args.max_think_tokens,
+        )
     history: list[ChatMessage] = []
     turns = []
     settings = {
@@ -1510,6 +1534,12 @@ def _chat(args: argparse.Namespace) -> None:
         "context_length": context,
         "strict_context": True,
         **({"tools_path": str(args.tools)} if args.tools is not None else {}),
+        **({"effort": args.effort} if args.effort is not None else {}),
+        **(
+            {"max_think_tokens": args.max_think_tokens}
+            if args.max_think_tokens is not None
+            else {}
+        ),
     }
     if args.transcript and Path(args.transcript).exists():
         raise FileExistsError(f"transcript already exists: {args.transcript}")
@@ -1524,6 +1554,7 @@ def _chat(args: argparse.Namespace) -> None:
             system=args.system,
             template=template,
             tools=tools,
+            effort=args.effort,
         )
         if args.show_prompt:
             print(
@@ -1547,7 +1578,13 @@ def _chat(args: argparse.Namespace) -> None:
             engine=loaded.engine,
             logits_processor=logits_processor,
             skip_special_tokens=(
-                False if (tools is not None or template.name == "agentic_v1") else None
+                False
+                if (
+                    logits_processor is not None
+                    or tools is not None
+                    or template.name == "agentic_v1"
+                )
+                else None
             ),
         )
         reply = assistant_reply(completion, prompt, template)
@@ -1637,6 +1674,28 @@ def _chat(args: argparse.Namespace) -> None:
                     indent=2,
                 )
                 handle.write("\n")
+
+
+def _rlvr(args: argparse.Namespace) -> None:
+    from klab.rlvr.config import load_rlvr_config
+    from klab.rlvr.trainer import run_rlvr
+
+    cfg = load_rlvr_config(Path(args.config))
+    if args.backend is not None:
+        cfg = cfg.model_copy(
+            update={"runtime": cfg.runtime.model_copy(update={"backend": args.backend})}
+        )
+    receipt = run_rlvr(cfg)
+    if args.json:
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+    else:
+        final = receipt.get("final_metrics") or {}
+        print(
+            f"RLVR complete: {receipt['name']} ({receipt['steps']} steps, "
+            f"pass_rate={final.get('rlvr/pass_rate', 0.0):.2%}, "
+            f"mean_reward={final.get('rlvr/mean_reward', 0.0):.4f}, "
+            f"frozen_memory_params={receipt['frozen_memory_params']}) -> {receipt['output_dir']}"
+        )
 
 
 def _weights_import(args: argparse.Namespace) -> None:
@@ -2935,9 +2994,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     register_loader_benchmark(data_commands)
     from klab.data.engram_sizing import register_parser as register_engram_sizing
     from klab.data.rho1 import register_parser as register_score_rho1
+    from klab.data.rsd import register_distill_rsd
 
     register_engram_sizing(data_commands)
     register_score_rho1(data_commands)
+    register_distill_rsd(data_commands, runs_dir_default)
     data_prepare.set_defaults(handler=_data_prepare)
     data_tokens = data_commands.add_parser(
         "tokens",
@@ -3069,6 +3130,19 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     training.add_argument("--resource-envelope", type=Path)
     _tokenizer_batch_arguments(training)
     training.set_defaults(handler=_train)
+    rlvr = commands.add_parser(
+        "rlvr",
+        help="Run verifiable-reward GRPO post-training with post-solution overthinking penalty",
+    )
+    rlvr.add_argument("config", help="RLVR YAML or JSON config file")
+    rlvr.add_argument(
+        "--backend", choices=("auto", "cpu", "xpu", "cuda", "rocm", "mps")
+    )
+    rlvr_runtime = rlvr.add_mutually_exclusive_group()
+    rlvr_runtime.add_argument("--runtime-profile", type=Path)
+    rlvr_runtime.add_argument("--runtime", metavar="ID")
+    rlvr.add_argument("--json", action="store_true")
+    rlvr.set_defaults(handler=_rlvr)
     preflight = commands.add_parser(
         "preflight",
         help="Check that the release, tokenizer, mixture, prepared data, model and "
@@ -3306,6 +3380,16 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         help="JSON or YAML tool definitions for constrained agentic tool calling",
     )
     generation.add_argument(
+        "--effort",
+        choices=("none", "low", "med", "high"),
+        help="Discrete agentic_v1 thinking effort cap (0, 256, 1024, or 4096 think tokens)",
+    )
+    generation.add_argument(
+        "--max-think-tokens",
+        type=int,
+        help="Explicit hard cap on tokens inside <|think_start|>...<|think_end|>",
+    )
+    generation.add_argument(
         "--show-prompt",
         action="store_true",
         help="Print the exact serialized prompt as JSON to stderr",
@@ -3338,6 +3422,16 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         type=Path,
         metavar="FILE",
         help="JSON or YAML tool definitions for constrained agentic tool calling",
+    )
+    chat.add_argument(
+        "--effort",
+        choices=("none", "low", "med", "high"),
+        help="Discrete agentic_v1 thinking effort (<|effort_*|> prefix and hard budget cap)",
+    )
+    chat.add_argument(
+        "--max-think-tokens",
+        type=int,
+        help="Explicit hard cap on tokens inside <|think_start|>...<|think_end|>",
     )
     chat.add_argument("--max-new-tokens", type=int, default=16)
     chat.add_argument(

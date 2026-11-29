@@ -11,6 +11,8 @@ from klab.canonical import reject_duplicate_keys
 from klab.chat_template import PLAIN, ChatTemplate
 from klab.evaluation.chat import ChatMessage, format_chat_prompt
 from klab.tools.protocol import (
+    EFFORT_LEVELS,
+    EFFORT_TOKENS,
     IM_END,
     IM_START,
     ROLE_ASSISTANT,
@@ -339,7 +341,13 @@ def _agentic_v2_document(
             expect_user = False
             continue
         if role == "assistant":
-            allowed_keys = {"role", "content", "tool_calls", "reasoning_content"}
+            allowed_keys = {
+                "role",
+                "content",
+                "tool_calls",
+                "reasoning_content",
+                "effort",
+            }
             if expect_user or pending or not set(message).issubset(allowed_keys):
                 raise _error(
                     path,
@@ -349,6 +357,15 @@ def _agentic_v2_document(
             calls = message.get("tool_calls")
             content = message.get("content")
             reasoning = message.get("reasoning_content")
+            effort = message.get("effort")
+            if effort is not None and (
+                not isinstance(effort, str) or effort not in EFFORT_LEVELS
+            ):
+                raise _error(
+                    path,
+                    line_number,
+                    f"message {index} effort must be one of {EFFORT_LEVELS}",
+                )
             if reasoning is not None and not isinstance(reasoning, str):
                 raise _error(
                     path,
@@ -361,7 +378,10 @@ def _agentic_v2_document(
                     line_number,
                     f"message {index} content must be a string or null",
                 )
-            emit(f"{IM_START}assistant\n", role_id=ROLE_ASSISTANT, supervised=False)
+            header = f"{IM_START}assistant\n"
+            if isinstance(effort, str):
+                header += EFFORT_TOKENS[effort]
+            emit(header, role_id=ROLE_ASSISTANT, supervised=False)
             if isinstance(reasoning, str) and reasoning.strip():
                 emit(
                     f"{THINK_START}{reasoning.strip()}{THINK_END}",
@@ -519,10 +539,11 @@ def _v2_document(
         if "tools" in record and record["tools"] is not None
         else None
     )
-    has_reasoning = any(
-        isinstance(m, dict) and "reasoning_content" in m for m in messages
+    has_agentic_fields = any(
+        isinstance(m, dict) and ("reasoning_content" in m or "effort" in m)
+        for m in messages
     )
-    if template.name == "agentic_v1" or tools is not None or has_reasoning:
+    if template.name == "agentic_v1" or tools is not None or has_agentic_fields:
         return _agentic_v2_document(record, path, line_number, template, tools)
     system: str | None = None
     rendered = ""

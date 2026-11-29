@@ -149,10 +149,23 @@ class ChatTemplate(BaseModel):
 def agentic_v1_jinja_template() -> str:
     """Drop-in Hugging Face / vLLM (hermes + XGrammar-2) Jinja2 chat template.
 
-    Supports top-level ``tools``, ``enable_thinking`` (default true),
-    ``reasoning_content``, parallel ``tool_calls``, and ``tool`` responses.
+    Implements 2026 Interleaved Thinking retention and discrete thinking effort:
+    - Preserves ``<|think_start|>...<|think_end|>`` across all intermediate
+      ``assistant -> tool -> assistant`` steps within the active user turn
+      (preserving KV-cache prefix stability during multi-step tool loops).
+    - Strips ``<|think_start|>...<|think_end|>`` only from completed prior user
+      turns.
+    - Supports top-level ``tools``, ``reasoning_effort``
+      (``'none'|'low'|'med'|'high'`` -> ``<|effort_*|>``), ``enable_thinking``,
+      ``reasoning_content``, parallel ``tool_calls``, and ``tool`` responses.
     """
     return (
+        "{%- set ns = namespace(last_user_idx=-1) -%}"
+        "{%- for message in messages -%}"
+        "{%- if message['role'] == 'user' -%}"
+        "{%- set ns.last_user_idx = loop.index0 -%}"
+        "{%- endif -%}"
+        "{%- endfor -%}"
         "{%- set has_system = messages and messages[0]['role'] == 'system' -%}"
         "{%- if has_system or tools -%}"
         "<|im_start|>system{{ '\n' }}"
@@ -169,7 +182,11 @@ def agentic_v1_jinja_template() -> str:
         "<|im_start|>user{{ '\n' }}{{ message['content'] | trim }}<|im_end|>{{ '\n' }}"
         "{%- elif message['role'] == 'assistant' -%}"
         "<|im_start|>assistant{{ '\n' }}"
-        "{%- if message.get('reasoning_content') -%}"
+        "{%- if message.get('effort') in ['none', 'low', 'med', 'high'] -%}"
+        "<|effort_{{ message['effort'] }}|>"
+        "{%- endif -%}"
+        "{%- set in_active_turn = (loop.index0 > ns.last_user_idx) -%}"
+        "{%- if in_active_turn and message.get('reasoning_content') -%}"
         "<|think_start|>{{ message['reasoning_content'] | trim }}<|think_end|>"
         "{%- endif -%}"
         "{%- if message.get('tool_calls') -%}"
@@ -182,7 +199,12 @@ def agentic_v1_jinja_template() -> str:
         "{%- endfor -%}"
         "{%- endif -%}"
         "{%- if message.get('content') -%}"
-        "{{ message['content'] | trim }}"
+        "{%- set raw_content = message['content'] | trim -%}"
+        "{%- if (not in_active_turn) and ('<|think_start|>' in raw_content) and ('<|think_end|>' in raw_content) -%}"
+        "{{ raw_content.split('<|think_end|>')[-1] | trim }}"
+        "{%- else -%}"
+        "{{ raw_content }}"
+        "{%- endif -%}"
         "{%- endif -%}"
         "<|im_end|>{{ '\n' }}"
         "{%- elif message['role'] == 'tool' -%}"
@@ -195,8 +217,10 @@ def agentic_v1_jinja_template() -> str:
         "{%- endfor -%}"
         "{%- if add_generation_prompt -%}"
         "<|im_start|>assistant{{ '\n' }}"
-        "{%- if enable_thinking is defined and not enable_thinking -%}"
-        "<|think_start|>{{ '\n' }}<|think_end|>{{ '\n' }}"
+        "{%- if reasoning_effort is defined and reasoning_effort in ['none', 'low', 'med', 'high'] -%}"
+        "<|effort_{{ reasoning_effort }}|>"
+        "{%- elif enable_thinking is defined and not enable_thinking -%}"
+        "<|effort_none|>"
         "{%- endif -%}"
         "{%- endif -%}"
     )
@@ -256,10 +280,10 @@ BUILTIN: dict[str, ChatTemplate] = {
                 "<|tool_call_end|>",
                 "<|tool_response_start|>",
                 "<|tool_response_end|>",
-                "<|reserved_agent_0|>",
-                "<|reserved_agent_1|>",
-                "<|reserved_agent_2|>",
-                "<|reserved_agent_3|>",
+                "<|effort_none|>",
+                "<|effort_low|>",
+                "<|effort_med|>",
+                "<|effort_high|>",
                 "<|reserved_agent_4|>",
                 "<|reserved_agent_5|>",
             ),
