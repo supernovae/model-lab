@@ -622,8 +622,8 @@ entry. Existing releases and materialized mixtures can supply its inputs.
 ##### Retained validation fault trials
 
 The training arm used the retained Workshop sample with 334,984,971
-targets. Validation used all 21,073 documents from a 75.11 MB DevMind
-holdout and produced 18,537,547 token positions. Each arm stopped with
+targets. Validation used all 21,073 documents from a 75.11 MB retained
+Workshop holdout and produced 18,537,547 token positions. Each arm stopped with
 SIGKILL after 12,288 validation documents, then retried in a new process.
 Both arms reused the finished training split. The checkpointed arm also
 kept 10,606,678 validation positions and started reading 42.03 MB into

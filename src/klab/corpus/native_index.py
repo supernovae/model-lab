@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -92,6 +92,27 @@ CREATE TABLE duplicate_groups (
 """
 _INDEX_GROUP_BYTES = 64 * 1024**2
 _INDEX_RANGE_BYTES = 64 * 1024**2
+_SQL_INDEXES = (
+    (
+        "documents",
+        "documents_by_id",
+        "CREATE UNIQUE INDEX documents_by_id ON documents(document_id)",
+    ),
+    ("dedup", "dedup_by_id", "CREATE UNIQUE INDEX dedup_by_id ON dedup(document_id)"),
+    (
+        "origins",
+        "origins_by_key",
+        "CREATE INDEX origins_by_key ON origins(method,origin,document_number)",
+    ),
+    (
+        "documents",
+        "documents_source",
+        "CREATE INDEX documents_source ON documents(source_id)",
+    ),
+)
+_ROWS_COMPLETE = 1
+_INDEXES_COMPLETE = _ROWS_COMPLETE + len(_SQL_INDEXES)
+_FINALIZATION_COMPLETE = _INDEXES_COMPLETE + 1
 
 
 def evidence_methods(duplicate_policy) -> tuple[str, ...]:
@@ -181,15 +202,13 @@ def create_index(
 def finish_index(
     connection: sqlite3.Connection, *, deferred_unique: bool = False
 ) -> None:
-    if deferred_unique:
-        connection.execute(
-            "CREATE UNIQUE INDEX documents_by_id ON documents(document_id)"
-        )
-        connection.execute("CREATE UNIQUE INDEX dedup_by_id ON dedup(document_id)")
-    connection.execute(
-        "CREATE INDEX origins_by_key ON origins(method,origin,document_number)"
-    )
-    connection.execute("CREATE INDEX documents_source ON documents(source_id)")
+    for _, _, statement in _SQL_INDEXES[0 if deferred_unique else 2 :]:
+        connection.execute(statement)
+    _summarize_duplicate_groups(connection)
+    connection.commit()
+
+
+def _summarize_duplicate_groups(connection: sqlite3.Connection) -> None:
     connection.execute("DROP TABLE IF EXISTS duplicate_groups")
     connection.execute(_GROUPS_SCHEMA)
     # Find repeated keys in covering order. Read metadata in ordinal order
@@ -213,7 +232,6 @@ def finish_index(
         GROUP BY members.method,members.origin
         """
     )
-    connection.commit()
 
 
 def group_counts(connection: sqlite3.Connection, methods) -> dict[str, dict[str, int]]:
@@ -322,12 +340,6 @@ def _index_groups(
 
 
 _ASSEMBLY_TABLES = ("documents", "origins", "dedup", "admitted_document_rows")
-_ASSEMBLY_INDEXES = (
-    "documents_by_id",
-    "dedup_by_id",
-    "origins_by_key",
-    "documents_source",
-)
 
 
 class _InvalidIndexAssembly(ValueError):
@@ -437,32 +449,41 @@ def _open_index_assembly(directory: Path, identity: str):
     if not database.exists():
         connection = create_index(directory, defer_unique=True, durable=True)
         connection.execute(
-            "CREATE TABLE index_assembly(identity TEXT NOT NULL, parts INTEGER NOT NULL)"
+            "CREATE TABLE index_assembly("
+            "identity TEXT NOT NULL, parts INTEGER NOT NULL, phase INTEGER NOT NULL)"
         )
-        connection.execute("INSERT INTO index_assembly VALUES (?,0)", (identity,))
+        connection.execute("INSERT INTO index_assembly VALUES (?,0,0)", (identity,))
         connection.commit()
         sync_directory(directory)
-        return connection, 0
+        return connection, 0, 0
 
     try:
         connection = _index_connection(directory, durable=True)
     except sqlite3.DatabaseError as error:
         _assembly_read_error(error, "could not open retained index assembly")
     try:
-        ((scope, count),) = connection.execute(
-            "SELECT identity,parts FROM index_assembly"
+        ((scope, count, phase),) = connection.execute(
+            "SELECT identity,parts,phase FROM index_assembly"
         )
+        if type(phase) is not int or not 0 <= phase <= _FINALIZATION_COMPLETE:
+            raise _InvalidIndexAssembly("invalid retained index assembly phase")
         expected = set(_ASSEMBLY_TABLES) | {"index_assembly"}
-        objects = connection.execute("SELECT type,name FROM sqlite_schema").fetchall()
+        if phase == _FINALIZATION_COMPLETE:
+            expected.add("duplicate_groups")
+        indexes = {
+            name: statement
+            for _, name, statement in _SQL_INDEXES[: max(0, phase - _ROWS_COMPLETE)]
+        }
+        objects = connection.execute(
+            "SELECT type,name,sql FROM sqlite_schema"
+        ).fetchall()
         if (
             scope != identity
             or type(count) is not int
             or count < 0
-            or {name for kind, name in objects if kind == "table"} != expected
-            or any(
-                kind != "table" and (kind != "index" or name not in _ASSEMBLY_INDEXES)
-                for kind, name in objects
-            )
+            or {name for kind, name, _ in objects if kind == "table"} != expected
+            or {name: sql for kind, name, sql in objects if kind == "index"} != indexes
+            or any(kind not in {"table", "index"} for kind, _, _ in objects)
         ):
             raise _InvalidIndexAssembly(
                 "retained index assembly has a different scope or schema"
@@ -473,7 +494,51 @@ def _open_index_assembly(directory: Path, identity: str):
     except ValueError as error:
         connection.close()
         raise _InvalidIndexAssembly("could not read retained index assembly") from error
-    return connection, count
+    return connection, count, phase
+
+
+def _check_retained_indexes(connection: sqlite3.Connection, phase: int) -> None:
+    """Independently check index entries when the signed generation no longer matches."""
+    tables = dict.fromkeys(
+        table for table, _, _ in _SQL_INDEXES[: max(0, phase - _ROWS_COMPLETE)]
+    )
+    try:
+        for table in tables:
+            if connection.execute(f"PRAGMA integrity_check('{table}')").fetchall() != [
+                ("ok",)
+            ]:
+                raise _InvalidIndexAssembly(
+                    f"retained SQLite indexes changed for {table}"
+                )
+    except sqlite3.DatabaseError as error:
+        _assembly_read_error(error, "retained SQLite indexes failed verification")
+
+
+def _finish_index_assembly(
+    connection: sqlite3.Connection,
+    phase: int,
+    progress: BuildProgress,
+    commit_phase: Callable[[int], None],
+    *,
+    trusted: bool,
+) -> None:
+    if phase == _FINALIZATION_COMPLETE and trusted:
+        progress.record("reused_index_finalization")
+        return
+    if not trusted and phase > _ROWS_COMPLETE:
+        _check_retained_indexes(connection, phase)
+        if phase < _FINALIZATION_COMPLETE:
+            commit_phase(phase)
+    for number, (_, name, sql) in enumerate(_SQL_INDEXES, _ROWS_COMPLETE + 1):
+        if number <= phase:
+            progress.record(f"reused_sql_index_{name}")
+            continue
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(sql)
+        commit_phase(number)
+    connection.execute("BEGIN IMMEDIATE")
+    _summarize_duplicate_groups(connection)
+    commit_phase(_FINALIZATION_COMPLETE)
 
 
 def index_prepared(
@@ -568,7 +633,7 @@ def index_prepared(
         scope = canonical_digest(
             [index_key, generations, _INDEX_GROUP_BYTES, _INDEX_RANGE_BYTES]
         )
-        connection, committed = _open_index_assembly(directory, scope)
+        connection, committed, phase = _open_index_assembly(directory, scope)
         with closing(connection), closing(parts()) as source_parts:
             database = directory / "index.sqlite"
             proof_path = (
@@ -583,6 +648,7 @@ def index_prepared(
                     "scope": scope,
                     "database": str(database.absolute()),
                     "generation": range_file_identity(database),
+                    "phase": phase,
                 }
 
             trusted = bool(
@@ -611,59 +677,65 @@ def index_prepared(
                     progress.record("index_assembly_proof_unavailable")
                     proof_path = None
 
-            offsets = (0, 0, 0, 0)
-            part = next(source_parts, None)
-            position = 0
-            while part is not None:
-                if position == committed and offsets != _assembly_counts(connection):
-                    raise _InvalidIndexAssembly(
-                        "retained index assembly has uncommitted rows"
-                    )
-                verify_only = position < committed
-                try:
-                    offsets, end = _append_index_part(
-                        connection,
-                        part,
-                        offsets,
-                        verify_only=verify_only,
-                        verify_rows=not trusted,
-                    )
-                except sqlite3.DatabaseError as error:
-                    if not verify_only:
-                        raise
-                    _assembly_read_error(
-                        error, "retained index part failed verification"
-                    )
-                if verify_only:
-                    progress.record("reused_index_assembly_part")
-                else:
-                    attest_prefix()
-                position += 1
-                try:
-                    part = source_parts.send(end)
-                except StopIteration:
-                    break
-            if position < committed or offsets != _assembly_counts(connection):
-                raise _InvalidIndexAssembly(
-                    "retained index assembly frontier differs from its parts"
-                )
-
-            indexes = {
-                name
-                for (name,) in connection.execute(
-                    "SELECT name FROM sqlite_schema WHERE type='index'"
-                )
-            }
-            if not (
-                trusted and position == committed and indexes == set(_ASSEMBLY_INDEXES)
-            ):
-                # Keep the committed row merge if an incomplete SQLite sort stops.
-                connection.execute("BEGIN IMMEDIATE")
-                for name in _ASSEMBLY_INDEXES:
-                    connection.execute(f"DROP INDEX IF EXISTS {name}")
-                finish_index(connection, deferred_unique=True)
+            def commit_phase(number: int) -> None:
+                nonlocal phase
+                if number != phase or connection.in_transaction:
+                    connection.execute("UPDATE index_assembly SET phase=?", (number,))
+                    connection.commit()
+                    phase = number
                 attest_prefix()
-            return offsets[0]
+
+            if trusted and phase >= _ROWS_COMPLETE:
+                documents = _assembly_counts(connection)[0]
+                progress.record("reused_index_assembly_rows")
+            else:
+                offsets = (0, 0, 0, 0)
+                part = next(source_parts, None)
+                position = 0
+                while part is not None:
+                    if position == committed and (
+                        phase >= _ROWS_COMPLETE
+                        or offsets != _assembly_counts(connection)
+                    ):
+                        raise _InvalidIndexAssembly(
+                            "retained index assembly has an unexpected suffix"
+                        )
+                    verify_only = position < committed
+                    try:
+                        offsets, end = _append_index_part(
+                            connection,
+                            part,
+                            offsets,
+                            verify_only=verify_only,
+                            verify_rows=not trusted,
+                        )
+                    except sqlite3.DatabaseError as error:
+                        if not verify_only:
+                            raise
+                        _assembly_read_error(
+                            error, "retained index part failed verification"
+                        )
+                    if verify_only:
+                        progress.record("reused_index_assembly_part")
+                    else:
+                        attest_prefix()
+                    position += 1
+                    try:
+                        part = source_parts.send(end)
+                    except StopIteration:
+                        break
+                if position < committed or offsets != _assembly_counts(connection):
+                    raise _InvalidIndexAssembly(
+                        "retained index assembly frontier differs from its parts"
+                    )
+                documents = offsets[0]
+                if phase < _ROWS_COMPLETE:
+                    commit_phase(_ROWS_COMPLETE)
+
+            _finish_index_assembly(
+                connection, phase, progress, commit_phase, trusted=trusted
+            )
+            return documents
 
     try:
         return assemble()

@@ -1897,16 +1897,24 @@ uniqueness indexes once across the merged tables. A single small group uses
 the direct index writer.
 
 The compact merge commits each part and its cursor in a single SQLite
-transaction. In receipt-backed mode an authenticated local receipt covers
-each unchanged committed database generation. If SQLite rolls back an
-unfinished transaction and the receipt no longer matches, Lab compares the
-retained prefix with the verified parts. A cold retry always makes that
-comparison. A damaged prefix is rebuilt from the parts. The prepared text
-and span payloads are outside the comparison. An authenticated receipt can
-also retain completed SQL indexes. An interruption inside index creation
-can repeat that transaction. A sealed index can be published by rename on retry.
-After publication the build removes the part files. A changed input or
-producer starts a new index generation.
+transaction. The merged rows, each SQL index, and the duplicate-group
+summary then have separate commits. In receipt-backed mode an authenticated
+local receipt covers the committed database generation. A retry with a
+matching receipt for the complete row merge opens the merged database
+directly and resumes at the unfinished SQL phase.
+
+If SQLite rolls back an unfinished transaction and the receipt no longer
+matches, Lab compares the retained rows with the verified parts and runs
+SQLite integrity checks on the committed indexes. A cold retry also takes
+that path. The duplicate-group summary is derived again when its generation
+needs verification. A damaged assembly is rebuilt from the parts. A stop
+inside an individual SQLite sort or the summary aggregation can repeat
+that operation. A sealed index can be published by rename on retry, and
+successful publication removes the part files.
+
+The producer fingerprint changes the index and dependent dedup keys.
+Verified normalized partitions remain reusable. A changed input starts
+a new index generation.
 
 Spans retain acquisition order and documents and views retain document-ID
 order. The emitter reads the original normalized payloads by reference. When
@@ -2906,7 +2914,7 @@ specific fault points. [#485](https://github.com/supernovae/model-lab/issues/485
 | Acquisition and transport cache | Published source snapshot, verified transport body or adapter-specific checkpoint. See [recovery by source adapter](#recovery-by-source-adapter). | Indexed Wikimedia retains committed planning and extraction groups. Eligible pinned archive and wiki bodies reuse their signed pin check. Partial archive and MediaWiki transfers reuse the available prefix when the server supports byte ranges. | On a 287 MiB Wikimedia shard, a stop after 128 planned members avoided 539.88 MiB of retry decompression. [#592](https://github.com/supernovae/model-lab/pull/592) |
 | Snapshot verification | Signed byte checks of eligible files in published snapshots, then a complete snapshot proof. | Reuse completed file hashes or a signed hash prefix for a large file. An explicit cold check reads the bytes again. | Historical Workshop cold pass, about 15 min for 33 snapshots and 108 GB. See [snapshot hash recovery measurements](#snapshot-hash-recovery-measurements). |
 | Native disk build, normalize | Receipted shard per source file with normalization-specific producer identity. | Verify completed shards and re-normalize unfinished files or shards with changed normalization inputs. | See [native normalization reuse measurements](#native-normalization-reuse-measurements). Historical Workshop normalize took about 25 min for the 6.7M-document workload. [#491](https://github.com/supernovae/model-lab/pull/491) |
-| Native disk build, index and dedup | Verified prepared-file groups and ranges, transactional compact index parts, duplicate-group windows, chain compression and ranked component windows, and final decision journals. Reviewed row admission uses indexed file and row numbers. | Repeat the unfinished index group or range, verify the merged prefix, and append missing parts. Final SQL index creation can repeat. Restore verified binary group links and repeat the unfinished window, which can include an oversized group. Apply a complete decision journal directly. Partial chain compression and ranked reduction can still reconstruct ordinal state. | See [native compact assembly recovery measurements](#native-compact-assembly-recovery-measurements), [chain compression](#native-chain-compression-measurements), [ranked reduction](#native-ranked-reduction-measurements), and [large duplicate groups](#native-large-duplicate-group-measurements). Historical Workshop indexing took about 30 min for roughly 13M rows. [#485](https://github.com/supernovae/model-lab/issues/485), [#450](https://github.com/supernovae/model-lab/issues/450) |
+| Native disk build, index and dedup | Verified prepared-file groups and ranges, transactional compact index parts and individual SQL indexes, duplicate-group windows, chain compression and ranked component windows, and final decision journals. Reviewed row admission uses indexed file and row numbers. | Repeat the unfinished index group, range, or SQL operation. Signed complete rows can bypass the compact part files. Restore verified binary group links and repeat the unfinished window, which can include an oversized group. Apply a complete decision journal directly. Partial chain compression and ranked reduction can still reconstruct ordinal state. | See [native compact assembly recovery measurements](#native-compact-assembly-recovery-measurements), [chain compression](#native-chain-compression-measurements), [ranked reduction](#native-ranked-reduction-measurements), and [large duplicate groups](#native-large-duplicate-group-measurements). Historical Workshop indexing took about 30 min for roughly 13M rows. [#485](https://github.com/supernovae/model-lab/issues/485), [#450](https://github.com/supernovae/model-lab/issues/450) |
 | Native disk build, views and publication | Verified span and view append boundaries at 25,000 input rows or 64 MiB, lineage and view measurement checkpoints, and a receipted census. Final publication by rename. | Verify the committed view prefix, reconstruct its digests and render the uncommitted tail. Reuse finished census work for matching inputs. The manifest hashes ancillary outputs and reuses the view checksums. A stop in the final lineage sort or measurement merge may repeat that step. | A 128 MiB tmpfs append fixture took 0.082 s with two commits and 0.071 s for prefix verification. [Native build census measurements](#native-build-census-measurements) cover the report phase. [#579](https://github.com/supernovae/model-lab/pull/579) |
 | Completed-preparation build | Authenticated admission and source renders, reusable row phases, view range checkpoints and a signed receipt before publication. | Reuse authenticated upstream phases after downstream changes. Repeat an unfinished phase. View recovery verifies the committed prefix and resumes from stored span and document cursors. Intact staged views can publish directly, and a renamed build can recover completion from the signed receipt. A partial emission retry can recopy the frozen control inputs. | See [completed-preparation input reuse measurements](#completed-preparation-input-reuse-measurements), [row phase measurements](#completed-preparation-row-phase-measurements) and [view recovery measurements](#completed-preparation-view-recovery-measurements). Production restart cost unmeasured. |
 | Freeze | Native staging rename and build tombstone, then the public release. Inline native freeze records a signed handoff after build verification. Completed preparation seals a retained release against its existing build. | Reuse the complete staged receipt or the unchanged verified build after its first rename. Other resumes can reuse eligible file and replay proofs. | See [staged freeze recovery measurements](#staged-freeze-recovery-measurements). [#501](https://github.com/supernovae/model-lab/pull/501) |
@@ -4349,8 +4357,36 @@ parts. The cold retry inside SQL index creation rolls back the interrupted
 transaction and redoes indexing over the complete merged rows. After the
 signed SQL index commit, a retry verifies all 13 parts and reuses the
 completed database. The receipt-backed halfway trials ranged from
-4.288 s to 5.469 s. Production and slower-storage wall time, scratch and
-I/O remain unmeasured.
+4.288 s to 5.469 s. These trials used the synthetic NVMe fixture.
+
+#### Retained native SQL index recovery
+
+The component replay used two verified FineMath normalized partitions
+from Workshop, with 209,360 documents and 1.92 GB of document and span
+files. It assigned the sample to one split to isolate native indexing.
+Each fault was a SIGKILL during SQLite's origin-index sort, after the
+two uniqueness indexes ran. The baseline at `0235c865` rolled them back
+with the interrupted index. The checkpointed retry kept both completed
+indexes and skipped every verified compact part.
+
+| Filesystem | Fresh time, baseline / checkpointed | Retry time | Logical retry reads | Logical retry writes |
+| --- | ---: | ---: | ---: | ---: |
+| NVMe ext4 | 10.74 / 10.45 s | 1.12 / 0.59 s | 396.69 / 93.47 MB | 109.13 / 47.82 MB |
+| Rotational ZFS | 12.76 / 13.22 s | 2.18 / 0.58 s | 396.68 / 93.47 MB | 109.13 / 47.82 MB |
+
+All ordered table digests matched, including the duplicate-group
+summary. Independent SQLite integrity checks passed. The timed phase
+excludes input authentication and the final stage receipt and rename.
+Each row represents one pair with filesystem caches left in place.
+
+In a separate trial, changing SQLite's `user_version` made the signed
+generation stale after SQL finalization. The retry verified the compact rows
+and all four indexes and regenerated the duplicate summary. Logical writes
+fell from about 190 MB to 45 kB on both filesystems. Logical reads rose
+from 320 MB to 1.04 GB during the exact row and index checks. Retry time
+fell from 2.77 to 1.26 s on NVMe and from 3.66 to 1.73 s on ZFS. This
+measures verification with cached pages. Media-cold I/O and full-scale
+duplicates remain open.
 
 ### Select families, screen duplicates, and build a schedule
 

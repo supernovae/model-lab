@@ -188,6 +188,59 @@ def test_a_build_killed_at_any_stage_resumes_without_redoing_earlier_stages(
                 "UPDATE documents SET span_offset=span_offset+1 WHERE rowid=1"
             )
             connection.commit()
+
+        def stop_after_two_indexes(store, receipt, payload, **kwargs):
+            saved = attest(store, receipt, payload, **kwargs)
+            if payload.get("kind") == "native-index-assembly" and payload["phase"] == 3:
+                assert saved
+                raise RuntimeError("interrupted after SQL indexes")
+            return saved
+
+        with monkeypatch.context() as fault:
+            fault.setattr(ProofStore, "publish", stop_after_two_indexes)
+            with pytest.raises(RuntimeError, match="after SQL indexes"):
+                lab.run("corpus", "build", project, "--offline")
+        assert not reference.exists()
+
+        def forbid_reopened_part(store, stage, *args, **kwargs):
+            assert stage != "index-group", "reopened parts of the signed complete merge"
+            return run_stage(store, stage, *args, **kwargs)
+
+        connect = native_index._index_connection
+        executed_indexes = []
+
+        def trace_index_creation(directory, **kwargs):
+            connection = connect(directory, **kwargs)
+            connection.set_trace_callback(
+                lambda sql: (
+                    executed_indexes.append(sql)
+                    if sql.startswith(("CREATE INDEX", "CREATE UNIQUE INDEX"))
+                    else None
+                )
+            )
+            return connection
+
+        def stop_with_finalized_index(*args, **kwargs):
+            raise OSError("interrupted after SQL finalization")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(native_index, "run_stage", forbid_reopened_part)
+            fault.setattr(native_index, "_index_connection", trace_index_creation)
+            fault.setattr(native_index, "group_counts", stop_with_finalized_index)
+            with pytest.raises(OSError, match="after SQL finalization"):
+                lab.run("corpus", "build", project, "--offline")
+        assert [sql.split(" ON ")[0] for sql in executed_indexes] == [
+            "CREATE INDEX origins_by_key",
+            "CREATE INDEX documents_source",
+        ]
+        with closing(sqlite3.connect(assembly / "index.sqlite")) as connection:
+            # The final summary must be derived again if its proof is stale.
+            connection.execute(
+                "INSERT INTO duplicate_groups VALUES ('normalized', ?, 2, 2, 0, 0, 0)",
+                (b"\xf1" * 32,),
+            )
+            connection.commit()
+
         publish = build_stages.StageStore._publish
 
         def stop_before_index_publish(store, staging, stage, key, inputs):
