@@ -296,6 +296,8 @@ def runtime_optimization_transition(
         ("runtime", "memory", "estimate_policy"),
         ("runtime", "memory", "activation_checkpointing", "enabled"),
         ("runtime", "memory", "activation_checkpointing", "strategy"),
+        ("runtime", "memory", "activation_checkpointing", "every_n_layers"),
+        ("model", "memory_prefetch_workers"),
         ("runtime", "compile_transformer_blocks"),
         ("runtime", "compile_dynamic_shapes"),
         ("runtime", "compile_output_head_loss"),
@@ -314,6 +316,13 @@ def runtime_optimization_transition(
             "activation_checkpointing",
             "strategy",
         ): "transformer_block",
+        (
+            "runtime",
+            "memory",
+            "activation_checkpointing",
+            "every_n_layers",
+        ): 1,
+        ("model", "memory_prefetch_workers"): 0,
         ("training", "matched_stories", "document_batching"): "separate",
         ("training", "matched_stories", "padding_multiple"): 128,
     }

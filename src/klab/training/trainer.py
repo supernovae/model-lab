@@ -10,6 +10,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import tempfile
 import time
 import uuid
 from collections import deque
@@ -395,15 +396,52 @@ def _snapshot(
     state = engine.export_training_state()
     weights = engine.export_weights()
     optimizer = state.optimizer
+    engram_nvme_fn = (
+        engine.snapshot_tiered_engram
+        if config.model.memory_storage == "tiered_nvme"
+        and hasattr(engine, "snapshot_tiered_engram")
+        else None
+    )
     if detach:
-        needed = _tensor_bytes(optimizer) + sum(
-            parameter.numel() * parameter.element_size()
-            for parameter in engine.model.state_dict().values()
+        already_detached = type(weights).__name__ == "GatheredWeightSource"
+        weight_copy_bytes = (
+            0
+            if already_detached
+            else sum(
+                parameter.numel() * parameter.element_size()
+                for parameter in engine.model.state_dict().values()
+            )
         )
+        needed = _tensor_bytes(optimizer) + weight_copy_bytes
         if psutil.virtual_memory().available < 1.5 * needed:
             return None
         weights = weights.detached()
         optimizer = _host_copy(optimizer)
+        if engram_nvme_fn is not None:
+            manager.root.mkdir(parents=True, exist_ok=True)
+            staged_nvme = Path(
+                tempfile.mkdtemp(prefix=f".nvme_stage_{step}.", dir=manager.root)
+            )
+            try:
+                staged_manifest = engram_nvme_fn(staged_nvme / "engram_nvme_snapshot")
+            except BaseException:
+                shutil.rmtree(staged_nvme, ignore_errors=True)
+                raise
+
+            def _commit_staged_nvme(
+                dest: Path,
+                staged_root: Path = staged_nvme,
+                manifest_payload: dict[str, object] | None = staged_manifest,
+            ) -> dict[str, object] | None:
+                try:
+                    src = staged_root / "engram_nvme_snapshot"
+                    if src.is_dir():
+                        src.replace(dest)
+                    return manifest_payload
+                finally:
+                    shutil.rmtree(staged_root, ignore_errors=True)
+
+            engram_nvme_fn = _commit_staged_nvme
     config_payload = config.model_dump(mode="json")
     return TrainingSnapshot(
         model={},
@@ -431,12 +469,7 @@ def _snapshot(
         cumulative_update_seconds=update_seconds,
         lineage_best=lineage_best,
         exposure=exposure,
-        engram_nvme_snapshot_fn=(
-            engine.snapshot_tiered_engram
-            if config.model.memory_storage == "tiered_nvme"
-            and hasattr(engine, "snapshot_tiered_engram")
-            else None
-        ),
+        engram_nvme_snapshot_fn=engram_nvme_fn,
     )
 
 

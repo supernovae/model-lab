@@ -342,9 +342,32 @@ with `added_tokens_decoder` marking special control tokens (`0..19` under
 `tokenizer_config.json` (supporting `tools`, `enable_thinking`, parallel
 `tool_calls`, and `tool` responses for `vllm serve --enable-auto-tool-choice --tool-call-parser hermes`),
 generation settings that stop at the template's end-of-turn token, and
-`klab_export.json` with the source checkpoint digest and file hashes. `--format`
+`klab_export.json` with the source checkpoint digest and file hashes. Pass
+`--default-system-prompt TEXT` (or set `dataset.default_system_prompt` in the
+run config) to embed a fallback system identity in `chat_template.jinja` that
+any caller-supplied `system` message cleanly overrides. Pass
+`--strip-sparse-memory` on a hybrid `ultramem_v2` / `ngram` checkpoint to export
+its pure dense trunk (`SwiGLU` + attention core). `--format`
 picks one of two layouts; without it, a run Llama can express exports as Llama
 and any other run as remote code.
+
+### Modular sparse-memory bundles
+
+Hybrid checkpoints (`ultramem_v2` Product-Key Memory and/or `ngram` Engram,
+including `tiered_nvme`) can detach and re-attach their sparse orbital memory
+independently of the dense trunk:
+
+```sh
+klab weights memory-export work/runs/hybrid exported/orbital-memory
+klab weights memory-attach work/runs/core exported/orbital-memory work/runs/reattached --reset-routers
+```
+
+`memory-export` seals `memory_bundle.json`, `memory.safetensors`, and (when
+`memory_storage: tiered_nvme`) the authenticated `engram_nvme_snapshot/`.
+`memory-attach` verifies `tokenizer_sha256` and backbone dimensions before
+producing a verified `weights_only` run directory; `--reset-routers` zeroes
+`val_expand` and `memory.output` so transplanted memory starts as an exact zero
+residual on an upgraded trunk.
 
 **`hf_llama_safetensors`** is for dense attention (grouped key/value heads
 included), dense SwiGLU feed-forward and no memory. The directory loads with

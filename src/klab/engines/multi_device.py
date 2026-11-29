@@ -166,20 +166,25 @@ def execute_replica_microbatches(
 
     from klab.model.engram_nvme import engram_prefetch_context
 
+    def _to_device_async(array: np.ndarray) -> torch.Tensor:
+        tensor = torch.from_numpy(array)
+        if device.type in {"cuda", "xpu"}:
+            try:
+                return tensor.pin_memory().to(device, non_blocking=True)
+            except RuntimeError:
+                return tensor.to(device)
+        return tensor.to(device)
+
     for index, (batch, chunk_valid, real) in enumerate(work):
         executed_microbatches += real
-        x = torch.from_numpy(batch.inputs).to(device)
-        y = torch.from_numpy(batch.targets).to(device)
+        x = _to_device_async(batch.inputs)
+        y = _to_device_async(batch.targets)
         addresses = (
             None
             if batch.byte_addresses is None
-            else torch.from_numpy(batch.byte_addresses).to(device)
+            else _to_device_async(batch.byte_addresses)
         )
-        role_ids = (
-            None
-            if batch.role_ids is None
-            else torch.from_numpy(batch.role_ids).to(device)
-        )
+        role_ids = None if batch.role_ids is None else _to_device_async(batch.role_ids)
         position_mask, position_count = microbatch_position_mask(
             batch, device, chunk_valid
         )

@@ -173,24 +173,47 @@ def _lookup_forward_impl(
         return out
 
     # Data-parallel memory parallelism (zero1 / zero2 / fsdp): each rank has a
-    # distinct microbatch of shape [N, H, K]. Gather compact indices/weights,
-    # look up against this rank's local shard, and reduce-scatter compact
-    # [W, N, value_dim] partials back to each rank's [N, value_dim] output.
+    # distinct microbatch of shape [N, H, K]. Pack indices + weights into one
+    # collective launch (int32 IDs when total_slots <= 2^31 - 1, preserving
+    # 0-ULP bit-identity across world sizes), look up against this rank's local
+    # shard, and reduce-scatter compact [W, N, value_dim] partials.
     world = pool.world_size
-    flat_ids = topk_ids.contiguous().reshape(-1)
     flat_weights = weights.float().contiguous().reshape(-1)
-    all_ids_flat = torch.empty(
-        world * flat_ids.numel(), dtype=flat_ids.dtype, device=flat_ids.device
-    )
-    all_weights_flat = torch.empty(
-        world * flat_weights.numel(),
-        dtype=flat_weights.dtype,
-        device=flat_weights.device,
-    )
-    dist.all_gather_into_tensor(all_ids_flat, flat_ids)
-    dist.all_gather_into_tensor(all_weights_flat, flat_weights)
-    all_ids = all_ids_flat.view(world, n_tokens, num_heads, top_k)
-    all_weights = all_weights_flat.view(world, n_tokens, num_heads, top_k)
+    if pool.total_slots <= 2_147_483_647:
+        flat_ids_f32 = (
+            topk_ids.to(torch.int32).contiguous().reshape(-1).view(torch.float32)
+        )
+        id_numel = flat_ids_f32.numel()
+        send_f32 = torch.cat((flat_ids_f32, flat_weights), dim=0)
+        recv_f32 = torch.empty(
+            world * send_f32.numel(), dtype=torch.float32, device=send_f32.device
+        )
+        dist.all_gather_into_tensor(recv_f32, send_f32)
+        recv_2d = recv_f32.view(world, -1)
+        all_ids = (
+            recv_2d[:, :id_numel]
+            .contiguous()
+            .view(torch.int32)
+            .to(topk_ids.dtype)
+            .view(world, n_tokens, num_heads, top_k)
+        )
+        all_weights = (
+            recv_2d[:, id_numel:].contiguous().view(world, n_tokens, num_heads, top_k)
+        )
+    else:
+        flat_ids = topk_ids.contiguous().reshape(-1)
+        all_ids_flat = torch.empty(
+            world * flat_ids.numel(), dtype=flat_ids.dtype, device=flat_ids.device
+        )
+        all_weights_flat = torch.empty(
+            world * flat_weights.numel(),
+            dtype=flat_weights.dtype,
+            device=flat_weights.device,
+        )
+        dist.all_gather_into_tensor(all_ids_flat, flat_ids)
+        dist.all_gather_into_tensor(all_weights_flat, flat_weights)
+        all_ids = all_ids_flat.view(world, n_tokens, num_heads, top_k)
+        all_weights = all_weights_flat.view(world, n_tokens, num_heads, top_k)
     in_shard = (all_ids >= shard_start) & (all_ids < shard_end)
     local_ids = torch.where(in_shard, all_ids - shard_start + 1, zero)
     gathered = functional.embedding(local_ids, values)
@@ -243,28 +266,58 @@ def _lookup_backward_impl(
         return grad_weights_local.to(weights.dtype)
 
     world = pool.world_size
-    flat_ids = topk_ids.contiguous().reshape(-1)
     flat_weights = weights.float().contiguous().reshape(-1)
     flat_grad_out = grad_out_f.reshape(-1)
-    all_ids_flat = torch.empty(
-        world * flat_ids.numel(), dtype=flat_ids.dtype, device=flat_ids.device
-    )
-    all_weights_flat = torch.empty(
-        world * flat_weights.numel(),
-        dtype=flat_weights.dtype,
-        device=flat_weights.device,
-    )
-    all_grad_out_flat = torch.empty(
-        world * flat_grad_out.numel(),
-        dtype=flat_grad_out.dtype,
-        device=flat_grad_out.device,
-    )
-    dist.all_gather_into_tensor(all_ids_flat, flat_ids)
-    dist.all_gather_into_tensor(all_weights_flat, flat_weights)
-    dist.all_gather_into_tensor(all_grad_out_flat, flat_grad_out)
-    all_ids = all_ids_flat.view(world, n_tokens, num_heads, top_k)
-    all_weights = all_weights_flat.view(world, n_tokens, num_heads, top_k)
-    all_grad_out = all_grad_out_flat.view(world, n_tokens, value_dim)
+    if pool.total_slots <= 2_147_483_647:
+        flat_ids_f32 = (
+            topk_ids.to(torch.int32).contiguous().reshape(-1).view(torch.float32)
+        )
+        id_numel = flat_ids_f32.numel()
+        w_numel = flat_weights.numel()
+        send_f32 = torch.cat((flat_ids_f32, flat_weights, flat_grad_out), dim=0)
+        recv_f32 = torch.empty(
+            world * send_f32.numel(), dtype=torch.float32, device=send_f32.device
+        )
+        dist.all_gather_into_tensor(recv_f32, send_f32)
+        recv_2d = recv_f32.view(world, -1)
+        all_ids = (
+            recv_2d[:, :id_numel]
+            .contiguous()
+            .view(torch.int32)
+            .to(topk_ids.dtype)
+            .view(world, n_tokens, num_heads, top_k)
+        )
+        all_weights = (
+            recv_2d[:, id_numel : id_numel + w_numel]
+            .contiguous()
+            .view(world, n_tokens, num_heads, top_k)
+        )
+        all_grad_out = (
+            recv_2d[:, id_numel + w_numel :]
+            .contiguous()
+            .view(world, n_tokens, value_dim)
+        )
+    else:
+        flat_ids = topk_ids.contiguous().reshape(-1)
+        all_ids_flat = torch.empty(
+            world * flat_ids.numel(), dtype=flat_ids.dtype, device=flat_ids.device
+        )
+        all_weights_flat = torch.empty(
+            world * flat_weights.numel(),
+            dtype=flat_weights.dtype,
+            device=flat_weights.device,
+        )
+        all_grad_out_flat = torch.empty(
+            world * flat_grad_out.numel(),
+            dtype=flat_grad_out.dtype,
+            device=flat_grad_out.device,
+        )
+        dist.all_gather_into_tensor(all_ids_flat, flat_ids)
+        dist.all_gather_into_tensor(all_weights_flat, flat_weights)
+        dist.all_gather_into_tensor(all_grad_out_flat, flat_grad_out)
+        all_ids = all_ids_flat.view(world, n_tokens, num_heads, top_k)
+        all_weights = all_weights_flat.view(world, n_tokens, num_heads, top_k)
+        all_grad_out = all_grad_out_flat.view(world, n_tokens, value_dim)
     in_shard = (all_ids >= shard_start) & (all_ids < shard_end)
     local_ids = torch.where(in_shard, all_ids - shard_start + 1, zero)
     gathered = functional.embedding(local_ids, values)
@@ -773,11 +826,13 @@ class UltraMemV2FFN(nn.Module):
         probs = topk_probs.detach().float().clamp_min(1e-12)
         entropy = -(probs * probs.log()).sum(dim=-1).mean()
         gate_rms = gate_act.detach().float().square().mean().clamp_min(1e-12).sqrt()
+        val_expand_rms = self.val_expand.weight.detach().float().square().mean().sqrt()
         self._last_metrics = {
             "active_row_fraction": active_fraction,
             "top1_slot_share": top1_share,
             "key_entropy": entropy,
             "gate_rms": gate_rms,
+            "val_expand_rms": val_expand_rms,
         }
 
     def metric_tensors(self) -> dict[str, Tensor]:

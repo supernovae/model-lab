@@ -218,13 +218,23 @@ def _unpack_tensor(value: Any) -> Any:
         and isinstance(value[1], str)
     ):
         array, dtype_name = value
-        tensor = torch.from_numpy(array.copy())
+        ready = (
+            array
+            if (array.flags.c_contiguous and array.flags.writeable)
+            else array.copy()
+        )
+        tensor = torch.from_numpy(ready)
         if dtype_name == "bfloat16":
             return tensor.view(torch.bfloat16)
         dtype = getattr(torch, dtype_name)
         return tensor.to(dtype)
     if isinstance(value, np.ndarray):
-        return torch.from_numpy(value.copy())
+        ready = (
+            value
+            if (value.flags.c_contiguous and value.flags.writeable)
+            else value.copy()
+        )
+        return torch.from_numpy(ready)
     return value
 
 
@@ -467,29 +477,45 @@ class ShardedRank:
         owned_grad_buf = torch.zeros(
             self._bucket_numel, dtype=param_dtype, device=self.device
         )
+        comm_whole: torch.Tensor | None = (
+            torch.empty(
+                self.world_size * self._bucket_numel,
+                dtype=param_dtype,
+                device=self.device,
+            )
+            if self.mode == "zero2" and self._bucket_numel > 0
+            else None
+        )
+        zero2_recv_scratch: torch.Tensor | None = (
+            torch.empty(self._bucket_numel, dtype=param_dtype, device=self.device)
+            if self.mode == "zero2" and self._bucket_numel > 0
+            else None
+        )
 
         def _reduce_microbatch_grads_zero2(
-            _index: int, _count: int, target_buf: torch.Tensor = owned_grad_buf
+            _index: int,
+            _count: int,
+            target_buf: torch.Tensor = owned_grad_buf,
+            comm_buf: torch.Tensor | None = comm_whole,
+            recv_buf: torch.Tensor | None = zero2_recv_scratch,
         ) -> None:
+            if self._bucket_numel == 0 or comm_buf is None or recv_buf is None:
+                return
+            comm_buf.zero_()
+            send_view = comm_buf.view(self.world_size, self._bucket_numel)
             for owner_rank in range(self.world_size):
-                items = self._rank_params[owner_rank]
-                owner_numel = sum(p.numel() for _, p in items)
-                if not owner_numel:
-                    continue
-                flat = torch.zeros(owner_numel, dtype=param_dtype, device=self.device)
                 offset = 0
-                for name, parameter in items:
+                for name, parameter in self._rank_params[owner_rank]:
                     n = parameter.numel()
                     if parameter.grad is not None:
                         local_has_grad[name_to_idx[name]] = 1
-                        flat[offset : offset + n].copy_(
+                        send_view[owner_rank, offset : offset + n].copy_(
                             parameter.grad.detach().to(param_dtype).reshape(-1)
                         )
                         parameter.grad = None
                     offset += n
-                dist.reduce(flat, dst=owner_rank, op=dist.ReduceOp.SUM)
-                if owner_rank == self.rank:
-                    target_buf[:owner_numel].add_(flat)
+            dist.reduce_scatter_tensor(recv_buf, comm_buf, op=dist.ReduceOp.SUM)
+            target_buf.add_(recv_buf)
 
         try:
             out = execute_replica_microbatches(
@@ -505,13 +531,14 @@ class ShardedRank:
                 else None,
                 prefetch_bundles=prefetch_bundles,
             )
-            if self.mode == "zero1":
-                send_grads = torch.zeros(
+            del zero2_recv_scratch
+            if self.mode == "zero1" and self._bucket_numel > 0:
+                comm_whole = torch.zeros(
                     self.world_size * self._bucket_numel,
                     dtype=param_dtype,
                     device=self.device,
                 )
-                send_view = send_grads.view(self.world_size, self._bucket_numel)
+                send_view = comm_whole.view(self.world_size, self._bucket_numel)
                 for owner_rank in range(self.world_size):
                     offset = 0
                     for name, parameter in self._rank_params[owner_rank]:
@@ -524,9 +551,9 @@ class ShardedRank:
                             parameter.grad = None
                         offset += n
                 dist.reduce_scatter_tensor(
-                    owned_grad_buf, send_grads, op=dist.ReduceOp.SUM
+                    owned_grad_buf, comm_whole, op=dist.ReduceOp.SUM
                 )
-                del send_view, send_grads
+                del send_view
 
             dist.all_reduce(local_has_grad, op=dist.ReduceOp.MAX)
             has_grad_host = local_has_grad.cpu().tolist()
@@ -548,7 +575,6 @@ class ShardedRank:
                     parameter.grad = grad
                     owned_grads.append(grad)
                 offset += n
-            del owned_grad_buf
 
             finite = out["losses_finite"].to(torch.int32).to(self.device)
             dist.all_reduce(finite, op=dist.ReduceOp.MIN)
@@ -584,32 +610,38 @@ class ShardedRank:
             _step_device_only_sparse(self.model, lr, update_index, config.seed)
             self.optimizer.zero_grad(set_to_none=True)
 
-            # Synchronize all updated weights in one all_gather per step.
-            send_weights = torch.zeros(
-                self._bucket_numel, dtype=param_dtype, device=self.device
-            )
-            offset = 0
-            for _, parameter in self._rank_params[self.rank]:
-                n = parameter.numel()
-                send_weights[offset : offset + n].copy_(parameter.detach().reshape(-1))
-                offset += n
-            recv_weights = torch.empty(
-                self.world_size * self._bucket_numel,
-                dtype=param_dtype,
-                device=self.device,
-            )
-            dist.all_gather_into_tensor(recv_weights, send_weights)
-            recv_view = recv_weights.view(self.world_size, self._bucket_numel)
-            with torch.no_grad():
-                for owner_rank in range(self.world_size):
-                    if owner_rank == self.rank:
-                        continue
-                    flat = recv_view[owner_rank]
-                    offset = 0
-                    for _, parameter in self._rank_params[owner_rank]:
-                        n = parameter.numel()
-                        parameter.copy_(flat[offset : offset + n].view_as(parameter))
-                        offset += n
+            # Synchronize all updated weights in one all_gather per step,
+            # reusing owned_grad_buf and comm_whole to avoid extra device allocations.
+            if self._bucket_numel > 0:
+                owned_grad_buf.zero_()
+                offset = 0
+                for _, parameter in self._rank_params[self.rank]:
+                    n = parameter.numel()
+                    owned_grad_buf[offset : offset + n].copy_(
+                        parameter.detach().reshape(-1)
+                    )
+                    offset += n
+                if comm_whole is None:
+                    comm_whole = torch.empty(
+                        self.world_size * self._bucket_numel,
+                        dtype=param_dtype,
+                        device=self.device,
+                    )
+                dist.all_gather_into_tensor(comm_whole, owned_grad_buf)
+                recv_view = comm_whole.view(self.world_size, self._bucket_numel)
+                with torch.no_grad():
+                    for owner_rank in range(self.world_size):
+                        if owner_rank == self.rank:
+                            continue
+                        flat = recv_view[owner_rank]
+                        offset = 0
+                        for _, parameter in self._rank_params[owner_rank]:
+                            n = parameter.numel()
+                            parameter.copy_(
+                                flat[offset : offset + n].view_as(parameter)
+                            )
+                            offset += n
+            del comm_whole, owned_grad_buf
 
             out["grad_norm"] = norm_value
             if is_tiered_worker:
@@ -1249,21 +1281,45 @@ class ShardGroup:
         ]
         if tiered_store is not None:
             # Rank 0 owns the single shared Zipfian Hot Cache + NVMe store and
-            # prefetches compact [U, memory_dim] bundles for all ranks' slices.
+            # prefetches compact [U, memory_dim] bundles across all ranks' slices
+            # in parallel across CPU worker threads.
+            all_padded_inputs: list[np.ndarray] = []
             for r in range(world):
                 padded_inputs = [b.inputs for b, _ in slices[r]]
                 while len(padded_inputs) < pad_to:
                     padded_inputs.append(template.inputs)
-                with EngramLookaheadPrefetcher(
-                    self.rank.model,
-                    tiered_store,
-                    padded_inputs,
-                    pin_memory=(r == 0 and self.device.type in {"cuda", "xpu"}),
-                    lookahead=self.config.model.memory_prefetch_lookahead,
-                ) as prefetcher:
-                    rank_bundles[r] = [
-                        prefetcher.get(i) for i in range(len(padded_inputs))
-                    ]
+                all_padded_inputs.extend(padded_inputs)
+            with EngramLookaheadPrefetcher(
+                self.rank.model,
+                tiered_store,
+                all_padded_inputs,
+                pin_memory=False,
+                lookahead=self.config.model.memory_prefetch_lookahead,
+                max_workers=self.config.model.memory_prefetch_workers,
+            ) as prefetcher:
+                all_bundles = [prefetcher.get(i) for i in range(len(all_padded_inputs))]
+            for r in range(world):
+                start_idx = r * pad_to
+                rank_slice = all_bundles[start_idx : start_idx + pad_to]
+                if r == 0 and self.device.type in {"cuda", "xpu"}:
+                    pinned_slice: list[dict[str, PortPrefetchBundle]] = []
+                    for port_map in rank_slice:
+                        pinned_port: dict[str, PortPrefetchBundle] = {}
+                        for pkey, bnd in port_map.items():
+                            try:
+                                pinned_port[pkey] = PortPrefetchBundle(
+                                    port_key=bnd.port_key,
+                                    unique_global_ids=bnd.unique_global_ids,
+                                    inverse_maps=bnd.inverse_maps.pin_memory(),
+                                    unique_vectors=bnd.unique_vectors.pin_memory(),
+                                    addresses=bnd.addresses,
+                                )
+                            except RuntimeError:
+                                pinned_port[pkey] = bnd
+                        pinned_slice.append(pinned_port)
+                    rank_bundles[r] = pinned_slice
+                else:
+                    rank_bundles[r] = rank_slice
         started = time.perf_counter()
         local, replies = self.run(
             "update",
@@ -1326,6 +1382,7 @@ class ShardGroup:
                 [b.inputs for b in held],
                 pin_memory=(self.device.type in {"cuda", "xpu"}),
                 lookahead=self.config.model.memory_prefetch_lookahead,
+                max_workers=self.config.model.memory_prefetch_workers,
             ) as prefetcher:
                 eval_bundles = [prefetcher.get(i) for i in range(len(held))]
             packed_eval_bundles = _pack_prefetch_bundles(eval_bundles)

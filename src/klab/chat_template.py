@@ -51,6 +51,9 @@ class ChatTemplate(BaseModel):
     separator: str = ""
     stop: tuple[str, ...] = Field(min_length=1)
     special_tokens: tuple[str, ...] = ()
+    default_system_prompt: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_patterns(self) -> ChatTemplate:
@@ -71,6 +74,11 @@ class ChatTemplate(BaseModel):
             not token.strip() for token in self.special_tokens
         ):
             raise ValueError("chat template special_tokens must be unique and nonblank")
+        if (
+            self.default_system_prompt is not None
+            and not self.default_system_prompt.strip()
+        ):
+            raise ValueError("chat template default_system_prompt must not be blank")
         return self
 
     @property
@@ -98,7 +106,8 @@ class ChatTemplate(BaseModel):
         """Render ``(role, content)`` turns and a new user message, ready for a reply."""
         if not message.strip():
             raise ValueError("chat message must not be blank")
-        parts = [self.message("system", system)] if system else []
+        effective_system = system if system is not None else self.default_system_prompt
+        parts = [self.message("system", effective_system)] if effective_system else []
         parts.extend(self.message(role, content) for role, content in history)
         parts.extend((self.message("user", message), self.generation_prompt))
         return self.separator.join(parts)
@@ -115,14 +124,33 @@ class ChatTemplate(BaseModel):
             if tokenizer.token_to_id(token) is None
         )
 
-    def to_jinja(self) -> str:
+    def to_jinja(self, *, default_system_prompt: str | None = None) -> str:
         """The same rendering as a Hugging Face ``chat_template`` string."""
+        effective_default = (
+            default_system_prompt
+            if default_system_prompt is not None
+            else self.default_system_prompt
+        )
         if self.name == "agentic_v1":
-            return agentic_v1_jinja_template()
+            return agentic_v1_jinja_template(default_system_prompt=effective_default)
 
         def literal(text: str) -> str:
             return "{{ " + json.dumps(text) + " }}" if text else ""
 
+        sys_before, sys_after = self.system.split(_SLOT)
+        default_prefix = (
+            "{%- set has_system = messages and messages[0]['role'] == 'system' -%}"
+            "{%- if not has_system -%}"
+            + literal(sys_before + effective_default.strip() + sys_after)
+            + (
+                "{%- if messages -%}" + literal(self.separator) + "{%- endif -%}"
+                if self.separator
+                else ""
+            )
+            + "{%- endif -%}"
+            if effective_default
+            else ""
+        )
         branches = []
         for index, role in enumerate(("system", "user", "assistant")):
             before, after = getattr(self, role).split(_SLOT)
@@ -132,7 +160,8 @@ class ChatTemplate(BaseModel):
                 f"{literal(before)}{{{{ message['content'] | trim }}}}{literal(after)}"
             )
         return (
-            "{%- for message in messages -%}"
+            default_prefix
+            + "{%- for message in messages -%}"
             + (
                 "{%- if not loop.first -%}" + literal(self.separator) + "{%- endif -%}"
                 if self.separator
@@ -146,7 +175,7 @@ class ChatTemplate(BaseModel):
         )
 
 
-def agentic_v1_jinja_template() -> str:
+def agentic_v1_jinja_template(*, default_system_prompt: str | None = None) -> str:
     """Drop-in Hugging Face / vLLM (hermes + XGrammar-2) Jinja2 chat template.
 
     Implements 2026 Interleaved Thinking retention and discrete thinking effort:
@@ -157,26 +186,46 @@ def agentic_v1_jinja_template() -> str:
       turns.
     - Supports top-level ``tools``, ``reasoning_effort``
       (``'none'|'low'|'med'|'high'`` -> ``<|effort_*|>``), ``enable_thinking``,
-      ``reasoning_content``, parallel ``tool_calls``, and ``tool`` responses.
+      ``reasoning_content``, parallel ``tool_calls``, ``tool`` responses, and an
+      optional ``default_system_prompt`` overridden cleanly by any caller-supplied
+      ``system`` message.
     """
+    if default_system_prompt is not None and default_system_prompt.strip():
+        sys_lit = json.dumps(default_system_prompt.strip())
+        system_header = (
+            f"{{%- set default_sys = {sys_lit} -%}}"
+            "{%- set has_system = messages and messages[0]['role'] == 'system' -%}"
+            "{%- set sys_text = (messages[0]['content'] | trim) if has_system else default_sys -%}"
+            "{%- if sys_text or tools -%}"
+            "<|im_start|>system{{ '\n' }}"
+            "{%- if sys_text -%}{{ sys_text }}{%- endif -%}"
+            "{%- if tools -%}"
+            "{%- if sys_text -%}{{ '\n' }}{%- endif -%}"
+            "<|tools_start|>{{ tools | tojson }}<|tools_end|>"
+            "{%- endif -%}"
+            "<|im_end|>{{ '\n' }}"
+            "{%- endif -%}"
+        )
+    else:
+        system_header = (
+            "{%- set has_system = messages and messages[0]['role'] == 'system' -%}"
+            "{%- if has_system or tools -%}"
+            "<|im_start|>system{{ '\n' }}"
+            "{%- if has_system -%}{{ messages[0]['content'] | trim }}{%- endif -%}"
+            "{%- if tools -%}"
+            "{%- if has_system -%}{{ '\n' }}{%- endif -%}"
+            "<|tools_start|>{{ tools | tojson }}<|tools_end|>"
+            "{%- endif -%}"
+            "<|im_end|>{{ '\n' }}"
+            "{%- endif -%}"
+        )
     return (
         "{%- set ns = namespace(last_user_idx=-1) -%}"
         "{%- for message in messages -%}"
         "{%- if message['role'] == 'user' -%}"
         "{%- set ns.last_user_idx = loop.index0 -%}"
         "{%- endif -%}"
-        "{%- endfor -%}"
-        "{%- set has_system = messages and messages[0]['role'] == 'system' -%}"
-        "{%- if has_system or tools -%}"
-        "<|im_start|>system{{ '\n' }}"
-        "{%- if has_system -%}{{ messages[0]['content'] | trim }}{%- endif -%}"
-        "{%- if tools -%}"
-        "{%- if has_system -%}{{ '\n' }}{%- endif -%}"
-        "<|tools_start|>{{ tools | tojson }}<|tools_end|>"
-        "{%- endif -%}"
-        "<|im_end|>{{ '\n' }}"
-        "{%- endif -%}"
-        "{%- for message in messages -%}"
+        "{%- endfor -%}" + system_header + "{%- for message in messages -%}"
         "{%- if loop.first and message['role'] == 'system' -%}"
         "{%- elif message['role'] == 'user' -%}"
         "<|im_start|>user{{ '\n' }}{{ message['content'] | trim }}<|im_end|>{{ '\n' }}"
