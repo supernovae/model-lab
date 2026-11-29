@@ -741,6 +741,12 @@ splits.
 - **Output.** The splits YAML points to a digest-named
   `assignments-DIGEST.jsonl` companion; keep the two together. Exact content
   that would cross splits, or a family spanning strata, is refused.
+- **Bundle reads.** The loader validates the same split YAML bytes it parses.
+  Both freeze routes hand the checked assignment and candidate digests
+  forward to the next command. Receipt-backed loads reuse those digests
+  for unchanged generations. An unsigned or changed member is read and
+  checked against its expected digest. Assignment lookup checks the digest
+  while parsing the ordered rows.
 - **Interrupted?** Repeat the identical command with `--recover`. It
   revalidates inputs and every existing member, then publishes only what is
   missing; a conflicting file stops it.
@@ -756,6 +762,15 @@ from 747.47 MB to 138.72 MB and the operation database from 512.11 MB to
 against #652. The family, stratum and content binding digests matched.
 This comparison excludes cold verification, reordered inventories and
 production storage.
+
+Two warm NVMe pairs loaded a frozen bundle with 2 million synthetic
+assignments (198 MB) and the retained 4.88 GB Workshop family inventory
+as the candidate fixture. With the member digests already signed, logical
+reads fell from 403.03 MB to 0.34 MB. Time fell from 324–326 ms to
+37–38 ms. One explicit cold load per implementation read 5.286 → 5.082 GB
+and took 2.451 → 2.260 s. These were logical reads from cached pages.
+Every load returned the same split declaration and assignment digest.
+The trial isolates project loading from split production and native joins.
 
 ## Build and freeze
 
@@ -3262,6 +3277,38 @@ read the same number of bytes.
 The shared verifier-source update refreshes affected receipts on next use.
 The completed-preparation producer key and prepared-cache identity match
 the previous revision, so their existing payloads remain selectable.
+
+##### Snapshot receipts across builder edits
+
+Frozen-split verification lives with its input parser. The standalone
+snapshot authority follows that check without importing split generation,
+build emission or completed-preparation publication. Inventory completion
+has its own dependency closure for row validation, normalization, rights
+and inventory writing. It still requires signed execution and current
+input and output generations.
+
+On the same retained NVMe snapshots, a simulated edit to split generation
+and the two build emitters expired the prior snapshot receipt. The new
+authority retained it. The trials changed only the source read by the
+authority calculation. Each row is a paired comparison with cached pages
+and unchanged snapshot IDs.
+
+| Snapshot | Logical reads after edit, prior → current | Wall time |
+| --- | ---: | ---: |
+| Git documentation, 3,812 files | 30.15 → 3.34 MB | 1.030 → 0.417 s |
+| 4.06 GB row shard | 674.69 → 447.24 MB | 1.671 → 1.379 s |
+
+The shard still opens its 223 MB manifest through the bounded metadata
+store. The first refresh under the new snapshot authority used the existing
+member byte receipt. It read 672.87 MB for the shard and 28.33 MB for Git.
+The snapshot scope fell from 88 to 40 modules. Exact file, inventory hash
+and prepared-data authorities match the prior revision.
+
+The new split loader advances the native normalization and index producer
+keys, and dependent build work follows the new inputs. Existing published
+payloads keep their content identities. Other Corpus semantic receipts
+refresh on first use. An inventory completion with the former dependency
+scope needs current producer evidence for reuse.
 
 #### Inventory hash recovery measurements
 

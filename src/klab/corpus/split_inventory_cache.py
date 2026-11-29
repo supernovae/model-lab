@@ -12,6 +12,7 @@ from klab.corpus.admission_inspection_cache import (
 )
 from klab.corpus.project import source_declaration_payload
 from klab.training.manifest import sha256_file
+from klab.verifier_authority import NOT_VERIFICATION, local_import_closure
 
 
 class InventoryCache(InspectionCache):
@@ -24,16 +25,20 @@ class InventoryCache(InspectionCache):
             try:
                 self.authority = {
                     "corpus": self.authority["corpus"],
+                    # Inventory production also validates rows, normalizes text
+                    # and applies rights. Snapshot verification alone cannot
+                    # authorize a cached result for any of those operations.
                     "inventory": {
-                        name: sha256_file(Path(__file__).with_name(name))
-                        for name in (
-                            "split_inventory.py",
-                            "split_inventory_cache.py",
-                            "split_inventory_adoption.py",
-                        )
+                        name.removeprefix("corpus.").replace(".", "/") + ".py": digest
+                        for name, digest in local_import_closure(
+                            ("corpus.split_inventory",),
+                            within="corpus",
+                            exclude=NOT_VERIFICATION,
+                        ).items()
+                        if name not in self.authority["corpus"]["modules"]
                     },
                 }
-            except OSError:
+            except OSError, ValueError, SyntaxError:
                 self.proofs = None
                 self._unavailable("inventory_authority_unavailable")
 

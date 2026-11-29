@@ -12,7 +12,7 @@ from collections.abc import Callable
 from contextlib import closing
 from itertools import zip_longest
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from uuid import uuid4
 
 import yaml
@@ -40,6 +40,7 @@ from klab.corpus.release import ReleaseReader, open_release
 from klab.corpus.release_verify import current_settings, verification_settings
 from klab.corpus.rights import verify_record_admission
 from klab.corpus.row_index import RowIndex, ValueMap
+from klab.corpus.split_bundle import FROZEN_SPLIT_MARKER, load_split_bundle
 from klab.corpus.split_inventory import write_split_inventory
 from klab.corpus.split_inventory_cache import InventoryCache, verified_inventory
 from klab.data.verification import HashingWriter
@@ -48,7 +49,6 @@ from klab.training.manifest import sha256_file
 from klab.verification_proofs import artifact_fingerprint, verification_options
 
 _WEIGHTS = (8, 1, 1)
-_FREEZE_MARKER = b"# klab frozen split bundle; requires matching receipt\n"
 
 
 def _sync_parents(path: Path, root: Path) -> None:
@@ -62,64 +62,6 @@ def _sync_parents(path: Path, root: Path) -> None:
         if path == root:
             break
         path = path.parent
-
-
-def verify_split_bundle(
-    output: Path, *, required: bool = True
-) -> dict[str, Any] | None:
-    """Check the bundle without changing its published members."""
-    candidate = output.with_name(output.stem + ".family-candidates.jsonl")
-    receipt_path = output.with_name(output.stem + ".receipt.json")
-    try:
-        with output.open("rb") as stream:
-            payload = stream.read(4 * 1024**2 + 1)
-        if len(payload) > 4 * 1024**2:
-            raise ValueError("split declaration header byte cap exceeded")
-        if not required and not (
-            payload.startswith(_FREEZE_MARKER)
-            or candidate.exists()
-            or candidate.is_symlink()
-            or receipt_path.exists()
-            or receipt_path.is_symlink()
-        ):
-            return None
-        if any(
-            path.is_symlink() or not path.is_file()
-            for path in (output, candidate, receipt_path)
-        ):
-            raise ValueError("missing or nonregular bundle member")
-        with receipt_path.open("rb") as stream:
-            receipt_bytes = stream.read(4 * 1024**2 + 1)
-        if len(receipt_bytes) > 4 * 1024**2:
-            raise ValueError("split receipt header byte cap exceeded")
-        receipt = json.loads(receipt_bytes)
-        if (
-            not isinstance(receipt, dict)
-            or not {
-                "schema_version",
-                "split_sha256",
-                "family_candidate_sha256",
-                "inventory_sha256",
-                "admission_sha256",
-                "cluster_sha256",
-                "family_counts",
-            }.issubset(receipt)
-            or receipt.get("schema_version") != 1
-            or receipt.get("split_sha256") != hashlib.sha256(payload).hexdigest()
-            or receipt.get("family_candidate_sha256") != inventory_digest(candidate)
-        ):
-            raise ValueError("receipt digest mismatch")
-    except (OSError, ValueError) as exc:
-        raise ValueError("incomplete or mismatched frozen split bundle") from exc
-    from klab.corpus.project import SplitDeclaration
-    from klab.corpus.split_assignments import assignment_path
-
-    declaration = SplitDeclaration.model_validate(yaml.safe_load(payload))
-    if declaration.assignment_file is not None:
-        assignment_path(
-            output.parent, declaration.assignment_file.model_dump(mode="json")
-        )
-    return receipt
 
 
 def _split_weights(value: object) -> tuple[int, int, int]:
@@ -148,14 +90,15 @@ def _counts(
     return floors[0], floors[1], floors[2]
 
 
-def _publish_new(
+def publish_frozen_file(
     path: Path,
     data: bytes | Path,
     *,
     work_root: Path | None = None,
     before_publish: Callable[[], None] | None = None,
-    family_sha256: str | None = None,
+    expected_sha256: str | None = None,
 ) -> None:
+    """Publish a frozen member once and retain its checked byte digest."""
     sync_root = work_root
     if sync_root is None:
         # Standalone family-inventory publication: persist every directory we
@@ -171,32 +114,30 @@ def _publish_new(
         temporary = Path(stream.name)
         try:
             if isinstance(data, Path):
-                hashes = HashingWriter(stream) if family_sha256 is not None else None
+                hashes = HashingWriter(stream) if expected_sha256 is not None else None
                 with data.open("rb") as source:
                     shutil.copyfileobj(source, hashes if hashes is not None else stream)
-                if hashes is not None and hashes.digest.hexdigest() != family_sha256:
-                    raise ValueError(
-                        "family inventory digest differs before publication"
-                    )
+                if hashes is not None and hashes.digest.hexdigest() != expected_sha256:
+                    raise ValueError("frozen file digest differs before publication")
             else:
-                if family_sha256 is not None:
-                    raise TypeError("family digest requires a file payload")
+                if expected_sha256 is not None:
+                    raise TypeError("frozen file digest requires a file payload")
                 stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
             if before_publish is not None:
                 before_publish()
             generation = (
-                artifact_fingerprint(stream.fileno()) if family_sha256 else None
+                artifact_fingerprint(stream.fileno()) if expected_sha256 else None
             )
             os.link(temporary, path)
             _sync_parents(path.parent, sync_root)
         finally:
             temporary.unlink(missing_ok=True)
-        if family_sha256 is not None:
+        if expected_sha256 is not None:
             assert generation is not None
             record_published_inventory(
-                path.resolve(), family_sha256, generation, stream.fileno()
+                path.resolve(), expected_sha256, generation, stream.fileno()
             )
 
 
@@ -584,14 +525,15 @@ def _freeze_splits(
         )
     assignment_payload = temporary / ("assignments-" + uuid4().hex)
     with assignment_payload.open("xb") as stream:
+        assignments_writer = HashingWriter(stream)
         for document_id in assignments:
-            stream.write(
+            assignments_writer.write(
                 canonical_json(
                     {"document_id": document_id, "split": assignments[document_id]}
                 )
                 + b"\n"
             )
-    assignment_digest = sha256_file(assignment_payload)
+    assignment_digest = assignments_writer.digest.hexdigest()
     assignment_output = output.parent / ("assignments-" + assignment_digest + ".jsonl")
     declaration = {
         "schema_version": 1,
@@ -605,16 +547,17 @@ def _freeze_splits(
         declaration["family_fields_by_source"] = {
             source_id: list(fields) for source_id, fields in sorted(overrides.items())
         }
-    payload = _FREEZE_MARKER + yaml.safe_dump(declaration, sort_keys=False).encode(
+    payload = FROZEN_SPLIT_MARKER + yaml.safe_dump(declaration, sort_keys=False).encode(
         "utf-8"
     )
     family_payload = temporary / ("families-" + uuid4().hex)
     with family_payload.open("xb") as stream:
+        families_writer = HashingWriter(stream)
         for row in inventory.ordered_values():
             document_id = row["document_id"]
             if document_id in qualified_family:
                 stratum, family = qualified_family[document_id]
-                stream.write(
+                families_writer.write(
                     canonical_json(
                         {
                             "document_id": document_id,
@@ -635,7 +578,7 @@ def _freeze_splits(
     receipt = {
         "schema_version": 1,
         "split_sha256": hashlib.sha256(payload).hexdigest(),
-        "family_candidate_sha256": sha256_file(family_payload),
+        "family_candidate_sha256": families_writer.digest.hexdigest(),
         "inventory_sha256": report["sha256"],
         "admission_sha256": reference.sha256,
         "cluster_sha256": clusters_sha256,
@@ -664,16 +607,18 @@ def _freeze_splits(
         (output, payload),
         (receipt_path, canonical_json(receipt) + b"\n"),
     )
+    expected_digests = {
+        candidate_path: receipt["family_candidate_sha256"],
+        assignment_output: assignment_digest,
+    }
     # Validate every existing member before publishing anything, including receipt.
     for path, expected in members:
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise ValueError(f"conflicting frozen split evidence: {path}")
         if not path.exists():
             continue
-        if path == candidate_path:
-            matches = inventory_digest(path) == receipt["family_candidate_sha256"]
-        elif path == assignment_output:
-            matches = sha256_file(path) == assignment_digest
+        if path in expected_digests:
+            matches = inventory_digest(path) == expected_digests[path]
         else:
             matches = path.read_bytes() == expected
         if not matches:
@@ -693,19 +638,17 @@ def _freeze_splits(
                 os.fsync(stream.fileno())
             _sync_parents(path.parent, root)
             continue
-        _publish_new(
+        publish_frozen_file(
             path,
             expected,
             work_root=root,
-            family_sha256=receipt["family_candidate_sha256"]
-            if path == candidate_path
-            else None,
+            expected_sha256=expected_digests.get(path),
         )
-    verify_split_bundle(output)
+    load_split_bundle(output)
     return {
         "schema_version": 1,
         "output": str(output),
-        "sha256": sha256_file(output),
+        "sha256": receipt["split_sha256"],
         "inventory_sha256": report["sha256"],
         "admission_sha256": reference.sha256,
         "cluster_sha256": clusters_sha256,
@@ -738,7 +681,8 @@ def _finalize_family_inventory(
     )
     receipt_path = frozen_splits.with_name(frozen_splits.stem + ".receipt.json")
     dependencies = capture([documents, candidate_path, frozen_splits, receipt_path])
-    receipt = cast(dict[str, Any], verify_split_bundle(frozen_splits))
+    _, receipt = load_split_bundle(frozen_splits)
+    assert receipt is not None
     if manifest["build_identity"]["split"] != yaml.safe_load(
         frozen_splits.read_text(encoding="utf-8")
     ):
@@ -934,11 +878,11 @@ def _finalize_verified_inventory(
             unchanged(dependencies)
             release.require_unchanged()
 
-        _publish_new(
+        publish_frozen_file(
             output,
             release.member("family-inventory.jsonl"),
             before_publish=before_publish,
-            family_sha256=manifest["files"]["family-inventory.jsonl"]["sha256"],
+            expected_sha256=manifest["files"]["family-inventory.jsonl"]["sha256"],
         )
         return {
             "schema_version": 1,

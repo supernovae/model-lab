@@ -1418,17 +1418,10 @@ def load_project(path: Path | str, *, verify_inputs: bool = True) -> Project:
 
     for transform in transforms:
         check_inputs(transform.id)
-    from klab.corpus.split_freeze import verify_split_bundle
+    from klab.corpus.split_bundle import load_split_bundle
 
     split_path = project_path(root, config.splits)
-    verify_split_bundle(split_path, required=False)
-    splits = SplitDeclaration.model_validate(_yaml(split_path))
-    if splits.assignment_file is not None:
-        from klab.corpus.split_assignments import assignment_path
-
-        assignment_path(
-            split_path.parent, splits.assignment_file.model_dump(mode="json")
-        )
+    splits, _ = load_split_bundle(split_path, required=False)
     release = ReleaseDeclaration.model_validate(
         _yaml(project_path(root, config.release))
     )

@@ -18,8 +18,11 @@ from klab.corpus.mixture_index import MixtureIndex
 from klab.corpus.project import SplitDeclaration
 from klab.corpus.release import ReleaseReader
 from klab.corpus.release_receipt import fingerprint
+from klab.corpus.release_verify import verification_settings
+from klab.corpus.split_bundle import load_split_bundle
 from klab.corpus.view_checkpoints import ViewCheckpoints
 from klab.training.manifest import sha256_file
+from klab.verification_proofs import verification_options
 
 
 def _verified_documents(monkeypatch, release, *, split=None):
@@ -152,7 +155,32 @@ def test_freeze_splits_is_deterministic_and_validates_integer_family_counts(
     project, inventory, clusters, rows, _ = _fixture(tmp_path, monkeypatch)
     first = tmp_path / "splits-first.yaml"
     second = tmp_path / "splits-second.yaml"
-    report = split_freeze.freeze_splits(project, tmp_path, inventory, clusters, first)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    with verification_settings(**verification_options(tmp_path)):
+        report = split_freeze.freeze_splits(
+            project, tmp_path, inventory, clusters, first
+        )
+        reference = yaml.safe_load(first.read_bytes())["assignment_file"]
+        assignment = first.with_name(f"assignments-{reference['sha256']}.jsonl")
+        family = Path(report["family_candidates"])
+        raw = assignment.read_bytes()
+        open_file = Path.open
+
+        def forbid_payload_read(path, *args, **kwargs):
+            if path in (assignment, family):
+                pytest.fail(f"reread a published split member: {path}")
+            return open_file(path, *args, **kwargs)
+
+        with monkeypatch.context() as reuse:
+            reuse.setattr(Path, "open", forbid_payload_read)
+            frozen, receipt = load_split_bundle(first)
+        assert frozen.assignment_file.rows == len(rows)
+        assert receipt["split_sha256"] == report["sha256"]
+        # A retained receipt must refuse an in-place edit even at the same size.
+        assignment.write_bytes(b"[" + raw[1:])
+        with pytest.raises(ValueError, match="split assignment digest mismatch"):
+            load_split_bundle(first)
+        assignment.write_bytes(raw)
     split_freeze.freeze_splits(project, tmp_path, inventory, clusters, second)
     assert first.read_bytes() == second.read_bytes()
     declaration = yaml.safe_load(first.read_text())

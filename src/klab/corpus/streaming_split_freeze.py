@@ -474,11 +474,10 @@ def freeze_completed_preparation(
     project, work_root, inventory_path, clusters_path, output, *, recover=False
 ):
     from klab.corpus.admission_inspection_cache import capture, unchanged
+    from klab.corpus.split_bundle import FROZEN_SPLIT_MARKER, load_split_bundle
     from klab.corpus.split_freeze import (
-        _FREEZE_MARKER,
-        _publish_new,
         _split_inputs,
-        verify_split_bundle,
+        publish_frozen_file,
     )
 
     # Prior release assignments remain immutable anchors for an extension.
@@ -633,7 +632,9 @@ def freeze_completed_preparation(
         declaration["family_fields_by_source"] = {
             key: list(value) for key, value in sorted(overrides.items())
         }
-    payload = _FREEZE_MARKER + yaml.safe_dump(declaration, sort_keys=False).encode()
+    payload = (
+        FROZEN_SPLIT_MARKER + yaml.safe_dump(declaration, sort_keys=False).encode()
+    )
     reuse_evidence = {
         **adopted.provenance,
         "source_validation": "This invocation reuses completed producer evidence; acquisition/snapshot verification and detailed row/file admission verification were not rerun.",
@@ -673,15 +674,17 @@ def freeze_completed_preparation(
         (output, payload),
         (receipt_path, canonical_json(receipt) + b"\n"),
     ]
+    expected_digests = {
+        candidate_path: candidates["sha256"],
+        assignment_path: assignment["sha256"],
+    }
     for target, value in members:
         if target.is_symlink() or (target.exists() and not target.is_file()):
             raise ValueError("conflicting frozen split publication")
         if not target.exists():
             continue
-        if target == candidate_path:
-            matches = inventory_digest(target) == candidates["sha256"]
-        elif target == assignment_path:
-            matches = sha256_file(target) == assignment["sha256"]
+        if target in expected_digests:
+            matches = inventory_digest(target) == expected_digests[target]
         else:
             matches = target.read_bytes() == value
         if not matches:
@@ -695,19 +698,17 @@ def freeze_completed_preparation(
     )
     for target, value in members:
         if not target.exists():
-            _publish_new(
+            publish_frozen_file(
                 target,
                 value,
                 work_root=root,
-                family_sha256=candidates["sha256"]
-                if target == candidate_path
-                else None,
+                expected_sha256=expected_digests.get(target),
             )
-    verify_split_bundle(output)
+    load_split_bundle(output)
     return {
         "schema_version": 1,
         "output": str(output),
-        "sha256": sha256_file(output),
+        "sha256": receipt["split_sha256"],
         "inventory_sha256": clusters["inventory_sha256"],
         "admission_sha256": reference.sha256,
         "cluster_sha256": cluster_sha,
