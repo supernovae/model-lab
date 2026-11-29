@@ -448,10 +448,30 @@ def _print_levers(levers: dict[str, Any]) -> None:
 
 
 def _runtime_status(args: argparse.Namespace) -> None:
-    run_id = args.run_id
-    records = ExperimentStore.get_runtime_progress_records(
-        Path(args.runs_dir), run_id, limit=args.limit
+    from klab.runtime_advisories import (
+        inspect_phase_status_target,
+        make_advisory,
+        render_runtime_status_text,
     )
+
+    run_id = args.run_id
+    runs_root = Path(args.runs_dir)
+    records = ExperimentStore.get_runtime_progress_records(
+        runs_root, run_id, limit=args.limit
+    )
+    if not records:
+        phase_status = inspect_phase_status_target(Path(run_id))
+        if phase_status is None and (runs_root / run_id).exists():
+            phase_status = inspect_phase_status_target(runs_root / run_id)
+        if phase_status is not None:
+            if args.json:
+                print(
+                    json.dumps(phase_status, indent=2, sort_keys=True, allow_nan=False)
+                )
+            else:
+                print(render_runtime_status_text(phase_status))
+            return
+
     latest_record = next(
         (item for item in reversed(records) if item["kind"] == "runtime_progress"),
         None,
@@ -469,6 +489,8 @@ def _runtime_status(args: argparse.Namespace) -> None:
     final_payload = final_record.get("payload") if final_record is not None else None
     final_observed = dict(final_payload) if isinstance(final_payload, dict) else None
     snapshot_age_seconds: float | None = None
+    telemetry_summary: dict[str, object] | None = None
+    advisories: list[dict[str, object]] = []
     if latest is not None:
         try:
             observed = datetime.fromisoformat(str(latest["observed_at_utc"]))
@@ -479,9 +501,35 @@ def _runtime_status(args: argparse.Namespace) -> None:
             )
         except KeyError, TypeError, ValueError:
             snapshot_age_seconds = None
+        derived = latest.get("derived")
+        derived_record = dict(derived) if isinstance(derived, dict) else {}
+        raw_tel = derived_record.get("telemetry_summary")
+        if isinstance(raw_tel, dict):
+            telemetry_summary = dict(raw_tel)
+        raw_adv = derived_record.get("advisories")
+        if isinstance(raw_adv, list):
+            advisories = [dict(item) for item in raw_adv if isinstance(item, dict)]
+        if (
+            telemetry_summary is None
+            and (runs_root / run_id / "progress.json").is_file()
+        ):
+            try:
+                disk_prog = json.loads(
+                    (runs_root / run_id / "progress.json").read_text(encoding="utf-8")
+                )
+                rf = disk_prog.get("runtime_forecast")
+                if isinstance(rf, dict):
+                    if isinstance(rf.get("telemetry_summary"), dict):
+                        telemetry_summary = dict(rf["telemetry_summary"])
+                    if not advisories and isinstance(rf.get("advisories"), list):
+                        advisories = [
+                            dict(item)
+                            for item in rf["advisories"]
+                            if isinstance(item, dict)
+                        ]
+            except OSError, ValueError:
+                pass
         if snapshot_age_seconds is not None:
-            derived = latest.get("derived")
-            derived_record = dict(derived) if isinstance(derived, dict) else {}
             live_value = derived_record.get("live")
             live = dict(live_value) if isinstance(live_value, dict) else {}
             last_progress_age = live.get("last_meaningful_progress_age_seconds")
@@ -528,6 +576,23 @@ def _runtime_status(args: argparse.Namespace) -> None:
                 derived_record["live"] = live
                 latest["derived"] = derived_record
                 latest["state"] = "NO_PROGRESS"
+                advisories.append(
+                    make_advisory(
+                        "stale_heartbeat",
+                        severity="warn",
+                        metric="last_meaningful_progress_age_seconds",
+                        observed=progress_age,
+                        threshold=float(stall_after),
+                        summary=(
+                            f"Run had not recorded progress for {progress_age:.0f}s "
+                            f"(>= {float(stall_after):.0f}s); state transitioned to NO_PROGRESS."
+                        ),
+                        recommended_action=(
+                            "Confirm whether the training process is alive before treating "
+                            "a stored 'running' status as active."
+                        ),
+                    )
+                )
     result = {
         "schema_version": 1,
         "run_id": run_id,
@@ -538,11 +603,16 @@ def _runtime_status(args: argparse.Namespace) -> None:
         if latest_record is not None or final_record is not None
         else "no runtime records are available for this run",
         "snapshot_age_seconds": snapshot_age_seconds,
+        "telemetry_summary": telemetry_summary,
+        "advisories": advisories,
         "latest": latest,
         "final_observed": final_observed,
         "records": records,
     }
-    print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
+    else:
+        print(render_runtime_status_text(result))
 
 
 def _runtime_attention(args: argparse.Namespace) -> None:
@@ -2959,11 +3029,18 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         epilog="Manage machine-local environments with klab runtime env --help (Torch-free).",
     )
     runtime_commands = runtime.add_subparsers(dest="runtime_command", required=True)
-    runtime_status = runtime_commands.add_parser("status")
-    runtime_status.add_argument("run_id")
+    runtime_status = runtime_commands.add_parser(
+        "status",
+        description="Inspect live operational status, ETA, and advisories for a run ID "
+        "or a phase output/status path.",
+    )
+    runtime_status.add_argument(
+        "run_id",
+        help="ExperimentStore run ID, run/phase directory, or .status.json file",
+    )
     runtime_status.add_argument("--runs-dir", default=runs_dir_default)
     runtime_status.add_argument("--limit", type=int, default=50)
-    runtime_status.add_argument("--json", action="store_true", required=True)
+    runtime_status.add_argument("--json", action="store_true")
     runtime_status.set_defaults(handler=_runtime_status)
     runtime_probe = runtime_commands.add_parser("probe")
     runtime_probe.add_argument("profile", help="Strict runtime profile YAML")

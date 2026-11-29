@@ -351,8 +351,20 @@ For CUDA, copy the config and change `runtime.backend`.
 klab inspect CONFIG --estimate-runtime --json
 klab stage CONFIG --through warmup --output "$WORK/stages/forecast"
 klab train CONFIG --runs-dir "$WORK/runs" --stage-bundle "$WORK/stages/forecast"
+klab runtime status RUN_ID --runs-dir "$WORK/runs"
 klab runtime status RUN_ID --runs-dir "$WORK/runs" --json
+klab runtime status "$WORK/stages/.forecast.status.json" --json
 ```
+
+`runtime status` accepts an `ExperimentStore` run ID or a direct run/phase path
+(`progress.json` or `.OUTPUT.status.json` beside `stage`, `score-rho1`,
+`engram-sizing` or `distill-rsd` outputs). Without
+`--json` it prints a concise operational summary; with `--json` it emits the
+full `schema_version: 1` envelope including `telemetry_summary` and structured
+`advisories` (`warn` health alerts and `pivot` checkpoints such as validation
+plateaus, WSD branch milestones or sparse-memory co-adaptation checks). When an
+active phase stops updating past the stall threshold, `runtime status` marks it
+`NO_PROGRESS`, withdraws the ETA and emits a `stale_heartbeat` warning.
 
 Lab keeps four records apart:
 

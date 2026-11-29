@@ -21,13 +21,17 @@ import math
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 
 from klab.canonical import canonical_digest, canonical_json
+from klab.progress import ProgressReporter
+from klab.runtime_advisories import phase_status_path_for_output, write_phase_status
 from klab.training.manifest import sha256_file
 
 RHO1_FORMAT_VERSION = 1
@@ -323,43 +327,119 @@ def score_rho1(
 
         # Stream full seq_len windows in batches of batch_size, then score any tail.
         full_blocks = (total_tokens - 1) // score_seq_len
-        with prepared.open_train() as train_arr:
-            for block_start in range(0, full_blocks, batch_size):
-                block_end = min(full_blocks, block_start + batch_size)
-                b_count = block_end - block_start
-                tok_start = block_start * score_seq_len
-                tok_end = block_end * score_seq_len + 1
-                raw_slice = np.asarray(train_arr[tok_start:tok_end], dtype=np.int64)
-                if (
-                    raw_slice.max() >= ref_config.model.vocab_size
-                    or raw_slice.min() < 0
-                ):
-                    raise ValueError(
-                        "prepared token IDs fall outside reference model vocabulary"
-                    )
-                inp = np.empty((b_count, score_seq_len), dtype=np.int64)
-                tgt = np.empty((b_count, score_seq_len), dtype=np.int64)
-                for i in range(b_count):
-                    s = i * score_seq_len
-                    inp[i] = raw_slice[s : s + score_seq_len]
-                    tgt[i] = raw_slice[s + 1 : s + score_seq_len + 1]
-                losses = _score_batch(inp, tgt)
-                _store_losses(tok_start + 1, losses.reshape(-1))
+        status_path = phase_status_path_for_output(prepared_dir)
+        phase_started = time.monotonic()
+        last_status_emit = 0.0
+        target_positions = max(total_tokens - 1, 1)
+        reporter = ProgressReporter(
+            "score_rho1",
+            operation_id=prepared_dir.name,
+            run_id=str(loaded.run_id),
+            completed_work=0,
+            total_work=target_positions,
+            unit="tokens",
+        )
 
-            tail_start = full_blocks * score_seq_len
-            tail_len = (total_tokens - 1) - tail_start
-            if tail_len > 0:
-                raw_tail = np.asarray(
-                    train_arr[tail_start:total_tokens], dtype=np.int64
-                )
-                if raw_tail.max() >= ref_config.model.vocab_size or raw_tail.min() < 0:
-                    raise ValueError(
-                        "prepared token IDs fall outside reference model vocabulary"
+        def _publish_rho1_status(state: str, *, force: bool = False) -> None:
+            nonlocal last_status_emit
+            now = time.monotonic()
+            if not force and state == "RUNNING" and now - last_status_emit < 2.0:
+                return
+            last_status_emit = now
+            elapsed = max(now - phase_started, 1e-9)
+            tps = scored_count / elapsed if scored_count > 0 else None
+            remaining = max(target_positions - scored_count, 0)
+            eta = (
+                0.0
+                if state == "COMPLETE"
+                else (remaining / tps if tps and tps > 0 else None)
+            )
+            mean_loss = round(loss_sum / scored_count, 6) if scored_count > 0 else None
+            write_phase_status(
+                status_path,
+                {
+                    "schema_version": 1,
+                    "phase": "score_rho1",
+                    "run_id": prepared_dir.name,
+                    "ref_run_id": str(loaded.run_id),
+                    "state": state,
+                    "observed_at_utc": datetime.now(UTC).isoformat(
+                        timespec="milliseconds"
+                    ),
+                    "elapsed_seconds": round(elapsed, 3),
+                    "completed_work": scored_count,
+                    "total_work": target_positions,
+                    "unit": "tokens",
+                    "eta_seconds": round(eta, 2) if eta is not None else None,
+                    "telemetry_summary": {
+                        "tokens_per_second": round(tps, 2) if tps is not None else None,
+                        "mean_ref_loss": mean_loss,
+                    },
+                    "advisories": [],
+                },
+            )
+
+        _publish_rho1_status("RUNNING", force=True)
+        try:
+            with prepared.open_train() as train_arr:
+                for block_start in range(0, full_blocks, batch_size):
+                    block_end = min(full_blocks, block_start + batch_size)
+                    b_count = block_end - block_start
+                    tok_start = block_start * score_seq_len
+                    tok_end = block_end * score_seq_len + 1
+                    raw_slice = np.asarray(train_arr[tok_start:tok_end], dtype=np.int64)
+                    if (
+                        raw_slice.max() >= ref_config.model.vocab_size
+                        or raw_slice.min() < 0
+                    ):
+                        raise ValueError(
+                            "prepared token IDs fall outside reference model vocabulary"
+                        )
+                    inp = np.empty((b_count, score_seq_len), dtype=np.int64)
+                    tgt = np.empty((b_count, score_seq_len), dtype=np.int64)
+                    for i in range(b_count):
+                        s = i * score_seq_len
+                        inp[i] = raw_slice[s : s + score_seq_len]
+                        tgt[i] = raw_slice[s + 1 : s + score_seq_len + 1]
+                    losses = _score_batch(inp, tgt)
+                    _store_losses(tok_start + 1, losses.reshape(-1))
+                    reporter.update(
+                        completed_work=scored_count,
+                        total_work=target_positions,
+                        raw_counters={"scored_positions": scored_count},
+                        emit=False,
                     )
-                inp_t = raw_tail[:-1].reshape(1, tail_len)
-                tgt_t = raw_tail[1:].reshape(1, tail_len)
-                losses_t = _score_batch(inp_t, tgt_t)
-                _store_losses(tail_start + 1, losses_t.reshape(-1))
+                    _publish_rho1_status("RUNNING")
+
+                tail_start = full_blocks * score_seq_len
+                tail_len = (total_tokens - 1) - tail_start
+                if tail_len > 0:
+                    raw_tail = np.asarray(
+                        train_arr[tail_start:total_tokens], dtype=np.int64
+                    )
+                    if (
+                        raw_tail.max() >= ref_config.model.vocab_size
+                        or raw_tail.min() < 0
+                    ):
+                        raise ValueError(
+                            "prepared token IDs fall outside reference model vocabulary"
+                        )
+                    inp_t = raw_tail[:-1].reshape(1, tail_len)
+                    tgt_t = raw_tail[1:].reshape(1, tail_len)
+                    losses_t = _score_batch(inp_t, tgt_t)
+                    _store_losses(tail_start + 1, losses_t.reshape(-1))
+                    reporter.update(
+                        completed_work=scored_count,
+                        total_work=target_positions,
+                        raw_counters={"scored_positions": scored_count},
+                        emit=False,
+                    )
+        except BaseException:
+            _publish_rho1_status("FAILED", force=True)
+            reporter.close(failed=True, state="FAILED")
+            raise
+        _publish_rho1_status("COMPLETE", force=True)
+        reporter.close(state="COMPLETE")
 
         out_mmap.flush()
         if getattr(out_mmap, "_mmap", None) is not None:

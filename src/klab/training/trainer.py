@@ -75,6 +75,10 @@ from klab.resource_envelope import (
     current_process_rss_bytes,
 )
 from klab.runtime import seed_everything
+from klab.runtime_advisories import (
+    build_telemetry_summary,
+    evaluate_training_advisories,
+)
 from klab.runtime_forecasting import (
     RUNTIME_OBSERVATION_KIND,
     runtime_forecast_planning,
@@ -1640,6 +1644,8 @@ def _train_impl(
         latest_record: CheckpointRecord | None = None
         local_best: CheckpointRecord | None = None
         observed_peaks: dict[str, float] = {}
+        latest_step_metrics: dict[str, float] = {}
+        validation_loss_history: list[float] = []
         phase_seconds: dict[str, float] = {
             "preparation": preparation_seconds,
             "planning": planning_seconds,
@@ -1777,6 +1783,22 @@ def _train_impl(
             flush_metrics()
             live = live_summary()
             runtime_forecast["live"] = live
+            runtime_forecast["telemetry_summary"] = build_telemetry_summary(
+                latest_step_metrics, validation_loss_history
+            )
+            runtime_forecast["advisories"] = evaluate_training_advisories(
+                step=step,
+                completed_tokens=tokens,
+                max_tokens=config.training.max_tokens,
+                elapsed_seconds=elapsed_seconds(),
+                checkpoint_seconds=phase_seconds.get("checkpoint", 0.0),
+                live_summary=live,
+                latest_metrics=latest_step_metrics,
+                validation_losses=validation_loss_history,
+                grad_clip_norm=config.training.grad_clip_norm,
+                lr_schedule=str(getattr(config.optimizer, "lr_schedule", "cosine")),
+                wsd_decay_steps=getattr(config.optimizer, "wsd_decay_steps", None),
+            )
             reporter_state = (
                 live["state"]
                 if status == "running"
@@ -2465,6 +2487,7 @@ def _train_impl(
             loss_value = result.get("loss")
             if not isinstance(loss_value, (int, float)):
                 raise TypeError("evaluation report loss must be numeric")
+            validation_loss_history.append(float(loss_value))
             metrics: dict[str, float] = {"validation/loss": float(loss_value)}
             perplexity = result.get("perplexity")
             if isinstance(perplexity, (int, float)):
@@ -2783,6 +2806,7 @@ def _train_impl(
                         )
                 finally:
                     add_phase_time("reporting", reporting_started)
+                latest_step_metrics = metric_values
                 progress()
                 drain_checkpoint(wait=False)
                 if cancel_path is not None and cancel_path.exists():

@@ -118,6 +118,14 @@ or evaluation settings within a comparison; `try` refuses that as
 - **Runtimes.** A runtime ID selects an interpreter; `runtime.backend` selects
   where the model runs. Accelerator commands need a registered runtime
   (`--runtime ID`). See the [runtime guide](docs/runtime.md).
+- **Tune for the actual hardware topology.** Measure execution levers (`klab runtime tune`,
+  `klab runtime attention`, `klab stage --through warmup`) on the actual CPU,
+  accelerator, interconnect and storage in use (XPU, ROCm, CUDA, MPS/MLX, PCIe,
+  NVLink, Ethernet or RDMA/ConnectX, NVMe). Never silently revert a recipe's
+  tuned execution or schedule levers (`attention.implementation`, `sharding`,
+  `activation_checkpointing`, `checkpoint.background`, `memory_prefetch_workers`,
+  `lr_schedule` or sparse-memory optimizer scales) toward generic H100/NVLink
+  defaults without a measured comparison on the target hardware.
 - **Size before running.** Check disk space and expected growth before large
   work, and use a resource envelope for anything big. Add a wall-time limit only
   when the user asks for one.
@@ -209,9 +217,14 @@ name and the exact run ID. Use `/run?store=<URL-encoded-path>&run=<ID>` for
 a stable link. Confirm the current run from fresh evidence; a stored `running`
 status is not a heartbeat, and the newest record is not necessarily active.
 Report status with its observation time, and say idle or completed when nothing
-is verified to be training. Never restart training to make the dashboard look
-active. Keep training progress separate from benchmark results for a particular
-checkpoint.
+is verified to be training. Poll long training, `score-rho1`, `engram-sizing`,
+`distill-rsd` and `rlvr` phases with `klab runtime status TARGET` (add `--json`
+for structured polling), and surface any `warn` or `pivot` `advisories`—such as
+throughput drops, hot-cache thrash, checkpoint stalls, validation plateaus, WSD
+branch milestones or sparse-memory co-adaptation checks—to the user with their
+recommended options instead of mutating a running experiment silently. Never
+restart training to make the dashboard look active. Keep training progress
+separate from benchmark results for a particular checkpoint.
 
 ## 10. Guidance
 

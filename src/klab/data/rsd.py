@@ -26,9 +26,11 @@ import hashlib
 import json
 import os
 import shutil
+import time
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -36,7 +38,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from klab.canonical import canonical_digest, canonical_json, reject_duplicate_keys
 from klab.documents import read_document
+from klab.progress import ProgressReporter
 from klab.result_publication import sync_directory
+from klab.runtime_advisories import (
+    evaluate_rsd_advisories,
+    phase_status_path_for_output,
+    write_phase_status,
+)
 from klab.safe_io import rename_noreplace, write_canonical_json
 from klab.tools.parser import parse_assistant_output
 from klab.tools.protocol import (
@@ -585,78 +593,159 @@ def distill_rsd(
 
     total_resampled_tokens = 0
     total_generated_tokens = 0
+    high_surprisal_reject_count = 0
+    total_prompts = len(items)
+    status_path = phase_status_path_for_output(output)
+    phase_started = time.monotonic()
+    student_ident = getattr(student, "identity", None)
+    student_run_id = (
+        str(student_ident["run_id"])
+        if isinstance(student_ident, dict) and student_ident.get("run_id") is not None
+        else str(getattr(student, "run_id", output.name))
+    )
+    reporter = ProgressReporter(
+        "distill_rsd",
+        operation_id=output.name,
+        run_id=student_run_id,
+        completed_work=0,
+        total_work=total_prompts,
+        unit="prompts",
+    )
 
-    for item_idx, item in enumerate(items):
-        prompt_text = _render_rsd_prompt(item)
-        best_candidate: tuple[str, TraceScore, int] | None = None
-        last_reason = "no_teacher_candidates"
+    def _publish_rsd_status(state: str, completed_prompts: int) -> None:
+        elapsed = max(time.monotonic() - phase_started, 1e-9)
+        rate = completed_prompts / elapsed if completed_prompts > 0 else None
+        rem = max(total_prompts - completed_prompts, 0)
+        eta = (
+            0.0 if state == "COMPLETE" else (rem / rate if rate and rate > 0 else None)
+        )
+        accepted_n = len(accepted_records)
+        accept_rate = accepted_n / completed_prompts if completed_prompts > 0 else None
+        advisories = evaluate_rsd_advisories(
+            completed_prompts=completed_prompts,
+            accepted_count=accepted_n,
+            high_surprisal_reject_count=high_surprisal_reject_count,
+        )
+        write_phase_status(
+            status_path,
+            {
+                "schema_version": 1,
+                "phase": "distill_rsd",
+                "run_id": output.name,
+                "student_run_id": student_run_id,
+                "mode": resolved_mode,
+                "state": state,
+                "observed_at_utc": datetime.now(UTC).isoformat(timespec="milliseconds"),
+                "elapsed_seconds": round(elapsed, 3),
+                "completed_work": completed_prompts,
+                "total_work": total_prompts,
+                "unit": "prompts",
+                "eta_seconds": round(eta, 2) if eta is not None else None,
+                "telemetry_summary": {
+                    "accepted_count": accepted_n,
+                    "rejected_count": len(excluded_rows),
+                    "accept_rate": round(accept_rate, 4)
+                    if accept_rate is not None
+                    else None,
+                    "high_surprisal_reject_count": high_surprisal_reject_count,
+                    "prompts_per_second": round(rate, 4) if rate is not None else None,
+                },
+                "advisories": advisories,
+            },
+        )
 
-        if resolved_mode == "interactive":
-            assert teacher is not None
-            for s_idx in range(samples_per_prompt):
-                completion, score, resampled = generate_interactive_rsd_trace(
-                    student,
-                    teacher,
-                    prompt_text,
-                    max_new_tokens=max_new_tokens,
-                    prob_threshold=prob_threshold,
-                    temperature=temperature,
-                    top_k=top_k,
-                    seed=seed + item_idx * 997 + s_idx,
-                    tools=item.tools,
-                    effort=item.effort,
-                )
-                total_resampled_tokens += resampled
-                total_generated_tokens += score.token_count
-                ver = verify_completion(completion, item.verifier, tools=item.tools)
-                if not ver.passed:
-                    last_reason = f"verifier_failed:{ver.reason}"
-                    continue
-                if score.low_prob_fraction > max_low_prob_fraction:
-                    last_reason = "high_surprisal"
-                    continue
-                if (
-                    best_candidate is None
-                    or score.mean_prob > best_candidate[1].mean_prob
-                ):
-                    best_candidate = (completion, score, resampled)
-        else:
-            candidates = list(item.teacher_responses)
-            if not candidates and teacher_endpoint:
-                candidates = _query_teacher_endpoint(
-                    teacher_endpoint,
-                    teacher_model,
-                    item,
-                    api_key=teacher_api_key,
-                    max_new_tokens=max_new_tokens,
-                    temperature=temperature,
-                    samples=samples_per_prompt,
-                )
-            for completion in candidates:
-                ver = verify_completion(completion, item.verifier, tools=item.tools)
-                if not ver.passed:
-                    last_reason = f"verifier_failed:{ver.reason}"
-                    continue
-                score = score_trace_under_student(
-                    student, prompt_text, completion, prob_threshold=prob_threshold
-                )
-                total_generated_tokens += score.token_count
-                if score.low_prob_fraction > max_low_prob_fraction:
-                    last_reason = "high_surprisal"
-                    continue
-                if (
-                    best_candidate is None
-                    or score.mean_prob > best_candidate[1].mean_prob
-                ):
-                    best_candidate = (completion, score, 0)
+    _publish_rsd_status("RUNNING", 0)
+    try:
+        for item_idx, item in enumerate(items):
+            prompt_text = _render_rsd_prompt(item)
+            best_candidate: tuple[str, TraceScore, int] | None = None
+            last_reason = "no_teacher_candidates"
 
-        if best_candidate is None:
-            excluded_rows.append({"id": item.identifier, "reason": last_reason})
-            continue
+            if resolved_mode == "interactive":
+                assert teacher is not None
+                for s_idx in range(samples_per_prompt):
+                    completion, score, resampled = generate_interactive_rsd_trace(
+                        student,
+                        teacher,
+                        prompt_text,
+                        max_new_tokens=max_new_tokens,
+                        prob_threshold=prob_threshold,
+                        temperature=temperature,
+                        top_k=top_k,
+                        seed=seed + item_idx * 997 + s_idx,
+                        tools=item.tools,
+                        effort=item.effort,
+                    )
+                    total_resampled_tokens += resampled
+                    total_generated_tokens += score.token_count
+                    ver = verify_completion(completion, item.verifier, tools=item.tools)
+                    if not ver.passed:
+                        last_reason = f"verifier_failed:{ver.reason}"
+                        continue
+                    if score.low_prob_fraction > max_low_prob_fraction:
+                        last_reason = "high_surprisal"
+                        continue
+                    if (
+                        best_candidate is None
+                        or score.mean_prob > best_candidate[1].mean_prob
+                    ):
+                        best_candidate = (completion, score, resampled)
+            else:
+                candidates = list(item.teacher_responses)
+                if not candidates and teacher_endpoint:
+                    candidates = _query_teacher_endpoint(
+                        teacher_endpoint,
+                        teacher_model,
+                        item,
+                        api_key=teacher_api_key,
+                        max_new_tokens=max_new_tokens,
+                        temperature=temperature,
+                        samples=samples_per_prompt,
+                    )
+                for completion in candidates:
+                    ver = verify_completion(completion, item.verifier, tools=item.tools)
+                    if not ver.passed:
+                        last_reason = f"verifier_failed:{ver.reason}"
+                        continue
+                    score = score_trace_under_student(
+                        student, prompt_text, completion, prob_threshold=prob_threshold
+                    )
+                    total_generated_tokens += score.token_count
+                    if score.low_prob_fraction > max_low_prob_fraction:
+                        last_reason = "high_surprisal"
+                        continue
+                    if (
+                        best_candidate is None
+                        or score.mean_prob > best_candidate[1].mean_prob
+                    ):
+                        best_candidate = (completion, score, 0)
 
-        comp_text, score, resampled = best_candidate
-        record = _build_local_chat_v2_record(item, comp_text, student.tokenizer)
-        accepted_records.append((item.identifier, record, score, resampled))
+            if best_candidate is None:
+                if last_reason == "high_surprisal":
+                    high_surprisal_reject_count += 1
+                excluded_rows.append({"id": item.identifier, "reason": last_reason})
+            else:
+                comp_text, score, resampled = best_candidate
+                record = _build_local_chat_v2_record(item, comp_text, student.tokenizer)
+                accepted_records.append((item.identifier, record, score, resampled))
+
+            done_prompts = item_idx + 1
+            reporter.update(
+                completed_work=done_prompts,
+                total_work=total_prompts,
+                raw_counters={
+                    "completed_prompts": done_prompts,
+                    "accepted_prompts": len(accepted_records),
+                },
+                emit=False,
+            )
+            _publish_rsd_status("RUNNING", done_prompts)
+    except BaseException:
+        _publish_rsd_status("FAILED", len(accepted_records) + len(excluded_rows))
+        reporter.close(failed=True, state="FAILED")
+        raise
+    _publish_rsd_status("COMPLETE", total_prompts)
+    reporter.close(state="COMPLETE")
 
     # Deterministic train/validation split ensuring train is non-empty when >=1 accepted.
     train_rows: list[dict[str, Any]] = []

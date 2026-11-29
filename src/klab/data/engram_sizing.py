@@ -23,9 +23,11 @@ import argparse
 import json
 import math
 import sys
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -36,6 +38,8 @@ from klab.address_hash import (
     engram_multipliers,
     engram_table_sizes,
 )
+from klab.progress import ProgressReporter
+from klab.runtime_advisories import phase_status_path_for_output, write_phase_status
 
 DEFAULT_MAX_TOKENS = 1 << 25
 DEFAULT_BLOCKS = 64
@@ -368,11 +372,14 @@ def analyze(
     max_clobbered: float = 0.25,
     target_tokens: int | None = None,
     hot_rows_limit: int = DEFAULT_HOT_ROWS_LIMIT,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict:
     """Report statistics for every site, order and candidate table size."""
     candidate_sizes = sorted(set(candidates))
     site_reports = []
     verdict: dict[int, int | None] = {}
+    total_streams = max(len(setup.sites) * len(setup.orders), 1)
+    completed_streams = 0
     for site_index, site in enumerate(setup.sites):
         counted = count_orders(blocks, setup, site)
         order_reports = []
@@ -416,6 +423,9 @@ def analyze(
             order_reports.append(summary)
             key = site * 1000 + stream.order
             verdict[key] = summary["smallest_meeting_target"]
+            completed_streams += 1
+            if on_progress is not None:
+                on_progress(completed_streams, total_streams)
         site_reports.append({"site": site, "orders": order_reports})
     report = {
         "setup": {
@@ -652,8 +662,57 @@ def _setup(args: argparse.Namespace) -> EngramSetup:
 
 
 def _handle(args: argparse.Namespace) -> None:
+    status_path = (
+        phase_status_path_for_output(args.output) if args.output is not None else None
+    )
+    phase_started = time.monotonic()
+    reporter: ProgressReporter | None = None
     try:
         setup = _setup(args)
+        total_streams = max(len(setup.sites) * len(setup.orders), 1)
+        op_id = args.output.name if args.output is not None else args.tokens.name
+        reporter = ProgressReporter(
+            "engram_sizing",
+            operation_id=op_id,
+            completed_work=0,
+            total_work=total_streams,
+            unit="streams",
+        )
+
+        def _publish_sizing_status(
+            state: str, done: int, total: int, *, sample_tokens: int | None = None
+        ) -> None:
+            if status_path is None:
+                return
+            elapsed = max(time.monotonic() - phase_started, 1e-9)
+            rate = done / elapsed if done > 0 else None
+            rem = max(total - done, 0)
+            eta = (
+                0.0
+                if state == "COMPLETE"
+                else (rem / rate if rate and rate > 0 else None)
+            )
+            write_phase_status(
+                status_path,
+                {
+                    "schema_version": 1,
+                    "phase": "engram_sizing",
+                    "run_id": op_id,
+                    "state": state,
+                    "observed_at_utc": datetime.now(UTC).isoformat(
+                        timespec="milliseconds"
+                    ),
+                    "elapsed_seconds": round(elapsed, 3),
+                    "completed_work": done,
+                    "total_work": total,
+                    "unit": "streams",
+                    "eta_seconds": round(eta, 2) if eta is not None else None,
+                    "telemetry_summary": {"sample_tokens": sample_tokens},
+                    "advisories": [],
+                },
+            )
+
+        _publish_sizing_status("RUNNING", 0, total_streams)
         with ExitStack() as resources:
             manifest = args.tokens / "manifest.json"
             if (
@@ -670,6 +729,21 @@ def _handle(args: argparse.Namespace) -> None:
             blocks = sample_blocks(
                 arrays, args.max_tokens, args.blocks, setup.seq_len or 1
             )
+        sampled_tokens = sum(len(b) for b in blocks)
+
+        def _on_stream_progress(done: int, total: int) -> None:
+            assert reporter is not None
+            reporter.update(
+                completed_work=done,
+                total_work=total,
+                raw_counters={
+                    "completed_streams": done,
+                    "sample_tokens": sampled_tokens,
+                },
+                emit=False,
+            )
+            _publish_sizing_status("RUNNING", done, total, sample_tokens=sampled_tokens)
+
         report = analyze(
             blocks,
             setup,
@@ -677,11 +751,35 @@ def _handle(args: argparse.Namespace) -> None:
             max_clobbered=args.max_clobbered,
             target_tokens=args.target_tokens,
             hot_rows_limit=args.hot_rows_limit,
+            on_progress=_on_stream_progress,
         )
         report["source"] = {"tokens": str(args.tokens), **prepared_binding(args.tokens)}
         if args.output is not None:
             write_result(args.output, report)
+        _publish_sizing_status(
+            "COMPLETE", total_streams, total_streams, sample_tokens=sampled_tokens
+        )
+        reporter.close(state="COMPLETE")
     except (OSError, ValueError) as error:
+        if status_path is not None:
+            write_phase_status(
+                status_path,
+                {
+                    "schema_version": 1,
+                    "phase": "engram_sizing",
+                    "run_id": args.output.name
+                    if args.output is not None
+                    else args.tokens.name,
+                    "state": "FAILED",
+                    "observed_at_utc": datetime.now(UTC).isoformat(
+                        timespec="milliseconds"
+                    ),
+                    "reason": str(error),
+                    "advisories": [],
+                },
+            )
+        if reporter is not None:
+            reporter.close(failed=True, state="FAILED")
         print(f"Engram sizing blocked: {error}", file=sys.stderr)
         raise SystemExit(1) from error
     print(json.dumps(report, indent=2, sort_keys=True) if args.json else render(report))
