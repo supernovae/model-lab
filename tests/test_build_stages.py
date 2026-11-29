@@ -487,6 +487,8 @@ def test_a_stage_that_does_not_verify_is_rebuilt_and_leftovers_are_ignored(
 def test_view_resume_discards_uncommitted_tail_and_reuses_rendered_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
+    from klab import safe_io
+
     lab = Lab(tmp_path, monkeypatch, capsys)
     recipe = write_recipe(tmp_path / "recipe")
     recipe.hub.install(monkeypatch)
@@ -498,9 +500,13 @@ def test_view_resume_discards_uncommitted_tail_and_reuses_rendered_rows(
     hash_file = build_outputs.sha256_file
 
     def hash_untracked(path):
-        if path.name in {"documents.jsonl", "spans.jsonl", "lineage.jsonl"} or (
-            path.suffix == ".jsonl" and path.parent.name in {"lm", "stages"}
-        ):
+        if path.name in {
+            "documents.jsonl",
+            "spans.jsonl",
+            "lineage.jsonl",
+            "audit.json",
+            "rejected.jsonl",
+        } or (path.suffix == ".jsonl" and path.parent.name in {"lm", "stages"}):
             pytest.fail(f"manifest reread a checkpointed view: {path}")
         return hash_file(path)
 
@@ -580,11 +586,7 @@ def test_view_resume_discards_uncommitted_tail_and_reuses_rendered_rows(
             "observed_peak_allocated_bytes"
         ],
     }
-    (stage,) = manifest["stages"]
-    assert (
-        view["stage_replay_candidate_bytes"]
-        == (staging / "stages" / f"{stage['id']}.jsonl").stat().st_size
-    )
+    assert view["stage_replay_candidate_bytes"] == 0
 
     first = receipts[0]
     parked = first.with_suffix(".parked")
@@ -636,17 +638,25 @@ def test_view_resume_discards_uncommitted_tail_and_reuses_rendered_rows(
     rendered.clear()
     measured.clear()
 
-    def interrupt_publication(staging, target):
-        assert (staging / "build.json").exists()
-        raise OSError("interrupted publication")
+    rename = safe_io.rename_noreplace
+
+    def interrupt_publication(source, destination):
+        if destination == reference:
+            assert (source / "build.json").exists()
+            raise OSError("interrupted publication")
+        rename(source, destination)
 
     with monkeypatch.context() as fault:
-        fault.setattr(large_build, "publish_staging", interrupt_publication)
+        fault.setattr(safe_io, "rename_noreplace", interrupt_publication)
         with pytest.raises(OSError, match="interrupted publication"):
             lab.run("corpus", "build", project, "--offline")
     assert not reference.exists()
     assert not rendered
     assert first_run not in measured
+
+    # A changed member invalidates the signed ready receipt, even at the same size.
+    with (staging / "audit.json").open("r+b") as stream:
+        stream.write(b"[")
 
     # A same-size edit after view verification must not publish a stale hash.
     # The following attempt must retain the valid prefix and rebuild that group.
@@ -670,8 +680,21 @@ def test_view_resume_discards_uncommitted_tail_and_reuses_rendered_rows(
         pytest.fail("reran completed native census")
 
     monkeypatch.setattr(measurement, "summarize_release", unexpected_census)
-    resumed = Path(lab.run("corpus", "build", project, "--offline"))
+    with monkeypatch.context() as fault:
+        fault.setattr(safe_io, "rename_noreplace", interrupt_publication)
+        with pytest.raises(OSError, match="interrupted publication"):
+            lab.run("corpus", "build", project, "--offline")
     assert len(rendered) == (total_documents % 2 or 2)
+
+    # An intact ready build needs neither emission nor any staged payload opens.
+    def no_ready_payload_reads(path, *args, **kwargs):
+        if path.is_relative_to(staging):
+            pytest.fail(f"ready publication reopened {path}")
+        return open_file(path, *args, **kwargs)
+
+    with monkeypatch.context() as ready:
+        ready.setattr(Path, "open", no_ready_payload_reads)
+        resumed = Path(lab.run("corpus", "build", project, "--offline"))
     assert tree(resumed) == expected
     assert not list(lab.work.glob("corpora/*/.views-*"))
 

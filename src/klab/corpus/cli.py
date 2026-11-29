@@ -685,7 +685,7 @@ def _run(args: argparse.Namespace) -> None:
                     print(
                         f"    {stage['checkpoint_records']:,} checkpoints, "
                         f"{stage['committed_document_rows']:,} committed documents, "
-                        f"{stage['stage_replay_candidate_bytes']:,} stage replay bytes, "
+                        f"{stage['verification_candidate_bytes']:,} prefix bytes to verify, "
                         f"{stage['uncommitted_tail_bytes']:,} uncommitted bytes"
                     )
             if storage := plan.get("storage_inspection"):

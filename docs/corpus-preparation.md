@@ -1932,19 +1932,34 @@ prefix, truncates uncommitted or damaged suffixes and seeks to the last
 verified row. The writer extends each prefix checksum during writes and
 validates each checkpoint by reading only its new range. The final prefix
 checksum is the whole-file SHA-256. The manifest reuses those checksums
-after confirming that the file generations still match. The stage and file
-inventory use the same checksum for a stage's JSONL file. Resume still reads
-the committed prefix and reconstructs the framed stage output identity.
+after confirming that the file generations still match. Resume reads each
+committed prefix range once and reconstructs the framed stage output
+identity from those same bytes. The stage and file inventory use the same
+checksum for a stage's JSONL file.
 Report measurement uses the existing lineage and view range
 checkpoints. The finished census has its own receipt bound to the verified
 view frontier and release options. A retry with the same frontier reuses the
-finished census. The `writing_manifest` phase hashes ancillary outputs,
-such as reports and assignment files. The staged
-view files become the published build. The census scratch and receipts are
-removed after successful publication. Abandoned checkpoints from other build
+finished census. The audit writer streams duplicate groups in bounded blocks.
+It uses one pass over rejection events for the audit, rejected rows and
+source ledger. Both output hashes carry through to the manifest. The
+`writing_manifest` phase still hashes other ancillary outputs such as
+assignment files.
+
+With trusted local verification enabled, native publication signs a ready
+receipt after syncing the staged build and before renaming it. Retry with
+matching output and dependency generations can publish that directory
+without opening its payloads again. A changed or missing output invalidates
+the receipt and takes the normal view recovery path. Explicit cold
+verification also takes that path. The receipt does not skip earlier source
+and stage checks. Successful publication removes the staging journal,
+census scratch and ready receipt. Abandoned checkpoints from other build
 identities can be removed between builds once they are no longer needed.
-Changing the code revision can require new builder checkpoints, with acquired
-snapshots still available for reuse.
+The renderer change starts a new view generation. Matching normalized
+partitions and native index and deduplication stages retain their keys.
+Import-based verification authorities for source snapshots, builds,
+releases, exports, tokenizers, native mixtures and stage bundles advance
+with the renderer. Their receipts require a first-use refresh. File,
+inventory hash and prepared-data verification authorities retain their keys.
 
 **Disk cost.** The index holds compact references and metadata per
 record. Completed index groups and the assembled index overlap
@@ -2921,7 +2936,7 @@ specific fault points. [#485](https://github.com/supernovae/model-lab/issues/485
 | Snapshot verification | Signed byte checks of eligible files in published snapshots, then a complete snapshot proof. | Reuse completed file hashes or a signed hash prefix for a large file. An explicit cold check reads the bytes again. | Historical Workshop cold pass, about 15 min for 33 snapshots and 108 GB. See [snapshot hash recovery measurements](#snapshot-hash-recovery-measurements). |
 | Native disk build, normalize | Receipted shard per source file with normalization-specific producer identity. | Verify completed shards and re-normalize unfinished files or shards with changed normalization inputs. | See [native normalization reuse measurements](#native-normalization-reuse-measurements). Historical Workshop normalize took about 25 min for the 6.7M-document workload. [#491](https://github.com/supernovae/model-lab/pull/491) |
 | Native disk build, index and dedup | Verified prepared-file groups and ranges, transactional compact index parts and individual SQL indexes, duplicate-group and member windows, chain compression and ranked component windows, and final decision journals. Reviewed row admission uses indexed file and row numbers. | Repeat the unfinished index group, range, or SQL operation. Signed complete rows can bypass the compact part files. Restore verified binary links and resume the unfinished group window or member suffix. Apply a complete decision journal directly. Partial chain compression and ranked reduction can still reconstruct ordinal state. | See [native compact assembly recovery measurements](#native-compact-assembly-recovery-measurements), [chain compression](#native-chain-compression-measurements), [ranked reduction](#native-ranked-reduction-measurements), and [large duplicate groups](#native-large-duplicate-group-measurements). Historical Workshop indexing took about 30 min for roughly 13M rows. [#485](https://github.com/supernovae/model-lab/issues/485), [#450](https://github.com/supernovae/model-lab/issues/450) |
-| Native disk build, views and publication | Verified span and view append boundaries at 25,000 input rows or 64 MiB, lineage and view measurement checkpoints, and a receipted census. Final publication by rename. | Verify the committed view prefix, reconstruct its digests and render the uncommitted tail. Reuse finished census work for matching inputs. The manifest hashes ancillary outputs and reuses the view checksums. A stop in the final lineage sort or measurement merge may repeat that step. | A 128 MiB tmpfs append fixture took 0.082 s with two commits and 0.071 s for prefix verification. [Native build census measurements](#native-build-census-measurements) cover the report phase. [#579](https://github.com/supernovae/model-lab/pull/579) |
+| Native disk build, views and publication | Verified span and view append boundaries at 25,000 input rows or 64 MiB, lineage and view measurement checkpoints, a receipted census, and a signed ready receipt before rename. | Publish an intact ready build by rename. On partial retry, reconstruct both stage digests during prefix verification and render the uncommitted tail. Reuse finished census work for matching inputs. Carry view, audit and rejection checksums into the manifest. A stop in the final lineage sort or measurement merge may repeat that step. | See [native build census measurements](#native-build-census-measurements) and [native finalization recovery measurements](#native-finalization-recovery-measurements). [#579](https://github.com/supernovae/model-lab/pull/579) |
 | Completed-preparation build | Authenticated admission and source renders, reusable row phases, view range checkpoints and a signed receipt before publication. | Reuse authenticated upstream phases after downstream changes. Repeat an unfinished phase. View recovery verifies the committed prefix and resumes from stored span and document cursors. Intact staged views can publish directly, and a renamed build can recover completion from the signed receipt. A partial emission retry can recopy the frozen control inputs. | See [completed-preparation input reuse measurements](#completed-preparation-input-reuse-measurements), [row phase measurements](#completed-preparation-row-phase-measurements) and [view recovery measurements](#completed-preparation-view-recovery-measurements). Production restart cost unmeasured. |
 | Freeze | Native staging rename and build tombstone, then the public release. Inline native freeze records a signed handoff after build verification. Completed preparation seals a retained release against its existing build. | Reuse the complete staged receipt or the unchanged verified build after its first rename. Other resumes can reuse eligible file and replay proofs. | See [staged freeze recovery measurements](#staged-freeze-recovery-measurements). [#501](https://github.com/supernovae/model-lab/pull/501) |
 | Native release verification row indexes | Signed checkpoints for span scanning and ordering, document scanning, duplicate decisions and raw replay ordering in explicitly chosen owned scratch. | Reuse completed phases by exact file generation. An interruption during a scan or an SQL reduce or sort repeats that phase. Raw replay and downstream coverage retain their own recovery boundaries. | See [native release row index measurements](#native-release-row-index-measurements). |
@@ -4055,6 +4070,43 @@ Device reads were about 465 MB for fresh emission and 1.49 GB for a retry
 with either implementation. The older extra reads came from the page cache
 on this fixture. Whole-phase wall times varied with host load. Larger
 working sets and slower storage remain unmeasured.
+
+#### Native finalization recovery measurements
+
+The fault trials exercise the shared renderer through native publication
+from ordered fixture inputs. They exclude acquisition, normalization,
+indexing, deduplication and the descriptive census. The 80,000-document
+fixture produced 1.316 GB of inventory files. A synthetic 400,000-member
+duplicate report and 40,000 rejection rows exercised the ancillary output
+paths. A partial-view SIGKILL followed 41,022 committed documents and a
+178.12 MB stage prefix. A separate SIGKILL stopped after sync, just before
+the publication rename. Output file digests, manifest bytes and the framed
+stage identity matched across fresh and recovered builds.
+
+| Retry point and scratch | Wall time, prior → current | Logical reads | Logical writes | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Partial views, NVMe ext4 | 3.928 → 3.924 s | 1.247 → 0.885 GB | 691 → 691 MB | 119 → 67 MiB |
+| Partial views, rotational ZFS | 4.662 → 4.505 s | 1.247 → 0.885 GB | 691 → 691 MB | 118 → 69 MiB |
+| Pre-rename, NVMe ext4 | 0.976 → 0.006 s | 1.81 GB → 11.8 kB | 105.52 MB → 0.93 kB | 119 → 53 MiB |
+| Pre-rename, rotational ZFS | 1.249 → 0.034 s | 1.81 GB → 11.6 kB | 105.52 MB → 0.93 kB | 117 → 53 MiB |
+
+The partial retry still verifies all committed view bytes. It saves
+178.12 MB of stage rereads and 184.19 MB of repeated report reads. The
+pre-rename retry uses the signed ready receipt. Its remaining reads and
+writes come from metadata, proof, and progress bookkeeping. Filesystem
+caches served nearly all reads in these paired trials.
+
+With only the staged file pages evicted on NVMe, pre-rename retry fell from
+1.628 to 0.006 s and device reads fell from 1.210 GB to zero. This was a
+receipt-backed retry with cold file pages. The explicit cold verification
+option still verifies contents.
+
+Across the uninterrupted builds and stops at rename, the 80,000-document
+fixture took 6.80–7.06 s before and 6.76–7.16 s after on NVMe, and
+8.25–8.66 s before and 8.45–8.58 s after on ZFS. Fresh logical reads fell
+from 645.41 to 461.22 MB. A 4,000-document NVMe control produced a
+23.88 MB build in 0.259 → 0.264 s. These were individual paired observations.
+Full production and media-cold ZFS results remain unmeasured.
 
 #### Completed-preparation input reuse measurements
 

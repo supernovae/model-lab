@@ -17,6 +17,7 @@ import tempfile
 from collections import Counter, OrderedDict, defaultdict, deque
 from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import ExitStack, closing, nullcontext
+from copy import copy
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
@@ -63,6 +64,7 @@ from klab.corpus.project import (
     ROW_SOURCE_KINDS,
     SPLITS,
     declaration_payload,
+    project_path,
 )
 from klab.corpus.provenance import (
     HUMAN_ORIGIN,
@@ -76,9 +78,10 @@ from klab.corpus.rights import (
     resolve_file_rights,
 )
 from klab.corpus.shards import range_file_identity
-from klab.corpus.view_checkpoints import ViewCheckpoints
-from klab.safe_io import read_file_range
+from klab.corpus.view_checkpoints import ViewCheckpoints, ViewFileDigest, ViewOutput
+from klab.safe_io import read_file_range, symlinked
 from klab.training.manifest import sha256_file
+from klab.verification_proofs import artifact_fingerprint
 
 if TYPE_CHECKING:
     from klab.verification_proofs import ProofStore, VerificationMode
@@ -269,24 +272,57 @@ def _require_every_source_has_documents(
 
 
 def _write_audit(
-    target: Path, groups: Path, rejected: Path, *, dropped: int, leakage=(), warnings=()
-) -> None:
-    with target.open("wb") as output:
-        output.write(b'{"drop_count":' + str(dropped).encode() + b',"duplicates":[')
+    staging,
+    groups,
+    source_events,
+    project,
+    rights_files,
+    tally,
+    *,
+    dropped,
+    leakage,
+    warnings,
+):
+    """Write the audit and rejected rows and count reasons in one pass."""
+
+    def finish(output):
+        sealed = output.seal()
+        return ViewFileDigest(
+            sealed["prefix_sha256"],
+            sealed["end"],
+            artifact_fingerprint(output.stream.fileno()),
+        )
+
+    with (
+        (staging / "audit.json").open("wb") as audit_file,
+        (staging / "rejected.jsonl").open("wb") as rejected_file,
+    ):
+        audit = ViewOutput(audit_file)
+        rejected = ViewOutput(rejected_file)
+        audit.write(b'{"drop_count":' + str(dropped).encode() + b',"duplicates":[')
         with groups.open("rb") as source:
-            for index, row in enumerate(source):
+            # A duplicate group can be a single multi-gigabyte JSONL row.
+            tail = b""
+            while block := source.read(1024**2):
+                audit.write((tail + block[:-1]).replace(b"\n", b","))
+                tail = block[-1:]
+            audit.write(tail.removesuffix(b"\n"))
+        audit.write(b'],"leakage":' + canonical_json(leakage) + b',"rejected":[')
+
+        def rows():
+            for index, row in enumerate(native_dedup.rejected_rows(source_events)):
+                rejected.write(row)
                 if index:
-                    output.write(b",")
-                output.write(row.rstrip(b"\n"))
-        output.write(b'],"leakage":' + canonical_json(list(leakage)) + b',"rejected":[')
-        with rejected.open("rb") as source:
-            for index, row in enumerate(source):
-                if index:
-                    output.write(b",")
-                output.write(row.rstrip(b"\n"))
-        output.write(b'],"warnings":' + canonical_json(list(warnings)) + b"}\n")
-        output.flush()
-        os.fsync(output.fileno())
+                    audit.write(b",")
+                audit.write(row.rstrip(b"\n"))
+                yield json.loads(row)
+
+        ledger = source_ledger(project, rights_files, rows(), tally)
+        audit.write(b'],"warnings":' + canonical_json(warnings) + b"}\n")
+        return ledger, {
+            "audit.json": finish(audit),
+            "rejected.jsonl": finish(rejected),
+        }
 
 
 def _document_lineage(
@@ -329,13 +365,6 @@ def _document_lineage(
     }
     validate_lineage(row, documents={record_id: doc})
     return row
-
-
-def _write_rejected(target: Path, source_events: list[Path | dict[str, Any]]) -> None:
-    with target.open("wb") as output:
-        output.writelines(native_dedup.rejected_rows(source_events))
-        output.flush()
-        os.fsync(output.fileno())
 
 
 _DOCUMENT_READ_BYTES = 8 * 1024**2
@@ -536,6 +565,35 @@ def native_view_members(
     )
 
 
+class _StagePrefixHash:
+    """Recover the framed stage ID alongside the JSONL prefix hash.
+
+    The view journal copies hash state for each candidate range and commits
+    it only when all of the range's outputs validate.
+    """
+
+    def __init__(self, stage_id: str):
+        self.file = hashlib.sha256()
+        self.framed = hashlib.sha256(b"[" + canonical_json(stage_id) + b",[")
+        self.separator = False
+
+    def copy(self):
+        other = copy(self)
+        other.file = self.file.copy()
+        other.framed = self.framed.copy()
+        return other
+
+    def update(self, block: bytes):
+        self.file.update(block)
+        if self.separator:
+            self.framed.update(b",")
+        self.separator = block.endswith(b"\n")
+        self.framed.update(block.removesuffix(b"\n").replace(b"\n", b","))
+
+    def hexdigest(self) -> str:
+        return self.file.hexdigest()
+
+
 def _emit_build(
     *,
     connection: sqlite3.Connection,
@@ -595,8 +653,7 @@ def _emit_build(
     excluded_train.update(dict.fromkeys(reasons.values(), 0))
     count = 0
     stage_count = 0
-    stage_digest = hashlib.sha256()
-    stage_digest.update(b"[" + canonical_json(stage_id) + b",[")
+    stage_member = f"stages/{stage_id}.jsonl"
 
     document_overlay = bool(identity.get("reference_normalized_documents"))
     if document_overlay:
@@ -624,7 +681,7 @@ def _emit_build(
         }
         documents = resumable["documents.jsonl"]
         lineage = resumable["lineage.jsonl"]
-        stage = resumable[f"stages/{stage_id}.jsonl"]
+        stage = resumable[stage_member]
         views = {split: resumable[f"lm/{split}.jsonl"] for split in SPLITS}
         links = {split: resumable[f"lm/{split}.lineage.jsonl"] for split in SPLITS}
         for path in (
@@ -642,7 +699,10 @@ def _emit_build(
 
         span_cursor = document_cursor = None
         pending_rows, pending_bytes = 0, 0
+        stage.whole = _StagePrefixHash(stage_id)
         state = checkpoints.restore()
+        stage_digest = stage.whole.framed
+        stage.whole = stage.whole.file
         if checkpoints.damaged:
             progress.record("discarded_damaged_view_checkpoint")
         if state:
@@ -656,11 +716,6 @@ def _emit_build(
             if filtering:
                 excluded_train.update(state["excluded_train"])
                 train_bytes.update(state["selected_train_bytes"])
-            with (staging / f"stages/{stage_id}.jsonl").open("rb") as prefix:
-                for index, line in enumerate(prefix):
-                    if index:
-                        stage_digest.update(b",")
-                    stage_digest.update(line.removesuffix(b"\n"))
             progress.update(output_records=sum(lm_counts.values()))
             progress.record("reused_view_checkpoints")
 
@@ -821,7 +876,6 @@ def _emit_build(
             "output_id": stage_digest.hexdigest(),
         }
     ]
-    _write_rejected(staging / "rejected.jsonl", source_events)
     warnings: list[str] = []
     leakage: list[dict[str, Any]] = []
     # LM-only lineages have no generated families. Source-family overlap is
@@ -837,10 +891,13 @@ def _emit_build(
             diagnostics=diagnostics
             or staging.parent / "diagnostics" / f"{build_id}.json",
         )
-    _write_audit(
-        staging / "audit.json",
+    ledger, audit_digests = _write_audit(
+        staging,
         groups_path,
-        staging / "rejected.jsonl",
+        source_events,
+        project,
+        rights_files,
+        tally,
         dropped=dropped,
         leakage=leakage,
         warnings=warnings,
@@ -849,10 +906,6 @@ def _emit_build(
     write_json(staging / "sources.json", sources)
     write_json(staging / "license-report.json", rights)
 
-    with (staging / "rejected.jsonl").open("rb") as rejected_rows:
-        ledger = source_ledger(
-            project, rights_files, (json.loads(line) for line in rejected_rows), tally
-        )
     report = release_report(
         project,
         rights,
@@ -929,7 +982,7 @@ def _emit_build(
         identity=identity,
         stages=stages,
         lock=lock,
-        view_digests=view_digests,
+        output_digests={**view_digests, **audit_digests},
         span_partitions=span_partitions,
         span_projection=span_projection,
     )
@@ -1055,6 +1108,79 @@ def native_view_checkpoints(
         }
     )
     return ViewCheckpoints(workspace / f".views-{key}", key)
+
+
+def _publish_native_views(
+    staging,
+    target,
+    checkpoints,
+    progress,
+    proof_store,
+    emit,
+    validate_inputs,
+    inputs_sha256,
+):
+    """Reuse a fully emitted and synced native build after a stop before rename."""
+    receipt = (
+        proof_store.directory / f"native-build-ready-{checkpoints.identity}.json"
+        if proof_store is not None
+        else None
+    )
+
+    def generation():
+        if not proof_store.trusted(staging / "build.json"):
+            return None
+        try:
+            members = artifact_fingerprint(staging)
+        except OSError, ValueError:
+            return None
+        if any(not proof_store.trusted(staging / name) for name, *_ in members):
+            return None
+        return {
+            "views": checkpoints.identity,
+            "staging": str(staging.absolute()),
+            "inputs_sha256": inputs_sha256,
+            "members": [list(row) for row in members],
+        }
+
+    ready = proof_store.load(receipt) if receipt is not None else None
+    reused = ready is not None and generation() == ready
+    if reused:
+        progress.record("reused_native_build_views")
+    else:
+        staging.mkdir(parents=True, exist_ok=True)
+        (staging / "build.json").unlink(missing_ok=True)
+        emit()
+        ready = generation() if receipt is not None else None
+
+    saved = reused
+
+    def seal():
+        nonlocal saved
+        validate_inputs()
+        if ready is None:
+            if receipt is not None:
+                progress.record("native_build_ready_proof_unavailable")
+            return
+        if generation() != ready:
+            raise ValueError("native build changed before publication")
+        if not reused:
+            try:
+                saved = proof_store.publish(
+                    receipt, ready, before_replace=lambda: generation() == ready
+                )
+            except OSError:
+                saved = False
+            if not saved:
+                progress.record("native_build_ready_proof_unavailable")
+
+    progress.update(phase="publishing")
+    publish_staging(staging, target, before_rename=seal, already_synced=reused)
+    if saved:
+        try:
+            receipt.unlink(missing_ok=True)
+        except OSError:
+            progress.record("native_build_ready_proof_cleanup_unavailable")
 
 
 def _sample_file(
@@ -1493,104 +1619,139 @@ def build_large(
             raise ValueError(f"symlinked build checkpoint: {view_root}")
         if canary is None:
             bind_normalized_view(view_root.resolve(), build_id)
-        staging.mkdir(parents=True, exist_ok=True)
-        # An interruption during publication may have left a manifest from the
-        # previous attempt. The inventory must never include the manifest itself.
-        (staging / "build.json").unlink(missing_ok=True)
-        stage_declared_inputs(project, staging, admission_path, resume=True)
-        span_projection = None
-        span_receipt_generations = {}
+        span_receipts = []
         if identity.get("reference_normalized_spans"):
             if not span_partitions:
                 raise ValueError("no normalized span partitions to reference")
             span_receipts = [path / "receipt.json" for path in prepared]
-            span_receipt_generations = {
-                path: range_file_identity(path) for path in span_receipts
-            }
-            progress.update(phase="sealing_spans")
-
-            def seal(directory, _result):
-                digest = seal_span_projection(
-                    target,
-                    span_partitions,
-                    on_read=lambda size: progress.update(input_bytes=size),
+        controls = [admission_path] if admission_path is not None else []
+        if assignment := project.splits.assignment_file:
+            controls.append(
+                project_path(project.root, project.config.splits).with_name(
+                    f"assignments-{assignment.sha256}.jsonl"
                 )
-                write_json(directory / "sha256.json", digest)
-
-            projection_store = StageStore(view_root / "span-projection")
-            projection_store.discard_incomplete("seal")
-            sealed, _ = run_stage(
-                projection_store,
-                "seal",
-                {
-                    "views": checkpoints.identity,
-                    "catalog": canonical_digest(span_partitions),
-                    "receipts": list(span_receipt_generations.values()),
-                    "implementation": implementation_digests("normalized_spans.py"),
-                },
-                seal,
-                on_reuse=lambda: progress.record("reused_span_projection"),
             )
-            span_projection = {
-                "storage": NORMALIZED_SPANS,
-                "sha256": json.loads((sealed / "sha256.json").read_bytes()),
-                "size": sum(part["size"] for part in span_partitions),
-                "partitions": span_partitions,
+
+        def input_generations():
+            if any(symlinked(path) for path in controls):
+                raise ValueError("symlinked declared build input")
+            return {
+                str(path.absolute()): range_file_identity(path)
+                for path in (*span_receipts, *controls)
             }
-            progress.update(phase="writing_views")
-        from klab.corpus.train_selection import (
-            minimum_train_bytes,
-            open_train_annotations,
-            train_row_selection,
+
+        inputs = input_generations()
+
+        def emit():
+            stage_declared_inputs(project, staging, admission_path, resume=True)
+            span_projection = None
+            if span_receipts:
+                progress.update(phase="sealing_spans")
+
+                def seal(directory, _result):
+                    digest = seal_span_projection(
+                        target,
+                        span_partitions,
+                        on_read=lambda size: progress.update(input_bytes=size),
+                    )
+                    write_json(directory / "sha256.json", digest)
+
+                projection_store = StageStore(view_root / "span-projection")
+                projection_store.discard_incomplete("seal")
+                sealed, _ = run_stage(
+                    projection_store,
+                    "seal",
+                    {
+                        "views": checkpoints.identity,
+                        "catalog": canonical_digest(span_partitions),
+                        "receipts": [
+                            inputs[str(path.absolute())] for path in span_receipts
+                        ],
+                        "implementation": implementation_digests("normalized_spans.py"),
+                    },
+                    seal,
+                    on_reuse=lambda: progress.record("reused_span_projection"),
+                )
+                span_projection = {
+                    "storage": NORMALIZED_SPANS,
+                    "sha256": json.loads((sealed / "sha256.json").read_bytes()),
+                    "size": sum(part["size"] for part in span_partitions),
+                    "partitions": span_partitions,
+                }
+                progress.update(phase="writing_views")
+            from klab.corpus.train_selection import (
+                minimum_train_bytes,
+                open_train_annotations,
+                train_row_selection,
+            )
+
+            specs = [declaration_payload(transform)]
+            minimum, row_selection = (
+                minimum_train_bytes(specs),
+                train_row_selection(specs),
+            )
+            annotations = None
+            if minimum is not None or row_selection is not None:
+                progress.update(
+                    phase="train_annotations" if row_selection else "text_statistics"
+                )
+                annotations = selection.enter_context(
+                    open_train_annotations(
+                        work_root,
+                        prepared,
+                        connection,
+                        minimum,
+                        row_selection,
+                        progress,
+                    )
+                )
+                progress.update(phase="writing_views")
+            with progress.track_stage_workspace(
+                "views", checkpoints.identity, view_root
+            ):
+                _emit_build(
+                    connection=connection,
+                    staging=staging,
+                    project=project,
+                    lock=lock,
+                    identity=identity,
+                    build_id=build_id,
+                    transform=transform,
+                    prepared=prepared,
+                    rights_files=rights_files,
+                    source_events=source_events,
+                    groups_path=dedup_dir / "groups.jsonl",
+                    group_count=dedup_result["groups"],
+                    dropped=dedup_result["dropped"],
+                    progress=progress,
+                    checkpoints=checkpoints,
+                    diagnostics=root / "diagnostics" / f"{build_id}.json",
+                    span_partitions=span_partitions,
+                    span_projection=span_projection,
+                    train_annotations=annotations,
+                    duplicate_evidence={
+                        "index_key": index_key,
+                        "groups_by_method": index_result["duplicate_evidence"],
+                    },
+                )
+
+        def validate_inputs():
+            require_prepared_generation()
+            if input_generations() != inputs:
+                raise ValueError(
+                    "span receipts or declared inputs changed during native build"
+                )
+
+        _publish_native_views(
+            staging,
+            target,
+            checkpoints,
+            progress,
+            proof_store if verification_mode == "verified_reuse" else None,
+            emit,
+            validate_inputs,
+            canonical_digest(inputs),
         )
-
-        specs = [declaration_payload(transform)]
-        minimum, row_selection = minimum_train_bytes(specs), train_row_selection(specs)
-        annotations = None
-        if minimum is not None or row_selection is not None:
-            progress.update(
-                phase="train_annotations" if row_selection else "text_statistics"
-            )
-            annotations = selection.enter_context(
-                open_train_annotations(
-                    work_root, prepared, connection, minimum, row_selection, progress
-                )
-            )
-            progress.update(phase="writing_views")
-        with progress.track_stage_workspace("views", checkpoints.identity, view_root):
-            _emit_build(
-                connection=connection,
-                staging=staging,
-                project=project,
-                lock=lock,
-                identity=identity,
-                build_id=build_id,
-                transform=transform,
-                prepared=prepared,
-                rights_files=rights_files,
-                source_events=source_events,
-                groups_path=dedup_dir / "groups.jsonl",
-                group_count=dedup_result["groups"],
-                dropped=dedup_result["dropped"],
-                progress=progress,
-                checkpoints=checkpoints,
-                diagnostics=root / "diagnostics" / f"{build_id}.json",
-                span_partitions=span_partitions,
-                span_projection=span_projection,
-                train_annotations=annotations,
-                duplicate_evidence={
-                    "index_key": index_key,
-                    "groups_by_method": index_result["duplicate_evidence"],
-                },
-            )
-        require_prepared_generation()
-        if any(
-            range_file_identity(path) != before
-            for path, before in span_receipt_generations.items()
-        ):
-            raise ValueError("normalized span receipts changed during native build")
-        progress.update(phase="publishing")
-        publish_staging(staging, target)
         shutil.rmtree(view_root)
     with (workspace / ".dedup.lock").open("a") as dedup_lock:
         fcntl.flock(dedup_lock, fcntl.LOCK_EX)
