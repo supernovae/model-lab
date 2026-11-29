@@ -1,4 +1,4 @@
-"""Measure synthetic acquisition replay with local fixtures and no network."""
+"""Measure acquisition replay with local fixtures and no network."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import random
 import statistics
 import subprocess
@@ -19,12 +20,15 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import huggingface_hub
+import psutil
 import pytest
 
 from klab.canonical import canonical_digest
 from klab.corpus import acquisition, wikimedia_ranges
-from klab.corpus.project import load_project
+from klab.corpus.project import WikimediaDumpAcquisition, load_project
 from klab.corpus.release_verify import verification_settings, worker_count
+from klab.corpus.transport_budget import source_file_name
+from klab.verification_proofs import verification_options
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from corpus_fixtures import (
@@ -152,7 +156,7 @@ def fixture(
     records = synthetic_records(size, 256 if kind in CASES[:3] else 64)
     site = "https://fixture.example"
     uri, revision, license_id = f"{site}/manual.txt", "fixture", "MIT"
-    bodies: dict[str, bytes] = {}
+    bodies: dict[str, bytes | Path] = {}
     hub_calls: list[str] = []
     if kind == "archive":
         uri = f"{site}/documents.tar.gz"
@@ -280,6 +284,47 @@ def fixture(
     return load_project(recipe), http_calls, hub_calls, len(bodies.get(uri, b""))
 
 
+def retained_wikimedia_fixture(recipe, inputs, patch):
+    project = load_project(recipe)
+    if len(project.sources) != 1:
+        raise ValueError("retained benchmark recipe must declare exactly one source")
+    (source,) = project.sources
+    spec = source.acquisition
+    if not isinstance(spec, WikimediaDumpAcquisition) or spec.multistream_index is None:
+        raise ValueError("retained benchmark recipe must declare indexed Wikimedia")
+    bodies = {
+        uri: inputs / source_file_name(uri)
+        for uri in (source.canonical_uri, spec.checksum_uri, spec.multistream_index.uri)
+    }
+    requests = serve_pinned_acquisition(patch, bodies)
+    return project, requests, bodies
+
+
+def advise_drop(paths):
+    for path in paths:
+        if path.is_file() and not path.is_symlink():
+            with path.open("rb") as stream:
+                os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def io_delta(process, before):
+    if before is None:
+        return {}
+    after = process.io_counters()
+    return {
+        name: getattr(after, name) - getattr(before, name)
+        for name in ("read_chars", "write_chars", "read_bytes", "write_bytes")
+        if hasattr(after, name)
+    }
+
+
+def median_io(samples):
+    return {
+        name: statistics.median(sample[name] for sample in samples)
+        for name in (samples[0] if samples else {})
+    }
+
+
 def benchmark(
     root: Path,
     kind: str,
@@ -290,21 +335,38 @@ def benchmark(
     parse_bytes: int,
     checkpoint_members: int,
     selected_pages: int | None,
+    recipe: Path | None,
+    inputs: Path | None,
+    interrupt_after: int,
+    drop_replay_cache: bool,
 ) -> None:
     with pytest.MonkeyPatch.context() as patch:
         indexed = interruption in INDEXED_INTERRUPTS
         range_body_sizes = [] if interruption == "mid-body" else None
-        project, http, hub, pinned_bytes = fixture(
-            root,
-            kind,
-            size,
-            patch,
-            pages_per_member={"plan-group": 2, "member-checkpoint": 100}.get(
-                interruption
-            ),
-            selected_pages=selected_pages,
-            range_body_sizes=range_body_sizes,
-        )
+        retained_bodies = {}
+        if recipe is None:
+            project, http, hub, pinned_bytes = fixture(
+                root,
+                kind,
+                size,
+                patch,
+                pages_per_member={"plan-group": 2, "member-checkpoint": 100}.get(
+                    interruption
+                ),
+                selected_pages=selected_pages,
+                range_body_sizes=range_body_sizes,
+            )
+        else:
+            project, http, retained_bodies = retained_wikimedia_fixture(
+                recipe, inputs, patch
+            )
+            pinned_bytes = (
+                retained_bodies[project.sources[0].canonical_uri].stat().st_size
+            )
+            hub = []
+        process = psutil.Process()
+        io_counters = getattr(process, "io_counters", lambda: None)
+        (source,) = project.sources
         fetches: list[str] = []
         blob_processes: list[str] = []
         popen = subprocess.Popen
@@ -356,16 +418,24 @@ def benchmark(
                     if pages == midpoint:
                         raise Interrupted("replay benchmark")
 
+        commits = 0
+
+        def stop_after_commit(stage, target):
+            nonlocal commits
+            if stage != target:
+                return
+            commits += 1
+            if commits == interrupt_after:
+                raise Interrupted("replay benchmark")
+
         def interrupt_member(store, stage, inputs, produce):
             result = run_stage(store, stage, inputs, produce)
-            if stage == "wikimedia-member":
-                raise Interrupted("replay benchmark")
+            stop_after_commit(stage, "wikimedia-member")
             return result
 
         def interrupt_plan_group(store, stage, inputs, produce, **options):
             result = run_plan_stage(store, stage, inputs, produce, **options)
-            if stage == "wikimedia-plan-group":
-                raise Interrupted("replay benchmark")
+            stop_after_commit(stage, "wikimedia-plan-group")
             return result
 
         stop_after = "doc-129.txt" if kind == "archive" else "doc-032.txt"
@@ -398,7 +468,7 @@ def benchmark(
 
         modes = (
             (False, True)
-            if kind in CACHE_CASES and interruption != "mid-body"
+            if recipe is None and kind in CACHE_CASES and interruption != "mid-body"
             else (False,)
         )
         expected_digest = None
@@ -408,6 +478,8 @@ def benchmark(
             observation_times = []
             cold_elapsed = []
             cold_first_member = []
+            cold_io = []
+            retry_io = []
             interrupted_body_bytes = None
             interrupted_selected_bytes = None
             for _ in range(trials):
@@ -416,6 +488,9 @@ def benchmark(
                     cold_entry = None
                     if indexed and not cached:
                         first = None
+                        if drop_replay_cache:
+                            advise_drop(retained_bodies.values())
+                        before = io_counters()
                         started = time.perf_counter()
 
                         def time_member(
@@ -432,27 +507,32 @@ def benchmark(
                             cold_lock = acquisition.acquire(
                                 project,
                                 trial_root / "cold",
+                                **verification_options(root),
                                 wikimedia_prefetch_bytes=prefetch_bytes,
                                 wikimedia_parse_bytes=parse_bytes,
                                 wikimedia_checkpoint_members=checkpoint_members,
                             )
                         cold_elapsed.append(time.perf_counter() - started)
+                        cold_io.append(io_delta(process, before))
                         if first is None:
                             raise RuntimeError(
                                 "cold acquisition did not commit a member"
                             )
                         cold_first_member.append(first)
-                        cold_entry = cold_lock["sources"]["one"]
+                        cold_entry = cold_lock["sources"][source.id]
                     if interruption in COPY_INTERRUPTS or interruption == "mid-xml":
+                        before = io_counters()
                         started = time.perf_counter()
                         cold_lock = acquisition.acquire(project, trial_root / "cold")
                         cold_elapsed.append(time.perf_counter() - started)
-                        cold_entry = cold_lock["sources"]["one"]
+                        cold_io.append(io_delta(process, before))
+                        cold_entry = cold_lock["sources"][source.id]
                     work = trial_root / "work"
                     cache = trial_root / "cache" if cached else None
-                    parent = work / "corpora/example"
-                    snapshots = parent / "snapshots/one"
+                    parent = work / "corpora" / project.config.id
+                    snapshots = parent / "snapshots" / source.id
                     with pytest.MonkeyPatch.context() as fault:
+                        commits = 0
                         if interruption == "mid-xml":
                             fault.setattr(ET, "iterparse", interrupt_xml)
                         elif interruption == "member-checkpoint":
@@ -472,6 +552,7 @@ def benchmark(
                             acquisition.acquire(
                                 project,
                                 work,
+                                **verification_options(root),
                                 transport_cache=cache,
                                 wikimedia_prefetch_bytes=prefetch_bytes,
                                 wikimedia_parse_bytes=parse_bytes,
@@ -508,20 +589,25 @@ def benchmark(
                         range_body_sizes.clear()
                     staging_observations = 0
                     staging_observation_seconds = 0.0
+                    if drop_replay_cache:
+                        advise_drop(work.rglob("*"))
+                    before = io_counters()
                     started = time.perf_counter()
                     lock = acquisition.acquire(
                         project,
                         work,
+                        **verification_options(root),
                         transport_cache=cache,
                         wikimedia_prefetch_bytes=prefetch_bytes,
                         wikimedia_parse_bytes=parse_bytes,
                         wikimedia_checkpoint_members=checkpoint_members,
                     )
                     elapsed.append(time.perf_counter() - started)
+                    retry_io.append(io_delta(process, before))
                     if kind == "archive":
                         observations.append(staging_observations)
                         observation_times.append(staging_observation_seconds)
-                    entry = lock["sources"]["one"]
+                    entry = lock["sources"][source.id]
                     if (
                         cold_entry
                         and entry["snapshot_sha256"] != cold_entry["snapshot_sha256"]
@@ -610,6 +696,10 @@ def benchmark(
                         "payload_inventory_sha256": digest,
                         "snapshot_sha256": entry["snapshot_sha256"],
                         "peak_staging_bytes": peak,
+                        "cache_eviction_advised": drop_replay_cache,
+                        "interrupt_after": interrupt_after,
+                        "median_cold_io": median_io(cold_io),
+                        "median_retry_io": median_io(retry_io),
                         "retry_expanded_bytes": completed[0]["expanded_bytes"]
                         if completed
                         else None,
@@ -642,6 +732,23 @@ def main() -> None:
     parser.add_argument("--wikimedia-prefetch-bytes", type=int, default=0)
     parser.add_argument("--wikimedia-parse-bytes", type=int, default=0)
     parser.add_argument(
+        "--wikimedia-recipe", type=Path, help="One-source recipe for a retained dump"
+    )
+    parser.add_argument(
+        "--wikimedia-input-dir", type=Path, help="Private directory of pinned inputs"
+    )
+    parser.add_argument(
+        "--interrupt-after",
+        type=int,
+        default=1,
+        help="Indexed commit to interrupt after",
+    )
+    parser.add_argument(
+        "--advise-drop-replay-cache",
+        action="store_true",
+        help="Request per-file cache eviction before fresh acquisition and retry",
+    )
+    parser.add_argument(
         "--wikimedia-checkpoint-members",
         type=int,
         choices=range(1, 65),
@@ -670,6 +777,26 @@ def main() -> None:
         parser.error("--interrupt-at requires an eligible adapter")
     if args.selected_pages is not None and args.interrupt_at not in INDEXED_INTERRUPTS:
         parser.error("--selected-pages requires an indexed interruption case")
+    if args.interrupt_after < 1 or (
+        args.interrupt_after != 1 and args.interrupt_at not in INDEXED_INTERRUPTS
+    ):
+        parser.error("--interrupt-after must be positive and requires an indexed case")
+    if (args.wikimedia_recipe is None) != (args.wikimedia_input_dir is None):
+        parser.error(
+            "--wikimedia-recipe and --wikimedia-input-dir must be supplied together"
+        )
+    if args.wikimedia_recipe is not None and (
+        args.interrupt_at not in INDEXED_INTERRUPTS or args.selected_pages is not None
+    ):
+        parser.error(
+            "a retained recipe requires an indexed case and sets its own limits"
+        )
+    if args.advise_drop_replay_cache and (
+        args.wikimedia_recipe is None or not hasattr(os, "posix_fadvise")
+    ):
+        parser.error(
+            "--advise-drop-replay-cache requires retained inputs and posix_fadvise"
+        )
     if (
         args.workers < 1
         or min(args.wikimedia_prefetch_bytes, args.wikimedia_parse_bytes) < 0
@@ -698,6 +825,10 @@ def main() -> None:
                 args.wikimedia_parse_bytes,
                 args.wikimedia_checkpoint_members,
                 args.selected_pages,
+                args.wikimedia_recipe,
+                args.wikimedia_input_dir,
+                args.interrupt_after,
+                args.advise_drop_replay_cache,
             )
 
 

@@ -835,6 +835,70 @@ first use. Completed-local-preparation workflows can finish on their pinned
 checkout or republish the build with the current producer.
 [#485](https://github.com/supernovae/model-lab/issues/485)
 
+#### Signed pin check for a retained acquisition body
+
+Whole-project acquisition with receipt-backed verification records the
+compressed body's pin check once the private body is durable. Archive
+and MediaWiki copies keep the generation observed during hashing or
+verified cache copy. Wikimedia records the generation verified against
+the official SHA-1 and any declared SHA-256. The local receipt binds
+that generation to the exact acquisition request and lives with the
+staging directory. A retry checks the signature, private ownership,
+and unchanged inode metadata. A changed body or an unavailable receipt
+falls back to the pin check. Cold verification and bounded source-step
+admission check the bytes. Whole-project acquisition also checks the
+bytes when the transport ledger enforces a staging limit.
+
+Published pinned snapshots retain their existing reuse rules. A staging
+generation created before the adapter update can supply a rechecked body
+to the new generation. Derived checkpoints stay tied to their original
+producer. [#485](https://github.com/supernovae/model-lab/issues/485)
+
+On the retained 31.17 MB CPython tarball, retry followed the same
+256-member checkpoint as the earlier extraction trial. Logical reads
+fell from 66.37 to 35.20 MB on NVMe and from 66.36 to 35.20 MB on
+rotational ZFS. Each retry reused 256 files and rewrote 69, with zero
+requests and matching output bytes. Retry wall times were 0.84 and
+0.81 s on NVMe, and 1.62 and 1.58 s on ZFS, one warm-cache pair per
+filesystem. Gzip still scans the preceding archive bytes.
+
+The wider Wikipedia replay selected all 17,403 eligible pages from
+27,352 scanned pages across 274 indexed members of the pinned
+`enwiki-20261101-pages-articles-multistream1.xml-p1p41242.bz2` shard.
+The compressed input was 300,985,503 bytes and the JSONL output was
+287,014,365 bytes. The previous real-shard measurements selected up to
+5,000 pages. The fault was injected after the 24th eight-member
+extraction commit, with three decode workers and 64 MiB of lookahead.
+Both paths reuse completed plan groups and extraction groups.
+
+In an NVMe pair with per-file eviction advised, the retry's logical reads
+fell from 1.122 GB to 0.828 GB and process-accounted storage reads fell
+from 512.11 MB to 285.45 MB. Retry time was 22.00 s and 21.37 s. Both
+attempts decoded 562.43 MB, wrote about 370.15 MB logically and made
+zero requests. Complete and retried runs produced the same output bytes.
+
+Run the retained-input replay with a one-source indexed Wikimedia recipe
+and its original dump, SHA-1 manifest and multistream index in a private
+input directory. The measured recipe used scan, selection and emission
+caps of 46,000 pages, 20,000 pages and 1 GiB respectively, with a 2 GiB
+expanded-body limit. The benchmark streams these files through the normal
+acquisition adapter and checks public snapshot parity after retry.
+
+```sh
+uv run --locked python tools/benchmark_acquisition_replay.py \
+  --wikimedia-recipe RECIPE --wikimedia-input-dir INPUT_DIR \
+  --scratch-dir PRIVATE_SCRATCH --interrupt-at member-checkpoint \
+  --interrupt-after 24 --wikimedia-checkpoint-members 8 \
+  --workers 3 --wikimedia-prefetch-bytes 67108864 --trials 1 \
+  --advise-drop-replay-cache
+```
+
+`--advise-drop-replay-cache` requests per-file cache eviction for the
+inputs before the fresh acquisition and the staged files before retry.
+The runner reports both logical process I/O and process-accounted
+storage I/O. Per-file advice on ZFS does not establish that its ARC or
+the underlying disks were cold.
+
 #### Streaming archive staging accounting
 
 The archive records staging growth from streamed write lengths and new paths,
@@ -971,7 +1035,8 @@ transport requests. Three workers expanded about 7.7 MiB of additional
 input speculatively near the selection boundary. Cold range verification
 and per-member commits remain part of the elapsed time. Parallel
 decoding stays opt-in because the improvement and memory cost depend on
-the input and storage. Slower storage and wider ranges remain unmeasured.
+the input and storage. The [wider-selection replay](#signed-pin-check-for-a-retained-acquisition-body)
+used this shard on NVMe and rotational storage.
 
 The #590 review measured 3.3 to 3.5 s in serial XML selection on a
 160-member synthetic dump. Three workers reduced total time from about

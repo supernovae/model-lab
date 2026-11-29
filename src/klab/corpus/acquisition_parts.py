@@ -29,6 +29,7 @@ from klab.safe_io import rename_noreplace, symlinked
 from klab.training.manifest import sha256_file
 from klab.verification_proofs import (
     ArtifactFingerprint,
+    ProofStore,
     artifact_fingerprint,
     writable_by_others,
 )
@@ -46,7 +47,7 @@ def _checkpoint_fingerprint(path: Path) -> ArtifactFingerprint | None:
 
 @dataclass(frozen=True)
 class CheckedCheckpoint[T]:
-    """Cold verification evidence kept only within one acquisition call."""
+    """Verification evidence bound to the observed artifact generation."""
 
     path: Path
     value: T
@@ -158,6 +159,8 @@ class PinnedBody:
 class PinnedBodyParts(AcquisitionParts):
     """Retain one pinned input independently of its derived snapshot."""
 
+    BODY_PROOF_BYTES = 4096
+
     def __init__(
         self,
         parent: Path,
@@ -194,6 +197,72 @@ class PinnedBodyParts(AcquisitionParts):
         if previous is not None and previous.matches(self.body):
             return previous
         return check_checkpoint(self.body, self._verify_body)
+
+    @property
+    def body_proof(self) -> Path:
+        return ProofStore(self.root).directory / "pinned-body-v1.json"
+
+    def reuse_body_proof(self) -> CheckedCheckpoint[PinnedBody] | None:
+        """Look up a signed pin check for the current private body generation."""
+        self._check_root()
+        proofs = ProofStore(self.root)
+        if not proofs.trusted(self.body):
+            return None
+        receipt = self.body_proof
+        try:
+            if (
+                not proofs.trusted(receipt)
+                or receipt.stat().st_size > self.BODY_PROOF_BYTES
+            ):
+                return None
+        except OSError:
+            return None
+        proof = proofs.load(receipt)
+        if proof is None or proof.get("request") != self.identity:
+            return None
+        try:
+            body = PinnedBody(**proof["body"])
+            stamp = tuple(tuple(row) for row in proof["generation"])
+        except KeyError, TypeError:
+            return None
+        if (
+            body.sha1 != self.sha1
+            or (self.sha256 is not None and body.sha256 != self.sha256)
+            or self.staged_file_size(self.body) != body.size
+            or body.size > self.max_bytes
+        ):
+            return None
+        checked = CheckedCheckpoint(self.body, body, stamp)
+        return checked if checked.matches(self.body) else None
+
+    def record_body_proof(self, body: CheckedCheckpoint[PinnedBody]) -> None:
+        """Record bytes already pinned and synced by the acquisition writer."""
+        proofs = ProofStore(self.root)
+        try:
+            recorded = proofs.trusted(self.body) and proofs.publish(
+                self.body_proof,
+                {
+                    "request": self.identity,
+                    "body": {
+                        "size": body.value.size,
+                        "sha1": body.value.sha1,
+                        "sha256": body.value.sha256,
+                    },
+                    "generation": body.fingerprint,
+                },
+                before_replace=lambda: body.matches(self.body),
+            )
+            if recorded:
+                sync_directory(proofs.directory.parent)
+                sync_directory(self.root)
+                return
+        except OSError as error:
+            print(
+                f"cannot record pinned body proof at {self.body}: {error}",
+                file=sys.stderr,
+            )
+            return
+        print(f"signed pinned body proof unavailable at {self.body}", file=sys.stderr)
 
     def _sibling_parts(self, root: Path) -> PinnedBodyParts | None:
         prefix = f".{self.adapter}-parts-"
@@ -281,14 +350,20 @@ class PinnedBodyParts(AcquisitionParts):
         # Walk only the known scaffold. An unexpected entry can be usable work,
         # and even a large files directory only needs one entry to retain it.
         scaffold = {
-            self.root: ("input", "snapshot"),
+            self.root: ("input", "snapshot", "cache"),
             self.root / "input": (),
             self.staging: ("files",),
             self.staging / "files": (),
+            self.root / "cache": ("verification-v1",),
+            self.body_proof.parent: (),
         }
         empty = []
         try:
             self._check_root()
+            if not self.body.exists() and ProofStore(self.root).trusted(
+                self.body_proof
+            ):
+                self.body_proof.unlink(missing_ok=True)
             for path, allowed in scaffold.items():
                 try:
                     info = path.lstat()

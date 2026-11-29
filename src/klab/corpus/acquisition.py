@@ -2675,7 +2675,7 @@ def _download_archive_or_xml(
     resources: _AcquisitionResources,
     budget: TransportBudget | None,
     prefix: CheckedCheckpoint[DownloadPrefix] | None,
-) -> int:
+) -> CheckedCheckpoint[PinnedBody]:
     target = parts.download
     if prefix is not None and not prefix.matches(target):
         raise ValueError("pinned download prefix changed after admission")
@@ -2773,7 +2773,7 @@ def _download_archive_or_xml(
             raise ValueError(f"pinned download SHA-256 mismatch: {parts.name}")
         size = offset + transferred
         assert fingerprint is not None
-        parts.promote_body(
+        checked = parts.promote_body(
             CheckedCheckpoint(target, PinnedBody(digest, size), fingerprint)
         )
     except BaseException as error:
@@ -2789,7 +2789,7 @@ def _download_archive_or_xml(
     if budget is not None:
         assert index is not None
         budget.finish_transfer(index, success=True)
-    return size
+    return checked
 
 
 def _fetch_pinned(
@@ -2806,7 +2806,7 @@ def _fetch_pinned(
     verify_only: bool = False,
     parts: AcquisitionParts | None = None,
     prefix: CheckedCheckpoint[DownloadPrefix] | None = None,
-) -> int:
+) -> CheckedCheckpoint[PinnedBody]:
     """One content-pinned body: from the cache when it verifies, else downloaded.
 
     A download charges the ledger when one is declared; a hit charges nothing.
@@ -2822,15 +2822,17 @@ def _fetch_pinned(
         if served is not None:
             if parts is not None:
                 parts.sync_path(target)
-            return served.size
+            return CheckedCheckpoint(
+                target, PinnedBody(served.sha256, served.size), served.copy_fingerprint
+            )
     if (
         isinstance(parts, PinnedBodyParts)
         and parts.sha1 is None
         and target == parts.body
     ):
-        size = _download_archive_or_xml(source, parts, resources, budget, prefix)
+        body = _download_archive_or_xml(source, parts, resources, budget, prefix)
     else:
-        size = _download_pinned(
+        body = _download_pinned(
             source,
             url,
             key_name,
@@ -2843,7 +2845,7 @@ def _fetch_pinned(
         )
     if cache is not None:
         cache.store(key, target)
-    return size
+    return body
 
 
 def _download_pinned(
@@ -2857,20 +2859,30 @@ def _download_pinned(
     resources: _AcquisitionResources,
     *,
     parts: AcquisitionParts | None = None,
-) -> int:
+) -> CheckedCheckpoint[PinnedBody]:
+    fingerprint = None
+
+    def written(descriptor: int) -> None:
+        nonlocal fingerprint
+        fingerprint = artifact_fingerprint(descriptor)
+
     if budget is None:
         request = urllib.request.Request(url, headers=_USER_AGENT)
         with urllib.request.build_opener().open(request, timeout=60) as response:
             if urlparse(response.url).scheme not in ("http", "https"):
                 raise ValueError("pinned download redirect has unsafe scheme")
             digest, size = _copy_stream(
-                response, target, limit, on_growth=lambda _: resources.observe()
+                response,
+                target,
+                limit,
+                on_growth=lambda _: resources.observe(),
+                on_written=written,
             )
         if digest != expected_sha256:
             raise ValueError(f"pinned download SHA-256 mismatch: {key}")
         if parts is not None:
             parts.sync_path(target)
-        return size
+        return CheckedCheckpoint(target, PinnedBody(digest, size), fingerprint)
     budget.assert_transfer_available(source.id, key, limit, allow_verified_retry=True)
     index = budget.reserve_transfer(source.id, key, limit, allow_verified_retry=True)
     resources.index = index
@@ -2878,7 +2890,7 @@ def _download_pinned(
         response, _ = _open_accounted(url, dict(_USER_AGENT), budget)
         with response:
             digest, size = _copy_hf_body(
-                response, target, limit, budget, index, resources
+                response, target, limit, budget, index, resources, on_written=written
             )
         if digest != expected_sha256:
             raise ValueError(f"pinned download SHA-256 mismatch: {key}")
@@ -2894,7 +2906,7 @@ def _download_pinned(
     except BaseException:
         budget.finish_transfer(index, success=False, interrupted=True)
         raise
-    return size
+    return CheckedCheckpoint(target, PinnedBody(digest, size), fingerprint)
 
 
 def _resume_pinned_body(
@@ -2958,7 +2970,7 @@ def _resume_pinned_body(
             source, source.acquisition, parts.download, resources, cache, parts=parts
         )
     assert parts.sha256 is not None
-    size = _fetch_pinned(
+    return _fetch_pinned(
         source,
         source.canonical_uri,
         parts.name,
@@ -2970,9 +2982,6 @@ def _resume_pinned_body(
         cache,
         parts=parts,
         prefix=prefix,
-    )
-    return CheckedCheckpoint(
-        parts.body, PinnedBody(parts.sha256, size), artifact_fingerprint(parts.body)
     )
 
 
@@ -3334,7 +3343,7 @@ def _acquire_pdf(
                 resources,
                 cache,
                 parts=parts,
-            )
+            ).value.size
         else:
             if budget is not None:
                 budget.recover_staged_transfer(source.id, document.name, size)
@@ -4339,6 +4348,10 @@ def acquire(
                     resources.observe()
                 elif pinned is not None:
                     assert resources is not None
+                    signed_body = verification_mode == "verified_reuse" and (
+                        budget is None or budget.observes_storage
+                    )
+                    body_proof = pinned.reuse_body_proof() if signed_body else None
                     body = _resume_pinned_body(
                         source,
                         pinned,
@@ -4346,9 +4359,18 @@ def acquire(
                         resources,
                         cache,
                         admit_body=planned_pin == "body",
-                        previous=checked_body,
+                        previous=checked_body or body_proof,
                         prefix=checked_prefix,
                     )
+                    if signed_body:
+                        if body is body_proof:
+                            print(
+                                f"reused signed pinned body proof at {body.path}",
+                                file=sys.stderr,
+                            )
+                        else:
+                            pinned.record_body_proof(body)
+                            resources.observe()
                     if sequential_wiki:
                         wiki_recovery = WikiCheckpoints(
                             pinned,
