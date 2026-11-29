@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 from contextlib import closing
@@ -1034,12 +1035,22 @@ def test_completed_preparation_recovers_views_and_signed_publication(
 
     view_root = stages().root / "view-emission"
     staging = view_root / "build"
+    from klab.corpus.hash_checkpoints import checkpoint_backend
+    from klab.owned_copy import CloneUnavailable
+
+    family_name = "family-inventory.jsonl"
+    window = controls[family_name][0].stat().st_size // 2
+    monkeypatch.setattr(completed_preparation, "_CONTROL_COPY_WINDOW_BYTES", window)
     copied = []
     copy_control = completed_preparation.owned_copy
     manifest_hash = build_outputs.sha256_file
 
     def observe_control_copy(source, destination, **kwargs):
         copied.append(destination.name)
+        if destination.name == family_name:
+            assert kwargs["require_clone"]
+            raise CloneUnavailable("test filesystem cannot clone this control")
+        kwargs["require_clone"] = False
         return copy_control(source, destination, **kwargs)
 
     def refuse_control_rehash(path):
@@ -1059,13 +1070,40 @@ def test_completed_preparation_recovers_views_and_signed_publication(
 
     def stop_after_documents(checkpoints, state):
         commit(checkpoints, state)
-        if state["count"] == 2:
+        if state.get("count") == 2:
             raise OSError("stopped after document checkpoint")
+
+    signed = checkpoint_backend() is not None
+    if signed:
+        publish_prefix = ProofStore.publish
+
+        def stop_after_prefix(store, path, payload, **kwargs):
+            saved = publish_prefix(store, path, payload, **kwargs)
+            if (
+                saved
+                and path.name.startswith("semantic-prefix-")
+                and payload["state"].get("offset") == window
+            ):
+                raise RuntimeError("stopped after signed control prefix")
+            return saved
+
+        with monkeypatch.context() as fault:
+            fault.setattr(ProofStore, "publish", stop_after_prefix)
+            with pytest.raises(RuntimeError, match="after signed control prefix"):
+                run()
+        assert not (staging / family_name).exists()
+        assert not target.exists()
 
     with monkeypatch.context() as fault:
         fault.setattr(ViewCheckpoints, "commit", stop_after_documents)
         with pytest.raises(OSError, match="stopped after document checkpoint"):
             run()
+    if signed:
+        assert progress.input_bytes_reused == window + sum(
+            path.stat().st_size
+            for name, (path, _) in controls.items()
+            if name != family_name
+        )
     assert not target.exists()
     assert copied == list(controls)
     copied.clear()
@@ -1073,7 +1111,23 @@ def test_completed_preparation_recovers_views_and_signed_publication(
     with damaged_control.open("r+b") as stream:
         stream.write(b"[")
     orphan = view_root / "control-transfer" / ".interrupted-copy"
+    orphan.parent.mkdir(exist_ok=True)
     orphan.write_bytes(b"partial control")
+
+    if signed:
+        link = os.link
+        prepared_control = view_root / "control-prefixes" / family_name / family_name
+
+        def stop_after_transfer_link(source, destination, **kwargs):
+            link(source, destination, **kwargs)
+            if destination == prepared_control:
+                raise InterruptedError("stopped after private control link")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(os, "link", stop_after_transfer_link)
+            with pytest.raises(InterruptedError, match="after private control link"):
+                run()
+        assert prepared_control.stat().st_nlink == 2
 
     documents = ordered.documents
     read_ids = []
@@ -1105,6 +1159,7 @@ def test_completed_preparation_recovers_views_and_signed_publication(
     assert read_ids == [f"{index:064x}" for index in range(3, 7)]
     assert not target.exists()
     assert copied == [damaged_control.name]
+    assert damaged_control.stat().st_nlink == 1
     assert not orphan.exists()
     copied.clear()
     read_ids.clear()

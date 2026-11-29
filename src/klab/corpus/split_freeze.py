@@ -26,6 +26,7 @@ from klab.corpus.bounded_metadata import (
 )
 from klab.corpus.build_stages import implementation_digests
 from klab.corpus.family_inventory_rows import covered_family_rows
+from klab.corpus.inventory_copy import copy_inventory
 from klab.corpus.inventory_digest import inventory_digest, record_published_inventory
 from klab.corpus.inventory_writer import INVENTORY_WINDOW_BYTES, inventory_writer
 from klab.corpus.jsonl_records import iter_jsonl_records, records_from_path
@@ -806,39 +807,26 @@ def _export_completed_families(release, output, expected, dependencies):
             "family_sha256": expected,
             "inputs": inputs,
             "producer": implementation_digests(
-                "split_freeze.py", "inventory_writer.py", "view_checkpoints.py"
+                "split_freeze.py",
+                "inventory_copy.py",
+                "inventory_writer.py",
+                "view_checkpoints.py",
             ),
         }
     )
-    with inventory_writer(output, identity, record_digest=True) as (
-        checkpoints,
-        view,
-        state,
-    ):
-        offset = state.get("offset", 0)
-        echo = current_settings().echo
-        if offset and echo is not None:
-            print(f"family inventory: reused {offset} copied bytes", file=echo)
-        if not state.get("complete"):
-            with source.open("rb") as stream:
-                stream.seek(offset)
-                pending = 0
-                while block := stream.read(
-                    min(1024**2, _FAMILY_COPY_WINDOW_BYTES - pending)
-                ):
-                    view.write(block)
-                    offset += len(block)
-                    pending += len(block)
-                    if pending == _FAMILY_COPY_WINDOW_BYTES:
-                        checkpoints.commit({"offset": offset})
-                        pending = 0
-            checkpoints.commit({"offset": offset, "complete": True})
-        if view.file_digest().sha256 != expected:
-            raise ValueError(
-                "retained family inventory digest differs before publication"
-            )
+
+    def before_publish():
         unchanged(inputs)
         release.require_unchanged()
+
+    copy_inventory(
+        source,
+        output,
+        identity,
+        expected,
+        window_bytes=_FAMILY_COPY_WINDOW_BYTES,
+        before_publish=before_publish,
+    )
 
 
 def freeze_splits(
