@@ -387,6 +387,18 @@ def named_tensor_inventory(
         _add(tensors, "output.weight", (v, m.output_head_rank))
     else:
         _add(tensors, "output.weight", (v, d))
+    if m.mtp_heads > 0:
+        from klab.model.mtp import mtp_block_model_config
+
+        mtp_layer = mtp_block_model_config(m)
+        _add(tensors, "mtp.hidden_norm.weight", (d,))
+        _add(tensors, "mtp.embed_norm.weight", (d,))
+        _add(tensors, "mtp.proj.weight", (d, 2 * d))
+        _add(tensors, "mtp.block.norm1.weight", (d,))
+        _add(tensors, "mtp.block.norm2.weight", (d,))
+        _add_attention(tensors, "mtp.block.attention", mtp_layer, attention)
+        _add_feed_forward(tensors, "mtp.block.ffn", mtp_layer, attention)
+        _add(tensors, "mtp.norm.weight", (d,))
     if weight_dtype != "float32":
         tensors = {
             name: TensorSpec(
@@ -466,18 +478,25 @@ def parameter_inventory(config: RunConfig) -> ParameterInventory:
     dense = _sum_specs(
         tensors,
         lambda name, spec: (
-            ".ffn." in name
-            and ".experts." not in name
-            and ".shared_expert." not in name
-            and ".router." not in name
-            and not spec.sparse_row_adagrad
+            name == "mtp.proj.weight"
+            or (
+                ".ffn." in name
+                and ".experts." not in name
+                and ".shared_expert." not in name
+                and ".router." not in name
+                and not spec.sparse_row_adagrad
+            )
         ),
     )
     routed = _sum_specs(tensors, lambda name, spec: ".ffn.experts." in name)
     shared = _sum_specs(tensors, lambda name, spec: ".ffn.shared_expert." in name)
     router = _sum_specs(tensors, lambda name, spec: ".ffn.router." in name)
     norm = _sum_specs(
-        tensors, lambda name, spec: name == "norm.weight" or ".norm" in name
+        tensors,
+        lambda name, spec: (
+            name in {"norm.weight", "mtp.hidden_norm.weight", "mtp.embed_norm.weight"}
+            or ".norm" in name
+        ),
     )
     engram_table = _sum_specs(
         tensors,

@@ -59,6 +59,7 @@ class LocalSelectedAttention(nn.Module):
         selected_blocks: int,
         latent_dim: int | None = None,
         *,
+        num_kv_heads: int | None = None,
         rope_scaling: RopeScaling | None = None,
         selector: Literal["mean_key", "learned"] = "mean_key",
     ) -> None:
@@ -72,6 +73,19 @@ class LocalSelectedAttention(nn.Module):
         if selector not in ("mean_key", "learned"):
             raise ValueError(f"unknown block selector: {selector}")
         self.num_heads = num_heads
+        self.num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
+        if (
+            self.num_kv_heads <= 0
+            or self.num_kv_heads > num_heads
+            or num_heads % self.num_kv_heads
+        ):
+            raise ValueError(
+                "num_kv_heads must be positive, no greater than num_heads, and divide num_heads"
+            )
+        if latent_dim is not None and self.num_kv_heads != num_heads:
+            raise ValueError(
+                "grouped-query local_selected attention cannot use latent_dim"
+            )
         self.head_dim = hidden_dim // num_heads
         self.max_seq_len = max_seq_len
         self.block_size = block_size
@@ -83,8 +97,9 @@ class LocalSelectedAttention(nn.Module):
         self.q_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
         if latent_dim is None:
             self.value_dim = self.head_dim
-            self.k_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
-            self.v_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+            kv_dim = self.num_kv_heads * self.head_dim
+            self.k_proj = nn.Linear(hidden_dim, kv_dim, bias=False)
+            self.v_proj = nn.Linear(hidden_dim, kv_dim, bias=False)
             self.out_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
         else:
             self.value_dim = latent_dim // num_heads
@@ -104,22 +119,31 @@ class LocalSelectedAttention(nn.Module):
     ) -> tuple[Tensor, Tensor, Tensor]:
         batch, length, _ = x.shape
 
-        def heads(tensor: Tensor, dim: int) -> Tensor:
-            return tensor.view(batch, length, self.num_heads, dim).transpose(1, 2)
+        def heads(tensor: Tensor, count: int, dim: int) -> Tensor:
+            return tensor.view(batch, length, count, dim).transpose(1, 2)
 
-        query = heads(self.q_proj(x), self.head_dim)
+        query = self.rope(
+            heads(self.q_proj(x), self.num_heads, self.head_dim),
+            position_offset=position_offset,
+        )
         if self.latent_dim is None:
-            key = heads(self.k_proj(x), self.head_dim)
-            value = heads(self.v_proj(x), self.value_dim)
+            key = self.rope(
+                heads(self.k_proj(x), self.num_kv_heads, self.head_dim),
+                position_offset=position_offset,
+            )
+            value = heads(self.v_proj(x), self.num_kv_heads, self.value_dim)
+            if self.num_kv_heads != self.num_heads:
+                repeat = self.num_heads // self.num_kv_heads
+                key = key.repeat_interleave(repeat, dim=1)
+                value = value.repeat_interleave(repeat, dim=1)
         else:
             latent = self.kv_down(x)
-            key = heads(self.k_up(latent), self.head_dim)
-            value = heads(latent, self.value_dim)
-        return (
-            self.rope(query, position_offset=position_offset),
-            self.rope(key, position_offset=position_offset),
-            value,
-        )
+            key = self.rope(
+                heads(self.k_up(latent), self.num_heads, self.head_dim),
+                position_offset=position_offset,
+            )
+            value = heads(latent, self.num_heads, self.value_dim)
+        return query, key, value
 
     def _summarize(self, blocks: Tensor) -> Tensor:
         """One vector per block from ``[batch, heads, blocks, block_size, dim]``."""

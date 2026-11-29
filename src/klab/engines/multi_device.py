@@ -252,6 +252,24 @@ def execute_replica_microbatches(
                 reduction="sum",
             )
         auxiliary = auxiliary.float()
+        if model.mtp is not None and model._last_trunk_hidden is not None:
+            from klab.model.mtp import compute_mtp_auxiliary_loss
+
+            trunk_hidden = model._last_trunk_hidden
+            model._last_trunk_hidden = None
+            mtp_aux, mtp_diag = compute_mtp_auxiliary_loss(
+                model,
+                trunk_hidden,
+                x,
+                y,
+                head_chunk=head_chunk,
+                precision_context_fn=lambda: precision_context(config, device),
+                activation_checkpointing=config.runtime.memory.activation_checkpointing.enabled,
+                strategy=config.runtime.memory.activation_checkpointing.strategy,
+                diagnostics=config.logging.architecture_diagnostics,
+            )
+            auxiliary = auxiliary + mtp_aux
+            diagnostics = {**diagnostics, **mtp_diag}
         backward_loss = (ce_sum + auxiliary * chunk_valid) / valid_targets
         if before_backward is not None:
             before_backward(index, len(work))

@@ -33,6 +33,17 @@ SELECTION_VARIABLE = {
 # Set by Lab beside the mask: "backend:physical_index".
 MARKER = "KLAB_CONFINED_DEVICE"
 
+# Multi-card Intel XPU (oneCCL / Level Zero / TorchInductor) safety defaults
+# exported alongside per-rank ZE_AFFINITY_MASK so collectives avoid IPC-handle
+# cache stalls, copy-engine timeouts, and multi-thread inductor contention.
+XPU_WORKER_ENV_DEFAULTS: dict[str, str] = {
+    "CCL_ZE_CACHE_OPEN_IPC_HANDLES": "0",
+    "CCL_SYCL_ALLREDUCE_TMP_BUF": "1",
+    "CCL_SYCL_REDUCE_SCATTER_TMP_BUF": "1",
+    "UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS": "1",
+    "TORCHINDUCTOR_COMPILE_THREADS": "1",
+}
+
 _enumerated: set[str] = set()
 
 
@@ -74,6 +85,9 @@ def confine(backend: str, physical_index: int) -> None:
             stacklevel=2,
         )
         return
+    if backend == "xpu":
+        for key, value in XPU_WORKER_ENV_DEFAULTS.items():
+            os.environ.setdefault(key, value)
     os.environ[variable] = str(physical_index)
     os.environ[MARKER] = f"{backend}:{physical_index}"
 
@@ -117,6 +131,9 @@ def child_environment(
 ) -> dict[str, str]:
     """The environment for a new process that trains on one device."""
     environment = dict(os.environ if base is None else base)
+    if backend == "xpu":
+        for key, value in XPU_WORKER_ENV_DEFAULTS.items():
+            environment.setdefault(key, value)
     variable = VISIBILITY_VARIABLE.get(backend)
     if variable is None or (variable in environment and MARKER not in environment):
         # Not confined by Lab: the child counts devices the way the parent does.

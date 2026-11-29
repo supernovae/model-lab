@@ -41,10 +41,17 @@ class DecoderBlock(nn.Module):
         if (
             model.num_kv_heads is not None
             and model.num_kv_heads != model.num_heads
-            and attention.kind in {"mla", "block_sparse", "local_selected"}
+            and (
+                attention.kind in {"mla", "block_sparse"}
+                or (
+                    attention.kind == "local_selected"
+                    and attention.latent_dim is not None
+                )
+            )
         ):
             raise ValueError(
-                "grouped-query attention is supported only for dense or sliding_window attention"
+                "grouped-query attention is supported only for dense, "
+                "sliding_window, or non-latent local_selected attention"
             )
         self.norm1 = RMSNorm(model.hidden_dim, model.rms_norm_eps)
         self.attention: nn.Module = build_component(
@@ -258,6 +265,14 @@ class DenseLM(nn.Module):
             nn.Linear(model.hidden_dim, rank, bias=False) if rank is not None else None
         )
         self.output = nn.Linear(rank or model.hidden_dim, model.vocab_size, bias=False)
+        if model.mtp_heads > 0:
+            from klab.model.mtp import MTPHead
+
+            self.mtp: MTPHead | None = MTPHead(model, attention)
+        else:
+            self.mtp = None
+        self._last_trunk_hidden: Tensor | None = None
+        self._last_cached_hidden: Tensor | None = None
         if independent_memory:
             memory, extras = self.memory, self.extra_memories
             self.memory = None
@@ -450,6 +465,11 @@ class DenseLM(nn.Module):
                 mask=memory_mask,
                 position_mask=position_mask,
             )
+        self._last_trunk_hidden = (
+            x
+            if (self.mtp is not None and self.training and torch.is_grad_enabled())
+            else None
+        )
         if self.output_down is not None:
             x = self.output_down(x)
         return (x if return_hidden else self.output(x)), auxiliary_loss
@@ -782,9 +802,32 @@ class DenseLM(nn.Module):
         x = self.norm(x)
         if self.config.memory_injection == "final":
             x = self._apply_memory(x, full_ids, byte_addresses, cache=cache)
+        self._last_cached_hidden = x if self.mtp is not None else None
         if self.output_down is not None:
             x = self.output_down(x)
         return self.output(x), cache
+
+    @torch.no_grad()
+    def predict_mtp_cached(
+        self,
+        trunk_hidden: Tensor,
+        next_token_ids: Tensor,
+        mtp_cache: AttentionKVCache,
+    ) -> tuple[Tensor, AttentionKVCache]:
+        """Run the MTP head incrementally and project through the shared output head."""
+        if self.mtp is None:
+            raise RuntimeError("model has no MTP head (model.mtp_heads == 0)")
+        if self.training:
+            raise RuntimeError(
+                "predict_mtp_cached is inference-only; call model.eval() first"
+            )
+        next_embeds = self.embedding(next_token_ids)
+        mtp_hidden, next_cache = self.mtp.forward_cached(
+            trunk_hidden, next_embeds, mtp_cache
+        )
+        if self.output_down is not None:
+            mtp_hidden = self.output_down(mtp_hidden)
+        return self.output(mtp_hidden), next_cache
 
     @property
     def recomputed_block_call_ratio(self) -> float:

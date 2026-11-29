@@ -214,3 +214,108 @@ def load_draft_model(
         ),
         drafting.identity,
     )
+
+
+class MTPSpeculation:
+    """Self-speculative drafter using the target model's built-in MTP head.
+
+    When a model was trained with ``model.mtp_heads: 1``, its single lightweight
+    decoder block predicts ``x_{t+2}`` directly from the trunk's last hidden
+    state ``h_t`` and the sampled token ``x_{t+1}``, reusing the shared output
+    head with zero separate draft model.
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        device: torch.device,
+        *,
+        blocked_ids: Sequence[int] = (),
+    ) -> None:
+        if getattr(model, "mtp", None) is None:
+            raise ValueError(
+                "MTPSpeculation requires a model trained with model.mtp_heads >= 1"
+            )
+        if not callable(getattr(model, "predict_mtp_cached", None)):
+            raise TypeError("model does not expose predict_mtp_cached for MTP drafting")
+        if model.mtp.cache_backend is None:
+            raise ValueError(
+                "MTP head attention does not support incremental KV caching"
+            )
+        self.model = model
+        self.device = device
+        self.max_draft_tokens = int(getattr(model.config, "mtp_heads", 1))
+        self.capacity = int(model.config.max_seq_len)
+        self.blocked_ids = tuple(blocked_ids)
+        self.model_calls = 0
+        self.drafted_tokens = 0
+        self.accepted_tokens = 0
+        self.mtp_calls = 0
+        self._mtp_cache: Any = None
+        self._trunk_hidden: list[torch.Tensor] = []
+        self._synced: int = 0
+
+    def begin(self) -> None:
+        """Reset request-local MTP KV cache and observed trunk states."""
+        self.model.eval()
+        self._mtp_cache = None
+        self._trunk_hidden.clear()
+        self._synced = 0
+
+    def observe_trunk_hidden(self, start_pos: int, hidden: torch.Tensor) -> None:
+        """Record confirmed trunk hidden states starting at sequence index ``start_pos``."""
+        if start_pos < len(self._trunk_hidden):
+            del self._trunk_hidden[start_pos:]
+        if start_pos < self._synced:
+            # Context rolled over and rebuilt from position 0.
+            self._mtp_cache = None
+            self._synced = 0
+        if start_pos != len(self._trunk_hidden):
+            return
+        detached = hidden.detach()
+        for idx in range(detached.shape[1]):
+            self._trunk_hidden.append(detached[:, idx : idx + 1, :])
+
+    def _greedy(self, logits: torch.Tensor) -> int:
+        scores = logits.float().clone()
+        for token_id in self.blocked_ids:
+            if 0 <= token_id < scores.numel():
+                scores[token_id] = -torch.inf
+        return int(scores.argmax())
+
+    def draft(self, ids: Sequence[int], limit: int) -> list[int]:
+        """Predict the next token ``x_{t+2}`` from ``(h_t, embed(x_{t+1}))``."""
+        limit = min(limit, self.max_draft_tokens, self.capacity - len(ids))
+        target_pairs = len(ids) - 1
+        if (
+            limit <= 0
+            or target_pairs <= self._synced
+            or target_pairs > len(self._trunk_hidden)
+            or target_pairs > self.capacity
+        ):
+            return []
+        with torch.inference_mode():
+            h_chunk = torch.cat(self._trunk_hidden[self._synced : target_pairs], dim=1)
+            next_ids = torch.tensor(
+                [list(ids[self._synced + 1 : target_pairs + 1])],
+                device=self.device,
+            )
+            if self._mtp_cache is None:
+                self._mtp_cache = self.model.mtp.create_cache(
+                    1,
+                    self.capacity,
+                    device=self.device,
+                    dtype=h_chunk.dtype,
+                )
+            mtp_logits, self._mtp_cache = self.model.predict_mtp_cached(
+                h_chunk, next_ids, self._mtp_cache
+            )
+            self._synced = target_pairs
+            self.mtp_calls += 1
+            return [self._greedy(mtp_logits[0, -1])]
+
+    @property
+    def acceptance_rate(self) -> float:
+        return (
+            self.accepted_tokens / self.drafted_tokens if self.drafted_tokens else 0.0
+        )

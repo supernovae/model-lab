@@ -52,10 +52,21 @@ def _resume_settings(config: RunConfig) -> str:
 
 
 _ROPE_FIELDS = ("rope_base", "rope_scaling")
+_SPARSE_LAYOUT_FIELDS = (
+    "kind",
+    "implementation",
+    "block_size",
+    "window_size",
+    "selected_blocks",
+    "selector",
+)
 
 
-def _without_rope(settings: dict[str, Any]) -> dict[str, Any]:
+def _without_rope(
+    settings: dict[str, Any], *, strip_sparse_layout: bool = False
+) -> dict[str, Any]:
     """Architecture settings with the RoPE fields and context length removed."""
+    drop = _ROPE_FIELDS + (_SPARSE_LAYOUT_FIELDS if strip_sparse_layout else ())
     model = dict(settings["model"])
     model.pop("max_seq_len", None)
     if model.get("layers"):
@@ -65,7 +76,7 @@ def _without_rope(settings: dict[str, Any]) -> dict[str, Any]:
                 "attention": {
                     key: value
                     for key, value in (layer.get("attention") or {}).items()
-                    if key not in _ROPE_FIELDS
+                    if key not in drop
                 },
             }
             for layer in model["layers"]
@@ -73,7 +84,7 @@ def _without_rope(settings: dict[str, Any]) -> dict[str, Any]:
     attention = {
         key: value
         for key, value in settings.get("attention", {}).items()
-        if key not in _ROPE_FIELDS
+        if key not in drop
     }
     return {"model": model, "attention": attention}
 
@@ -82,6 +93,36 @@ def _kernels(config: RunConfig) -> str | list[str]:
     """The attention kernel, or each block's when blocks differ."""
     kernels = [attention.implementation for _, attention in config.layer_specs]
     return kernels[0] if len(set(kernels)) == 1 else kernels
+
+
+def _attention_kinds_list(config: RunConfig) -> str | list[str]:
+    kinds = [attention.kind for _, attention in config.layer_specs]
+    return kinds[0] if len(set(kinds)) == 1 else kinds
+
+
+def _weight_identical_dense_to_local_selected(
+    source: RunConfig, target: RunConfig
+) -> bool:
+    """True when promoting dense attention to non-latent mean_key local_selected."""
+    if source.attention_kinds != {"dense"}:
+        return False
+    target_kinds = target.attention_kinds
+    if not (
+        target_kinds <= {"dense", "local_selected"} and "local_selected" in target_kinds
+    ):
+        return False
+    for _, layer_attn in target.layer_specs:
+        if layer_attn.kind == "local_selected" and (
+            layer_attn.latent_dim is not None or layer_attn.selector != "mean_key"
+        ):
+            return False
+    from klab.model.inspection import named_tensor_inventory
+
+    src_inv = named_tensor_inventory(source.model, source.attention)
+    tgt_inv = named_tensor_inventory(target.model, target.attention)
+    return {k: (v.shape, v.alias_of) for k, v in src_inv.items()} == {
+        k: (v.shape, v.alias_of) for k, v in tgt_inv.items()
+    }
 
 
 def _rope_settings(config: RunConfig) -> dict[str, Any]:
@@ -109,16 +150,22 @@ def rope_extension_transition(
     """The declared context extension from ``source`` to ``target``, if any.
 
     A promoted child may change RoPE (``attention.rope_base`` and
-    ``attention.rope_scaling``), raise ``model.max_seq_len`` and, with dense
-    attention, change ``attention.implementation``; every other architecture
-    setting must match. RoPE has no weights, so the parent's
-    tensors load unchanged. Returns ``None`` when the architectures differ in
-    anything else.
+    ``attention.rope_scaling``), raise ``model.max_seq_len``, change
+    ``attention.implementation`` with dense attention, and transition dense
+    attention to weight-identical ``local_selected`` (``selector: mean_key``,
+    no ``latent_dim``); every other architecture setting must match.
     """
-    source_settings = _without_rope(source.model_dump(mode="json"))
-    target_settings = _without_rope(target.model_dump(mode="json"))
-    kernel_change = _kernels(source) != _kernels(target) and (
-        source.attention_kinds == target.attention_kinds == {"dense"}
+    sparse_transition = _weight_identical_dense_to_local_selected(source, target)
+    source_settings = _without_rope(
+        source.model_dump(mode="json"), strip_sparse_layout=sparse_transition
+    )
+    target_settings = _without_rope(
+        target.model_dump(mode="json"), strip_sparse_layout=sparse_transition
+    )
+    kernel_change = (
+        not sparse_transition
+        and _kernels(source) != _kernels(target)
+        and (source.attention_kinds == target.attention_kinds == {"dense"})
     )
     if kernel_change:
         # Dense attention computes the same function under every kernel (a
@@ -144,6 +191,11 @@ def rope_extension_transition(
         decision["attention_implementation"] = {
             "source": _kernels(source),
             "target": _kernels(target),
+        }
+    if sparse_transition:
+        decision["attention_kind"] = {
+            "source": _attention_kinds_list(source),
+            "target": _attention_kinds_list(target),
         }
     return decision
 
@@ -590,6 +642,7 @@ def load_continuation(
     extend_context: bool = False,
     append_data: bool = False,
     append_from_checkpoint: bool = False,
+    wsd_decay_tokens: int | None = None,
 ) -> Continuation:
     if append_from_checkpoint and not append_data:
         raise ValueError("append-from-checkpoint requires explicit append-data")
@@ -751,6 +804,23 @@ def load_continuation(
                     source_tokens_seen=checkpoint_manifest["tokens_seen"],
                 )
                 decisions.append(migration)
+            if wsd_decay_tokens is not None:
+                from klab.config.models import AdamWConfig, MuonAdamWConfig
+
+                wsd_steps = (
+                    config.optimizer.wsd_decay_steps
+                    if isinstance(config.optimizer, (AdamWConfig, MuonAdamWConfig))
+                    else None
+                )
+                decisions.append(
+                    {
+                        "kind": "wsd_cooldown",
+                        "parent_checkpoint_sha256": snapshot.checkpoint_sha256,
+                        "wsd_decay_tokens": wsd_decay_tokens,
+                        "wsd_decay_steps": wsd_steps,
+                        "decay_formula": "1 - sqrt(t / T_decay)",
+                    }
+                )
             return Continuation(
                 "PROMOTED",
                 snapshot,

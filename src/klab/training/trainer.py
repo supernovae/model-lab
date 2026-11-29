@@ -512,6 +512,44 @@ def _check_startup_cancel(cancel_path: Path | None) -> None:
         )
 
 
+def _apply_wsd_decay_tokens(config: RunConfig, wsd_decay_tokens: int) -> RunConfig:
+    """Derive the effective WSD cooldown RunConfig from ``--wsd-decay-tokens``."""
+    from klab.config.models import AdamWConfig, MuonAdamWConfig
+
+    if (
+        isinstance(wsd_decay_tokens, bool)
+        or not isinstance(wsd_decay_tokens, int)
+        or wsd_decay_tokens <= 0
+    ):
+        raise ValueError("--wsd-decay-tokens must be a positive integer")
+    if config.optimizer.lr_schedule != "wsd" or not isinstance(
+        config.optimizer, (AdamWConfig, MuonAdamWConfig)
+    ):
+        raise ValueError(
+            "--wsd-decay-tokens requires optimizer.lr_schedule: wsd "
+            "with PyTorch AdamW or Muon+AdamW"
+        )
+    if config.runtime.engine != "pytorch":
+        raise ValueError("--wsd-decay-tokens requires the PyTorch engine")
+    tokens_per_update = (
+        config.training.micro_batch_size
+        * config.training.gradient_accumulation
+        * config.training.seq_len
+    )
+    decay_steps = max(1, math.ceil(wsd_decay_tokens / tokens_per_update))
+    prefix_steps = config.optimizer.warmup_steps + config.training.stable_steps
+    total_steps = prefix_steps + decay_steps
+    total_tokens = prefix_steps * tokens_per_update + wsd_decay_tokens
+    data = config.model_dump(mode="json")
+    data["optimizer"]["wsd_decay_steps"] = decay_steps
+    data["training"]["max_steps"] = total_steps
+    data["training"]["max_tokens"] = total_tokens
+    if data.get("checkpoint", {}).get("retention") is not None:
+        data["checkpoint"]["retention"]["terminal_step"] = total_steps
+        data["checkpoint"]["retention"]["terminal_targets"] = total_tokens
+    return RunConfig.model_validate(data)
+
+
 def train(
     config: RunConfig,
     *,
@@ -522,6 +560,7 @@ def train(
     extend_context: bool = False,
     append_data: bool = False,
     append_from_checkpoint: bool = False,
+    wsd_decay_tokens: int | None = None,
     recover: Path | None = None,
     run_id: str | None = None,
     stop_after_step: int | None = None,
@@ -559,6 +598,12 @@ def train(
         raise ValueError("--append-from-checkpoint requires --append-data")
     if append_data and extend_budget is None:
         raise ValueError("--append-data requires --extend-budget")
+    if wsd_decay_tokens is not None:
+        if promote is None and config.training.parent_checkpoint is None:
+            raise ValueError(
+                "--wsd-decay-tokens requires --promote (or training.parent_checkpoint)"
+            )
+        config = _apply_wsd_decay_tokens(config, wsd_decay_tokens)
     require_model_runtime_allowed()
     require_authorization(config, authorization)
     gate = None
@@ -593,6 +638,7 @@ def train(
         extend_context=extend_context,
         append_data=append_data,
         append_from_checkpoint=append_from_checkpoint,
+        wsd_decay_tokens=wsd_decay_tokens,
         recover=recover,
         run_id=run_id,
         stop_after_step=stop_after_step,
@@ -657,6 +703,7 @@ def _train_impl(
     extend_context: bool = False,
     append_data: bool = False,
     append_from_checkpoint: bool = False,
+    wsd_decay_tokens: int | None = None,
     extend_budget: Path | None = None,
     recover: Path | None = None,
     run_id: str | None = None,
@@ -935,6 +982,7 @@ def _train_impl(
             extend_context=extend_context,
             append_data=append_data,
             append_from_checkpoint=append_from_checkpoint,
+            wsd_decay_tokens=wsd_decay_tokens,
             recover=recover,
             allow_runtime_drift=allow_runtime_drift,
             allow_runtime_optimization=allow_runtime_optimization,

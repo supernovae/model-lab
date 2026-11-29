@@ -1044,6 +1044,7 @@ def _train(args: argparse.Namespace) -> None:
             resume=Path(args.resume) if args.resume else None,
             extend_budget=Path(args.extend_budget) if args.extend_budget else None,
             promote=Path(args.promote) if args.promote else None,
+            wsd_decay_tokens=args.wsd_decay_tokens,
             add_ngram_memory=args.add_ngram_memory,
             extend_context=args.extend_context,
             append_data=args.append_data,
@@ -1219,15 +1220,32 @@ def _generate(args: argparse.Namespace) -> None:
     speculation = None
     if (
         sum(
-            option is not None
-            for option in (args.prompt_lookup, args.draft_run, args.ngram_table)
+            bool(option)
+            for option in (
+                args.prompt_lookup is not None,
+                args.draft_run is not None,
+                args.ngram_table is not None,
+                args.mtp_draft,
+            )
         )
         > 1
     ):
         raise ValueError(
-            "choose one drafter: --prompt-lookup, --draft-run or --ngram-table"
+            "choose one drafter: --prompt-lookup, --draft-run, --ngram-table or --mtp-draft"
         )
-    if args.ngram_table is not None:
+    if args.mtp_draft:
+        from klab.evaluation.speculation import MTPSpeculation
+
+        speculation = MTPSpeculation(
+            loaded.model,
+            loaded.device,
+            blocked_ids=[
+                token_id
+                for name in ("<pad>", "<bos>", "<unk>")
+                if (token_id := loaded.tokenizer.token_to_id(name)) is not None
+            ],
+        )
+    elif args.ngram_table is not None:
         from klab.evaluation.ngram_table import (
             CorpusNgramSpeculation,
             load_ngram_table,
@@ -1284,7 +1302,12 @@ def _generate(args: argparse.Namespace) -> None:
             "accepted_tokens": speculation.accepted_tokens,
             "wall_seconds": wall_seconds,
         }
-        if args.draft_run is not None:
+        if args.mtp_draft:
+            speculation_report.update(
+                drafter="mtp",
+                mtp_calls=speculation.mtp_calls,
+            )
+        elif args.draft_run is not None:
             speculation_report.update(
                 drafter="draft_model",
                 draft_identity=draft_identity,
@@ -1935,10 +1958,10 @@ def _speculation(args: argparse.Namespace) -> None:
     from klab.probes.cli import load_target
     from klab.probes.runner import arm_identity
 
-    if not (args.prompt_lookup or args.ngram_table or args.draft_run):
+    if not (args.prompt_lookup or args.ngram_table or args.draft_run or args.mtp_draft):
         raise SystemExit(
-            "klab speculation: choose a drafter: --prompt-lookup, --ngram-table "
-            "or --draft-run"
+            "klab speculation: choose a drafter: --prompt-lookup, --ngram-table, "
+            "--draft-run or --mtp-draft"
         )
     lab_dir = lab_root(resolve_work_dir(args.work_dir), args.lab_dir)
     runs_dir = Path(args.runs_dir) if args.runs_dir else None
@@ -1996,6 +2019,22 @@ def _speculation(args: argparse.Namespace) -> None:
                 max_draft_tokens=args.draft_tokens,
             )
             identities[name] = {"kind": "draft_model", **draft_identity}
+        if args.mtp_draft:
+            from klab.evaluation.speculation import MTPSpeculation
+
+            drafters["mtp"] = MTPSpeculation(
+                loaded.model,
+                loaded.device,
+                blocked_ids=[
+                    token_id
+                    for name in ("<pad>", "<bos>", "<unk>")
+                    if (token_id := loaded.tokenizer.token_to_id(name)) is not None
+                ],
+            )
+            identities["mtp"] = {
+                "kind": "mtp",
+                "mtp_heads": int(getattr(loaded.config.model, "mtp_heads", 1)),
+            }
         record, path = run_speculation_bench(
             loaded,
             drafters,
@@ -2477,6 +2516,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         metavar="RUN_ID",
         help="Measure a smaller run as a draft model (repeatable)",
     )
+    speculation.add_argument(
+        "--mtp-draft",
+        action="store_true",
+        help="Measure the target model's built-in Multi-Token Prediction head as a drafter",
+    )
     speculation.add_argument("--draft-tokens", type=int, default=4)
     speculation.add_argument(
         "--prompts",
@@ -2903,6 +2947,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     )
     training.add_argument("--promote")
     training.add_argument(
+        "--wsd-decay-tokens",
+        type=int,
+        help="branch a WSD 1 - sqrt(t / T_decay) cooldown over this many tokens; requires --promote and optimizer.lr_schedule: wsd",
+    )
+    training.add_argument(
         "--add-ngram-memory",
         action="store_true",
         help="explicit zero-impact dense-checkpoint migration; requires --promote",
@@ -3142,6 +3191,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     )
     generation.add_argument(
         "--draft-checkpoint", help="Checkpoint of --draft-run (default: its latest)"
+    )
+    generation.add_argument(
+        "--mtp-draft",
+        action="store_true",
+        help="Draft x_{t+2} using the target model's built-in MTP head (requires model.mtp_heads >= 1)",
     )
     generation.add_argument(
         "--show-prompt",

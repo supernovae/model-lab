@@ -196,10 +196,19 @@ def compile_transformer_blocks(
             module.reserve(config.model.max_seq_len, device)
         if getattr(module, "implementation", None) == "flex":
             module.reserve_flex_mask(config.training.seq_len, device)
+    if (
+        model.mtp is not None
+        and getattr(model.mtp.block.attention, "implementation", None) == "flex"
+        and config.training.seq_len > 1
+    ):
+        model.mtp.block.attention.reserve_flex_mask(config.training.seq_len - 1, device)
     dynamic = config.runtime.compile_dynamic_shapes
     recomputation = config.runtime.memory.activation_checkpointing
     ffn_only = recomputation.enabled and recomputation.strategy == "ffn_only"
-    for block in model.blocks:
+    compile_blocks = list(model.blocks)
+    if model.mtp is not None:
+        compile_blocks.append(model.mtp.block)
+    for block in compile_blocks:
         if ffn_only:
             block._attention_subblock = torch.compile(
                 block._attention_subblock, dynamic=dynamic, fullgraph=dynamic
@@ -857,6 +866,12 @@ class PyTorchEngine:
                 if isinstance(config.optimizer, (AdamWConfig, MuonAdamWConfig))
                 else None
             ),
+            lr_schedule=config.optimizer.lr_schedule,
+            wsd_decay_steps=(
+                config.optimizer.wsd_decay_steps
+                if isinstance(config.optimizer, (AdamWConfig, MuonAdamWConfig))
+                else None
+            ),
         )
         synchronize(device)
         started = time.perf_counter()
@@ -973,6 +988,26 @@ class PyTorchEngine:
                             reduction="sum",
                         )
                     auxiliary = auxiliary.float()
+                    if model.mtp is not None and model._last_trunk_hidden is not None:
+                        from klab.model.mtp import compute_mtp_auxiliary_loss
+
+                        trunk_hidden = model._last_trunk_hidden
+                        model._last_trunk_hidden = None
+                        mtp_aux, mtp_diag = compute_mtp_auxiliary_loss(
+                            model,
+                            trunk_hidden,
+                            x,
+                            y,
+                            head_chunk=head_chunk,
+                            precision_context_fn=lambda: precision_context(
+                                config, device
+                            ),
+                            activation_checkpointing=config.runtime.memory.activation_checkpointing.enabled,
+                            strategy=config.runtime.memory.activation_checkpointing.strategy,
+                            diagnostics=config.logging.architecture_diagnostics,
+                        )
+                        auxiliary = auxiliary + mtp_aux
+                        diagnostics = {**diagnostics, **mtp_diag}
                     p_finite = (
                         p_finite & torch.isfinite(ce_sum) & torch.isfinite(auxiliary)
                     )
@@ -1205,6 +1240,32 @@ class PyTorchEngine:
                                 reduction="sum",
                             )
                     auxiliary = auxiliary.float()
+                    if (
+                        self.objective is None
+                        and model.mtp is not None
+                        and model._last_trunk_hidden is not None
+                    ):
+                        from klab.model.mtp import compute_mtp_auxiliary_loss
+
+                        trunk_hidden = model._last_trunk_hidden
+                        model._last_trunk_hidden = None
+                        mtp_aux, mtp_diag = compute_mtp_auxiliary_loss(
+                            model,
+                            trunk_hidden,
+                            x,
+                            y,
+                            head_chunk=head_chunk,
+                            precision_context_fn=lambda: precision_context(
+                                config, device
+                            ),
+                            activation_checkpointing=config.runtime.memory.activation_checkpointing.enabled,
+                            strategy=config.runtime.memory.activation_checkpointing.strategy,
+                            diagnostics=config.logging.architecture_diagnostics,
+                        )
+                        auxiliary = auxiliary + mtp_aux
+                        diagnostics = {**diagnostics, **mtp_diag}
+                    else:
+                        model._last_trunk_hidden = None
                     losses_finite = (
                         losses_finite
                         & torch.isfinite(ce_sum)

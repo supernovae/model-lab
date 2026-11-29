@@ -388,6 +388,12 @@ def _check_common_native_state(
                 if isinstance(config.optimizer, (AdamWConfig, MuonAdamWConfig))
                 else None
             ),
+            lr_schedule=config.optimizer.lr_schedule,
+            wsd_decay_steps=(
+                config.optimizer.wsd_decay_steps
+                if isinstance(config.optimizer, (AdamWConfig, MuonAdamWConfig))
+                else None
+            ),
         )
         if step
         else config.optimizer.peak

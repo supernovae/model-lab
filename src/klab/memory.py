@@ -290,7 +290,7 @@ def registered_runtime_buffers_bytes(config: RunConfig) -> int:
         if config.model.memory_token_mapping is not None
         else 0
     )
-    return layers * rope + mapping_bytes
+    return (layers + config.model.mtp_heads) * rope + mapping_bytes
 
 
 def assumes_fused_scores(config: RunConfig, attention: AttentionConfig) -> bool:
@@ -400,7 +400,7 @@ def _sharding_groups(config: RunConfig) -> dict[str, tuple[int, int]]:
             f"{head}.{rest.partition('.')[0]}"
             if head in {"blocks", "extra_memories"}
             else head
-            if head == "memory"
+            if head in {"memory", "mtp"}
             else "root"
         )
         entry = groups.setdefault(key, [0, 0])
@@ -638,6 +638,28 @@ def estimate_memory(
     # A chunked output head holds the logits of one chunk, not the microbatch.
     head_tokens = min(b * t, config.runtime.output_head_chunk_tokens or b * t)
     logits_and_memory = 2 * 4 * head_tokens * v + 2 * 4 * b * t * streams * d
+    if model.mtp_heads > 0:
+        # MTP adds one lightweight dense decoder block + concat(RMSNorm(h_t), embed)
+        # projection while reusing the chunked output-head logit buffer sequentially.
+        mtp_attn_act = b * t * (4 * 6 * d)
+        mtp_ffn_act = b * t * (4 * 3 * model.ffn_dim)
+        mtp_proj_act = b * t * (4 * 3 * d)
+        attention_side_activations.append(mtp_attn_act + mtp_proj_act)
+        ffn_activations.append(mtp_ffn_act)
+        nonattention.append(mtp_attn_act + mtp_proj_act + mtp_ffn_act)
+        mtp_proj_width = (
+            2 * d + (config.attention.latent_dim or d)
+            if config.attention.kind == "mla"
+            else d + 2 * (model.num_kv_heads or h) * (d // h)
+        )
+        mtp_keys_per_query, mtp_gathered_width, _ = _attention_reach(
+            config, config.attention
+        )
+        attention_working_per_block.append(
+            4 * b * t * mtp_proj_width
+            + 2 * 4 * h * (b * t) * mtp_keys_per_query
+            + 4 * (b * t) * mtp_gathered_width
+        )
     ckpt = config.runtime.memory.activation_checkpointing
     if ckpt.enabled and ckpt.strategy == "ffn_only":
         activations = (
@@ -645,7 +667,11 @@ def estimate_memory(
         )
         attention_working = sum(attention_working_per_block)
     elif ckpt.enabled:
-        activations = (l + 1) * 4 * b * t * d + max(nonattention) + logits_and_memory
+        activations = (
+            (l + model.mtp_heads + 1) * 4 * b * t * d
+            + max(nonattention)
+            + logits_and_memory
+        )
         attention_working = max(attention_working_per_block)
     else:
         activations = sum(nonattention) + logits_and_memory
@@ -721,6 +747,12 @@ def estimate_memory(
             "activation checkpointing strategy ffn_only recomputes only the "
             "feed-forward sub-block; attention activations and working tensors "
             "remain retained across all layers"
+        )
+    if model.mtp_heads > 0:
+        assumptions.append(
+            f"multi-token prediction (model.mtp_heads={model.mtp_heads}, "
+            f"mtp_loss_weight={model.mtp_loss_weight:g}) adds one dense decoder "
+            "block and reuses the chunked output head sequentially"
         )
     if "ultramem_v2" in config.ffn_kinds:
         assumptions.append(
