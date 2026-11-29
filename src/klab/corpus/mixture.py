@@ -378,13 +378,31 @@ def receipt_policy(spec) -> dict:
     return policy
 
 
-def _verify_records(output: Path, receipt: dict) -> None:
-    """Verify bytes and any recorded exposure or row layout in one pass."""
-    policy = {
+def _record_policy(receipt):
+    return {
         key: receipt[key]
         for key in ("stratum_max_exposures", "row_layout")
         if key in receipt
     }
+
+
+def _verified_record_lengths(output, receipt):
+    """Pair each parsed record with its range while hashing the same bytes."""
+    digest = hashlib.sha256()
+    policy = _record_policy(receipt)
+    summary = _RecordSummary(policy) if policy else None
+    for row in rows(output / TRAIN_RECORDS, hash_chunk=digest.update):
+        if summary is not None:
+            summary.add(row)
+        yield row["tokens"]
+    _check_record_digest(
+        receipt, digest.hexdigest(), summary.result() if summary else {}
+    )
+
+
+def _verify_records(output: Path, receipt: dict) -> None:
+    """Verify bytes and any recorded exposure or row layout in one pass."""
+    policy = _record_policy(receipt)
     path = output / TRAIN_RECORDS
     if policy:
         digest = hashlib.sha256()
@@ -394,6 +412,10 @@ def _verify_records(output: Path, receipt: dict) -> None:
     else:
         summary = {}
         actual = sha256_file(path)
+    _check_record_digest(receipt, actual, summary)
+
+
+def _check_record_digest(receipt, actual, summary):
     if actual != receipt["train_records_sha256"]:
         raise ValueError("mixture token export digest mismatch")
     if any(receipt.get(key) != value for key, value in summary.items()):
@@ -866,7 +888,7 @@ def _materialize_mixture(
                         checkpoint_cache,
                         pipeline_request(checkpoint_request, index),
                     )
-                receipt = _schedule(
+                receipt, written_schedule = _schedule(
                     spec,
                     raw,
                     members,
@@ -916,8 +938,18 @@ def _materialize_mixture(
             for name, digest in frontier.output_digests.items():
                 digest.inventory_entry(staging / name)
         if "token_schedule" in receipt:
+            assert written_schedule is not None
             schedule = verify_schedule(
-                staging, token_cache_root(release, output.parent), receipt, eos
+                staging,
+                token_cache_root(release, output.parent),
+                receipt,
+                eos,
+                memo={
+                    (
+                        written_schedule.path,
+                        written_schedule.fingerprint,
+                    ): written_schedule
+                },
             )
             schedule.require_unchanged()
         if reuse_tokens:
@@ -1345,17 +1377,15 @@ def _schedule(
             frontier.output_digests = digests
         policy = receipt_policy(spec)
         summary = _RecordSummary(policy) if policy and reference_output else None
-        schedule = (
-            write_schedule(
+        schedule = written_schedule = None
+        if reference_output:
+            schedule, written_schedule = write_schedule(
                 staging / TRAIN_SCHEDULE,
                 staging / TRAIN_RECORDS,
                 tokens,
                 eos,
                 observe=summary.add if summary is not None else None,
             )
-            if reference_output
-            else None
-        )
     receipt = {
         "schema_version": 2,
         "release_id": manifest["release_id"],
@@ -1399,7 +1429,7 @@ def _schedule(
             receipt.update(policy | record_summary(lines, policy))
     if len(canonical_json(receipt)) + 1 > MAX_RECEIPT_BYTES:
         raise ValueError("mixture receipt-byte cap exceeded")
-    return receipt
+    return receipt, written_schedule
 
 
 def _completed_mixture_cache(spec):
@@ -1841,8 +1871,7 @@ def _reseal_mixture(
         spec, output, receipt, tokenizer, tokenizer_sha, memo=memo
     )
     if schedule is not None:
-        _verify_records(output, receipt)
-        schedule.validate_counts(row["tokens"] for row in rows(output / TRAIN_RECORDS))
+        schedule.validate_counts(_verified_record_lengths(output, receipt))
         schedule.require_unchanged()
     else:
         if (output / TRAIN_TOKENS).stat().st_size != receipt["train_tokens_bytes"]:
@@ -1904,13 +1933,14 @@ def _authenticate_mixture_receipt(
     )
 
 
-def _verify_mixture_bytes(output, receipt):
+def _verify_mixture_bytes(output, receipt, *, check_records=True):
     if (
         "token_schedule" not in receipt
         and sha256_file(output / TRAIN_TOKENS) != receipt["train_tokens_sha256"]
     ) or (output / TRAIN_RECORDS).stat().st_size != receipt["train_records_bytes"]:
         raise ValueError("mixture token export digest mismatch")
-    _verify_records(output, receipt)
+    if check_records:
+        _verify_records(output, receipt)
 
 
 def _verify_mixture(
@@ -1923,12 +1953,16 @@ def _verify_mixture(
     receipt = _read_mixture_receipt(output)
     if receipt.get("schema_version") != 2:
         raise ValueError("mixture token export digest mismatch")
+    raw = declaration.read_bytes()
+    spec = MixtureDeclaration.model_validate(yaml.safe_load(raw))
     # Routine verification authenticates the exact output generation below.
     # Cold verification and schedule replay still check the original bytes.
     if audit or current_settings().verification_mode == "cold":
-        _verify_mixture_bytes(output, receipt)
-    raw = declaration.read_bytes()
-    spec = MixtureDeclaration.model_validate(yaml.safe_load(raw))
+        # A reference selection replay validates records alongside its ranges.
+        replay_checks_records = (
+            audit and not spec.sequence_order and "token_schedule" in receipt
+        )
+        _verify_mixture_bytes(output, receipt, check_records=not replay_checks_records)
     release = _verified_members(spec.release_path.resolve())
     manifest = release.manifest
     tokenizer, tokenizer_sha = _tokenizer(spec, release)
@@ -1974,7 +2008,7 @@ def _replay_selection(declaration, output, receipt, schedule):
             digest = hashlib.sha256()
             for block in schedule.blocks(
                 _DIGEST_CHUNK,
-                lengths=(row["tokens"] for row in rows(output / TRAIN_RECORDS)),
+                lengths=_verified_record_lengths(output, receipt),
             ):
                 digest.update(block)
             comparison = {

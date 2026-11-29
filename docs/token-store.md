@@ -228,6 +228,13 @@ after checking its segment closure. A retry after rename also clears the
 authenticated assembly journal when it is still present. Explicit cold
 verification still checks payload bytes.
 
+Reference materialization passes the schedule writer's verified file
+generation into publication. Verification can reuse the digest computed
+during the write while it checks the sealed segment closure. Reference
+reseal checks the record digest, recorded policy and per-range token
+counts in one stream. A reference selection audit uses the same stream
+while reading the ranges for its independent replay comparison.
+
 The checkpoint producer change selects a new assembly for unfinished
 mixtures. Published token and record formats are unchanged. Published
 mixtures whose old completion proof is no longer current can be verified
@@ -894,3 +901,24 @@ took 0.605 → 0.551 s on NVMe and 0.721 → 0.504 s on ZFS. All fresh trials
 read about 3.45 MB, mainly to establish the receipt authority in a fresh
 process. The connected test covers interruptions both before and after
 rename and checks that editing a published member invalidates its proof.
+
+### Reference verification passes
+
+Two alternating pairs per filesystem used the retained 334,984,971-target
+sample with 327,494 records. Its records occupy 105.05 MB and its schedule
+occupies 5.24 MB. The timed checks exclude release and tokenizer verification
+and initial segment authentication. The policy control used the same records
+with exposure limits and counts derived from them.
+
+| Timed step | Logical reads, prior → current | NVMe seconds, prior → current | Rotational ZFS seconds, prior → current |
+| --- | ---: | ---: | ---: |
+| Record digest and range counts | 215.33 → 110.29 MB | 0.831–0.878 → 0.767–0.768 | 0.717–1.007 → 0.663–0.674 |
+| With exposure policy | 215.33 → 110.29 MB | 1.350–1.541 → 0.847–0.996 | 1.216–1.245 → 0.715–0.735 |
+| Schedule write and verification | 110.29 → 105.05 MB | 0.865–1.143 → 1.042–1.114 | 0.717–0.790 → 0.688–0.722 |
+
+All record and generated schedule digests matched. The schedule trials used
+retained locator ranges and current-generation segment proofs. On NVMe,
+record-check trials read about 105 MB from storage in both versions after
+file-page eviction advice. The prior second pass used cached pages. On ZFS,
+all except one prior trial reported zero device reads. The schedule write
+trials saw comparable CPU times and varying filesystem sync latency.

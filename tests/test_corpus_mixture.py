@@ -1290,7 +1290,7 @@ def test_real_batch_matches_single_document_output_and_warm_cache(
                         {"tokenizer": "a" * 64, "declaration": "fixture"}, index
                     ),
                 )
-            result = mixture._schedule(
+            result, _ = mixture._schedule(
                 spec,
                 b"declaration",
                 ReleaseMembers(release, {"release_id": "a" * 64}),
@@ -1701,7 +1701,7 @@ def test_sealed_mixture_recovers_published_segments_and_refuses_corrupt_tokens(
     first_inode = committed.stat().st_ino
     assert not output.exists()
 
-    def stop_before_schedule_verification(*args):
+    def stop_before_schedule_verification(*args, **kwargs):
         raise InterruptedError("schedule derived before publication")
 
     with monkeypatch.context() as interruption:
@@ -1716,17 +1716,52 @@ def test_sealed_mixture_recovers_published_segments_and_refuses_corrupt_tokens(
 
     receipt = mixture.materialize_mixture(declaration, output)
     assert not (output / mixture.TRAIN_TOKENS).exists()
-    assert mixture.verify_mixture(declaration, output, audit=True) == receipt
+    record_path = output / mixture.TRAIN_RECORDS
+    actual_open = Path.open
+    record_reads = []
+
+    def observe_record_reads(path, mode="r", *args, **kwargs):
+        if path == record_path and mode == "rb":
+            record_reads.append(path)
+        return actual_open(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as observe:
+        observe.setattr(Path, "open", observe_record_reads)
+        assert mixture.verify_mixture(declaration, output, reseal=True) == receipt
+        assert record_reads == [record_path]
+        assert mixture.verify_mixture(declaration, output, audit=True) == receipt
+        assert record_reads == [record_path, record_path]
     assert len(list(committed.parent.parent.iterdir())) == 3
     assert committed.stat().st_ino == first_inode
 
     warm = tmp_path / "warm"
-    assert mixture.materialize_mixture(declaration, warm) == receipt
+    from klab.training import manifest
+
+    hash_file = manifest.sha256_file
+
+    def refuse_written_schedule_hash(path, *args, **kwargs):
+        if Path(path).name == mixture.TRAIN_SCHEDULE:
+            pytest.fail("materialization rehashed its verified schedule")
+        return hash_file(path, *args, **kwargs)
+
+    with monkeypatch.context() as observe:
+        observe.setattr(manifest, "sha256_file", refuse_written_schedule_hash)
+        assert mixture.materialize_mixture(declaration, warm) == receipt
     progress = json.loads((_assembly(tmp_path, "warm") / "progress.json").read_bytes())
     assert progress["sealed_token_cache_hits"] == 3
     assert progress["published_token_segments"] == 0
     for name in (mixture.TRAIN_SCHEDULE, mixture.TRAIN_RECORDS):
         assert (warm / name).read_bytes() == (output / name).read_bytes()
+
+    # All counts stay the same. Verification still needs the record digest.
+    records = record_path.read_bytes()
+    changed = records.replace(b'"document_id":"g1"', b'"document_id":"x1"', 1)
+    assert changed != records
+    record_path.write_bytes(changed)
+    with pytest.raises(ValueError, match="token export digest mismatch"):
+        mixture.verify_mixture(declaration, output, reseal=True)
+    record_path.write_bytes(records)
+    assert mixture.verify_mixture(declaration, output, reseal=True) == receipt
 
     with committed.open("r+b") as corrupt:
         first = corrupt.read(1)

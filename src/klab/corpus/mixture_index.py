@@ -51,11 +51,13 @@ BATCH_ROWS = 4096
 COVERAGE_ERROR = "train LM view does not cover exactly eligible train documents"
 
 
-def rows(path: Path):
+def rows(path: Path, *, hash_chunk=None):
     with path.open("rb") as stream:
         while line := stream.readline(MAX_ROW_BYTES + 1):
             if len(line) > MAX_ROW_BYTES:
                 raise ValueError("mixture record-byte cap exceeded")
+            if hash_chunk is not None:
+                hash_chunk(line)
             if line.strip():
                 try:
                     yield json.loads(line)
