@@ -752,6 +752,41 @@ completed-local-preparation workflow on its pinned checkout or republish
 the build with the current producer.
 [#485](https://github.com/supernovae/model-lab/issues/485)
 
+#### Archive member recovery
+
+The retained 31.17 MB CPython gzip tar archive contains 325 selected files
+totaling 6.82 MB. The extractor stopped after writing member 257, with 256
+members in two committed groups. On both filesystems the retry reused those
+256 files (5.26 MB), wrote 69 files (1.56 MB), and kept the clean run's
+snapshot identity and inventory. The older code at `2d6bb6e8` rewrote all
+325 files. Neither retry used the network.
+
+| Storage | Retry wall time before / after | Retry logical reads before / after | Retry logical writes before / after |
+| --- | ---: | ---: | ---: |
+| NVMe ext4 | 6.60 / 1.96 s | 76.47 / 62.97 MB | 6.88 / 1.62 MB |
+| Rotational ZFS | 5.00 / 1.59 s | 76.47 / 62.96 MB | 6.88 / 1.62 MB |
+
+These are single paired observations with the host page cache in place.
+In clean acquisition and on retry, output bytes reread for hashing through
+lock publication fell from 13.65 MB to zero. Peak staging on the new retry
+was 38.07 MB, and peak RSS was about 89 MiB. The clean pairs were 8.57 vs
+8.91 s on NVMe and 8.18 vs 8.37 s on ZFS. Signed group publication syncs
+the new directory entries before recording each checkpoint. The separate
+cold audit read the published files and matched the acquisition lock.
+
+On the 64 MiB synthetic tar fixture, three retries reused the same 128
+members and 32 MiB of output with zero requests. The no-cache median was
+0.258 s, with the same snapshot identity as acquisition without a stop.
+Gzip still has to decode earlier input. ZIP can skip opening reused members.
+Interrupted members and completed files in the uncommitted group are the
+remaining rewrite unit. MediaWiki XML replay follows its existing adapter
+boundaries.
+
+Archive snapshots can be reused after upgrading. Affected verification
+receipts refresh on use. Completed-local-preparation workflows can finish
+on their pinned checkout or republish the build using the current producer.
+[#485](https://github.com/supernovae/model-lab/issues/485)
+
 #### Streaming archive staging accounting
 
 The archive records staging growth from streamed write lengths and new paths,

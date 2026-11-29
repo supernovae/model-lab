@@ -9,6 +9,7 @@ from pathlib import Path
 
 from klab.corpus import bounded_metadata
 from klab.corpus.acquisition_parts import check_checkpoint, reclaim_disposable_staging
+from klab.corpus.archive_checkpoints import archive_checkpoint_limit
 from klab.corpus.project import Project
 from klab.corpus.transport_budget import (
     PINNED_FILE_KINDS,
@@ -240,6 +241,13 @@ def prepare(
                     item["size"] for item in checked_snapshot.value["files"]
                 )
             else:
+                if source.kind == "archive":
+                    checkpoint_bytes = checkpoint_peak_bytes = (
+                        2
+                        * archive_checkpoint_limit(
+                            source.acquisition.max_members, source.acquisition.max_bytes
+                        )
+                    )
                 checked_body = pinned.checked_body() or pinned.checked_previous_body()
                 if checked_body is None:
                     checked_prefix = native.checked_pinned_download(pinned)

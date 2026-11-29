@@ -354,8 +354,10 @@ class PinnedBodyParts(AcquisitionParts):
         self._check_root()
         return self.staged_file_size(self.manifest)
 
-    def reset_derivation(self) -> None:
+    def reset_derivation(self, *, keep_members: bool = False) -> None:
         self.manifest.unlink(missing_ok=True)
+        if keep_members:
+            return
         files = self.staging / "files"
         if files.exists() or files.is_symlink():
             shutil.rmtree(files)

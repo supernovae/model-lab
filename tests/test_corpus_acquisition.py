@@ -1807,7 +1807,7 @@ def test_archive_recovery_checks_staged_body_and_derivation(
     monkeypatch.setattr(acquisition_parts, "sha256_file", record_hash)
     assert acquire(project, work, **step)["status"] == "source_verified"
     if damage != "both":
-        assert len(output_hashes) == 1
+        assert len(output_hashes) == (1 if damage == "none" else 0)
         assert len(body_hashes) == (0 if damage == "none" else 1)
     lock = acquire(project, work, require_existing=True)
     if damage in {"adapter_update", "empty_generation"}:
@@ -1905,6 +1905,86 @@ def test_interrupted_archive_transfer_uses_only_verified_body(
         expected_bytes = len(body) + (midpoint if retry == "full" else 0)
     assert requests == ([None] if retry == "complete" else [None, f"bytes={midpoint}-"])
     assert TransportBudget(ledger, project).receipt()["source_actual"] == expected_bytes
+
+
+@pytest.mark.parametrize("format,damage", [("tar.gz", False), ("zip", True)])
+def test_archive_retry_reuses_signed_members_through_lock_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, format: str, damage: bool
+) -> None:
+    from zipfile import ZipFile, ZipInfo
+
+    from klab.corpus import acquisition
+    from klab.training import manifest
+    from klab.verification_proofs import verification_options
+
+    files = {f"rfc{n:04d}.txt": f"Archive member {n}.\n".encode() for n in range(130)}
+    if format == "zip":
+        buffer = io.BytesIO()
+        with ZipFile(buffer, "w") as archive:
+            for name, data in files.items():
+                info = ZipInfo(name)
+                info.external_attr = (stat.S_IFREG | 0o600) << 16
+                archive.writestr(info, data)
+        body = buffer.getvalue()
+    else:
+        body = _tar_gz([(name, data, None) for name, data in files.items()])
+    recipe = _archive_recipe(tmp_path, body)
+    source_path = recipe.parent / "sources/one.yaml"
+    source = yaml.safe_load(source_path.read_text())
+    source["acquisition"].update(format=format, max_members=len(files))
+    _yaml(source_path, source)
+    project = load_project(recipe)
+    work = tmp_path / "work"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "settings"))
+    calls = _serve_pinned(monkeypatch, {_RFC_URL: body})
+    copy_stream = acquisition._copy_stream
+    hashes = []
+    copied = []
+
+    def copy(source, target, *args, **kwargs):
+        result = copy_stream(source, target, *args, **kwargs)
+        if target.name in files:
+            copied.append(target.name)
+        return result
+
+    def stop(source, target, *args, **kwargs):
+        result = copy(source, target, *args, **kwargs)
+        if len(copied) == 129:
+            raise OSError("stop with an uncommitted member")
+        return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(acquisition, "_copy_stream", stop)
+        with pytest.raises(OSError, match="stop with an uncommitted member"):
+            acquire(project, work)
+    assert not (work / "corpora/example/acquisition.json").exists()
+    retained = tuple(files)[:128]
+    if damage:
+        (staged,) = (work / "corpora/example/snapshots/one").glob(
+            f".archive-parts-*/snapshot/files/{retained[0]}"
+        )
+        original = staged.stat()
+        staged.write_bytes(b"Z" + files[staged.name][1:])
+        os.utime(staged, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+    sha256_file = manifest.sha256_file
+
+    def count_hash(path, *args, **kwargs):
+        if path.name in files:
+            hashes.append(path.name)
+        return sha256_file(path, *args, **kwargs)
+
+    copied.clear()
+    monkeypatch.setattr(manifest, "sha256_file", count_hash)
+    monkeypatch.setattr(acquisition, "_copy_stream", copy)
+    lock = acquire(project, work, **verification_options(work))
+    assert calls == [_RFC_URL]
+    assert copied == ([retained[0]] if damage else []) + list(files)[128:]
+    assert hashes == []
+    assert _snapshot_payload(lock)[1] == files
+    hashes.clear()
+    assert verify_acquisition(project, work) == lock
+    assert sorted(hashes) == sorted(files)
 
 
 def test_archive_retry_reclaims_body_left_after_snapshot_rename(
