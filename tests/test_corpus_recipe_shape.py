@@ -1860,7 +1860,7 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
     )
     lab.run("inspect", str(run_config))
     from klab.corpus.hash_checkpoints import SemanticCheckpoint
-    from klab.data import packing
+    from klab.data import packing, row_layout
 
     publish = packing._publish_prepared_directory
     write_json = packing.write_canonical_json
@@ -1901,7 +1901,7 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
             def stop_after_commit(checkpoint, state):
                 nonlocal mask_path, completed
                 commit(checkpoint, state)
-                if completed:
+                if completed or "targets" not in state:
                     return
                 completed = state["targets"]
                 mask_path = next(prepared_root.glob(".*/train_supervision.tmp.npy"))
@@ -1919,6 +1919,11 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
             if append_tail:
                 original = mask_path.read_bytes()
                 mask_path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                plan = mask_path.with_name(packing._MIXTURE_RECORD_PLAN)
+                plan_bytes = plan.read_bytes()
+                plan.write_bytes(bytes([plan_bytes[0] ^ 1]) + plan_bytes[1:])
+                # The changed plan is rebuilt from the records. The independently
+                # corrupted token checkpoint must still be refused.
                 with pytest.raises(
                     ValueError, match="packing checkpoint digest mismatch"
                 ):
@@ -1933,9 +1938,15 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
                     kwargs["telemetry"].shards["train"]["reused_mixture_targets"]
                     == completed
                 )
+                assert kwargs["telemetry"].shards["train"]["reused_mixture_records"] > 0
                 return result
 
             fault.setattr(packing, "collect_token_mixture", require_partial_reuse)
+            fault.setattr(
+                row_layout,
+                "packed_mixture_records",
+                lambda *args: pytest.fail("training retry reread verified records"),
+            )
             with pytest.raises(
                 InterruptedError, match="during prepared mixture validation"
             ):
