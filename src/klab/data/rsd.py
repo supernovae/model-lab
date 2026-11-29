@@ -30,9 +30,12 @@ import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from klab.canonical import canonical_digest, canonical_json, reject_duplicate_keys
+from klab.documents import read_document
 from klab.result_publication import sync_directory
 from klab.safe_io import rename_noreplace, write_canonical_json
 from klab.tools.parser import parse_assistant_output
@@ -755,6 +758,67 @@ def distill_rsd(
     return {**receipt, "output": str(output)}
 
 
+class RSDConfig(BaseModel):
+    """Strict YAML/JSON declaration for ``klab data distill-rsd --config``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[1] = 1
+    name: str = Field(default="rsd-distill", min_length=1)
+    prompts: Path
+    student_run: str = Field(min_length=1)
+    student_checkpoint: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    runs_dir: Path | None = Field(default=None, exclude_if=lambda value: value is None)
+    teacher_run: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    teacher_checkpoint: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    teacher_endpoint: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    teacher_model: str = "teacher"
+    teacher_api_key_env: str = "OPENAI_API_KEY"
+    output: Path
+    mode: Literal["auto", "interactive", "score_reject"] = "auto"
+    threshold: float = Field(default=0.02, gt=0.0, le=1.0)
+    max_low_prob_fraction: float = Field(default=0.25, ge=0.0, le=1.0)
+    samples_per_prompt: int = Field(default=4, ge=1)
+    max_new_tokens: int = Field(default=256, ge=1)
+    temperature: float = Field(default=0.7, ge=0.0)
+    top_k: int = Field(default=50, ge=0)
+    seed: int = Field(default=42, ge=0)
+    validation_fraction: float = Field(default=0.1, ge=0.0, lt=1.0)
+    backend: Literal["auto", "metal", "mps", "cuda", "rocm", "xpu", "cpu"] | None = (
+        Field(default=None, exclude_if=lambda value: value is None)
+    )
+
+
+def load_rsd_config(path: str | Path) -> RSDConfig:
+    """Read a strict RSD YAML/JSON declaration and resolve relative paths."""
+    source = Path(path).resolve()
+    cfg = RSDConfig.model_validate(read_document(source))
+    base = source.parent
+    updates: dict[str, Any] = {
+        "prompts": cfg.prompts
+        if cfg.prompts.is_absolute()
+        else (base / cfg.prompts).resolve(),
+        "output": cfg.output
+        if cfg.output.is_absolute()
+        else (base / cfg.output).resolve(),
+    }
+    if cfg.runs_dir is not None:
+        updates["runs_dir"] = (
+            cfg.runs_dir
+            if cfg.runs_dir.is_absolute()
+            else (base / cfg.runs_dir).resolve()
+        )
+    return cfg.model_copy(update=updates)
+
+
 def register_distill_rsd(data_commands: Any, runs_dir_default: Any) -> None:
     """Register ``klab data distill-rsd`` on the ``klab data`` subparser."""
     parser = data_commands.add_parser(
@@ -762,15 +826,19 @@ def register_distill_rsd(data_commands: Any, runs_dir_default: Any) -> None:
         help="Generate student-aligned verified local_chat traces via Reverse Speculative Decoding (arXiv:2509.22230)",
     )
     parser.add_argument(
+        "--config",
+        type=Path,
+        metavar="FILE",
+        help="Optional YAML/JSON RSD declaration (CLI flags override config fields)",
+    )
+    parser.add_argument(
         "--prompts",
         type=Path,
-        required=True,
         metavar="FILE",
         help="JSONL prompt and verifier file (optional embedded teacher_responses)",
     )
     parser.add_argument(
         "--student-run",
-        required=True,
         metavar="RUN_ID",
         help="Local klab student run ID used to score/resample tokens",
     )
@@ -793,55 +861,54 @@ def register_distill_rsd(data_commands: Any, runs_dir_default: Any) -> None:
     )
     parser.add_argument(
         "--teacher-model",
-        default="teacher",
+        default=None,
         help="Model identifier sent to --teacher-endpoint",
     )
     parser.add_argument(
         "--teacher-api-key-env",
-        default="OPENAI_API_KEY",
+        default=None,
         help="Environment variable holding bearer token for --teacher-endpoint",
     )
     parser.add_argument(
         "--runs-dir",
-        default=runs_dir_default,
+        default=None,
         help="Run directory for local student/teacher checkpoints",
     )
     parser.add_argument(
         "--output",
         type=Path,
-        required=True,
         metavar="DIR",
         help="New output directory for verified local_chat JSONL splits and receipt",
     )
     parser.add_argument(
         "--mode",
         choices=("auto", "interactive", "score_reject"),
-        default="auto",
+        default=None,
         help="RSD mode: interactive (step-level resampling) or score_reject (surprisal filtering)",
     )
     parser.add_argument(
         "--threshold",
         type=float,
-        default=0.02,
+        default=None,
         help="Minimum P_student(y_t | context) before rejecting/resampling a teacher token (default: 0.02)",
     )
     parser.add_argument(
         "--max-low-prob-fraction",
         type=float,
-        default=0.25,
+        default=None,
         help="Maximum allowed fraction of tokens below --threshold (default: 0.25)",
     )
     parser.add_argument(
         "--samples-per-prompt",
         type=int,
-        default=4,
+        default=None,
         help="Candidate rollouts per prompt for rejection sampling (default: 4)",
     )
-    parser.add_argument("--max-new-tokens", type=int, default=256)
-    parser.add_argument("--temperature", type=float, default=0.7)
-    parser.add_argument("--top-k", type=int, default=50)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--validation-fraction", type=float, default=0.1)
+    parser.add_argument("--max-new-tokens", type=int, default=None)
+    parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--validation-fraction", type=float, default=None)
     parser.add_argument(
         "--backend", choices=("auto", "metal", "mps", "cuda", "rocm", "xpu", "cpu")
     )
@@ -849,54 +916,139 @@ def register_distill_rsd(data_commands: Any, runs_dir_default: Any) -> None:
     rt.add_argument("--runtime-profile", type=Path)
     rt.add_argument("--runtime", metavar="ID")
     parser.add_argument("--json", action="store_true")
-    parser.set_defaults(handler=_run_distill_rsd)
+    parser.set_defaults(handler=_run_distill_rsd, _runs_dir_default=runs_dir_default)
 
 
 def _run_distill_rsd(args: Any) -> None:
     from klab.evaluation.inference import load_run
 
+    cfg = load_rsd_config(args.config) if args.config is not None else None
+    prompts = args.prompts or (cfg.prompts if cfg else None)
+    student_run = args.student_run or (cfg.student_run if cfg else None)
+    output = args.output or (cfg.output if cfg else None)
+    if prompts is None or student_run is None or output is None:
+        raise SystemExit(
+            "klab data distill-rsd requires --prompts, --student-run, and --output "
+            "(or a --config YAML/JSON declaration supplying them)"
+        )
+    runs_dir = (
+        Path(args.runs_dir)
+        if args.runs_dir is not None
+        else (
+            cfg.runs_dir
+            if cfg and cfg.runs_dir is not None
+            else Path(args._runs_dir_default)
+        )
+    )
+    student_checkpoint = (
+        args.student_checkpoint
+        if args.student_checkpoint is not None
+        else (cfg.student_checkpoint if cfg else None)
+    )
+    teacher_run = (
+        args.teacher_run
+        if args.teacher_run is not None
+        else (cfg.teacher_run if cfg else None)
+    )
+    teacher_checkpoint = (
+        args.teacher_checkpoint
+        if args.teacher_checkpoint is not None
+        else (cfg.teacher_checkpoint if cfg else None)
+    )
+    teacher_endpoint = (
+        args.teacher_endpoint
+        if args.teacher_endpoint is not None
+        else (cfg.teacher_endpoint if cfg else None)
+    )
+    teacher_model = (
+        args.teacher_model
+        if args.teacher_model is not None
+        else (cfg.teacher_model if cfg else "teacher")
+    )
+    teacher_api_key_env = (
+        args.teacher_api_key_env
+        if args.teacher_api_key_env is not None
+        else (cfg.teacher_api_key_env if cfg else "OPENAI_API_KEY")
+    )
+    mode = args.mode if args.mode is not None else (cfg.mode if cfg else "auto")
+    threshold = (
+        args.threshold
+        if args.threshold is not None
+        else (cfg.threshold if cfg else 0.02)
+    )
+    max_low_prob_fraction = (
+        args.max_low_prob_fraction
+        if args.max_low_prob_fraction is not None
+        else (cfg.max_low_prob_fraction if cfg else 0.25)
+    )
+    samples_per_prompt = (
+        args.samples_per_prompt
+        if args.samples_per_prompt is not None
+        else (cfg.samples_per_prompt if cfg else 4)
+    )
+    max_new_tokens = (
+        args.max_new_tokens
+        if args.max_new_tokens is not None
+        else (cfg.max_new_tokens if cfg else 256)
+    )
+    temperature = (
+        args.temperature
+        if args.temperature is not None
+        else (cfg.temperature if cfg else 0.7)
+    )
+    top_k = args.top_k if args.top_k is not None else (cfg.top_k if cfg else 50)
+    seed = args.seed if args.seed is not None else (cfg.seed if cfg else 42)
+    validation_fraction = (
+        args.validation_fraction
+        if args.validation_fraction is not None
+        else (cfg.validation_fraction if cfg else 0.1)
+    )
+    backend = (
+        args.backend if args.backend is not None else (cfg.backend if cfg else None)
+    )
+
     student = load_run(
-        args.student_run,
-        Path(args.runs_dir),
-        args.student_checkpoint,
-        args.backend,
+        student_run,
+        runs_dir,
+        student_checkpoint,
+        backend,
         authorization=getattr(args, "runtime_authorization", None),
         hash_training_state=False,
         hash_run_data=False,
     )
     teacher = None
-    if args.teacher_run is not None:
+    if teacher_run is not None:
         teacher = load_run(
-            args.teacher_run,
-            Path(args.runs_dir),
-            args.teacher_checkpoint,
-            args.backend,
+            teacher_run,
+            runs_dir,
+            teacher_checkpoint,
+            backend,
             authorization=getattr(args, "runtime_authorization", None),
             hash_training_state=False,
             hash_run_data=False,
         )
     api_key = (
-        os.environ.get(args.teacher_api_key_env)
-        if args.teacher_endpoint and args.teacher_api_key_env
+        os.environ.get(teacher_api_key_env)
+        if teacher_endpoint and teacher_api_key_env
         else None
     )
     receipt = distill_rsd(
-        args.prompts,
+        prompts,
         student,
-        args.output,
+        output,
         teacher=teacher,
-        teacher_endpoint=args.teacher_endpoint,
-        teacher_model=args.teacher_model,
+        teacher_endpoint=teacher_endpoint,
+        teacher_model=teacher_model,
         teacher_api_key=api_key,
-        mode=args.mode,
-        prob_threshold=args.threshold,
-        max_low_prob_fraction=args.max_low_prob_fraction,
-        samples_per_prompt=args.samples_per_prompt,
-        max_new_tokens=args.max_new_tokens,
-        temperature=args.temperature,
-        top_k=args.top_k,
-        seed=args.seed,
-        validation_fraction=args.validation_fraction,
+        mode=mode,
+        prob_threshold=threshold,
+        max_low_prob_fraction=max_low_prob_fraction,
+        samples_per_prompt=samples_per_prompt,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        top_k=top_k,
+        seed=seed,
+        validation_fraction=validation_fraction,
     )
     if args.json:
         print(json.dumps(receipt, indent=2, sort_keys=True))

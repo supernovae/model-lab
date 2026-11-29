@@ -136,9 +136,9 @@ def make_optimizer(
 ) -> torch.optim.AdamW:
     from klab.model.memory import TokenNgramMemory
 
-    if not math.isfinite(memory_table_lr_multiplier) or memory_table_lr_multiplier <= 0:
+    if not math.isfinite(memory_table_lr_multiplier) or memory_table_lr_multiplier < 0:
         raise ValueError(
-            "memory table learning-rate multiplier must be finite and positive"
+            "memory table learning-rate multiplier must be finite and nonnegative"
         )
     if memory_table_weight_decay is not None and (
         not math.isfinite(memory_table_weight_decay) or memory_table_weight_decay < 0
@@ -174,7 +174,7 @@ def make_optimizer(
         {"params": decay, "weight_decay": weight_decay},
         {"params": no_decay, "weight_decay": 0.0},
     ]
-    if tables:
+    if tables and memory_table_lr_multiplier > 0.0:
         groups.append(
             {
                 "params": tables,
@@ -297,7 +297,7 @@ def make_muon_adamw(
                 "eps": config.eps,
             }
         )
-    if tables:
+    if tables and config.memory_table_lr_multiplier > 0.0:
         table_mult = adamw_multiplier * config.memory_table_lr_multiplier
         groups.append(
             {

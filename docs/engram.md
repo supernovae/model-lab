@@ -83,6 +83,14 @@ Set `memory_boundary_token_ids` (for example `[3, 5, 13]` for `<eos>`,
 to `memory_padding_token_id` across turn and untrusted tool-response boundaries
 during both full forward passes and incremental KV-cache decoding.
 
+Set `memory_skip_address_token_ids` (for example `[8, 9, 14, 15, 16, 17]` for
+`<|think_start|>`, `<|think_end|>`, and `<|effort_none..high|>`) to skip
+structural thinking tags when forming causal n-gram address windows. Skipped
+tokens emit padding-only addresses and do not enter subsequent lexical windows,
+so n-grams bridge smoothly from `<|think_end|>` into `<|tool_call_start|>` or
+assistant replies while `memory_boundary_token_ids` still hard-reset across
+turn and tool-response boundaries. Both sets must be disjoint.
+
 `memory_independent_init: true` initializes the memory from its own random
 stream, so a model with memory and one without share identical trunk weights at
 the same seed.
@@ -99,7 +107,10 @@ Adagrad** (`optimizer.memory_table_optimizer: sparse_row_adagrad`) for both
   scalar `row_sum_sq` per row and deterministic stochastic rounding back to `bf16`.
 - `optimizer.memory_table_lr_multiplier` defaults to `5.0` and
   `optimizer.memory_table_weight_decay` defaults to `0.0` (matching paper
-  Sec. 4.1, Table 5) unless explicitly overridden.
+  Sec. 4.1, Table 5) unless explicitly overridden. Setting
+  `memory_table_lr_multiplier: 0.0` (and `sparse_lr_multiplier: 0.0` on
+  `ultramem_v2` layers) freezes sparse value tables cleanly during post-training
+  and preference tuning, leaving `tiered_nvme` Engram `O_DIRECT` files read-only.
 
 Set `optimizer.memory_table_optimizer: adamw` to opt into dense gradients and
 dense AdamW state on `memory_storage: device` (at `memory_table_lr_multiplier: 1.0`

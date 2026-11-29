@@ -429,7 +429,7 @@ class UltraMemV2ValuePool(nn.Module):
         self.sparse_lr_multiplier = sparse_lr_multiplier
         self.adagrad_eps = adagrad_eps
         self.adagrad_init = adagrad_init
-        self.sparse_trainable = True
+        self.sparse_trainable = float(sparse_lr_multiplier) > 0.0
         self.step_count = 0
 
         self.values = nn.Parameter(
@@ -575,7 +575,7 @@ class UltraMemV2ValuePool(nn.Module):
         self, lr: float, update_index: int, seed: int, stream_id: int
     ) -> bool:
         """Apply row-wise Adagrad with deterministic bf16 SR to active local rows."""
-        if not self.sparse_trainable:
+        if not self.sparse_trainable or float(lr) * self.sparse_lr_multiplier == 0.0:
             self._pending_grads.clear()
             return False
         self.step_count += 1

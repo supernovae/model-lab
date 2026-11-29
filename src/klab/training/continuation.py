@@ -183,6 +183,26 @@ def rope_extension_transition(
     if target.model.memory_boundary_token_ids != source.model.memory_boundary_token_ids:
         for settings in (source_settings, target_settings):
             settings["model"].pop("memory_boundary_token_ids", None)
+    if (
+        target.model.memory_skip_address_token_ids
+        != source.model.memory_skip_address_token_ids
+    ):
+        for settings in (source_settings, target_settings):
+            settings["model"].pop("memory_skip_address_token_ids", None)
+    # Changing ultramem_v2 sparse_lr_multiplier adjusts sparse optimizer scaling
+    # without changing any tensor shapes or step-0 function.
+    source_ultramem_lrs: list[float] = []
+    target_ultramem_lrs: list[float] = []
+    for settings, bucket in (
+        (source_settings, source_ultramem_lrs),
+        (target_settings, target_ultramem_lrs),
+    ):
+        for layer in settings["model"].get("layers") or ():
+            ffn = layer.get("ffn")
+            if isinstance(ffn, dict) and ffn.get("kind") == "ultramem_v2":
+                params = dict(ffn.get("params") or {})
+                bucket.append(float(params.pop("sparse_lr_multiplier", 1.0)))
+                layer["ffn"] = {**ffn, "params": params}
     if architecture_sha256(source_settings) != architecture_sha256(target_settings):
         return None
     if target.model.max_seq_len < source.model.max_seq_len:
@@ -211,6 +231,19 @@ def rope_extension_transition(
         decision["memory_boundary_token_ids"] = {
             "source": list(source.model.memory_boundary_token_ids),
             "target": list(target.model.memory_boundary_token_ids),
+        }
+    if (
+        target.model.memory_skip_address_token_ids
+        != source.model.memory_skip_address_token_ids
+    ):
+        decision["memory_skip_address_token_ids"] = {
+            "source": list(source.model.memory_skip_address_token_ids),
+            "target": list(target.model.memory_skip_address_token_ids),
+        }
+    if source_ultramem_lrs != target_ultramem_lrs:
+        decision["ultramem_v2_sparse_lr_multiplier"] = {
+            "source": source_ultramem_lrs,
+            "target": target_ultramem_lrs,
         }
     return decision
 
@@ -764,7 +797,8 @@ def load_continuation(
                         if promote is None
                         else "; a promoted child may change only attention.rope_base, "
                         "attention.rope_scaling, model.max_seq_len, model.role_embeddings, "
-                        "model.memory_boundary_token_ids and, with dense attention, "
+                        "model.memory_boundary_token_ids, model.memory_skip_address_token_ids, "
+                        "ultramem_v2 sparse_lr_multiplier and, with dense attention, "
                         "attention.implementation or weight-identical local_selected"
                     )
                 )

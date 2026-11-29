@@ -271,6 +271,7 @@ high-surprisal teacher tokens do not degrade a smaller backbone:
 ```sh
 klab data distill-rsd --prompts prompts.jsonl --student-run my-student \
   --teacher-run my-teacher --threshold 0.02 --output work/rsd-chat --json
+klab data distill-rsd --config distill-rsd.yaml --json
 ```
 
 - **Interactive mode (`--teacher-run`):** steps Teacher and Student together
@@ -296,10 +297,13 @@ klab rlvr rlvr.yaml --json
 - **MTP rollout acceleration:** when the parent checkpoint includes
   `model.mtp_heads >= 1`, `grpo.use_mtp_speculation: true` uses lossless
   `MTPSpeculation` self-speculative drafting on anchor rollouts.
-- **Memory-table protection & precision:** runs `BF16+SR` with `Muon/AdamW` and
-  defaults to `optimizer.freeze_memory_tables: true` (or scales table LR via
-  `memory_table_lr_scale`) so RLVR sharpens routing and reasoning without
-  catastrophic forgetting in `40B` Engram or `18B` `ultramem_v2` tables.
+- **Memory-table protection & precision:** runs `BF16+SR` with `Muon/AdamW`,
+  supports `runtime.activation_checkpointing` (`strategy: ffn_only`) and
+  `runtime.secondary_device_indices`, and defaults to
+  `optimizer.freeze_memory_tables: true` (or scales table LR via
+  `memory_table_lr_scale`) so RLVR sharpens routing and reasoning while keeping
+  `40B` `tiered_nvme` Engram read-only and `18B` `ultramem_v2` value shards
+  frozen.
 - **Decoupled post-solution overthinking penalty:** penalizes only redundant
   `<|think_start|>` tokens generated *after* the verified answer or required
   tool call has already been determined (beyond `overthinking_grace_tokens`),

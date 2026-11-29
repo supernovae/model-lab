@@ -181,6 +181,54 @@ class Limits(_Model):
     max_record_bytes: int = Field(gt=0, strict=True)
 
 
+FilterScalar = str | int | float | bool
+
+
+class RowFilter(_Model):
+    """Exact declarative row predicate applied before mapping."""
+
+    field: Annotated[str, Field(pattern=f"^{_COLUMN}$")]
+    op: Literal["eq", "ne", "ge", "gt", "le", "lt", "in"] = "eq"
+    value: FilterScalar | tuple[FilterScalar, ...]
+
+    @model_validator(mode="after")
+    def validate_value(self) -> RowFilter:
+        if self.op == "in":
+            if not isinstance(self.value, tuple) or not self.value:
+                raise ValueError("row filter with op='in' requires a non-empty list")
+        elif isinstance(self.value, tuple):
+            raise ValueError(f"row filter with op={self.op!r} requires a scalar value")
+        return self
+
+    def matches(self, row: dict[str, Any]) -> bool:
+        if self.field not in row:
+            return False
+        actual = row[self.field]
+        if actual is None:
+            return False
+        if self.op == "in":
+            assert isinstance(self.value, tuple)
+            return actual in self.value
+        if self.op == "eq":
+            return bool(actual == self.value)
+        if self.op == "ne":
+            return bool(actual != self.value)
+        if isinstance(actual, bool) or isinstance(self.value, bool):
+            return False
+        try:
+            if self.op == "ge":
+                return bool(actual >= self.value)
+            if self.op == "gt":
+                return bool(actual > self.value)
+            if self.op == "le":
+                return bool(actual <= self.value)
+            if self.op == "lt":
+                return bool(actual < self.value)
+        except TypeError:
+            return False
+        return False
+
+
 class ConversionDeclaration(_Model):
     schema_version: Literal[1] = 1
     source: Annotated[HubSource | LocalSource, Field(discriminator="kind")]
@@ -191,6 +239,9 @@ class ConversionDeclaration(_Model):
         ChatMapping | InstructionMapping | TextMapping, Field(discriminator="kind")
     ]
     limits: Limits
+    filters: tuple[RowFilter, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
     @model_validator(mode="after")
     def contract(self) -> ConversionDeclaration:
@@ -756,6 +807,10 @@ def _convert(
                     break
                 read["rows_read"] += 1
                 try:
+                    if declaration.filters and not all(
+                        predicate.matches(row) for predicate in declaration.filters
+                    ):
+                        raise _Excluded("filtered")
                     split = fixed or _hash_split(declaration.splits, row)
                     record, key = _record(
                         declaration.mapping,

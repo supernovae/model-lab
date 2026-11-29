@@ -789,3 +789,295 @@ def test_rlvr_post_solution_overthinking_penalty_and_grpo_with_frozen_memory(
     assert GRPOConfig().group_size == 8
     assert RLVRRuntimeConfig().master_weight_dtype == "bf16_sr"
     assert len(AGENTIC_V1_TOKENS) == 16
+
+
+def test_engram_skip_address_tokens_and_sparse_freeze_bridge(tmp_path: Path) -> None:
+    """Verify memory_skip_address_token_ids parity, 0.0 sparse LR freeze, conversion filters, and RSDConfig."""
+    import numpy as np
+    import torch
+
+    from klab.config.models import (
+        ActivationCheckpointingConfig,
+        AttentionConfig,
+        ModelConfig,
+        MuonAdamWConfig,
+        RunConfig,
+    )
+    from klab.data.conversion import (
+        convert_dataset,
+        load_declaration,
+        verify_conversion,
+    )
+    from klab.data.rsd import load_rsd_config
+    from klab.model.engram_nvme import (
+        TieredNVMeEngramStore,
+        _collect_port_specs,
+        _hash_port_cpu,
+    )
+    from klab.model.memory import TokenNgramMemory
+    from klab.model.transformer import DenseLM
+    from klab.model.ultramem_v2 import UltraMemV2ValuePool
+    from klab.rlvr.config import RLVRRuntimeConfig
+    from klab.training.continuation import rope_extension_transition
+    from klab.ultramem_v2 import UltraMemV2Params
+
+    # 1. Engram skip_address_token_ids bridges smoothly across <|think_end|>
+    #    while boundary_token_ids still hard-reset, with bit-exact parity across
+    #    forward(), incremental forward_last(), and tiered_nvme CPU prefetch!
+    boundary_ids = (3, 5, 13)
+    skip_ids = (8, 9, 14, 15, 16, 17)
+    mem = TokenNgramMemory(
+        hidden_dim=16,
+        table_size=101,
+        ngram_size=3,
+        value_dim=8,
+        ngram_orders=(2, 3),
+        hash_heads=2,
+        table_sizes=(101, 103, 107, 109),
+        hash_seed=42,
+        vocab_size=256,
+        padding_token_id=0,
+        boundary_token_ids=boundary_ids,
+        skip_address_token_ids=skip_ids,
+    )
+    # Sequence: [A=30, B=31, <|effort_med|>=16, <|think_start|>=8, C=32, D=33,
+    #            <|think_end|>=9, <|tool_call_start|>=10, <|im_end|>=5, <|effort_low|>=15, E=34]
+    seq = torch.tensor([[30, 31, 16, 8, 32, 33, 9, 10, 5, 15, 34]], dtype=torch.long)
+    shifts = mem._shifted_inputs(seq, 3)
+    # At pos 4 (C=32): skipped 16 and 8 -> [32, 31, 30]
+    assert [int(s[0, 4]) for s in shifts] == [32, 31, 30]
+    # At pos 6 (<|think_end|>=9): skipped -> [0, 0, 0]
+    assert [int(s[0, 6]) for s in shifts] == [0, 0, 0]
+    # At pos 7 (<|tool_call_start|>=10): bridges cleanly across <|think_end|> -> [10, 33, 32]
+    assert [int(s[0, 7]) for s in shifts] == [10, 33, 32]
+    # At pos 10 (E=34): hard reset after <|im_end|>=5 even across <|effort_low|>=15 -> [34, 0, 0]
+    assert [int(s[0, 10]) for s in shifts] == [34, 0, 0]
+
+    # Exact parity with incremental forward_last() and tiered_nvme _hash_port_cpu()
+    mem.eval()
+    hidden = torch.randn(1, seq.shape[1], 16)
+    full_out = mem(hidden, seq)
+    inc_out, _ = mem.forward_last(hidden[:, 7:8], seq[:, :8])
+    torch.testing.assert_close(inc_out, full_out[:, 7:8], atol=1e-6, rtol=1e-6)
+
+    model_cfg = ModelConfig(
+        vocab_size=260,
+        hidden_dim=16,
+        num_layers=2,
+        num_heads=2,
+        ffn_dim=32,
+        max_seq_len=32,
+        memory="ngram",
+        memory_injection="after_block",
+        memory_block_index=0,
+        memory_ngram_size=3,
+        memory_ngram_orders=(2, 3),
+        memory_hash_heads=2,
+        memory_dim=8,
+        memory_table_size=101,
+        memory_table_sizes=(101, 103, 107, 109),
+        memory_hash_seed=42,
+        memory_boundary_token_ids=boundary_ids,
+        memory_skip_address_token_ids=skip_ids,
+    )
+    lm = DenseLM(model_cfg, AttentionConfig())
+    specs = _collect_port_specs(lm)
+    assert len(specs) == 1
+    cpu_addrs = _hash_port_cpu(specs[0], seq.numpy())
+    torch_addrs = lm.memory._all_addresses(seq)
+    for ca, ta in zip(cpu_addrs, torch_addrs, strict=True):
+        assert np.array_equal(ca, ta.numpy())
+
+    # Refusal: boundary and skip sets must be disjoint (caught directly on ModelConfig)
+    with pytest.raises(ValueError, match="disjoint"):
+        ModelConfig.model_validate(
+            {
+                **model_cfg.model_dump(mode="json"),
+                "memory_skip_address_token_ids": [5, 8],
+            }
+        )
+
+    # 2. Sparse 0.0 LR freeze on UltraMemV2 & TieredNVMeEngramStore + --promote transition
+    assert UltraMemV2Params(sparse_lr_multiplier=0.0).sparse_lr_multiplier == 0.0
+    pool = UltraMemV2ValuePool(total_slots=16, value_dim=8, sparse_lr_multiplier=0.0)
+    assert pool.sparse_trainable is False
+    before_vals = pool.values.detach().clone()
+    pool.record_sparse_grad(torch.tensor([[1, 2]]), torch.ones(1, 2), torch.ones(1, 8))
+    assert (
+        pool.step_sparse_adagrad(lr=1e-2, update_index=1, seed=0, stream_id=0) is False
+    )
+    torch.testing.assert_close(pool.values, before_vals, atol=0.0, rtol=0.0)
+
+    store = TieredNVMeEngramStore(
+        tmp_path / "nvme_frozen",
+        stream_table_sizes=(101,),
+        memory_dim=8,
+        storage_dtype="bf16",
+        hot_cache_gib=0.01,
+        io_mode="madvise",
+        lr_multiplier=0.0,
+    )
+    try:
+        assert store.sparse_trainable is False
+        store.record_sparse_grad(torch.tensor([0, 1]), torch.ones(2, 8))
+        assert store.step_sparse_adagrad(lr=1e-2, update_index=1, seed=0) == 0
+    finally:
+        store.close()
+
+    assert (
+        MuonAdamWConfig(memory_table_lr_multiplier=0.0).memory_table_lr_multiplier
+        == 0.0
+    )
+
+    # Promotion allows changing memory_skip_address_token_ids and ultramem_v2.sparse_lr_multiplier
+    base_run = RunConfig.model_validate(
+        {
+            "schema_version": 2,
+            "name": "promote-src",
+            "seed": 42,
+            "model": {
+                **model_cfg.model_dump(mode="json"),
+                "memory_skip_address_token_ids": [],
+                "layers": [
+                    {
+                        "blocks": [1],
+                        "ffn": {
+                            "kind": "ultramem_v2",
+                            "params": {
+                                "num_heads": 1,
+                                "key_dim": 8,
+                                "num_subkeys": 8,
+                                "top_m": 4,
+                                "top_k": 4,
+                                "tucker_rank": 2,
+                                "value_dim": 8,
+                                "sparse_lr_multiplier": 5.0,
+                            },
+                        },
+                    }
+                ],
+            },
+            "training": {
+                "seq_len": 16,
+                "micro_batch_size": 1,
+                "gradient_accumulation": 1,
+                "max_steps": 20,
+                "max_tokens": 320,
+            },
+            "tokenizer": {"path": str(tmp_path / "tok.json")},
+            "dataset": {
+                "source": "local_text",
+                "license": "MIT",
+                "train_path": str(tmp_path / "t.jsonl"),
+                "validation_path": str(tmp_path / "v.jsonl"),
+                "cache_dir": str(tmp_path / "cache"),
+                "train_max_documents": 10,
+                "validation_max_documents": 2,
+                "train_max_tokens": 100,
+                "validation_max_tokens": 20,
+            },
+            "logging": {"root_dir": str(tmp_path / "runs")},
+        }
+    )
+    child_dict = base_run.model_dump(mode="json")
+    child_dict["name"] = "promote-dst"
+    child_dict["model"]["memory_skip_address_token_ids"] = list(skip_ids)
+    child_dict["model"]["layers"][0]["ffn"]["params"]["sparse_lr_multiplier"] = 0.0
+    child_run = RunConfig.model_validate(child_dict)
+    decision = rope_extension_transition(base_run, child_run)
+    assert decision is not None
+    assert decision["memory_skip_address_token_ids"]["target"] == list(skip_ids)
+    assert decision["ultramem_v2_sparse_lr_multiplier"] == {
+        "source": [5.0],
+        "target": [0.0],
+    }
+
+    # 3. ConversionDeclaration.filters (e.g. average_test_score == 1.0)
+    raw_code = tmp_path / "code.jsonl"
+    raw_code.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "id": f"r{i}",
+                    "input": f"Write fn_{i}",
+                    "output": f"def fn_{i}(): return {i}",
+                    "average_test_score": 1.0 if i % 2 == 0 else 0.5,
+                }
+            )
+            for i in range(10)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    conv_yaml = tmp_path / "conv.yaml"
+    conv_yaml.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "source": {"kind": "local", "files": {"train": "code.jsonl"}},
+                "license": "CC-BY-4.0",
+                "attribution": "unit-test",
+                "splits": {
+                    "mode": "hash",
+                    "split": "train",
+                    "key": ["id"],
+                    "validation_fraction": 0.4,
+                },
+                "filters": [{"field": "average_test_score", "op": "eq", "value": 1.0}],
+                "mapping": {
+                    "kind": "instruction",
+                    "prompt": "{input}",
+                    "response": "{output}",
+                    "loss_mode": "assistant_only",
+                },
+                "limits": {"max_rows": 100, "max_record_bytes": 65536},
+            }
+        ),
+        encoding="utf-8",
+    )
+    decl, _ = load_declaration(conv_yaml)
+    assert len(decl.filters) == 1
+    conv_out = tmp_path / "conv_out"
+    conv_cache = tmp_path / "conv_cache"
+    convert_dataset(conv_yaml, conv_out, conv_cache)
+    receipt = verify_conversion(conv_out, conv_cache)
+    assert receipt["reads"]["train"]["excluded"]["filtered"] == 5
+    assert (
+        receipt["outputs"]["train"]["rows"] + receipt["outputs"]["validation"]["rows"]
+        == 5
+    )
+
+    # 4. RSDConfig & RLVRRuntimeConfig(activation_checkpointing=ffn_only)
+    rsd_yaml = tmp_path / "rsd.yaml"
+    rsd_yaml.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "name": "darkmatter-rsd",
+                "prompts": "prompts.jsonl",
+                "student_run": "darkmatter-stage2",
+                "teacher_endpoint": "http://127.0.0.1:8000/v1/chat/completions",
+                "teacher_model": "Qwen/Qwen3.8-27B-FP8",
+                "output": "rsd_out",
+                "mode": "score_reject",
+                "threshold": 0.02,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rsd_cfg = load_rsd_config(rsd_yaml)
+    assert rsd_cfg.threshold == 0.02
+    assert rsd_cfg.prompts == (tmp_path / "prompts.jsonl").resolve()
+
+    rlvr_rt = RLVRRuntimeConfig(
+        backend="xpu",
+        device_index=0,
+        secondary_device_indices=(1, 2, 3),
+        precision="bf16",
+        master_weight_dtype="bf16_sr",
+        activation_checkpointing=ActivationCheckpointingConfig(
+            enabled=True, strategy="ffn_only"
+        ),
+    )
+    assert rlvr_rt.secondary_device_indices == (1, 2, 3)
+    assert rlvr_rt.activation_checkpointing.strategy == "ffn_only"

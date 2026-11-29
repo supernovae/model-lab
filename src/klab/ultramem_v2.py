@@ -60,7 +60,7 @@ class UltraMemV2Params(BaseModel):
     value_dim: int | None = Field(default=None, strict=True, gt=0)
     value_ratio: int = Field(default=2, strict=True, ge=1)
     shared_pool_group: str | None = None
-    sparse_lr_multiplier: float = Field(default=1.0, gt=0.0)
+    sparse_lr_multiplier: float = Field(default=1.0, ge=0.0)
     adagrad_eps: float = Field(default=1e-8, gt=0.0)
     adagrad_init: float = Field(default=1e-6, gt=0.0)
 

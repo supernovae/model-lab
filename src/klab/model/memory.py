@@ -166,6 +166,7 @@ class TokenNgramMemory(nn.Module):
         layer_id: int = 0,
         padding_token_id: int = 0,
         boundary_token_ids: tuple[int, ...] = (),
+        skip_address_token_ids: tuple[int, ...] = (),
         gate_transform: str = "identity",
         *,
         sparse_row_adagrad: bool = False,
@@ -193,6 +194,14 @@ class TokenNgramMemory(nn.Module):
                 {
                     (token_mapping[token_id] if token_mapping is not None else token_id)
                     for token_id in boundary_token_ids
+                }
+            )
+        )
+        self.skip_address_ids: tuple[int, ...] = tuple(
+            sorted(
+                {
+                    (token_mapping[token_id] if token_mapping is not None else token_id)
+                    for token_id in skip_address_token_ids
                 }
             )
         )
@@ -268,7 +277,47 @@ class TokenNgramMemory(nn.Module):
     def _shifted_inputs(self, input_ids: Tensor, max_order: int) -> list[Tensor]:
         if self.token_mapping is not None:
             input_ids = self.token_mapping[input_ids]
-        length = input_ids.shape[1]
+        batch, length = input_ids.shape
+        if length == 0:
+            return [input_ids] * max_order
+        if self.skip_address_ids:
+            device = input_ids.device
+            is_skip = torch.zeros_like(input_ids, dtype=torch.bool)
+            for sid in self.skip_address_ids:
+                is_skip |= input_ids == sid
+            pos = (
+                torch.arange(length, device=device, dtype=torch.long)
+                .unsqueeze(0)
+                .expand(batch, length)
+            )
+            neg_one = torch.full_like(pos, -1)
+            non_skip_pos = torch.where(~is_skip, pos, neg_one)
+            last_non_skip = torch.cummax(non_skip_pos, dim=1).values
+            last_boundary_before = neg_one
+            if self.boundary_ids:
+                is_boundary = torch.zeros_like(input_ids, dtype=torch.bool)
+                for bid in self.boundary_ids:
+                    is_boundary |= input_ids == bid
+                boundary_pos = torch.where(is_boundary, pos, neg_one)
+                last_boundary = torch.cummax(boundary_pos, dim=1).values
+                last_boundary_before = torch.full_like(pos, -1)
+                if length > 1:
+                    last_boundary_before[:, 1:] = last_boundary[:, :-1]
+            shifts = [torch.where(is_skip, self.padding_id, input_ids)]
+            if max_order > 1:
+                idx_1 = torch.full_like(pos, -1)
+                if length > 1:
+                    idx_1[:, 1:] = last_non_skip[:, :-1]
+                prev = idx_1
+                for offset in range(1, max_order):
+                    if offset > 1:
+                        prev = torch.where(
+                            prev >= 0, idx_1.gather(1, prev.clamp_min(0)), neg_one
+                        )
+                    valid = (~is_skip) & (prev > last_boundary_before)
+                    gathered = input_ids.gather(1, prev.clamp_min(0))
+                    shifts.append(torch.where(valid, gathered, self.padding_id))
+            return shifts
         shifts = [input_ids]
         if self.boundary_ids:
             is_boundary = torch.zeros_like(input_ids, dtype=torch.bool)
@@ -370,7 +419,12 @@ class TokenNgramMemory(nn.Module):
                 else None
             )
         )
-        if torch.is_grad_enabled() and sink is not None:
+        store_trainable = (
+            self._tiered_store.sparse_trainable
+            if self._tiered_store is not None
+            else True
+        )
+        if torch.is_grad_enabled() and sink is not None and store_trainable:
             unique_dev = unique_dev.detach().requires_grad_(True)
             concatenated = _TieredLookupAutograd.apply(
                 unique_dev, inv_dev, unique_gids_cpu, sink
@@ -504,7 +558,11 @@ class TokenNgramMemory(nn.Module):
         if hidden.shape[1] > history_ids.shape[1]:
             raise ValueError("n-gram history is shorter than appended hidden states")
         required = max(self.ngram_orders)
-        suffix = history_ids[:, -max(required + hidden.shape[1] - 1, 1) :]
+        suffix = (
+            history_ids
+            if self.skip_address_ids
+            else history_ids[:, -max(required + hidden.shape[1] - 1, 1) :]
+        )
         addresses = [
             address[:, -hidden.shape[1] :] for address in self._all_addresses(suffix)
         ]
@@ -550,6 +608,7 @@ def build_token_memory(
         layer_id=block_index or 0,
         padding_token_id=model.memory_padding_token_id,
         boundary_token_ids=model.memory_boundary_token_ids,
+        skip_address_token_ids=model.memory_skip_address_token_ids,
         gate_transform=model.memory_gate_transform,
         sparse_row_adagrad=sparse_device,
         sparse_lr_multiplier=float(runtime.get("lr_multiplier", 5.0)),

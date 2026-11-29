@@ -171,7 +171,10 @@ with `effort_tokenizer_path`) to tag each assistant turn with its matching
 `<|effort_*|>` budget tier (`none`, `low`, `med`, `high`) based on thinking
 token length. Invisible Unicode tag characters
 (`U+E0000..U+E007F`) are stripped from untrusted `user` and `tool` payloads and
-verified by `klab data verify-conversion`. For student-aligned distillation
+verified by `klab data verify-conversion`. Optional `filters` predicates
+(`field`, `op: eq|ne|ge|gt|le|lt|in`, `value`) exclude non-matching rows before
+mapping (for example `{field: average_test_score, op: eq, value: 1.0}`) and
+record them under `filtered` in `excluded.jsonl`. For student-aligned distillation
 traces, see [Reverse Speculative Decoding](post-training.md#reverse-speculative-decoding-klab-data-distill-rsd).
 
 Instruction/response pairs, split by a digest of a key column:
