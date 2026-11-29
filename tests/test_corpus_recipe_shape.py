@@ -1943,6 +1943,38 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
 
     stop_in_training_then_validation(run_config, append_tail=True)
 
+    resumed_validation_offset = None
+    if packing.checkpoint_backend() is not None:
+        monkeypatch.setattr(packing, "_VALIDATION_CHECKPOINT_BYTES", 1)
+        commit = SemanticCheckpoint.commit
+        checkpointed = {}
+
+        def stop_in_validation(checkpoint, state):
+            commit(checkpoint, state)
+            checkpointed.update(state)
+            raise InterruptedError("stopped after a validation checkpoint")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(SemanticCheckpoint, "commit", stop_in_validation)
+            with pytest.raises(InterruptedError, match="after a validation checkpoint"):
+                lab.run("data", "prepare", str(run_config))
+        resumed_validation_offset = checkpointed["source_offset"]
+        assert resumed_validation_offset > 0
+        [staged_validation] = prepared_root.glob(".*/validation.tmp.npy")
+        original = staged_validation.read_bytes()
+        # The provisional NPY header ends before the committed token payload.
+        payload_start = checkpointed["arrays"]["ids"]["generation"][4] - (
+            checkpointed["positions"] * 4
+        )
+        staged_validation.write_bytes(
+            original[:payload_start]
+            + bytes([original[payload_start] ^ 1])
+            + original[payload_start + 1 :]
+        )
+        with pytest.raises(ValueError, match="packing checkpoint digest mismatch"):
+            lab.run("data", "prepare", str(run_config))
+        staged_validation.write_bytes(original)
+
     sha256 = packing._sha256
 
     def verify_other_file(path):
@@ -1960,6 +1992,18 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
         retry.setattr(packing, "_sha256", verify_other_file)
         retry.setattr(packing, "collect_token_mixture", unexpected_pack)
         with retry.context() as fault:
+            if resumed_validation_offset is not None:
+                read_validation = packing.iter_local_text
+
+                def require_resumed_offset(path, **kwargs):
+                    assert kwargs["offset"] == resumed_validation_offset
+                    assert (
+                        kwargs["number"]
+                        == checkpointed["stats"]["acquired_documents"] + 1
+                    )
+                    return read_validation(path, **kwargs)
+
+                fault.setattr(packing, "iter_local_text", require_resumed_offset)
             fault.setattr(packing, "write_canonical_json", interrupt_manifest)
             with pytest.raises(InterruptedError):
                 lab.run("data", "prepare", str(run_config))
@@ -2025,6 +2069,10 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
     assert (prepared_dir / "train_supervision.npy").read_bytes() == (
         inline_prepared / "train_supervision.npy"
     ).read_bytes()
+    for member in ("validation.npy", "validation_supervision.npy"):
+        assert (prepared_dir / member).read_bytes() == (
+            inline_prepared / member
+        ).read_bytes()
     compared = lab.json(
         "data",
         "benchmark-loader",

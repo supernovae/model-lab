@@ -557,10 +557,9 @@ place and need no second training-sized scratch copy.
 `data_mixture_packing` progress reports targets and starts at the restored
 cursor. The preparation receipt records `reused_mixture_targets` under
 `shards.train` when a retry restores a cursor. If source generations change
-or receipt reuse is unavailable, packing starts from the input. Validation
-still commits at the whole split. This change selects a new prepared-cache
-identity under the existing preparation-code fingerprint. The release and
-token mixture remain reusable.
+or receipt reuse is unavailable, packing starts from the input. The existing
+preparation-code fingerprint selects the cache entry. The release and token
+mixture remain reusable.
 
 ##### Retained packing fault trials
 
@@ -591,6 +590,61 @@ writes fell from 560 MB to 258 MB. Training and validation array and mask
 digests matched across all runs. The four NVMe retries also produced
 identical hashes across 4,096 sampled loader blocks. Media-cold retry and
 larger mixtures remain to be measured.
+
+#### Validation-mixture packing recovery
+
+For token mixtures, the held-out JSONL reader can resume after a complete
+document in either prepared storage layout. With receipt reuse and the
+native checkpoint backend available, large splits schedule a durability
+check after 4,096 documents or 16 MiB of input, whichever comes first.
+Checkpoints bind the verified input generation, next byte offset and
+document number, split counters, and both staged array payloads. One
+durability operation can overlap encoding. A stop can lose that pending
+interval and the active interval, with each interval extending through
+its last complete record.
+
+A retry seeks to the signed source offset and leaves completed training
+files in place. It verifies a changed array's committed payload before
+truncating its tail. An unchanged staged generation can supply the
+payload verification directly. The reader keeps the source descriptor
+open while packing and checks that it still matches the generation from
+mixture verification. The final NPY arrays record the resulting length.
+Writing the final header still requires hashing the finished array once,
+as in ordinary validation packing.
+
+Progress starts at the restored document count. The preparation receipt
+reports `reused_validation_documents`, `reused_validation_source_bytes`,
+and `reused_validation_positions` under `shards.validation`. Small splits,
+preparation with `--cold-verify`, and runs without the native backend use the
+whole-split path. The preparation-code fingerprint selects a new cache
+entry. Existing releases and materialized mixtures can supply its inputs.
+
+##### Retained validation fault trials
+
+The training arm used the retained Workshop sample with 334,984,971
+targets. Validation used all 21,073 documents from a 75.11 MB DevMind
+holdout and produced 18,537,547 token positions. Each arm stopped with
+SIGKILL after 12,288 validation documents, then retried in a new process.
+Both arms reused the finished training split. The checkpointed arm also
+kept 10,606,678 validation positions and started reading 42.03 MB into
+the source. Training input verification ran before timing.
+
+| Storage and training layout | Retry time, baseline / checkpointed | Logical reads | Logical writes |
+| --- | ---: | ---: | ---: |
+| NVMe ext4, contiguous | 20.64 / 10.58 s | 184.26 / 196.96 MB | 92.73 / 39.69 MB |
+| Rotational ZFS, references | 17.81 / 8.91 s | 182.84 / 195.57 MB | 92.80 / 39.69 MB |
+
+The baseline was `153edada`. Appends after the signed checkpoint changed
+both array generations. Retry read their 53.03 MB committed payload once
+to verify it, which accounts for the higher logical reads despite seeking
+past the input prefix. Prefix verification took 0.06–0.07 s. Training
+and validation array and mask digests matched across all runs and both
+layouts. Each held-out input copy matched the retained release digest.
+
+Fresh preparation took 21.44 / 20.63 s on NVMe and 30.19 / 28.37 s on
+ZFS. Logical fresh reads and writes differed by less than 0.02 MB per
+pair. Retry peak RSS ranged from 487 to 492 MiB. These are individual
+trials with filesystem caches left in place.
 
 #### Recovery after publication
 

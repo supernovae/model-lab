@@ -391,11 +391,11 @@ class PreparedMixtureCheckpoint:
                 retained_bytes += min(info.st_size, info.st_blocks * 512)
         return retained_bytes
 
-    def packing_frontier(self, source: Path) -> SemanticCheckpoint:
+    def packing_frontier(self, split: str, source: Path) -> SemanticCheckpoint:
         return SemanticCheckpoint(
             self._store,
             source,
-            "prepared-mixture-packing",
+            f"prepared-mixture-{split}-packing",
             canonical_digest(
                 [self._state["identity"], str(self.root), self._state["directory"]]
             ),
