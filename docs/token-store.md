@@ -663,6 +663,17 @@ Each cached page retains the binary ranges and a searchable list of packed
 end positions. The loader finds the starting row once for a slice and then
 walks adjacent rows and pages as needed.
 
+Once preparation has matched record lengths to the binary schedule, the
+ordinary packed layout builds its sparse index from bounded schedule pages.
+It carries forward that placement check when the loader opens for training,
+resume or inspection. The `document_start` layout still reads the records
+to recover stratum-dependent filler. Both layouts check the schedule's
+range bounds and dependency generations.
+
+This revision changes the preparation source fingerprint, so a fresh
+preparation request uses a new cache key. The mixture and token segment
+formats and digests stay the same.
+
 By default, preparation retains the contiguous arrays.
 `training.mixture_prepared_storage: references` with the direct loader omits
 `train.npy` from the prepared cache, local stage inputs and run data. The
@@ -768,6 +779,28 @@ after. The benchmark covers CPU batch assembly.
 The loader tests compare prepared supervision across row padding and forced
 schedule page eviction. The connected training recipe also exercises the
 reference loader through preparation, training and resume.
+
+##### Retained 12B-target loader open
+
+On NVMe, one paired loader-open trial used the retained Workshop mixture
+of 12 billion targets and 12,305,811 records. A benchmark schedule mapped
+those records to the existing 48 GB contiguous token file as one ordered
+range source. The schedule SHA and raw token SHA were verified before
+timing. The fixture isolates loader startup on real record lengths and
+token bytes. It uses sequential source offsets from the export.
+
+| Loader open with verified inputs | Prior | Binary schedule pages |
+| --- | ---: | ---: |
+| Wall time | 23.40 s | 0.108 s |
+| Logical reads | 3.13 GB | 196.89 MB |
+| Device reads | 0 B | 0 B |
+
+The loader built 48,070 landmarks in both cases. The digest of 4,096
+seeded shuffled token blocks matched and the sampled reads took 55 ms in
+both processes. The measurement excludes segment distribution, cold
+storage reads and accelerator execution.
+
+##### End-to-end synthetic comparison
 
 In a separate end-to-end synthetic mixture benchmark with 65,536 input
 documents, both loaders produced the same batch digest. For the same 8,192

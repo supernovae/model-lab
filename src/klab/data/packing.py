@@ -163,6 +163,7 @@ class PreparedData:
             seq_len=reference["seq_len"],
             bos=reference["bos"],
             pad=reference["pad"],
+            verified_placement=True,
         ) as source:
             if len(source) != self.train_tokens:
                 raise ValueError(
@@ -1226,7 +1227,7 @@ def collect_token_mixture(
                 closing(
                     schedule.blocks(
                         _MIXTURE_COPY_BYTES,
-                        lengths=np.diff(ends, prepend=0),
+                        lengths=np.diff(ends[record:], prepend=position),
                         start_record=record,
                         checkpoint_safe=frontier is not None,
                     )

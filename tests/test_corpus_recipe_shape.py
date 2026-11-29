@@ -2596,6 +2596,22 @@ def test_recipe_shaped_pipeline_trains_on_the_mixture(
         worker_scope.setattr(PreparedData, "verify_logical_train", count_replay)
         assert segment_digests <= transport(dispatch, portable, offline)
     assert len(replays) == 1
+    installed_data = load_prepared_data(offline / "assets/data", byte_enabled=False)
+    assert installed_data.manifest["token_mixture"].get("row_layout") is None
+    open_file = Path.open
+
+    def loader_open(path, *args, **kwargs):
+        if path.name == "train.records.jsonl":
+            pytest.fail("opening an authenticated loader replayed mixture records")
+        return open_file(path, *args, **kwargs)
+
+    with monkeypatch.context() as loader_scope:
+        loader_scope.setattr(Path, "open", loader_open)
+        with installed_data.open_train() as source:
+            assert len(source) == installed_data.train_tokens
+            assert source[:1].tolist() == [
+                installed_data.manifest["train_reference"]["bos"]
+            ]
     stage = tmp_path / "offline-stage"
     lab.run(
         "stage",

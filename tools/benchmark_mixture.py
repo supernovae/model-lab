@@ -122,11 +122,20 @@ def benchmark_loaders(root, schedule, receipt, records, *, blocks, seq_len):
     if hasattr(ids._mmap, "madvise"):
         ids._mmap.madvise(mmap.MADV_DONTNEED)
     run(inline, "contiguous", [path])
+    counters = getattr(process, "io_counters", lambda: None)
+    before_open = counters()
     opened_at = time.perf_counter()
     with ReferencedTokenArray(
-        schedule, records, receipt, seq_len=seq_len, bos=2, pad=1
+        schedule,
+        records,
+        receipt,
+        seq_len=seq_len,
+        bos=2,
+        pad=1,
+        verified_placement=True,
     ) as source:
         open_seconds = time.perf_counter() - opened_at
+        after_open = counters()
         references = TokenBlockDataset(source, seq_len, supervision=mask)
         run(references, "references", [proof.path for proof in schedule.tokens])
     if len({row["sha256"] for row in results}) != 1:
@@ -134,6 +143,12 @@ def benchmark_loaders(root, schedule, receipt, records, *, blocks, seq_len):
     return {
         "row_tokens": seq_len,
         "reference_open_seconds": open_seconds,
+        "reference_open_logical_reads": after_open.read_chars - before_open.read_chars
+        if hasattr(after_open, "read_chars")
+        else None,
+        "reference_open_device_reads": after_open.read_bytes - before_open.read_bytes
+        if hasattr(after_open, "read_bytes")
+        else None,
         "results": results,
         "preparation": prep,
     }

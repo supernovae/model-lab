@@ -58,6 +58,7 @@ class ReferencedTokenArray:
         seq_len: int,
         bos: int,
         pad: int,
+        verified_placement: bool = False,
     ) -> None:
         self.schedule = schedule
         self.token_dtype = schedule.token_dtype
@@ -69,9 +70,37 @@ class ReferencedTokenArray:
         self.gap_sizes = array("Q")
         self.pages = OrderedDict()
         self.segments = OrderedDict()
+        if verified_placement and receipt.get("row_layout") is None:
+            position = self._compact_landmarks()
+        else:
+            position = self._record_landmarks(records, receipt, seq_len)
+        self.end = position
+        self.length = 1 + -(-(position - 1) // seq_len) * seq_len
+        schedule.require_unchanged()
+        with ExitStack() as stack:
+            self.schedule_file = stack.enter_context(
+                open_verified_schedule_member(schedule.schedule)
+            )
+            self.resources = stack.pop_all()
+
+    def _compact_landmarks(self) -> int:
+        """Index the schedule after preparation has checked record placement."""
+        if self.schedule.schedule.size_bytes != self.records * SCHEDULE_RANGE.size:
+            raise ValueError("reference schedule record count differs from receipt")
+        position = 1
+        with closing(self.schedule.range_batches(16 * _PAGE_RECORDS)) as batches:
+            for raw in batches:
+                ends = schedule_token_counts(raw).cumsum(dtype=np.uint64)
+                self.landmarks.append(position)
+                landmarks = ends[_PAGE_RECORDS - 1 : -1 : _PAGE_RECORDS] + position
+                self.landmarks.frombytes(landmarks.tobytes())
+                position += int(ends[-1])
+        return position
+
+    def _record_landmarks(self, records: Path, receipt: dict, seq_len: int) -> int:
         position = 1
         with (
-            closing(schedule.ranges()) as ranges,
+            closing(self.schedule.ranges()) as ranges,
             closing(packed_mixture_records(records, receipt, seq_len)) as placement,
         ):
             for row, ((_, _, scheduled), (count, gap)) in enumerate(
@@ -85,14 +114,7 @@ class ReferencedTokenArray:
                     self.gap_rows.append(row)
                     self.gap_sizes.append(gap)
                 position += gap + count
-        self.end = position
-        self.length = 1 + -(-(position - 1) // seq_len) * seq_len
-        schedule.require_unchanged()
-        with ExitStack() as stack:
-            self.schedule_file = stack.enter_context(
-                open_verified_schedule_member(schedule.schedule)
-            )
-            self.resources = stack.pop_all()
+        return position
 
     def __len__(self) -> int:
         return self.length
@@ -276,6 +298,7 @@ def reference_training_tokens(
         seq_len=config.training.seq_len,
         bos=bos,
         pad=pad,
+        verified_placement=True,
     )
     if len(source) != len(data.train):
         source.__exit__(None, None, None)
