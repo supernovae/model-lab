@@ -284,12 +284,18 @@ def generate_with_token_ids(
                 "byte-addressed memory"
             )
         speculation.begin()
-    # Drafted tokens already in the cache, each with the logits that follow it.
-    lookahead: list[tuple[int, torch.Tensor]] = []
+    # Drafted tokens already in the cache, each with the logits (and optional
+    # trunk hidden state + position for MTP self-speculation) that follow it.
+    lookahead: list[tuple[int, torch.Tensor, int, torch.Tensor | None]] = []
     # Cache length and rolling memory state before the latest speculative feed,
     # and how many of that feed's tokens the model has confirmed since.
     feed_start: tuple[int, Any, dict[str, Any]] | None = None
     confirmed = 0
+    observe_hidden = (
+        getattr(speculation, "observe_trunk_hidden", None)
+        if speculation is not None
+        else None
+    )
 
     def speculative_logits(token: int) -> torch.Tensor:
         """Feed ``token`` plus a fresh draft; rewind any rejected draft first."""
@@ -318,14 +324,31 @@ def generate_with_token_ids(
         if any(not 0 <= drafted < tokenizer.get_vocab_size() for drafted in draft):
             raise ValueError("a drafter proposed a token outside the vocabulary")
         feed_start = (cache.length, cache.memory_history, dict(cache.memory_histories))
+        start_pos = cache.length
         confirmed = resend
         step_logits, cache = model.forward_cached(  # type: ignore[attr-defined]
             torch.tensor([ids[-resend:] + draft], device=device), cache=cache
         )
+        step_hidden = (
+            getattr(model, "_last_cached_hidden", None)
+            if callable(observe_hidden)
+            else None
+        )
+        if callable(observe_hidden) and step_hidden is not None:
+            observe_hidden(start_pos, step_hidden[:, :resend])
         speculation.model_calls += 1
         speculation.drafted_tokens += len(draft)
         lookahead = [
-            (drafted, step_logits[0, resend + offset])
+            (
+                drafted,
+                step_logits[0, resend + offset],
+                start_pos + resend + offset,
+                (
+                    step_hidden[:, resend + offset : resend + offset + 1]
+                    if step_hidden is not None
+                    else None
+                ),
+            )
             for offset, drafted in enumerate(draft)
         ]
         return step_logits[0, resend - 1]
@@ -360,6 +383,10 @@ def generate_with_token_ids(
         logits, cache = model.forward_cached(  # type: ignore[attr-defined]
             input_ids, **options
         )
+        if callable(observe_hidden):
+            rebuilt_hidden = getattr(model, "_last_cached_hidden", None)
+            if rebuilt_hidden is not None:
+                observe_hidden(0, rebuilt_hidden)
         return logits[0, -1]
 
     was_training = model.training
@@ -410,7 +437,9 @@ def generate_with_token_ids(
                     break
                 if speculation is not None:
                     if lookahead and lookahead[0][0] == token:
-                        logits = lookahead.pop(0)[1]
+                        _, logits, pos, hidden_slice = lookahead.pop(0)
+                        if callable(observe_hidden) and hidden_slice is not None:
+                            observe_hidden(pos, hidden_slice)
                         confirmed += 1
                         speculation.accepted_tokens += 1
                     else:

@@ -57,12 +57,15 @@ def is_muon_parameter(name: str, shape: tuple[int, ...]) -> bool:
     if len(shape) != 2 or min(shape) <= 1 or not name.endswith(".weight"):
         return False
     parts = name.split(".")
-    if len(parts) < 4 or parts[0] != "blocks" or not parts[1].isdigit():
+    if len(parts) < 4 or not (
+        (parts[0] == "blocks" and parts[1].isdigit())
+        or (parts[0] == "mtp" and parts[1] == "block")
+    ):
         return False
     slot = parts[2]
+    subparts = parts[3:-1]
     if slot not in {"attention", "ffn"}:
         return False
-    subparts = parts[3:-1]
     if any(
         part in _EXCLUDED_MUON_SEGMENTS
         or "norm" in part

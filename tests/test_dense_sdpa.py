@@ -99,19 +99,33 @@ def test_sdpa_rejects_incompatible_attention_families(
 ) -> None:
     with pytest.raises(ValueError, match=match):
         AttentionConfig.model_validate({"implementation": "sdpa", **kwargs})
-    with pytest.raises(ValueError, match="equal Q/KV"):
-        DenseAttention(8, 2, 4, 10_000.0, num_kv_heads=1, implementation="sdpa")
 
 
-def test_sdpa_rejects_mlx_and_grouped_query_run_configs() -> None:
+def test_sdpa_rejects_mlx_and_accepts_grouped_query_run_configs() -> None:
     base = load_config(Path("configs/runtime_smoke_cpu.yaml")).model_dump(mode="json")
     base["attention"]["implementation"] = "sdpa"
     mlx = {**base, "runtime": {**base["runtime"], "engine": "mlx", "backend": "metal"}}
-    with pytest.raises(ValueError, match="SDPA and flex attention require PyTorch"):
+    with pytest.raises(ValueError, match="SDPA and flex attention require the PyTorch"):
         RunConfig.model_validate(mlx)
     grouped_model = {**base["model"], "num_kv_heads": 1}
-    with pytest.raises(ValueError, match="equal Q/KV"):
-        RunConfig.model_validate({**base, "model": grouped_model})
+    validated_sdpa = RunConfig.model_validate({**base, "model": grouped_model})
+    assert validated_sdpa.model.num_kv_heads == 1
+    flex_runtime = {
+        **base["runtime"],
+        "memory": {
+            **base["runtime"]["memory"],
+            "activation_checkpointing": {"enabled": True, "strategy": "ffn_only"},
+        },
+    }
+    validated_flex = RunConfig.model_validate(
+        {
+            **base,
+            "model": grouped_model,
+            "attention": {**base["attention"], "implementation": "flex"},
+            "runtime": flex_runtime,
+        }
+    )
+    assert validated_flex.attention.implementation == "flex"
 
 
 @pytest.mark.cuda

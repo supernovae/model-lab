@@ -348,6 +348,15 @@ class ModelConfig(StrictModel):
     output_head_rank: int | None = Field(
         default=None, strict=True, gt=0, exclude_if=lambda value: value is None
     )
+    # Optional lightweight 1-block Multi-Token Prediction head predicting x_{t+2}
+    # from concat(RMSNorm(h_t), RMSNorm(embed(x_{t+1}))), reusing the output head.
+    mtp_heads: Literal[0, 1] = Field(default=0, exclude_if=lambda value: value == 0)
+    mtp_loss_weight: float = Field(
+        default=0.15,
+        ge=0.0,
+        allow_inf_nan=False,
+        exclude_if=lambda value: value == 0.15,
+    )
     ffn: str = "dense"
     ffn_params: dict[str, Any] = Field(
         default_factory=dict, exclude_if=lambda value: not value
@@ -1070,7 +1079,13 @@ class AdamWConfig(StrictModel):
     peak: float = Field(default=3e-4, gt=0)
     floor: float = Field(default=3e-5, ge=0)
     warmup_steps: int = Field(default=10, ge=0)
+    lr_schedule: Literal["cosine", "wsd"] = Field(
+        default="cosine", exclude_if=lambda value: value == "cosine"
+    )
     decay_steps: int | None = Field(
+        default=None, strict=True, gt=0, exclude_if=lambda value: value is None
+    )
+    wsd_decay_steps: int | None = Field(
         default=None, strict=True, gt=0, exclude_if=lambda value: value is None
     )
     weight_decay: float = Field(default=0.1, ge=0)
@@ -1092,6 +1107,9 @@ class AdafactorConfig(StrictModel):
     peak: float = Field(default=3e-4, gt=0)
     floor: float = Field(default=3e-5, ge=0)
     warmup_steps: int = Field(default=10, ge=0)
+    lr_schedule: Literal["cosine", "wsd"] = Field(
+        default="cosine", exclude_if=lambda value: value == "cosine"
+    )
     weight_decay: float = Field(default=0.1, ge=0)
     beta2_decay: float = -0.8
     eps: tuple[float | None, float] = (None, 0.001)
@@ -1116,7 +1134,13 @@ class MuonAdamWConfig(StrictModel):
     peak: float = Field(default=0.02, gt=0)
     floor: float = Field(default=0.002, ge=0)
     warmup_steps: int = Field(default=10, ge=0)
+    lr_schedule: Literal["cosine", "wsd"] = Field(
+        default="cosine", exclude_if=lambda value: value == "cosine"
+    )
     decay_steps: int | None = Field(
+        default=None, strict=True, gt=0, exclude_if=lambda value: value is None
+    )
+    wsd_decay_steps: int | None = Field(
         default=None, strict=True, gt=0, exclude_if=lambda value: value is None
     )
     weight_decay: float = Field(default=0.0, ge=0)
@@ -1519,11 +1543,16 @@ class RunConfig(StrictModel):
             ):
                 raise ValueError("attention.latent_dim must divide evenly across heads")
             if grouped_query and (
-                attention.kind in {"mla", "block_sparse", "local_selected"}
+                attention.kind in {"mla", "block_sparse"}
+                or (
+                    attention.kind == "local_selected"
+                    and attention.latent_dim is not None
+                )
                 or self.runtime.engine == "mlx"
             ):
                 raise ValueError(
-                    "grouped-query attention is supported only for PyTorch dense or sliding_window attention"
+                    "grouped-query attention is supported only for PyTorch dense, "
+                    "sliding_window, or non-latent local_selected attention"
                 )
             scaling = attention.rope_scaling
             if scaling is not None:
@@ -1537,12 +1566,9 @@ class RunConfig(StrictModel):
                         "model.max_seq_len"
                     )
             if attention.implementation in {"sdpa", "flex"} and (
-                self.runtime.engine != "pytorch" or grouped_query
+                self.runtime.engine != "pytorch"
             ):
-                raise ValueError(
-                    "SDPA and flex attention require PyTorch dense attention "
-                    "with equal Q/KV head counts"
-                )
+                raise ValueError("SDPA and flex attention require the PyTorch engine")
             if (
                 attention.implementation == "flex"
                 and self.runtime.memory.activation_checkpointing.enabled
@@ -1556,6 +1582,8 @@ class RunConfig(StrictModel):
                 )
         if self.runtime.engine == "mlx" and self.model.output_head_rank is not None:
             raise ValueError("model.output_head_rank needs the PyTorch engine")
+        if self.model.mtp_heads > 0 and self.runtime.engine != "pytorch":
+            raise ValueError("model.mtp_heads requires the PyTorch engine")
         if (
             self.training.token_loss_weighting == "rho1"
             and self.runtime.engine != "pytorch"
@@ -1591,6 +1619,36 @@ class RunConfig(StrictModel):
             raise ValueError(
                 "optimizer.warmup_steps must be smaller than training.max_steps"
             )
+        if self.optimizer.lr_schedule == "wsd":
+            if (
+                not isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig))
+                or self.runtime.engine != "pytorch"
+            ):
+                raise ValueError(
+                    "optimizer.lr_schedule=wsd requires PyTorch AdamW or Muon+AdamW"
+                )
+            if self.optimizer.decay_steps is not None:
+                raise ValueError(
+                    "optimizer.lr_schedule=wsd uses optimizer.wsd_decay_steps or "
+                    "--wsd-decay-tokens, not optimizer.decay_steps"
+                )
+            if self.optimizer.wsd_decay_steps is not None and (
+                self.optimizer.warmup_steps
+                + self.training.stable_steps
+                + self.optimizer.wsd_decay_steps
+                > self.training.max_steps
+            ):
+                raise ValueError(
+                    "warmup_steps + stable_steps + wsd_decay_steps cannot exceed "
+                    "training.max_steps"
+                )
+        elif (
+            isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig))
+            and self.optimizer.wsd_decay_steps is not None
+        ):
+            raise ValueError(
+                "optimizer.wsd_decay_steps requires optimizer.lr_schedule=wsd"
+            )
         if (
             isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig))
             and self.optimizer.decay_steps is not None
@@ -1611,10 +1669,18 @@ class RunConfig(StrictModel):
                 or self.runtime.engine != "pytorch"
             ):
                 raise ValueError("stable_steps requires PyTorch AdamW or Muon+AdamW")
-            horizon = self.optimizer.decay_steps or self.training.max_steps
-            if self.optimizer.warmup_steps + self.training.stable_steps >= horizon:
+            if self.optimizer.lr_schedule == "cosine":
+                horizon = self.optimizer.decay_steps or self.training.max_steps
+                if self.optimizer.warmup_steps + self.training.stable_steps >= horizon:
+                    raise ValueError(
+                        "warmup_steps + stable_steps must be below decay horizon"
+                    )
+            elif (
+                self.optimizer.warmup_steps + self.training.stable_steps
+                > self.training.max_steps
+            ):
                 raise ValueError(
-                    "warmup_steps + stable_steps must be below decay horizon"
+                    "warmup_steps + stable_steps cannot exceed training.max_steps"
                 )
         if (
             isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig))

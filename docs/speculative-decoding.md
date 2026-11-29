@@ -6,7 +6,7 @@ whole guess in one cached call and keep the longest prefix it agrees with. The
 completion is the model's own greedy completion; only the number of model calls
 changes.
 
-Lab ships three drafters:
+Lab ships four drafters:
 
 - **Prompt lookup.** When the last N tokens also appeared earlier in the
   context, it proposes the tokens that followed that earlier copy. It needs no
@@ -20,6 +20,10 @@ Lab ships three drafters:
   own greedy continuation. It costs a forward of the small model per proposed
   token, so it pays off when the draft is much cheaper than the target and
   agrees with it often.
+- **MTP head (`--mtp-draft`).** When the target model was trained with
+  `model.mtp_heads: 1`, its built-in 1-block Multi-Token Prediction head
+  predicts `x_{t+2}` directly from `(h_t, embed(x_{t+1}))` using the shared
+  output head with no separate draft model.
 
 ```sh
 klab generate RUN_ID --prompt "$PROMPT" --max-new-tokens 256 \
@@ -29,12 +33,15 @@ klab generate RUN_ID --prompt "$PROMPT" --max-new-tokens 256 \
   --ngram-table TABLE_DIR --draft-tokens 8 --json
 klab generate RUN_ID --prompt "$PROMPT" --max-new-tokens 256 \
   --draft-run DRAFT_RUN_ID --draft-tokens 4 --json
+klab generate RUN_ID --prompt "$PROMPT" --max-new-tokens 256 \
+  --mtp-draft --json
 ```
 
 `--prompt-lookup N` sets the n-gram length to match. `--draft-run` names the
 draft run, loaded from the same `--runs-dir` and backend (`--draft-checkpoint`
 picks a checkpoint; the default is its latest), and is refused if its tokenizer
-differs from the target's. Use one drafter at a time. `--draft-tokens` is the
+differs from the target's. `--mtp-draft` uses the target's built-in MTP head
+and is refused when `model.mtp_heads` is `0`. Use one drafter at a time. `--draft-tokens` is the
 most tokens proposed per model call. The JSON result gains a `speculation`
 object (without `--json` it is printed to stderr):
 

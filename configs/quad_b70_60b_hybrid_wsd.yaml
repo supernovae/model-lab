@@ -1,0 +1,152 @@
+# Quad Intel Arc Pro B70 (4x 32 GiB VRAM, 84 GiB host RAM limit) reference
+# configuration for a 60.25B hybrid decoder ("DarkMatter 2.25B"):
+#   - ~2.23B dense trunk + 1-block MTP head (26 layers, hidden 2304, FFN 6400,
+#     36 Q / 9 KV heads at head_dim 64, vocab 131072, untied embeddings)
+#   - ~18.12B UltraMemV2 Product-Key Memory across blocks [4, 8, 12, 16, 20, 24]
+#     (sharded across 4 XPU ranks in BF16 with local sparse row-wise Adagrad)
+#   - ~40.00B tiered_nvme Engram at Block 2 (orders [2, 3], 8 hash heads,
+#     fp8_e4m3_rowscale + O_DIRECT on NVMe, 16.0 GiB Rank-0 Zipfian hot cache)
+#   - Warmup-Stable-Decay (WSD) schedule for indefinite stable pretraining up to
+#     300B tokens, with branchable 1 - sqrt(t / T_decay) cooldowns via
+#     `klab train cooldown.yaml --promote CHECKPOINT --wsd-decay-tokens 15000000000`
+schema_version: 2
+name: quad-b70-60b-hybrid-wsd
+seed: 42
+model:
+  vocab_size: 131072
+  hidden_dim: 2304
+  num_layers: 26
+  num_heads: 36
+  num_kv_heads: 9
+  ffn_dim: 6400
+  max_seq_len: 4096
+  rms_norm_eps: 1.0e-06
+  tie_embeddings: false
+  mtp_heads: 1
+  mtp_loss_weight: 0.15
+  ffn: dense
+  layers:
+    - blocks: [4, 8, 12, 16, 20, 24]
+      ffn:
+        kind: ultramem_v2
+        params:
+          num_heads: 2
+          key_dim: 64
+          num_subkeys: 2048
+          top_m: 32
+          top_k: 32
+          tucker_rank: 4
+          value_dim: 720
+          sparse_lr_multiplier: 5.0
+  memory: ngram
+  memory_injection: after_block
+  memory_block_index: 2
+  memory_ngram_size: 3
+  memory_ngram_orders: [2, 3]
+  memory_hash_heads: 8
+  memory_dim: 128
+  memory_conv_kernel_size: 4
+  memory_hash_seed: 42
+  memory_table_size: 13020853
+  memory_table_sizes:
+    - 13020853
+    - 13020857
+    - 13020883
+    - 13020893
+    - 13020901
+    - 13020907
+    - 13020911
+    - 13020977
+    - 26041699
+    - 26041733
+    - 26041753
+    - 26041759
+    - 26041781
+    - 26041787
+    - 26041811
+    - 26041817
+  memory_independent_init: true
+  memory_storage: tiered_nvme
+  memory_storage_dtype: fp8_e4m3_rowscale
+  memory_nvme_dir: ../klab-work/darkmatter/engram_nvme
+  memory_hot_cache_gib: 16.0
+  memory_io_mode: o_direct
+  memory_prefetch_lookahead: true
+tokenizer:
+  path: ../klab-work/darkmatter/tokenizer/tokenizer.json
+dataset:
+  source: synthetic
+  cache_dir: ../klab-work/darkmatter/data
+  train_max_documents: 200000
+  validation_max_documents: 2000
+  train_max_tokens: 40000000
+  validation_max_tokens: 524288
+  synthetic_seed: 42
+attention:
+  kind: dense
+  implementation: flex
+  rope_base: 10000.0
+training:
+  seq_len: 4096
+  max_steps: 572205
+  max_tokens: 300000000000
+  deterministic: false
+  micro_batch_size: 1
+  gradient_accumulation: 128
+optimizer:
+  name: muon_adamw
+  lr_schedule: wsd
+  peak: 0.02
+  floor: 0.0002
+  warmup_steps: 2000
+  weight_decay: 0.0
+  momentum: 0.95
+  nesterov: true
+  ns_steps: 5
+  rms_scale: 0.2
+  adamw_lr: 0.0004
+  adamw_weight_decay: 0.1
+  betas: [0.9, 0.95]
+  eps: 1.0e-08
+  state_offload: false
+  state_dtype: bf16
+  memory_table_optimizer: sparse_row_adagrad
+  memory_table_lr_multiplier: 5.0
+  memory_table_weight_decay: 0.0
+evaluation:
+  every_steps: 1000
+  max_batches: 32
+logging:
+  root_dir: ../klab-work/darkmatter/runs
+  every_steps: 10
+runtime:
+  engine: pytorch
+  backend: xpu
+  device_index: 0
+  secondary_device_indices: [1, 2, 3]
+  precision: bf16
+  master_weight_dtype: bf16_sr
+  compile_transformer_blocks: true
+  compile_output_head_loss: false
+  output_head_chunk_tokens: 2048
+  parallel:
+    mode: zero2
+  memory:
+    policy: balanced
+    estimate_policy: observe
+    max_device_memory_fraction: 0.9
+    budget_bytes: null
+    activation_checkpointing:
+      enabled: true
+      strategy: ffn_only
+    activation_offload:
+      enabled: false
+    allowed_sequence_lengths: []
+    allowed_optimizers: []
+checkpoint:
+  every_steps: 1000
+  every_minutes: 60
+  keep_periodic: true
+staging:
+  smoke_steps: 2
+  warmup_steps: 8

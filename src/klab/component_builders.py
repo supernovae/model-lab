@@ -75,6 +75,7 @@ def _local_selected_attention(model, attention, params):
         attention.window_size,
         attention.selected_blocks,
         attention.latent_dim,
+        num_kv_heads=model.num_kv_heads,
         rope_scaling=_rope_scaling(model, attention),
         selector=attention.selector,
     )

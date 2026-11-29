@@ -50,8 +50,6 @@ class DenseAttention(nn.Module):
             raise ValueError(
                 "num_kv_heads must be positive, no greater than num_heads, and divide num_heads"
             )
-        if implementation in {"sdpa", "flex"} and self.num_kv_heads != self.num_heads:
-            raise ValueError("SDPA and flex attention require equal Q/KV head counts")
         if window_size is not None and window_size <= 0:
             raise ValueError("window_size must be positive")
         self.implementation = implementation
@@ -101,6 +99,7 @@ class DenseAttention(nn.Module):
             self.rope(self._heads(self.k_proj, x, self.num_kv_heads)),
             self._heads(self.v_proj, x, self.num_kv_heads),
         )
+        gqa = self.num_kv_heads != self.num_heads
         if self.window_size is not None and length > self.window_size:
             output = self._windowed(query, key, value)
         elif self.implementation == "flex":
@@ -109,10 +108,12 @@ class DenseAttention(nn.Module):
             # Inductor cannot compile flex attention for the CPU, which is where a
             # checkpoint is reloaded to be checked; run it eagerly there.
             attend = flex_attention if x.device.type == "cpu" else _flex_attention
-            output = attend(query, key, value, block_mask=self._flex_mask)
+            output = attend(
+                query, key, value, block_mask=self._flex_mask, enable_gqa=gqa
+            )
         elif self.implementation == "sdpa":
             output = functional.scaled_dot_product_attention(
-                query, key, value, dropout_p=0.0, is_causal=True
+                query, key, value, dropout_p=0.0, is_causal=True, enable_gqa=gqa
             )
         else:
             probabilities = self._probabilities(query, key, length).to(value.dtype)
@@ -146,6 +147,7 @@ class DenseAttention(nn.Module):
                 attn_mask=allowed[None, None],
                 dropout_p=0.0,
                 is_causal=False,
+                enable_gqa=(self.num_kv_heads != self.num_heads),
             )
         scores = self._attention(query, key)
         scores.masked_fill_(~allowed, float("-inf"))

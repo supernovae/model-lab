@@ -335,15 +335,35 @@ training:
   parent_checkpoint: /runs/pretrain
 ```
 
-A promoted child may change only `attention.rope_base`,
-`attention.rope_scaling` and `model.max_seq_len`, which may not shrink, from
-its parent's architecture; RoPE has no weights, so every tensor loads
-unchanged. With dense attention it may also change `attention.implementation`:
-every kernel computes the same function, and long recomputed rows need `sdpa`
-where the parent may have pretrained with `flex`. The run's manifest records
+A promoted child may change `attention.rope_base`, `attention.rope_scaling` and
+`model.max_seq_len` (which may not shrink) from its parent's architecture; RoPE
+has no weights, so every tensor loads unchanged. With dense attention it may
+also change `attention.implementation` (every kernel computes the same function,
+and long recomputed rows need `sdpa` where the parent may have pretrained with
+`flex`), or transition `dense` attention to weight-identical `local_selected`
+attention (`selector: mean_key`, no `latent_dim`), which shares the exact same
+`q_proj`, `k_proj`, `v_proj`, and `out_proj` tensors. The run's manifest records
 the change as a `rope_extension` decision under `resource_decisions`, with the
-previous and requested kernel under `attention_implementation`. A full-state
-resume still requires the same architecture.
+previous and requested kernel under `attention_implementation` or kind under
+`attention_kind`. A full-state resume still requires the same architecture.
+
+### Warmup-Stable-Decay (WSD) & branchable cooldowns
+
+Set `optimizer.lr_schedule: wsd` (default `cosine`) with PyTorch `adamw` or
+`muon_adamw` to hold peak learning rate indefinitely after `warmup_steps`
+instead of decaying to a fixed cosine horizon. You can branch a child cooldown
+run from any verified checkpoint at any point in pretraining:
+
+```sh
+klab train cooldown.yaml --promote CHECKPOINT --wsd-decay-tokens 15000000000
+```
+
+`--wsd-decay-tokens` converts the requested cooldown token budget into
+`optimizer.wsd_decay_steps`, decays the learning rate with
+`1 - sqrt(t / T_decay)` from `peak` to `floor`, and records a `wsd_cooldown`
+decision in `manifest.json`. Because cooldown is a `--promote` child, it can
+simultaneously extend `max_seq_len` / `training.seq_len` (for example `4096` to
+`32768`) with `rope_scaling: {type: yarn}` and `local_selected` attention.
 
 A child stage is staged and measured like any other run:
 `klab stage CHILD.yaml --through warmup` runs its smoke and warmup pilots from

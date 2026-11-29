@@ -130,8 +130,8 @@ backend and multi-GPU compatibility.
 
 | Capability | PyTorch (`cpu` / `cuda` / `rocm` / `xpu`) | PyTorch (`mps`) | MLX (`metal`) | Multi-GPU (`runtime.parallel.mode`) | Guide |
 | --- | --- | --- | --- | --- | --- |
-| Dense, sliding-window & GQA attention | Yes (`sdpa` / `flex` on dense) | Yes (`sdpa` on dense) | Dense & `block_sparse` only (equal Q/KV heads) | `replicated`, `zero1`, `zero2`, `fsdp` | [Architecture](docs/architecture.md#attention) |
-| Latent (`mla`) & sparse (`block_sparse`, `local_selected`) attention | Yes | Yes | `block_sparse` only | `replicated`, `zero1`, `zero2`, `fsdp` | [Sparse attention](docs/sparse-attention.md) |
+| Dense, sliding-window & GQA attention | Yes (`sdpa` / `flex` on dense, including GQA) | Yes (`sdpa` on dense) | Dense & `block_sparse` only (equal Q/KV heads) | `replicated`, `zero1`, `zero2`, `fsdp` | [Architecture](docs/architecture.md#attention) |
+| Latent (`mla`) & sparse (`block_sparse`, `local_selected`) attention | Yes (`local_selected` supports GQA) | Yes | `block_sparse` only | `replicated`, `zero1`, `zero2`, `fsdp` | [Sparse attention](docs/sparse-attention.md) |
 | Dense SwiGLU & routed `moe` feed-forward | Yes | Yes | Dense SwiGLU only | `replicated`, `zero1`, `zero2`, `fsdp` | [Architecture](docs/architecture.md#feed-forward) |
 | UltraMemV2 Tucker-core PKM (`ffn.ultramem_v2`, `shared_pool_group`, sparse row-wise Adagrad) | Yes (`torch.compile` static-shape) | Yes | No | Memory parallelism over `zero1`, `zero2`, `fsdp` (`rows_per_rank` `bf16` shards) | [UltraMemV2](docs/architecture.md#ultramemv2-product-key-memory) |
 | Engram lexical memory (`ngram`, `byte`, `sparse_row_adagrad` default / `adamw` opt-in, `tiered_nvme`) | Yes (`device` & `tiered_nvme` `bf16` / `fp8_e4m3_rowscale`, `O_DIRECT`/`MADV_DONTNEED`, Zipfian Hot Cache, lookahead prefetch, incremental NVMe checkpoints) | Yes (`device`) | `ngram` & `byte` (`device`, `adamw`) | `device`: `replicated`, `zero1`, `zero2`, `fsdp`; `tiered_nvme`: `zero1`, `zero2`, `fsdp` (single Rank-0 Hot Cache) | [Engram memory](docs/engram.md) |
@@ -144,6 +144,8 @@ backend and multi-GPU compatibility.
 | Optimizer state offload & activation offload | Yes | Yes | No | `replicated` (single device for activation offload) | [Memory](docs/memory.md#optimizer-state-offload) |
 | Chunked output head (`output_head_chunk_tokens`) & factored head (`output_head_rank`) | Yes | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [Memory](docs/memory.md#chunked-output-head) |
 | Semantic-cluster ordering (`sequence_order.kind: semantic_knn`) & offline Rho-1 token weighting (`klab data score-rho1`, `training.token_loss_weighting: rho1`) | Yes (multi-core `EncoderPool` MinHash+SimHash LSH+NN-TSP; `fp16`/`uint8` manifest-bound Rho-1 weights) | Yes | `semantic_knn` only (`rho1` requires PyTorch) | `replicated`, `zero1`, `zero2`, `fsdp` | [Token store](docs/token-store.md#semantic-cluster-ordering-kind-semantic_knn) |
+| Warmup-Stable-Decay (`optimizer.lr_schedule: wsd`) & branchable cooldowns (`--wsd-decay-tokens`) | Yes (`1 - sqrt(t / T_decay)`, simultaneous YaRN context & `dense -> local_selected` promotion) | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [Training](docs/training.md#warmup-stable-decay-wsd--branchable-cooldowns) |
+| 1-Block Multi-Token Prediction (`model.mtp_heads: 1`) & MTP self-speculative decoding (`--mtp-draft`) | Yes (reuses chunked output head; lossless greedy `MTPSpeculation`) | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [Architecture](docs/architecture.md#multi-token-prediction-mtp) |
 
 ## Where models live
 

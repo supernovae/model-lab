@@ -24,7 +24,28 @@ def learning_rate_for_step(
     *,
     decay_steps: int | None = None,
     stable_steps: int = 0,
+    lr_schedule: str = "cosine",
+    wsd_decay_steps: int | None = None,
 ) -> float:
+    if lr_schedule == "wsd":
+        if warmup_steps and step <= warmup_steps:
+            return peak * step / warmup_steps
+        if wsd_decay_steps is None:
+            return peak
+        if wsd_decay_steps <= 0:
+            raise ValueError("wsd_decay_steps must be positive")
+        decay_start = warmup_steps + stable_steps
+        if step <= decay_start:
+            return peak
+        if decay_start == 0:
+            fraction = (
+                1.0
+                if wsd_decay_steps <= 1
+                else min(1.0, max(0.0, (step - 1) / (wsd_decay_steps - 1)))
+            )
+        else:
+            fraction = min(1.0, max(0.0, (step - decay_start) / wsd_decay_steps))
+        return floor + (peak - floor) * (1.0 - math.sqrt(fraction))
     if decay_steps is not None:
         max_steps = decay_steps
         step = min(step, decay_steps)
@@ -57,6 +78,20 @@ def schedule_payload(config: RunConfig, step: int) -> dict[str, object]:
         "peak": optimizer.peak,
         "floor": optimizer.floor,
     }
+    if optimizer.lr_schedule == "wsd":
+        wsd_decay = (
+            optimizer.wsd_decay_steps
+            if isinstance(optimizer, (AdamWConfig, MuonAdamWConfig))
+            else None
+        )
+        if wsd_decay is not None:
+            payload["kind"] = "wsd_sqrt_decay_v1"
+            payload["wsd_decay_steps"] = wsd_decay
+        else:
+            payload["kind"] = "warmup_stable_v1"
+        if config.training.stable_steps:
+            payload["stable_steps"] = config.training.stable_steps
+        return payload
     if isinstance(optimizer, (AdamWConfig, MuonAdamWConfig)) and (
         optimizer.decay_steps is not None
     ):

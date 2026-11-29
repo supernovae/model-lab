@@ -67,7 +67,10 @@ For `dense` and `sliding_window`, `model.num_kv_heads` (a divisor of
 `num_heads`) shares each key/value head among a group of query heads. Queries and
 the output keep full width; keys, values and the generation cache use
 `num_kv_heads × head_dim`. Repeated keys and values are never materialized.
-`mla`, `block_sparse` and the MLX engine require equal head counts.
+`mla`, `block_sparse`, `local_selected` with `latent_dim`, and the MLX engine
+require equal head counts; PyTorch `dense` (`reference`, `sdpa`, and `flex`),
+`sliding_window`, and non-latent `local_selected` all support grouped-query
+attention (`model.num_kv_heads`).
 
 ### Block-sparse attention
 
@@ -148,6 +151,20 @@ compact `[B, T, value_dim]` activations and updating active rows locally with
 sparse row-wise Adagrad (`row_sum_sq` in FP32 + deterministic `bf16` stochastic
 rounding, 0 dense gradient or Adam/Muon moment bytes). Each block logs
 `ultramem_v2/layer_N/{active_row_fraction,top1_slot_share,key_entropy,gate_rms}`.
+
+## Multi-token prediction (MTP)
+
+Set `model.mtp_heads: 1` (default `0`, PyTorch engine) to add a single
+lightweight dense decoder block trained alongside next-token prediction
+(`model.mtp_loss_weight: 0.15` by default). Following DeepSeek-V3 and
+Qwen3.8-Next, the MTP head projects `concat(RMSNorm(h_t), RMSNorm(embed(x_{t+1})))`
+back to `hidden_dim`, runs one dense decoder block with the model's attention
+configuration, and predicts `x_{t+2}` by reusing the tied or untied output head.
+When `runtime.output_head_chunk_tokens` is set, the MTP cross-entropy uses the
+same chunked output-head path sequentially so peak VRAM stays small, and
+training logs `mtp/loss`. During greedy generation, the MTP head can draft
+`x_{t+2}` directly for lossless self-speculative decoding; see
+[speculative decoding](speculative-decoding.md).
 
 ### Mixture of experts
 

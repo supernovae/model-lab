@@ -132,6 +132,11 @@ def shard_model(model: DenseLM, mode: str) -> DenseLM:
                 reshard_after_forward=gather_per_use,
                 ignored_params=mem_ignored or None,
             )
+    if model.mtp is not None:
+        fully_shard(
+            model.mtp,
+            reshard_after_forward=gather_per_use,
+        )
     fully_shard(
         model,
         reshard_after_forward=False,
