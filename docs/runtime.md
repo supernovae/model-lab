@@ -625,8 +625,35 @@ also matched across 4,096 sampled loader blocks. The new retry reused
 all 12.31 million record boundaries from its 98.45 MB plan and made no
 JSONL record pass. The run up to the stop took 107.13 → 105.20 s, with
 one extra 98.45 MB plan write. These are individual observations with
-the host cache as observed. Reference packing at this scale and recovery
-from a changed array generation remain outside this measurement.
+the host cache as observed.
+
+##### Retained recovery after an appended block
+
+A second fault trial on the same 12-billion-target NVMe fixture stopped
+after one more packing block was written to both staged arrays, before
+another checkpoint. It left 16,777,216 uncommitted targets (83.89 MB of
+IDs and supervision). Before retry, the harness flushed those private
+files and requested page-cache eviction for them. The other inputs used
+the host cache as observed.
+
+| Retry after the same durable cursor | Exact generation | Appended block |
+| --- | ---: | ---: |
+| Wall time | 11.00 s | 44.48 s |
+| Staged-prefix verification | 0 s | 33.37 s |
+| Logical reads | 4.10 GB | 59.13 GB |
+| Device reads | 4.08 GB | 59.11 GB |
+| Logical writes | 4.98 GB | 4.98 GB |
+| Peak RSS | 644 MiB | 643 MiB |
+
+The retry verified 55.03 GB of committed prefixes before discarding the
+tail. With mutable staged arrays, an append changes the file generation
+and the signed prefix digests must be checked against the bytes. Both
+retries reused the same 11,005,853,696 targets and all 12,305,811 record
+boundaries. The four prepared array and mask digests and the token and
+label digest of 4,096 sampled loader blocks matched. The measured
+prefix-read cost grows with the committed prefix, while repeated packing
+work depends on the uncommitted interval. Reference packing at this
+scale and media-cold recovery on slower storage still need measurements.
 
 #### Validation-mixture packing recovery
 
