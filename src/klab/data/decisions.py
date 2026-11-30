@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -57,15 +58,31 @@ def require_disjoint(splits: dict[str, list[Decision]]) -> None:
             content[row.content_key] = split
 
 
-def chat_rows(items: list[Decision], *, loss_mode: str, seed: int) -> Iterator[dict]:
-    import random
-
+def _samples(
+    items: list[Decision], seed: int
+) -> Iterator[tuple[Decision, list[int], int]]:
     # One reproducible draw per item preserves uncertainty in expectation and
     # avoids assigning every tied reference to its first option.
     for item in items:
         rng = random.Random(canonical_digest([seed, item.id]))
         order = rng.sample(range(len(item.options)), k=len(item.options))
         selected = rng.choices(range(len(item.options)), weights=item.target)[0]
+        yield item, order, selected
+
+
+def chat_rows(
+    items: list[Decision], *, loss_mode: str, seed: int, rotate_options: bool = False
+) -> Iterator[dict]:
+    samples: Iterable[tuple[Decision, list[int], int]] = _samples(items, seed)
+    if rotate_options:
+        views = [
+            (item, order[offset:] + order[:offset], selected)
+            for item, order, selected in samples
+            for offset in range(len(order))
+        ]
+        random.Random(seed).shuffle(views)
+        samples = views
+    for item, order, selected in samples:
         yield item.chat(order, selected, loss_mode=loss_mode)
 
 
@@ -76,6 +93,7 @@ def build_chat(
     metadata: dict,
     loss_mode: str,
     seed: int,
+    rotate_train_options: bool = False,
 ) -> dict:
     require_disjoint(splits)
     files = {}
@@ -86,7 +104,18 @@ def build_chat(
             row.model_dump(mode="json") for row in rows
         )
         if split in {"train", "validation"}:
-            files[f"{split}.jsonl"] = chat_rows(rows, loss_mode=loss_mode, seed=seed)
+            files[f"{split}.jsonl"] = chat_rows(
+                rows,
+                loss_mode=loss_mode,
+                seed=seed,
+                rotate_options=rotate_train_options and split == "train",
+            )
+    if rotate_train_options:
+        metadata = {
+            **metadata,
+            "train_option_order": "cyclic",
+            "rendered_training_rows": sum(len(row.options) for row in splits["train"]),
+        }
     return publish(
         root,
         files,
@@ -104,8 +133,19 @@ def register_decisions(commands: argparse._SubParsersAction) -> None:
     parser = commands.add_parser(
         "prepare-decisions", help="Render typed decisions as native chat training data"
     )
-    parser.add_argument("--train", type=Path, required=True)
+    parser.add_argument(
+        "--train",
+        action="append",
+        type=Path,
+        required=True,
+        help="Training JSONL, repeatable",
+    )
     parser.add_argument("--validation", type=Path, required=True)
+    parser.add_argument(
+        "--rotate-train-options",
+        action="store_true",
+        help="Render every cyclic option rotation for training rows",
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
         "--loss-mode",
@@ -124,16 +164,33 @@ def register_decisions(commands: argparse._SubParsersAction) -> None:
 
 def _prepare(args: argparse.Namespace) -> None:
     try:
-        train, train_digest = read_decisions(args.train)
+        train = []
+        train_digests = []
+        seen = set()
+        for path in args.train:
+            rows, digest = read_decisions(path)
+            for row in rows:
+                if row.id in seen:
+                    raise ValueError(
+                        f"duplicate training decision ID {row.id!r} in {path}"
+                    )
+                seen.add(row.id)
+            train.extend(rows)
+            train_digests.append(digest)
         validation, validation_digest = read_decisions(args.validation)
+        metadata = {
+            "inputs": {"train": train_digests[0], "validation": validation_digest}
+        }
+        if len(train_digests) > 1:
+            metadata["inputs"]["train"] = canonical_digest(train_digests)
+            metadata["train_shards"] = train_digests
         receipt = build_chat(
             {"train": train, "validation": validation},
             args.output,
-            metadata={
-                "inputs": {"train": train_digest, "validation": validation_digest}
-            },
+            metadata=metadata,
             loss_mode=args.loss_mode,
             seed=args.seed,
+            rotate_train_options=args.rotate_train_options,
         )
     except (OSError, ValueError) as error:
         raise SystemExit(f"klab: {error}") from None
