@@ -262,6 +262,10 @@ def test_prepare_decisions_balances_hard_truth_per_category(
             decision(3, target=[0, 1], **truth),
             decision(4, target=[0.3, 0.7], **truth),
             decision(5),
+            decision(7, category="returns", **truth),
+            decision(8, category="returns", target=[0, 1], **truth),
+            decision(9, category="returns", target=[0, 1], **truth),
+            decision(10, category="returns", target=[1, 0.0000005], **truth),
         ],
     )
     validation = write_data(tmp_path / "val.jsonl", [decision(6)])
@@ -281,11 +285,12 @@ def test_prepare_decisions_balances_hard_truth_per_category(
     )
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["train_truth_balance"] == {
-        "dispatch": {"before": {"yes": 1, "no": 2}, "after": {"yes": 2, "no": 2}}
+        "dispatch": {"before": {"yes": 1, "no": 2}, "after": {"yes": 2, "no": 2}},
+        "returns": {"before": {"yes": 2, "no": 1}, "after": {"yes": 2, "no": 2}},
     }
-    assert receipt["rows"]["train"] == 5
-    assert receipt["rendered_training_rows"] == 12
-    assert len((bundle / "train.decisions.jsonl").read_text().splitlines()) == 5
+    assert receipt["rows"]["train"] == 9
+    assert receipt["rendered_training_rows"] == 22
+    assert len((bundle / "train.decisions.jsonl").read_text().splitlines()) == 9
     renders = (bundle / "train.jsonl").read_text().splitlines()
     assert sum("Bay 3 is open" in line for line in renders) == 4
     assert sum("Bay 4 is open" in line for line in renders) == 2

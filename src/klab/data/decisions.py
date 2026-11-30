@@ -76,9 +76,10 @@ def _balance_truth(
 ) -> tuple[list[tuple[Decision, list[int], int]], dict]:
     buckets = defaultdict(lambda: {"yes": [], "no": []})
     for sample in samples:
-        item, _, selected = sample
-        if item.kind == "truth" and item.target[selected] == 1:
-            buckets[item.category][item.options[selected].lower()].append(sample)
+        item, _, _ = sample
+        label = item.hard_truth_label
+        if label is not None:
+            buckets[item.category][label].append(sample)
     extras = []
     counts = {}
     for category, bucket in buckets.items():

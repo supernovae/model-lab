@@ -90,6 +90,12 @@ class Decision(DecisionQuestion):
     def content_key(self) -> tuple:
         return self.kind, self.state, self.question, tuple(sorted(self.options))
 
+    @property
+    def hard_truth_label(self) -> str | None:
+        if self.kind == "truth" and sorted(self.target) == [0.0, 1.0]:
+            return self.options[self.target.index(1.0)].lower()
+        return None
+
 
 def read_decisions(path: Path) -> tuple[list[Decision], str]:
     """Read and hash exactly the JSONL bytes used by training or evaluation."""
@@ -313,8 +319,9 @@ def _score_item(readout: DecisionReadout, item: Decision) -> dict:
         "complexity": item.complexity,
         "chance": 1 / size,
     }
-    if item.kind == "truth" and 1 in item.target:
-        row["truth_label"] = item.options[item.target.index(1)].lower()
+    truth_label = item.hard_truth_label
+    if truth_label is not None:
+        row["truth_label"] = truth_label
     try:
         log_probs, _ = readout.log_probs(item, order)
         rotated_log_probs, _ = readout.log_probs(item, rotated)
