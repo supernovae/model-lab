@@ -1158,6 +1158,8 @@ def _train(args: argparse.Namespace) -> None:
 def _eval(args: argparse.Namespace) -> None:
     from klab.evaluation.inference import load_run, write_inference_result
 
+    if args.decision_calibration is not None and args.decisions is None:
+        raise ValueError("--decision-calibration requires --decisions")
     if args.gradient_against is not None and args.panel is None:
         raise ValueError("--gradient-against requires --panel")
     if args.gradient_max_bytes is not None and args.gradient_against is None:
@@ -1207,6 +1209,51 @@ def _eval(args: argparse.Namespace) -> None:
         return
     if args.output is not None:
         raise ValueError("--output requires --panel")
+    if args.decisions is not None:
+        from klab.data.decisions import require_disjoint
+        from klab.decisions import fit_temperature, read_decisions, score_decisions
+
+        items, digest = read_decisions(args.decisions)
+        calibration_items = None
+        if args.decision_calibration is not None:
+            calibration_items, calibration_digest = read_decisions(
+                args.decision_calibration
+            )
+            require_disjoint({"calibration": calibration_items, "evaluation": items})
+        loaded = load_run(
+            args.run_id,
+            Path(args.runs_dir),
+            args.checkpoint,
+            args.backend,
+            authorization=args.runtime_authorization,
+            hash_training_state=False,
+            hash_run_data=False,
+        )
+        calibration = (
+            fit_temperature(loaded, calibration_items, calibration_digest)
+            if calibration_items is not None
+            else None
+        )
+        result = score_decisions(loaded, items, digest, calibration=calibration)
+        path = write_inference_result(loaded.run, "decisions", result)
+        print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
+        return
+    if args.decision_rollouts is not None:
+        from klab.policy_synthesis.decisions import score_rollouts
+
+        loaded = load_run(
+            args.run_id,
+            Path(args.runs_dir),
+            args.checkpoint,
+            args.backend,
+            authorization=args.runtime_authorization,
+            hash_training_state=False,
+            hash_run_data=False,
+        )
+        result = score_rollouts(loaded, args.decision_rollouts)
+        path = write_inference_result(loaded.run, "decision_rollouts", result)
+        print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
+        return
     if args.policy_synthesis is not None:
         from klab.policy_synthesis.evaluation import evaluate_policies, load_evaluation
 
@@ -3166,6 +3213,7 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     register_dataset_sources(data_commands)
     register_coverage(data_commands)
     register_loader_benchmark(data_commands)
+    from klab.data.decisions import register_decisions
     from klab.data.engram_sizing import register_parser as register_engram_sizing
     from klab.data.rho1 import register_parser as register_score_rho1
     from klab.data.rsd import register_distill_rsd
@@ -3175,6 +3223,7 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     register_score_rho1(data_commands)
     register_distill_rsd(data_commands, runs_dir_default)
     register_policy_synthesis(data_commands)
+    register_decisions(data_commands)
     data_prepare.set_defaults(handler=_data_prepare)
     data_tokens = data_commands.add_parser(
         "tokens",
@@ -3402,6 +3451,14 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         "--ranking", type=Path, help="Score declared answer choices from JSON"
     )
     evaluation_kind.add_argument(
+        "--decisions", type=Path, help="Score typed decision distributions from JSONL"
+    )
+    evaluation_kind.add_argument(
+        "--decision-rollouts",
+        type=Path,
+        help="Evaluate a typed policy on fresh simulator layouts",
+    )
+    evaluation_kind.add_argument(
         "--policy-synthesis",
         type=Path,
         help="Evaluate policy synthesis on a simulator suite",
@@ -3410,6 +3467,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         "--tool-use",
         action="store_true",
         help="Run the offline tool_use_and_injection schema and indirect-injection suite",
+    )
+    evaluation.add_argument(
+        "--decision-calibration",
+        type=Path,
+        help="Fit one temperature on distinct decision JSONL",
     )
     evaluation.add_argument(
         "--tool-use-max-cases",

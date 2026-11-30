@@ -53,8 +53,10 @@ def request(server, path, body=None, *, raw=None, headers=None):
 
 
 @contextmanager
-def running(loaded, **limits):
-    app = LocalInference(loaded, "test-model", ServerLimits(**limits))
+def running(loaded, *, decisions=False, **limits):
+    app = LocalInference(
+        loaded, "test-model", ServerLimits(**limits), decisions=decisions
+    )
     with LocalHTTPServer(("127.0.0.1", 0), app) as server:
         thread = threading.Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.01}

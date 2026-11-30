@@ -19,6 +19,48 @@ all, because dense attention over 16,384 tokens holds `heads × 16,384²` scores
 24 GiB in FP32 for 24 heads, 12 GiB in BF16. `eval`, panels, `try` and `probe`
 all score this way. Panel results record `scoring_precision`.
 
+### Score typed decisions
+
+Use JSONL with one labeled question per row. A decision has a unique `id`,
+a `group` shared by related cases, a `category`, `kind`, `state`,
+`question`, ordered `options`, and a probability distribution `target`
+in that order. An optional positive integer `complexity` is supplied by
+the study, such as the number of unfinished items in a simulator state.
+
+```json
+{"id":"order-3","group":"order-3","category":"dispatch","kind":"choice","state":"Bay 1 is free. Bay 2 is reserved.","question":"Where can this delivery go?","options":["Bay 1","Bay 2"],"target":[1,0],"complexity":2}
+```
+
+Types are `choice`, `truth` with yes and no options, and `ordinal`
+with rubrics in increasing order. Include the level number in each
+ordinal option description so the rubric remains readable after reordering.
+
+```sh
+klab eval RUN_ID --checkpoint GENERATION --decisions development.jsonl
+klab eval RUN_ID --checkpoint GENERATION --decisions development.jsonl \
+  --decision-calibration calibration.jsonl
+```
+
+The readout encodes the same ChatML prompt used in
+[decision post-training](post-training.md#typed-decision-supervision). It
+projects the final hidden state onto just the 2–26 answer tokens and normalizes
+those scores. It uses a native PyTorch model with the standard output head,
+ChatML control tokens, and a context large enough for the complete prompt.
+Each evaluation row is also scored with the option order rotated by one place.
+Context refusals stay in the accuracy denominator and receive zero credit.
+Probability and calibration metrics use answered rows, and the report gives
+their coverage. Temperature fitting requires all calibration prompts to fit.
+
+The result records soft-reference top-choice accuracy with fractional ties,
+chance accuracy, cross-entropy (NLL), multiclass Brier score, ten-bin top-label
+calibration error (ECE), accuracy at selected coverage levels, and mean total
+variation under rotation. Ordinal absolute error measures the distance of the
+expected predicted level from the reference levels, weighted by reference
+probability. Results include slices by kind, category and declared complexity.
+One fixed-temperature calibration fit minimizes NLL on a separate file;
+Lab refuses overlap between those files by group, ID and exact content.
+Record which checkpoint, calibration and evaluation files supplied the result.
+
 ### Score declared answer choices
 
 Use a JSON ranking declaration with a name and one or more items. Each item

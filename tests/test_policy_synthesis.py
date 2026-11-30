@@ -113,6 +113,78 @@ def collection(tmp_path, monkeypatch, capsys):
     return config, receipt, calls
 
 
+def test_verified_policy_exports_fresh_grouped_actions(
+    collection, monkeypatch, capsys, tmp_path
+):
+    from klab.decisions import read_decisions
+
+    _, receipt, _ = collection
+    bundle = tmp_path / "action-data"
+    task = {
+        "id": "compile",
+        "family": "build_test",
+        "size": 5,
+        "step_limit": 10,
+        "development": [101, 102],
+        "heldout": [201],
+    }
+    declaration = tmp_path / "actions.json"
+    declaration.write_text(
+        json.dumps(
+            {
+                "policy_collection": receipt["output"],
+                "teacher_seed": 1,
+                "decision_tasks": [task],
+            }
+        )
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["klab", "data", "policy-decisions", str(declaration), "--output", str(bundle)],
+    )
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["policy_receipt_sha256"] == receipt["receipt_sha256"]
+    train, _ = read_decisions(bundle / "train.decisions.jsonl")
+    validation, _ = read_decisions(bundle / "validation.decisions.jsonl")
+    assert {row.group for row in train}.isdisjoint(row.group for row in validation)
+    terminal = validation[-1]
+    assert terminal.options[terminal.target.index(1)] == "stop"
+
+    from klab.policy_synthesis import decisions
+
+    class BuildReadout:
+        def __init__(self, _loaded):
+            pass
+
+        def log_probs(self, item, order):
+            state = json.loads(item.state)
+            for part in state["items"]:
+                if part["ready"] and not part["built"]:
+                    option = f"build item {part['item']}"
+                    break
+                if part["built"] and not part["tested"]:
+                    option = f"test item {part['item']}"
+                    break
+            return [float(item.options[i] == option) for i in order], 1
+
+    monkeypatch.setattr(decisions, "DecisionReadout", BuildReadout)
+    rollout = tmp_path / "rollout.json"
+    rollout_config = {
+        "training_actions": str(bundle),
+        "rollout_tasks": [{**task, "development": [301], "heldout": [401]}],
+    }
+    rollout.write_text(json.dumps(rollout_config))
+    result = decisions.score_rollouts(SimpleNamespace(identity={}), rollout)
+    assert result["rollouts"]["overall"]["success_rate"] == 1
+    assert result["rollouts"]["overall"]["mean_excess_success_steps"] == 0
+    rollout_config["rollout_tasks"][0]["development"] = [101]
+    rollout.write_text(json.dumps(rollout_config))
+    with pytest.raises(ValueError, match="reused simulator layout"):
+        decisions.score_rollouts(SimpleNamespace(identity={}), rollout)
+
+
 def test_policy_collection_revises_and_exports_verified_chat(
     collection, monkeypatch, capsys
 ):

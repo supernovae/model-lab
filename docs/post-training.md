@@ -371,6 +371,65 @@ Results record checkpoint and suite identity next to per-task outcomes.
 Measure performance on other coding and tool-use tasks with their own
 evaluations.
 
+## Typed decision supervision
+
+A typed decision assigns probability to a finite answer space. Use the
+[decision JSONL format](evaluation.md#score-typed-decisions) to teach a
+decoder a one-token choice among those answers.
+
+```sh
+klab data prepare-decisions --train train.decisions.jsonl \
+  --validation validation.decisions.jsonl --seed 17 --output decision-chat
+```
+
+Point a `local_chat` run with `chat_template: chatml` at the bundle's
+`train.jsonl` and `validation.jsonl`. The default
+`--loss-mode assistant_only` supervises the choice and reply ending.
+`--loss-mode all_tokens` learns the full conversation from scratch.
+One seeded draw per reference distribution supplies a hard training target.
+The original distributions remain in the decision JSONL for evaluation.
+Each choice order is seeded independently of the sampled outcome. Lab checks
+that groups, IDs and exact decision inputs do not cross splits.
+
+For public data already in this form, `klab data import-decisions` uses the
+pinned Hub reader. The declaration supplies an immutable repository revision,
+configuration, allowed categories, a column mapping, an incoming-to-native
+kind map, split names, row and byte limits, license and attribution. Use
+`klab config validate DECLARATION --kind decision-import` to check it.
+
+```sh
+klab data import-decisions source.yaml --output decision-chat
+```
+
+A verified [policy synthesis](#policy-synthesis-from-readable-simulator-source)
+bundle can provide action labels. A declaration names the bundle relative to
+the file, the teacher seed, the source or interface condition, and the first
+or selected program. Supply `decision_tasks` with task IDs from the
+collection and fresh layout seeds in each task's `development` (training)
+and `heldout` (validation) arrays. Use up to 12 items per simulator task.
+
+```sh
+klab config validate action-data.yaml --kind policy-decisions
+klab data policy-decisions action-data.yaml --output action-data
+```
+
+Lab checks that the selected program completed all its development episodes,
+replays it on new layouts, and exports model-visible states and chosen actions
+from successful episodes. The receipt counts the exported rows for every
+layout, including zero for failed episodes. The resulting validation scores
+measure agreement with the teacher on unseen layouts. Add a rollout declaration
+with `training_actions` pointing to the bundle and `rollout_tasks` containing
+new layouts in the two seed arrays. Both arrays supply fresh episodes to the
+rollout evaluation. Lab records task completion, model forwards and steps
+above the simulator's minimum required actions for successful runs.
+
+```sh
+klab eval RUN_ID --checkpoint GENERATION --decision-rollouts rollout.yaml
+``` When comparing two teachers
+or attempts, check that their accepted layout sets and training budgets match.
+The text-generating GRPO path below optimizes decoded completions. Use
+supervision and held-out calibration as controls for a finite-action study.
+
 ## Verifiable-reward GRPO (RLVR)
 
 `klab rlvr` runs Group Relative Policy Optimization (`G = 8` rollouts per

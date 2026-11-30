@@ -1,0 +1,184 @@
+"""Native preparation, checkpoint scoring, and HTTP readout for typed decisions."""
+
+from __future__ import annotations
+
+import json
+import sys
+
+import pytest
+from test_serving import request, running
+from test_training import config
+
+from klab.cli.main import main
+from klab.config.models import DatasetConfig, RunConfig, TokenizerTrainConfig
+from klab.data.tokenizer import train_tokenizer
+from klab.evaluation.inference import load_run
+from klab.training.trainer import train
+
+
+def decision(number, **changes):
+    return {
+        "id": f"d-{number}",
+        "group": f"case-{number}",
+        "category": "dispatch",
+        "kind": "choice",
+        "state": f"Bay {number} is open. Bay 0 is closed.",
+        "question": "Where should the cart go?",
+        "options": [f"bay-{number}: The open bay", "bay-0: The closed bay"],
+        "target": [1, 0],
+        **changes,
+    }
+
+
+def write_data(path, rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return str(path)
+
+
+def cli(monkeypatch, *args):
+    monkeypatch.setattr(sys, "argv", ["klab", *map(str, args)])
+    main()
+
+
+def test_typed_decisions_use_verified_checkpoint_and_native_serving(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("KLAB_WORK_DIR", str(tmp_path / "state"))
+    train_path = write_data(tmp_path / "train.jsonl", map(decision, range(1, 17)))
+    validation_path = write_data(
+        tmp_path / "val.jsonl",
+        [
+            decision(17, complexity=2),
+            decision(18, kind="truth", options=["no", "yes"], target=[0.2, 0.8]),
+            decision(19, kind="ordinal", options=["0: low", "1: high"]),
+        ],
+    )
+    bundle = tmp_path / "decisions"
+    cli(
+        monkeypatch,
+        "data",
+        "prepare-decisions",
+        "--train",
+        train_path,
+        "--validation",
+        validation_path,
+        "--output",
+        bundle,
+    )
+    assert json.loads(capsys.readouterr().out)["rows"] == {"train": 16, "validation": 3}
+    data = DatasetConfig(
+        source="local_chat",
+        chat_template="chatml",
+        license="CC0-1.0",
+        train_path=bundle / "train.jsonl",
+        validation_path=bundle / "validation.jsonl",
+        cache_dir=tmp_path / "prepared",
+        train_max_documents=16,
+        validation_max_documents=3,
+        train_max_tokens=4096,
+        validation_max_tokens=1024,
+    )
+    tokenizer = train_tokenizer(
+        TokenizerTrainConfig(
+            schema_version=1,
+            vocab_size=320,
+            min_frequency=1,
+            max_documents=16,
+            output_dir=tmp_path / "decision-tokenizer",
+            dataset=data,
+        )
+    )
+    options = config(tmp_path).model_dump()
+    options["dataset"] = data.model_dump()
+    options["tokenizer"]["path"] = tokenizer
+    options["model"].update(vocab_size=320, max_seq_len=256)
+    options["training"].update(seq_len=128, max_steps=1)
+    options["optimizer"]["warmup_steps"] = 0
+    settings = RunConfig.model_validate(options)
+    train(settings, run_id="decisions")
+    capsys.readouterr()
+    evaluation_path = tmp_path / "evaluation.jsonl"
+    evaluation_path.write_text(
+        (tmp_path / "val.jsonl").read_text()
+        + json.dumps(decision(20, state="unknown " * 300))
+        + "\n"
+    )
+    cli(
+        monkeypatch,
+        "eval",
+        "decisions",
+        "--runs-dir",
+        settings.logging.root_dir,
+        "--decisions",
+        evaluation_path,
+    )
+    result = json.loads(capsys.readouterr().out)["decisions"]
+    assert result["overall"]["items"] == 4
+    assert result["overall"]["answer_coverage"] == 0.75
+    assert result["items"][-1]["error"] == "context_length_exceeded"
+    assert result["slices"]["complexity"]["2"]["items"] == 1
+    assert set(result["slices"]["kind"]) == {"choice", "ordinal", "truth"}
+    loaded = load_run("decisions", settings.logging.root_dir)
+    with running(loaded, decisions=True) as server:
+        status, response = request(
+            server,
+            "/v1/systemone",
+            {
+                "model": "test-model",
+                "state": decision(17)["state"],
+                "questions": {
+                    "decision": {
+                        "type": "choice",
+                        "instructions": decision(17)["question"],
+                        "criteria": {
+                            "bay-17": "The open bay",
+                            "bay-0": "The closed bay",
+                        },
+                    },
+                    "fact": {
+                        "type": "noul",
+                        "instructions": "Is Bay 17 open?",
+                        "criteria": {"true": "Open", "false": "Closed"},
+                    },
+                },
+            },
+        )
+        assert status == 200
+        assert response["usage"]["completion_tokens"] == 0
+        assert 0 <= response["answers"]["fact"]["noul"] <= 1
+        refused, _ = request(
+            server,
+            "/v1/systemone",
+            {
+                "model": "test-model",
+                "state": "unknown " * 300,
+                "questions": {
+                    "fact": {"type": "noul", "instructions": "Is this known?"}
+                },
+            },
+        )
+        assert refused == 422
+        distribution = response["answers"]["decision"]["probabilities"]
+        assert sum(distribution.values()) == pytest.approx(1)
+        assert list(distribution.values()) == pytest.approx(
+            list(result["items"][0]["probabilities"].values())
+        )
+
+
+def test_decision_preparation_refuses_group_overlap(tmp_path, monkeypatch, capsys):
+    train_path = write_data(tmp_path / "train.jsonl", [decision(1)])
+    val_path = write_data(tmp_path / "val.jsonl", [decision(2, group="case-1")])
+    output = tmp_path / "result"
+    with pytest.raises(SystemExit, match="decision group.*overlaps"):
+        cli(
+            monkeypatch,
+            "data",
+            "prepare-decisions",
+            "--train",
+            train_path,
+            "--validation",
+            val_path,
+            "--output",
+            output,
+        )
+    assert not output.exists()

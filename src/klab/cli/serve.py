@@ -17,6 +17,8 @@ def serve(args: argparse.Namespace) -> None:
 
     if not 0 <= args.port <= 65535:
         raise ValueError("port must be between 0 and 65535")
+    if args.decision_temperature != 1.0 and not args.decisions:
+        raise ValueError("--decision-temperature requires --decisions")
     limits = ServerLimits(
         args.max_new_tokens,
         args.max_request_bytes,
@@ -31,7 +33,13 @@ def serve(args: argparse.Namespace) -> None:
         authorization=args.runtime_authorization,
         quantized=args.quantized,
     )
-    inference = LocalInference(loaded, args.model_id, limits)
+    inference = LocalInference(
+        loaded,
+        args.model_id,
+        limits,
+        decisions=args.decisions,
+        decision_temperature=args.decision_temperature,
+    )
     with LocalHTTPServer((args.host, args.port), inference) as server:
         print(
             json.dumps(
@@ -77,6 +85,12 @@ def add_command(commands: argparse._SubParsersAction, runs_dir_default: str) -> 
     parser.add_argument("--host", choices=("127.0.0.1", "::1"), default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--model-id")
+    parser.add_argument(
+        "--decisions",
+        action="store_true",
+        help="Enable typed text decisions at /v1/systemone",
+    )
+    parser.add_argument("--decision-temperature", type=float, default=1.0)
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--max-request-bytes", type=int, default=65536)
     parser.add_argument("--request-timeout", type=float, default=60.0)
