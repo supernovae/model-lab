@@ -219,6 +219,8 @@ def _score_memory(config: RunConfig, device: torch.device) -> dict[str, object]:
         }
     model, training = config.model, config.training
     heads, head_dim = model.num_heads, model.hidden_dim // model.num_heads
+    kv_heads = model.num_kv_heads or heads
+    is_gqa = kv_heads != heads
     precision = config.runtime.precision
     dtype = (
         torch.bfloat16
@@ -235,16 +237,21 @@ def _score_memory(config: RunConfig, device: torch.device) -> dict[str, object]:
         if free is not None and score_bytes > _SCORE_FREE_SHARE * free:
             skipped.append(length)
             continue
-        shape = (training.micro_batch_size, heads, length, head_dim)
-        query, key, value = (
-            torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
-            for _ in range(3)
-        )
+        q_shape = (training.micro_batch_size, heads, length, head_dim)
+        kv_shape = (training.micro_batch_size, kv_heads, length, head_dim)
+        query = torch.randn(q_shape, device=device, dtype=dtype, requires_grad=True)
+        key = torch.randn(kv_shape, device=device, dtype=dtype, requires_grad=True)
+        value = torch.randn(kv_shape, device=device, dtype=dtype, requires_grad=True)
         api.synchronize(device)
         baseline = api.memory_allocated(device)
         api.reset_peak_memory_stats(device)
         output = functional.scaled_dot_product_attention(
-            query, key, value, dropout_p=0.0, is_causal=True
+            query,
+            key,
+            value,
+            dropout_p=0.0,
+            is_causal=True,
+            **({"enable_gqa": True} if is_gqa else {}),
         )
         output.float().square().mean().backward()
         api.synchronize(device)
@@ -301,11 +308,6 @@ def attention_probe(
         raise ValueError("attention probe requires the PyTorch engine")
     if config.attention_kinds != {"dense"}:
         raise ValueError("attention probe requires attention.kind=dense")
-    if (
-        config.model.num_kv_heads is not None
-        and config.model.num_kv_heads != config.model.num_heads
-    ):
-        raise ValueError("attention probe requires equal Q/KV head counts")
     rng_state = capture_rng_state()
     training_state = _training_state()
     try:
@@ -318,6 +320,7 @@ def attention_probe(
             config.model.num_heads,
             config.model.max_seq_len,
             config.attention.rope_base,
+            num_kv_heads=config.model.num_kv_heads,
             implementation=config.attention.implementation,
         ).to(device)
         diagnostic_attention = (
@@ -328,6 +331,7 @@ def attention_probe(
                 config.model.num_heads,
                 config.model.max_seq_len,
                 config.attention.rope_base,
+                num_kv_heads=config.model.num_kv_heads,
                 implementation="sdpa",
             ).to(device)
         )

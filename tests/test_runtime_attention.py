@@ -29,3 +29,14 @@ def test_probe_reports_unmeasured_scores_without_a_device_memory_counter() -> No
     probe = attention_probe(load_config(Path("configs/smoke_cpu.yaml")))
     assert probe["score_memory"]["status"] == "UNMEASURED"
     assert "peak device memory" in probe["score_memory"]["reason"]
+
+
+def test_probe_supports_gqa_kv_heads() -> None:
+    base = load_config(Path("configs/smoke_cpu.yaml"))
+    gqa = base.model_copy(
+        update={
+            "model": base.model.model_copy(update={"num_heads": 8, "num_kv_heads": 2})
+        }
+    )
+    probe = attention_probe(gqa)
+    assert probe["score_memory"]["status"] == "UNMEASURED"

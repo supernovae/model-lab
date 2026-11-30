@@ -34,10 +34,10 @@ SELECTION_VARIABLE = {
 MARKER = "KLAB_CONFINED_DEVICE"
 
 # Multi-card Intel XPU (oneCCL / Level Zero / TorchInductor) safety defaults
-# exported alongside per-rank ZE_AFFINITY_MASK so collectives avoid IPC-handle
-# cache stalls, copy-engine timeouts, and multi-thread inductor contention.
+# exported alongside per-rank ZE_AFFINITY_MASK so collectives keep IPC-handle
+# caching enabled (disabling it triggers Level Zero page faults on reused
+# CachingAllocator buffers on Battlemage/xe) and avoid multi-thread inductor contention.
 XPU_WORKER_ENV_DEFAULTS: dict[str, str] = {
-    "CCL_ZE_CACHE_OPEN_IPC_HANDLES": "0",
     "CCL_SYCL_ALLREDUCE_TMP_BUF": "1",
     "CCL_SYCL_REDUCE_SCATTER_TMP_BUF": "1",
     "UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS": "1",

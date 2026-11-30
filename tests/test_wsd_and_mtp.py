@@ -475,7 +475,8 @@ def test_xpu_worker_env_defaults_exported(monkeypatch: pytest.MonkeyPatch) -> No
         base={"TORCHINDUCTOR_COMPILE_THREADS": "4"},
     )
     assert custom["TORCHINDUCTOR_COMPILE_THREADS"] == "4"
-    assert custom["CCL_ZE_CACHE_OPEN_IPC_HANDLES"] == "0"
+    assert "CCL_ZE_CACHE_OPEN_IPC_HANDLES" not in custom
+    assert custom["CCL_SYCL_ALLREDUCE_TMP_BUF"] == "1"
 
 
 def test_quad_b70_60b_hybrid_wsd_config_inspect() -> None:
