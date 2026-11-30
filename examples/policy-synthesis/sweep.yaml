@@ -1,0 +1,5 @@
+baseline: one-shot.yaml
+question: Does supervised tuning on verified revisions transfer across paired seeds?
+seeds: [1, 2, 3]
+vary:
+  dataset.train_path: [state/policy-synthesis/smoke/revised.jsonl]

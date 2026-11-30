@@ -1,0 +1,17 @@
+name: policy-smoke
+training:
+  parent_checkpoint: work/runs/policy-parent
+  seq_len: 2048
+  max_steps: 48
+  max_tokens: 1024
+dataset:
+  train_path: state/policy-synthesis/smoke/one-shot.jsonl
+  validation_path: state/policy-synthesis/smoke/validation.jsonl
+  train_max_documents: 200
+  validation_max_documents: 40
+  train_max_tokens: 65536
+  validation_max_tokens: 16384
+evaluation:
+  every_steps: 48
+checkpoint:
+  every_steps: 48

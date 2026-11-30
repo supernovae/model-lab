@@ -55,7 +55,7 @@ only read records. A run ID names weights; a try or probe ID names a result. Use
 | [Pretraining preflight](pretraining-preflight.md) | The sealed check that the data, tokenizer, mixture, prepared arrays, config and warmup agree, and the gate `klab train` applies |
 | [Checkpoints](checkpointing.md) | Resume, recover, extend, promote, import weights and retention |
 | [Memory](memory.md) | The memory estimate, accumulation, recomputation and offload |
-| [Post-training](post-training.md) | Instruction tuning, distillation, preference optimization, chat templates, export and weight quantization |
+| [Post-training](post-training.md) | Instruction tuning, distillation, preference optimization, policy synthesis, chat templates, export and weight quantization |
 | [Metrics](metrics.md) | Logged metric names, forecasts and progress |
 
 ## Evaluate and inspect

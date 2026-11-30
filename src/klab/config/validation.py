@@ -14,12 +14,16 @@ from klab.config.models import (
     TokenizerTrainConfig,
 )
 from klab.documents import parse_document
+from klab.policy_synthesis.evaluation import PolicyEvaluation
+from klab.policy_synthesis.study import Collection
 
 KINDS = {
     "model": ModelConfig,
     "optimizer": OptimizerConfig,
     "run": RunConfig,
     "tokenizer": TokenizerTrainConfig,
+    "policy-collection": Collection,
+    "policy-evaluation": PolicyEvaluation,
 }
 
 
@@ -78,6 +82,10 @@ def declaration_kind(document: object) -> str | None:
         return "run"
     if {"vocab_size", "output_dir", "dataset"} <= keys:
         return "tokenizer"
+    if {"tasks", "teacher", "validation_tasks"} <= keys:
+        return "policy-collection"
+    if {"tasks", "collection"} <= keys:
+        return "policy-evaluation"
     if {"hidden_dim", "num_layers", "num_heads"} <= keys:
         return "model"
     if {"name", "peak"} <= keys and document["name"] in {
@@ -136,7 +144,7 @@ def validate_tree(root: Path) -> dict:
         "skipped_documents": skipped,
         "limitations": [
             "schema validation only; no artifact content, runtime or capacity verification",
-            "only complete run, tokenizer, model and optimizer declarations are recognized",
+            "only complete native declarations are recognized",
         ],
     }
 

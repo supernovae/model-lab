@@ -1413,6 +1413,11 @@ def _train_impl(
         watermarks: dict[str, float] = {}
         prior_exposure = snapshot.exposure if snapshot is not None else None
         wall_complete = updates_complete = continuation != "RESUMED"
+        if snapshot is not None and snapshot.engram_nvme_snapshot_dir is not None:
+            engine.restore_tiered_engram(
+                snapshot.engram_nvme_snapshot_dir,
+                restore_optimizer=continuation == "RESUMED",
+            )
         if snapshot is not None and continuation == "RESUMED":
             engine.restore_training_state(
                 EngineState(
@@ -1422,10 +1427,6 @@ def _train_impl(
                     snapshot.optimizer_parameter_names or [],
                 )
             )
-            if snapshot.engram_nvme_snapshot_dir is not None and hasattr(
-                engine, "restore_tiered_engram"
-            ):
-                engine.restore_tiered_engram(snapshot.engram_nvme_snapshot_dir)
             step, tokens = snapshot.step, snapshot.tokens_seen
             cursor = BatchCursor(*snapshot.cursor)
             watermarks = snapshot.cadence or {}

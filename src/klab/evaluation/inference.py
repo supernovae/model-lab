@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
+import weakref
 from collections.abc import Callable
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -319,14 +322,15 @@ def load_run(
     if tokenizer.get_vocab_size() != config.model.vocab_size:
         raise ValueError("run tokenizer vocabulary differs from model configuration")
 
-    weights = manager.load(
+    snapshot = manager.load(
         selected,
         "promote",
         proof_store=proof_store,
         verification_mode=verification_mode,
         hash_training_state=hash_training_state,
         verified=report,
-    ).model
+    )
+    weights = snapshot.model
     identity = {
         "run_id": run_id,
         "checkpoint_sha256": metadata["sha256"],
@@ -394,10 +398,46 @@ def load_run(
         else selected_device.type
     )
     device = torch_device_for(actual_backend, runtime_config.runtime.device_index)
-    with torch.random.fork_rng(devices=[]):
-        model = DenseLM(config.model, config.attention)
-        model.load_state_dict(weights)
-    del weights
+    with ExitStack() as resources, torch.random.fork_rng(devices=[]):
+        memory_context = nullcontext()
+        if config.model.memory_storage == "tiered_nvme":
+            from klab.model.engram_nvme import (
+                TieredNVMeEngramStore,
+                engram_runtime_context,
+            )
+            from klab.workdir import ensure_scratch_dir
+
+            if snapshot.engram_nvme_snapshot_dir is None:
+                raise ValueError(
+                    "tiered Engram inference needs a verified checkpoint snapshot"
+                )
+            directory = resources.enter_context(
+                tempfile.TemporaryDirectory(
+                    prefix="engram-inference-", dir=ensure_scratch_dir()
+                )
+            )
+            store = TieredNVMeEngramStore(
+                Path(directory),
+                config.model.memory_table_sizes,
+                config.model.memory_dim,
+                storage_dtype=config.model.memory_storage_dtype,
+                hot_cache_gib=config.model.memory_hot_cache_gib,
+                io_mode=config.model.memory_io_mode,
+                lr_multiplier=0.0,
+                init_seed=config.model.memory_hash_seed,
+            )
+            resources.callback(store.close)
+            store.restore_checkpoint(
+                snapshot.engram_nvme_snapshot_dir, restore_optimizer=False
+            )
+            memory_context = engram_runtime_context(tiered_store=store)
+            identity["engram_snapshot_restored"] = True
+        with memory_context:
+            model = DenseLM(config.model, config.attention)
+            model.load_state_dict(weights)
+        if identity.get("engram_snapshot_restored"):
+            weakref.finalize(model, resources.pop_all().close)
+    del weights, snapshot
     quantization = None
     if quantized is not None:
         from klab.evaluation.quantization import apply_artifact
