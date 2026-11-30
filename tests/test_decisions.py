@@ -43,6 +43,107 @@ def cli(monkeypatch, *args):
     main()
 
 
+@pytest.mark.parametrize("layout", ["paired_truth", "system_one"])
+def test_import_grouped_decisions(tmp_path, monkeypatch, capsys, layout):
+    from klab.data import sources
+
+    monkeypatch.setenv("KLAB_WORK_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(sources, "hub_identity", lambda *args, **kwargs: {})
+    if layout == "paired_truth":
+        mapping = {
+            "layout": layout,
+            "category": "dispatch",
+            "original_state": "original",
+            "edited_state": "edited",
+            "original_label": "before",
+            "edited_label": "after",
+        }
+        kinds = {"truth": "truth"}
+
+        def row(number):
+            return {
+                "id": str(number),
+                "question": "Can delivery proceed?",
+                "original": [f"Truck {number} is here.", "Bay is free."],
+                "edited": [f"Truck {number} is here.", "Bay is occupied."],
+                "before": "yes",
+                "after": "no",
+            }
+
+        invalid = {**row(3), "edited": ["The truck left.", "Bay is occupied."]}
+        splits = {"train": [invalid, row(1), row(4)], "validation": [row(2)]}
+    else:
+        mapping = {"layout": layout, "category": None}
+        kinds = {"score": "ordinal", "noul": "truth"}
+
+        def row(number):
+            return {
+                "id": str(number),
+                "state": f"Delivery {number} uses the west bay.",
+                "questions": json.dumps(
+                    {
+                        "open": {
+                            "type": "noul",
+                            "instructions": "Is the west bay open?",
+                        },
+                        "load": {
+                            "type": "score",
+                            "instructions": "How busy is the bay?",
+                            "criteria": ["Idle", "Busy"],
+                        },
+                    }
+                ),
+                "answers": json.dumps(
+                    {
+                        "open": {"type": "noul", "noul": 0.25},
+                        "load": {"type": "score", "probabilities": {"1": 1, "0": 0}},
+                    }
+                ),
+            }
+
+        splits = {"train": [row(1), row(4)], "validation": [row(2)]}
+    monkeypatch.setattr(
+        sources, "stream_hub", lambda *args, label, **kwargs: iter(splits[label])
+    )
+    declaration = tmp_path / "source.json"
+    declaration.write_text(
+        json.dumps(
+            {
+                "decision_source": {
+                    "kind": "huggingface",
+                    "repo_id": "example/dispatch",
+                    "revision": "a" * 40,
+                    "config": "dispatch",
+                },
+                "license": "CC0-1.0",
+                "attribution": "Dispatch exercise",
+                "decision_columns": mapping,
+                "kinds": kinds,
+                "allowed_categories": ["dispatch"],
+                "splits": {"train": "train", "validation": "validation"},
+                "max_source_rows": 10,
+                "max_selected_rows": 3,
+            }
+        )
+    )
+    output = tmp_path / "imported"
+    cli(monkeypatch, "data", "import-decisions", declaration, "--output", output)
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["rows"] == {"train": 2, "validation": 2}
+    first, second = map(
+        json.loads, (output / "train.decisions.jsonl").read_text().splitlines()
+    )
+    assert first["group"] == second["group"] == "dispatch:1"
+    if layout == "paired_truth":
+        assert receipt["selection"]["train"]["pair_edit_excluded"] == 1
+        assert first["question"] == second["question"]
+        assert (first["target"], second["target"]) == ([0, 1], [1, 0])
+    else:
+        assert first["target"] == [0.75, 0.25]
+        assert second["target"] == [0, 1]
+        assert second["options"] == ["0: Idle", "1: Busy"]
+
+
 def test_typed_decisions_use_verified_checkpoint_and_native_serving(
     tmp_path, monkeypatch, capsys
 ):
