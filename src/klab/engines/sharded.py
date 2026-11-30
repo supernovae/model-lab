@@ -380,7 +380,11 @@ class ShardedRank:
         self.device = device
         self._whole_param_zero = config.optimizer.name == "muon_adamw"
         if device.type != "cpu":
+            import os
+
             getattr(torch, device.type).set_device(device)
+            if world_size > 1:
+                torch.set_num_threads(max(1, (os.cpu_count() or 8) // (2 * world_size)))
         dist.init_process_group(
             PROCESS_GROUP_BACKEND[backend],
             store=store,
@@ -474,10 +478,12 @@ class ShardedRank:
         local_has_grad = torch.zeros(
             len(self._trainable_named), dtype=torch.int32, device=self.device
         )
-        owned_grad_buf = torch.zeros(
-            self._bucket_numel, dtype=param_dtype, device=self.device
+        owned_grad_buf: torch.Tensor | None = (
+            torch.zeros(self._bucket_numel, dtype=param_dtype, device=self.device)
+            if self.mode == "zero2"
+            else None
         )
-        chunk_numel = min(self._bucket_numel, 64 * 1024 * 1024)
+        chunk_numel = min(self._bucket_numel, 16 * 1024 * 1024)
         comm_chunk: torch.Tensor | None = None
         recv_chunk: torch.Tensor | None = None
         if chunk_numel > 0:
@@ -499,9 +505,9 @@ class ShardedRank:
         def _reduce_scatter_grads(
             comm_buf: torch.Tensor,
             scratch: torch.Tensor,
+            target_buf: torch.Tensor,
             *,
             clear_grads: bool,
-            target_buf: torch.Tensor = owned_grad_buf,
         ) -> None:
             for start in range(0, self._bucket_numel, chunk_numel):
                 end = min(start + chunk_numel, self._bucket_numel)
@@ -528,6 +534,8 @@ class ShardedRank:
                                 .to(param_dtype)
                                 .reshape(-1)[s0:s1]
                             )
+                            if clear_grads and p_end <= end:
+                                parameter.grad = None
                         offset = p_end
                 dist.reduce_scatter_tensor(scratch, comm_buf, op=dist.ReduceOp.SUM)
                 target_buf[start:end].add_(scratch[:width])
@@ -540,10 +548,16 @@ class ShardedRank:
             _count: int,
             comm_buf: torch.Tensor | None = comm_chunk,
             scratch: torch.Tensor | None = recv_chunk,
+            target_buf: torch.Tensor | None = owned_grad_buf,
         ) -> None:
-            if chunk_numel == 0 or comm_buf is None or scratch is None:
+            if (
+                chunk_numel == 0
+                or comm_buf is None
+                or scratch is None
+                or target_buf is None
+            ):
                 return
-            _reduce_scatter_grads(comm_buf, scratch, clear_grads=True)
+            _reduce_scatter_grads(comm_buf, scratch, target_buf, clear_grads=True)
 
         try:
             out = execute_replica_microbatches(
@@ -559,9 +573,15 @@ class ShardedRank:
                 else None,
                 prefetch_bundles=prefetch_bundles,
             )
+            if owned_grad_buf is None:
+                owned_grad_buf = torch.zeros(
+                    self._bucket_numel, dtype=param_dtype, device=self.device
+                )
             if self.mode == "zero1" and chunk_numel > 0:
                 assert comm_chunk is not None and recv_chunk is not None
-                _reduce_scatter_grads(comm_chunk, recv_chunk, clear_grads=True)
+                _reduce_scatter_grads(
+                    comm_chunk, recv_chunk, owned_grad_buf, clear_grads=True
+                )
 
             dist.all_reduce(local_has_grad, op=dist.ReduceOp.MAX)
             has_grad_host = local_has_grad.cpu().tolist()
@@ -577,9 +597,7 @@ class ShardedRank:
             for name, parameter in self._rank_params[self.rank]:
                 n = parameter.numel()
                 if has_grad_host[name_to_idx[name]]:
-                    grad = (
-                        owned_grad_buf[offset : offset + n].view_as(parameter).clone()
-                    )
+                    grad = owned_grad_buf[offset : offset + n].view_as(parameter)
                     parameter.grad = grad
                     owned_grads.append(grad)
                 offset += n
@@ -613,22 +631,40 @@ class ShardedRank:
                 for grad in owned_grads:
                     grad.mul_(clip_coef)
 
-            set_optimizer_learning_rate(self.optimizer, lr)
-            # DIAG: skip self.optimizer.step()
             _step_device_only_sparse(self.model, lr, update_index, config.seed)
+            set_optimizer_learning_rate(self.optimizer, lr)
+            if not self.optimizer.state:
+                release_cached_memory(self.device)
+            self.optimizer.step()
             self.optimizer.zero_grad(set_to_none=True)
 
-            # Synchronize all updated weights in chunked broadcasts per rank,
-            # keeping scratch bounded (<= 128 MiB in BF16).
+            # Synchronize all updated weights in chunked all-gathers reusing the
+            # bounded comm buffers (<= 128 MiB gathered / <= 32 MiB per rank).
             if chunk_numel > 0:
-                assert recv_chunk is not None
+                assert comm_chunk is not None and recv_chunk is not None
                 for start in range(0, self._bucket_numel, chunk_numel):
                     end = min(start + chunk_numel, self._bucket_numel)
                     width = end - start
-                    buf = recv_chunk[:width]
-                    for owner_rank in range(self.world_size):
-                        if self.rank == owner_rank:
-                            buf.zero_()
+                    send_buf = recv_chunk[:width]
+                    send_buf.zero_()
+                    offset = 0
+                    for _, parameter in self._rank_params[self.rank]:
+                        n = parameter.numel()
+                        p_end = offset + n
+                        if p_end > start and offset < end:
+                            s0 = max(start, offset) - offset
+                            s1 = min(end, p_end) - offset
+                            d0 = max(start, offset) - start
+                            d1 = d0 + (s1 - s0)
+                            send_buf[d0:d1].copy_(parameter.detach().view(-1)[s0:s1])
+                        offset = p_end
+                    gathered_flat = comm_chunk[: self.world_size * width]
+                    dist.all_gather_into_tensor(gathered_flat, send_buf)
+                    gathered_view = gathered_flat.view(self.world_size, width)
+                    with torch.no_grad():
+                        for owner_rank in range(self.world_size):
+                            if owner_rank == self.rank:
+                                continue
                             offset = 0
                             for _, parameter in self._rank_params[owner_rank]:
                                 n = parameter.numel()
@@ -638,24 +674,10 @@ class ShardedRank:
                                     s1 = min(end, p_end) - offset
                                     d0 = max(start, offset) - start
                                     d1 = d0 + (s1 - s0)
-                                    buf[d0:d1].copy_(parameter.detach().view(-1)[s0:s1])
+                                    parameter.detach().view(-1)[s0:s1].copy_(
+                                        gathered_view[owner_rank, d0:d1]
+                                    )
                                 offset = p_end
-                        dist.broadcast(buf, src=owner_rank)
-                        if self.rank != owner_rank:
-                            with torch.no_grad():
-                                offset = 0
-                                for _, parameter in self._rank_params[owner_rank]:
-                                    n = parameter.numel()
-                                    p_end = offset + n
-                                    if p_end > start and offset < end:
-                                        s0 = max(start, offset) - offset
-                                        s1 = min(end, p_end) - offset
-                                        d0 = max(start, offset) - start
-                                        d1 = d0 + (s1 - s0)
-                                        parameter.detach().view(-1)[s0:s1].copy_(
-                                            buf[d0:d1]
-                                        )
-                                    offset = p_end
                 synchronize(self.device)
             del owned_grad_buf
 
@@ -1146,7 +1168,15 @@ def _shard_worker_main(
             else:
                 raise ValueError(f"unknown shard command {command!r}")
             connection.send(("done", result))
-        except Exception:  # noqa: BLE001 - the primary reports the rank's error
+        except Exception as err:  # noqa: BLE001 - the primary reports the rank's error
+            if not isinstance(err, EngineNonFiniteError):
+                import sys
+
+                print(
+                    f"[rank {rank}] shard worker error: {err!r}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             report_failure(connection)
 
 
@@ -1280,6 +1310,10 @@ class ShardGroup:
             failure = error
         replies = []
         for replica in self.replicas:
+            if failure is not None and not replica.connection.poll(5.0):
+                stop_replica_processes(self.replicas)
+                self.replicas = []
+                raise failure
             try:
                 replies.append(replica.receive())
             except Exception as error:  # noqa: BLE001 - raised after every rank answers

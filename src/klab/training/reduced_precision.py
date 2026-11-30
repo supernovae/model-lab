@@ -70,6 +70,14 @@ class ReducedPrecision:
         )
 
 
+_ADAMW_CHUNK_NUMEL = 16 * 1024 * 1024
+
+
+def _round_bf16_with_noise(value: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
+    bits = value.contiguous().view(torch.int32)
+    return ((bits + noise) & -(1 << 16)).view(torch.float32).to(torch.bfloat16)
+
+
 def stochastic_round_bf16(
     value: torch.Tensor, generator: torch.Generator
 ) -> torch.Tensor:
@@ -91,6 +99,115 @@ def stochastic_round_bf16(
     )
     rounded = (bits + noise) & -(1 << 16)
     return rounded.view(torch.float32).to(torch.bfloat16)
+
+
+def adamw_step_tensor(
+    p_local: torch.Tensor,
+    g_raw: torch.Tensor,
+    first_local: torch.Tensor,
+    second_local: torch.Tensor,
+    *,
+    lr: float,
+    weight_decay: float,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    count: int,
+    narrow_state: bool,
+    seed: int,
+    stream: int,
+) -> None:
+    """In-place AdamW update on one parameter/shard with bounded FP32 scratch."""
+    narrow_weights = p_local.dtype == torch.bfloat16
+    bias1 = 1.0 - beta1**count
+    bias2_sqrt = math.sqrt(1.0 - beta2**count)
+    decay = 1.0 - lr * weight_decay
+    step_size = -lr / bias1
+    numel = p_local.numel()
+
+    if numel <= _ADAMW_CHUNK_NUMEL or not (narrow_state or narrow_weights):
+        g_local = g_raw.float()
+        first32 = first_local.float() if narrow_state else first_local
+        second32 = second_local.float() if narrow_state else second_local
+        p32 = p_local.float() if narrow_weights else p_local
+        first32.lerp_(g_local, 1.0 - beta1)
+        second32.mul_(beta2).addcmul_(g_local, g_local, value=1.0 - beta2)
+        del g_local
+        p32.mul_(decay)
+        denominator = (second32.sqrt() / bias2_sqrt).add_(eps)
+        p32.addcdiv_(first32, denominator, value=step_size)
+        del denominator
+        if narrow_state or narrow_weights:
+            generator = seeded_generator(p_local.device, seed, count, stream)
+            if narrow_state:
+                first_local.copy_(stochastic_round_bf16(first32, generator))
+                del first32
+                second_local.copy_(stochastic_round_bf16(second32, generator))
+                del second32
+            if narrow_weights:
+                p_local.copy_(stochastic_round_bf16(p32, generator))
+        return
+
+    generator = seeded_generator(p_local.device, seed, count, stream)
+    g_flat = g_raw.reshape(-1)
+    f_flat = first_local.reshape(-1)
+    s_flat = second_local.reshape(-1)
+    p32 = p_local.float() if narrow_weights else p_local
+    p32_flat = p32.reshape(-1)
+
+    noise_first = (
+        torch.randint(
+            0,
+            1 << 16,
+            p_local.shape,
+            dtype=torch.int32,
+            device=p_local.device,
+            generator=generator,
+        ).reshape(-1)
+        if narrow_state
+        else None
+    )
+    for start in range(0, numel, _ADAMW_CHUNK_NUMEL):
+        end = min(start + _ADAMW_CHUNK_NUMEL, numel)
+        g_c = g_flat[start:end].float()
+        f_c = f_flat[start:end].float() if narrow_state else f_flat[start:end]
+        f_c.lerp_(g_c, 1.0 - beta1)
+        s_c = (
+            s_flat[start:end].float().mul_(beta2).addcmul_(g_c, g_c, value=1.0 - beta2)
+            if narrow_state
+            else s_flat[start:end].mul_(beta2).addcmul_(g_c, g_c, value=1.0 - beta2)
+        )
+        denom_c = (s_c.sqrt() / bias2_sqrt).add_(eps)
+        p32_flat[start:end].mul_(decay).addcdiv_(f_c, denom_c, value=step_size)
+        if noise_first is not None:
+            f_flat[start:end].copy_(_round_bf16_with_noise(f_c, noise_first[start:end]))
+    del noise_first
+
+    if narrow_state:
+        noise_second = torch.randint(
+            0,
+            1 << 16,
+            p_local.shape,
+            dtype=torch.int32,
+            device=p_local.device,
+            generator=generator,
+        ).reshape(-1)
+        for start in range(0, numel, _ADAMW_CHUNK_NUMEL):
+            end = min(start + _ADAMW_CHUNK_NUMEL, numel)
+            g_c = g_flat[start:end].float()
+            s_c = (
+                s_flat[start:end]
+                .float()
+                .mul_(beta2)
+                .addcmul_(g_c, g_c, value=1.0 - beta2)
+            )
+            s_flat[start:end].copy_(
+                _round_bf16_with_noise(s_c, noise_second[start:end])
+            )
+        del noise_second
+
+    if narrow_weights:
+        p_local.copy_(stochastic_round_bf16(p32, generator))
 
 
 def seeded_generator(
@@ -206,35 +323,21 @@ class ReducedPrecisionAdamW(torch.optim.AdamW):
                 p_local = _local_tensor(parameter)
                 if p_local.numel() == 0:
                     continue
-                g_local = _local_tensor(parameter.grad).float()
-                first_local = _local_tensor(state["exp_avg"])
-                second_local = _local_tensor(state["exp_avg_sq"])
-                narrow_state = self.state_dtype != torch.float32
-                narrow_weights = p_local.dtype == torch.bfloat16
-                first32 = first_local.float() if narrow_state else first_local
-                second32 = second_local.float() if narrow_state else second_local
-                p32 = p_local.float() if narrow_weights else p_local
-                first32.lerp_(g_local, 1 - beta1)
-                second32.mul_(beta2).addcmul_(g_local, g_local, value=1 - beta2)
-                p32.mul_(1 - group["lr"] * group["weight_decay"])
-                denominator = (second32.sqrt() / math.sqrt(1 - beta2**count)).add_(
-                    group["eps"]
+                adamw_step_tensor(
+                    p_local,
+                    _local_tensor(parameter.grad),
+                    _local_tensor(state["exp_avg"]),
+                    _local_tensor(state["exp_avg_sq"]),
+                    lr=float(group["lr"]),
+                    weight_decay=float(group["weight_decay"]),
+                    beta1=float(beta1),
+                    beta2=float(beta2),
+                    eps=float(group["eps"]),
+                    count=count,
+                    narrow_state=self.state_dtype != torch.float32,
+                    seed=self.seed,
+                    stream=_param_stream_id(self._stream[parameter], parameter),
                 )
-                p32.addcdiv_(
-                    first32, denominator, value=-group["lr"] / (1 - beta1**count)
-                )
-                if narrow_state or narrow_weights:
-                    generator = seeded_generator(
-                        p_local.device,
-                        self.seed,
-                        count,
-                        _param_stream_id(self._stream[parameter], parameter),
-                    )
-                    if narrow_state:
-                        first_local.copy_(stochastic_round_bf16(first32, generator))
-                        second_local.copy_(stochastic_round_bf16(second32, generator))
-                    if narrow_weights:
-                        p_local.copy_(stochastic_round_bf16(p32, generator))
 
 
 class Bf16GradientBuffers:

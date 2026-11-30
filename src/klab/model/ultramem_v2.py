@@ -40,8 +40,110 @@ from klab.model.moe import diagnostic_writes_enabled
 from klab.model.norm import RMSNorm
 from klab.ultramem_v2 import UltraMemV2Params
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:  # pragma: no cover - optional on CPU-only setups
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _pkm_fwd_kernel(
+        ids_ptr,
+        w_ptr,
+        val_ptr,
+        out_ptr,
+        M: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        tok = tl.program_id(0).to(tl.int64)
+        d_blk = tl.program_id(1)
+        d_offs = d_blk * BLOCK_D + tl.arange(0, BLOCK_D)
+        d_mask = d_offs < D
+        acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+        base_s = tok * M
+        for s in range(M):
+            idx = tl.load(ids_ptr + base_s + s).to(tl.int64)
+            if idx > 0:
+                w = tl.load(w_ptr + base_s + s).to(tl.float32)
+                v = tl.load(val_ptr + idx * D + d_offs, mask=d_mask, other=0.0).to(
+                    tl.float32
+                )
+                acc += v * w
+        tl.store(out_ptr + tok * D + d_offs, acc, mask=d_mask)
+
+    @triton.jit
+    def _pkm_bwd_gw_kernel(
+        ids_ptr,
+        grad_out_ptr,
+        val_ptr,
+        gw_ptr,
+        M: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        tok = tl.program_id(0).to(tl.int64)
+        s = tl.program_id(1)
+        idx = tl.load(ids_ptr + tok * M + s).to(tl.int64)
+        if idx <= 0:
+            tl.store(gw_ptr + tok * M + s, 0.0)
+            return
+        acc = 0.0
+        for d0 in range(0, D, BLOCK_D):
+            d_offs = d0 + tl.arange(0, BLOCK_D)
+            d_mask = d_offs < D
+            v = tl.load(val_ptr + idx * D + d_offs, mask=d_mask, other=0.0).to(
+                tl.float32
+            )
+            g = tl.load(grad_out_ptr + tok * D + d_offs, mask=d_mask, other=0.0).to(
+                tl.float32
+            )
+            acc += tl.sum(v * g, axis=0)
+        tl.store(gw_ptr + tok * M + s, acc)
+
+    @triton.jit
+    def _segment_sum_grad_kernel(
+        perm_ptr,
+        w_flat_ptr,
+        g_2d_ptr,
+        run_starts_ptr,
+        run_ends_ptr,
+        out_ptr,
+        n_runs,
+        M: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        run_id = tl.program_id(0).to(tl.int64)
+        if run_id >= n_runs:
+            return
+        d_blk = tl.program_id(1)
+        d_offs = d_blk * BLOCK_D + tl.arange(0, BLOCK_D)
+        d_mask = d_offs < D
+        start = tl.load(run_starts_ptr + run_id)
+        end = tl.load(run_ends_ptr + run_id)
+        acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+        for k in range(start, end):
+            flat_pos = tl.load(perm_ptr + k).to(tl.int64)
+            tok = flat_pos // M
+            w = tl.load(w_flat_ptr + flat_pos).to(tl.float32)
+            g = tl.load(g_2d_ptr + tok * D + d_offs, mask=d_mask, other=0.0).to(
+                tl.float32
+            )
+            acc += g * w
+        tl.store(out_ptr + run_id * D + d_offs, acc, mask=d_mask)
+
+
 _POOL_REGISTRY: dict[int, weakref.ReferenceType[UltraMemV2ValuePool]] = {}
 _METRICS_REGISTRY: dict[int, weakref.ReferenceType[UltraMemV2FFN]] = {}
+_ACTIVE_DEVICE_GRAD_POOLS: set[int] = set()
 _SHARED_POOL_SCOPE: ContextVar[dict[str, UltraMemV2ValuePool] | None] = ContextVar(
     "klab_ultramem_v2_shared_pools", default=None
 )
@@ -155,6 +257,116 @@ def _use_distributed(pool: UltraMemV2ValuePool) -> bool:
     )
 
 
+def _use_triton_pkm(device: torch.device) -> bool:
+    return _HAS_TRITON and device.type in {"cuda", "xpu"}
+
+
+def _local_weighted_lookup(
+    local_ids: Tensor, weights: Tensor, values: Tensor
+) -> Tensor:
+    """Weighted sum over ``(num_heads, top_k)`` into ``[..., value_dim]`` FP32."""
+    lead_shape = local_ids.shape[:-2]
+    num_heads, top_k = local_ids.shape[-2], local_ids.shape[-1]
+    value_dim = values.shape[-1]
+    n_rows = math.prod(lead_shape)
+    slots_per_tok = num_heads * top_k
+    if _use_triton_pkm(values.device) and n_rows > 0 and slots_per_tok > 0:
+        ids_2d = (
+            (
+                local_ids.to(torch.int32)
+                if values.shape[0] <= 2_147_483_647
+                else local_ids
+            )
+            .contiguous()
+            .view(n_rows, slots_per_tok)
+        )
+        w_2d = weights.float().contiguous().view(n_rows, slots_per_tok)
+        val_c = values.contiguous()
+        out = torch.empty(
+            (n_rows, value_dim), dtype=torch.float32, device=values.device
+        )
+        block_d = (
+            256 if value_dim >= 256 else max(16, triton.next_power_of_2(value_dim))
+        )
+        _pkm_fwd_kernel[(n_rows, triton.cdiv(value_dim, block_d))](
+            ids_2d,
+            w_2d,
+            val_c,
+            out,
+            M=slots_per_tok,
+            D=value_dim,
+            BLOCK_D=block_d,
+        )
+        return out.view(*lead_shape, value_dim)
+
+    ids_3d = local_ids.reshape(n_rows, num_heads, top_k)
+    w_3d = weights.float().reshape(n_rows, num_heads, top_k)
+    out = torch.empty((n_rows, value_dim), dtype=torch.float32, device=values.device)
+    chunk_tokens = 1024
+    for t_start in range(0, n_rows, chunk_tokens):
+        t_end = min(t_start + chunk_tokens, n_rows)
+        gathered = functional.embedding(ids_3d[t_start:t_end], values)
+        out[t_start:t_end].copy_(
+            (gathered.float() * w_3d[t_start:t_end].unsqueeze(-1)).sum(dim=(1, 2))
+        )
+    return out.view(*lead_shape, value_dim)
+
+
+def _local_grad_weights(
+    local_ids: Tensor, grad_out_f: Tensor, values: Tensor
+) -> Tensor:
+    """Dot product ``sum_d(values[local_ids] * grad_out_f)`` in ``[..., H, K]`` FP32."""
+    lead_shape = local_ids.shape[:-2]
+    num_heads, top_k = local_ids.shape[-2], local_ids.shape[-1]
+    value_dim = values.shape[-1]
+    n_rows = math.prod(lead_shape)
+    slots_per_tok = num_heads * top_k
+    if _use_triton_pkm(values.device) and n_rows > 0 and slots_per_tok > 0:
+        ids_2d = (
+            (
+                local_ids.to(torch.int32)
+                if values.shape[0] <= 2_147_483_647
+                else local_ids
+            )
+            .contiguous()
+            .view(n_rows, slots_per_tok)
+        )
+        g_2d = grad_out_f.contiguous().view(n_rows, value_dim)
+        val_c = values.contiguous()
+        gw = torch.empty(
+            (n_rows, slots_per_tok), dtype=torch.float32, device=values.device
+        )
+        block_d = (
+            256 if value_dim >= 256 else max(16, triton.next_power_of_2(value_dim))
+        )
+        _pkm_bwd_gw_kernel[(n_rows, slots_per_tok)](
+            ids_2d,
+            g_2d,
+            val_c,
+            gw,
+            M=slots_per_tok,
+            D=value_dim,
+            BLOCK_D=block_d,
+        )
+        return gw.view(*lead_shape, num_heads, top_k)
+
+    ids_3d = local_ids.reshape(n_rows, num_heads, top_k)
+    g_2d = grad_out_f.reshape(n_rows, value_dim)
+    gw = torch.empty(
+        (n_rows, num_heads, top_k), dtype=torch.float32, device=values.device
+    )
+    chunk_tokens = 1024
+    for t_start in range(0, n_rows, chunk_tokens):
+        t_end = min(t_start + chunk_tokens, n_rows)
+        gathered = functional.embedding(ids_3d[t_start:t_end], values)
+        gw[t_start:t_end].copy_(
+            (gathered.float() * g_2d[t_start:t_end].unsqueeze(1).unsqueeze(2)).sum(
+                dim=-1
+            )
+        )
+    return gw.view(*lead_shape, num_heads, top_k)
+
+
 def _lookup_forward_impl(
     pool: UltraMemV2ValuePool,
     topk_ids: Tensor,
@@ -171,15 +383,12 @@ def _lookup_forward_impl(
     if not _use_distributed(pool):
         in_shard = (topk_ids >= shard_start) & (topk_ids < shard_end)
         local_ids = torch.where(in_shard, topk_ids - shard_start + 1, zero)
-        gathered = functional.embedding(local_ids, values)
-        return (gathered.float() * weights.float().unsqueeze(-1)).sum(dim=(1, 2))
+        return _local_weighted_lookup(local_ids, weights, values)
 
     if pool.shared_inputs:
         in_shard = (topk_ids >= shard_start) & (topk_ids < shard_end)
         local_ids = torch.where(in_shard, topk_ids - shard_start + 1, zero)
-        gathered = functional.embedding(local_ids, values)
-        local_out = (gathered.float() * weights.float().unsqueeze(-1)).sum(dim=(1, 2))
-        out = local_out.contiguous()
+        out = _local_weighted_lookup(local_ids, weights, values).contiguous()
         dist.all_reduce(out, op=dist.ReduceOp.SUM)
         return out
 
@@ -227,22 +436,7 @@ def _lookup_forward_impl(
         all_weights = all_weights_flat.view(world, n_tokens, num_heads, top_k)
     in_shard = (all_ids >= shard_start) & (all_ids < shard_end)
     local_ids = torch.where(in_shard, all_ids - shard_start + 1, zero)
-    partial_out = torch.empty(
-        (world, n_tokens, value_dim), dtype=torch.float32, device=values.device
-    )
-    chunk_tokens = 1024
-    for src_rank in range(world):
-        for t_start in range(0, n_tokens, chunk_tokens):
-            t_end = min(t_start + chunk_tokens, n_tokens)
-            gathered_chunk = functional.embedding(
-                local_ids[src_rank, t_start:t_end], values
-            )
-            partial_out[src_rank, t_start:t_end].copy_(
-                (
-                    gathered_chunk.float()
-                    * all_weights[src_rank, t_start:t_end].unsqueeze(-1)
-                ).sum(dim=(1, 2))
-            )
+    partial_out = _local_weighted_lookup(local_ids, all_weights, values)
     out_flat = torch.empty(
         n_tokens * value_dim, dtype=torch.float32, device=values.device
     )
@@ -270,22 +464,16 @@ def _lookup_backward_impl(
     if not _use_distributed(pool):
         in_shard = (topk_ids >= shard_start) & (topk_ids < shard_end)
         local_ids = torch.where(in_shard, topk_ids - shard_start + 1, zero)
-        gathered = functional.embedding(local_ids, values)
-        grad_weights = (gathered.float() * grad_out_f.unsqueeze(1).unsqueeze(2)).sum(
-            dim=-1
-        )
+        grad_weights = _local_grad_weights(local_ids, grad_out_f, values)
         pool.record_sparse_grad(local_ids, weights, grad_out_f)
         return grad_weights.to(weights.dtype)
 
     if pool.shared_inputs:
         in_shard = (topk_ids >= shard_start) & (topk_ids < shard_end)
         local_ids = torch.where(in_shard, topk_ids - shard_start + 1, zero)
-        gathered = functional.embedding(local_ids, values)
-        grad_weights_local = (
-            (gathered.float() * grad_out_f.unsqueeze(1).unsqueeze(2))
-            .sum(dim=-1)
-            .contiguous()
-        )
+        grad_weights_local = _local_grad_weights(
+            local_ids, grad_out_f, values
+        ).contiguous()
         dist.all_reduce(grad_weights_local, op=dist.ReduceOp.SUM)
         pool.record_sparse_grad(local_ids, weights, grad_out_f)
         return grad_weights_local.to(weights.dtype)
@@ -345,24 +533,7 @@ def _lookup_backward_impl(
         all_grad_out = all_grad_out_flat.view(world, n_tokens, value_dim)
     in_shard = (all_ids >= shard_start) & (all_ids < shard_end)
     local_ids = torch.where(in_shard, all_ids - shard_start + 1, zero)
-    partial_gw = torch.empty(
-        (world, n_tokens, num_heads, top_k),
-        dtype=torch.float32,
-        device=values.device,
-    )
-    chunk_tokens = 1024
-    for src_rank in range(world):
-        for t_start in range(0, n_tokens, chunk_tokens):
-            t_end = min(t_start + chunk_tokens, n_tokens)
-            gathered_chunk = functional.embedding(
-                local_ids[src_rank, t_start:t_end], values
-            )
-            partial_gw[src_rank, t_start:t_end].copy_(
-                (
-                    gathered_chunk.float()
-                    * all_grad_out[src_rank, t_start:t_end].unsqueeze(1).unsqueeze(2)
-                ).sum(dim=-1)
-            )
+    partial_gw = _local_grad_weights(local_ids, all_grad_out, values)
     gw_flat = torch.empty(
         n_tokens * num_heads * top_k, dtype=torch.float32, device=values.device
     )
@@ -478,6 +649,52 @@ def _ultramem_record_metrics_fake(
     del topk_ids, topk_probs, gate_act, sink, metrics_id
 
 
+@torch.library.custom_op("klab_ultramem_v2::router_topk", mutates_args=())
+def _router_topk_op(scores: Tensor, k: int) -> tuple[Tensor, Tensor]:
+    vals, idx = torch.topk(scores, k=k, dim=-1)
+    return vals.clone(), idx.clone()
+
+
+@_router_topk_op.register_fake
+def _router_topk_fake(scores: Tensor, k: int) -> tuple[Tensor, Tensor]:
+    shape = (*scores.shape[:-1], k)
+    return scores.new_empty(shape), scores.new_empty(shape, dtype=torch.int64)
+
+
+@torch.library.custom_op("klab_ultramem_v2::router_topk_bwd", mutates_args=())
+def _router_topk_bwd_op(grad_vals: Tensor, idx: Tensor, last_dim: int) -> Tensor:
+    out = grad_vals.new_zeros((*grad_vals.shape[:-1], last_dim))
+    out.scatter_(-1, idx, grad_vals)
+    return out
+
+
+@_router_topk_bwd_op.register_fake
+def _router_topk_bwd_fake(grad_vals: Tensor, idx: Tensor, last_dim: int) -> Tensor:
+    del idx
+    return grad_vals.new_empty((*grad_vals.shape[:-1], last_dim))
+
+
+def _setup_router_topk_context(
+    ctx: Any, inputs: tuple[Any, ...], output: tuple[Tensor, Tensor]
+) -> None:
+    scores, _k = inputs
+    _vals, idx = output
+    ctx.save_for_backward(idx)
+    ctx.last_dim = int(scores.shape[-1])
+
+
+def _router_topk_autograd_backward(
+    ctx: Any, grad_vals: Tensor, _grad_idx: Tensor | None
+) -> tuple[Tensor, None]:
+    (idx,) = ctx.saved_tensors
+    return _router_topk_bwd_op(grad_vals, idx, ctx.last_dim), None
+
+
+_router_topk_op.register_autograd(
+    _router_topk_autograd_backward, setup_context=_setup_router_topk_context
+)
+
+
 class UltraMemV2ValuePool(nn.Module):
     """Sharded BF16 PKM value table with local FP32 sparse row-wise Adagrad.
 
@@ -538,6 +755,12 @@ class UltraMemV2ValuePool(nn.Module):
             persistent=False,
         )
         self._pending_grads: list[tuple[Tensor, Tensor]] = []
+        self._dense_grad_bf16: Tensor | None = None
+        self._host_grad_fp16: Tensor | None = None
+        self._host_grad_scale: float = 64.0
+        self._host_grad_dirty: bool = False
+        self._dense_grad_draws: int = 0
+        self._saw_nonfinite_grad: bool = False
         self._pool_id = _register_pool(self)
 
     @torch.no_grad()
@@ -561,7 +784,7 @@ class UltraMemV2ValuePool(nn.Module):
                 )
         self.row_sum_sq.fill_(self.adagrad_init)
         self.step_count = 0
-        self._pending_grads.clear()
+        self.zero_sparse_grad()
 
     def _save_to_state_dict(
         self, destination: dict[str, Any], prefix: str, keep_vars: bool
@@ -611,6 +834,60 @@ class UltraMemV2ValuePool(nn.Module):
 
     def zero_sparse_grad(self) -> None:
         self._pending_grads.clear()
+        self._dense_grad_bf16 = None
+        _ACTIVE_DEVICE_GRAD_POOLS.discard(self._pool_id)
+        if self._host_grad_fp16 is not None and self._host_grad_dirty:
+            self._host_grad_fp16.zero_()
+        self._host_grad_scale = 64.0
+        self._host_grad_dirty = False
+        self._dense_grad_draws = 0
+        self._saw_nonfinite_grad = False
+
+    @torch.no_grad()
+    def _fold_into_dense_bf16(self, u_ids: Tensor, grad_rows: Tensor) -> None:
+        if not bool(torch.isfinite(grad_rows).all()):
+            self._saw_nonfinite_grad = True
+        assert self._dense_grad_bf16 is not None
+        slot_ids = u_ids - 1
+        self._dense_grad_draws += 1
+        acc_fp32 = self._dense_grad_bf16[slot_ids].float().add_(grad_rows)
+        self._dense_grad_bf16[slot_ids] = stochastic_round_bf16_indexed(
+            acc_fp32,
+            slot_ids + self.shard_start,
+            0,
+            self.step_count,
+            self._dense_grad_draws,
+        )
+
+    @torch.no_grad()
+    def _flush_pending_to_host_fp16(self) -> None:
+        coalesced = self._coalesce_pending()
+        self._pending_grads.clear()
+        if coalesced is None:
+            return
+        u_ids, grad_rows = coalesced
+        if not bool(torch.isfinite(grad_rows).all()):
+            self._saw_nonfinite_grad = True
+            return
+        if self._host_grad_fp16 is None:
+            self._host_grad_fp16 = torch.zeros(
+                (self.local_valid_rows, self.value_dim),
+                dtype=torch.float16,
+                device="cpu",
+            )
+        max_abs = float(grad_rows.abs().amax().item()) if grad_rows.numel() > 0 else 0.0
+        while (
+            max_abs * self._host_grad_scale > 8192.0 and self._host_grad_scale > 1e-30
+        ):
+            self._host_grad_scale *= 0.125
+            if self._host_grad_dirty:
+                self._host_grad_fp16.mul_(0.125)
+        slot_cpu = (u_ids - 1).to(device="cpu", dtype=torch.int64)
+        grad_cpu = (grad_rows * self._host_grad_scale).to(
+            device="cpu", dtype=torch.float16
+        )
+        self._host_grad_fp16.index_add_(0, slot_cpu, grad_cpu)
+        self._host_grad_dirty = True
 
     @torch.no_grad()
     def record_sparse_grad(
@@ -620,28 +897,127 @@ class UltraMemV2ValuePool(nn.Module):
         if not self.sparse_trainable or self.local_valid_rows == 0:
             return
         num_tokens = grad_out.shape[0]
-        ids_2d = local_ids.reshape(num_tokens, -1)
-        w_2d = weights.detach().float().reshape(num_tokens, -1)
-        g_2d = grad_out.detach().float().reshape(num_tokens, self.value_dim)
-        mask = ids_2d > 0
-        if not bool(mask.any()):
+        if num_tokens == 0:
             return
-        tok_idx, slot_pos = mask.nonzero(as_tuple=True)
-        valid_ids = ids_2d[tok_idx, slot_pos]
-        valid_w = w_2d[tok_idx, slot_pos]
-        contrib = g_2d[tok_idx] * valid_w.unsqueeze(-1)
-        unique_ids, inverse = torch.unique(valid_ids, return_inverse=True)
-        grad_rows = torch.zeros(
-            (unique_ids.numel(), self.value_dim),
-            dtype=torch.float32,
-            device=valid_ids.device,
-        )
-        grad_rows.index_add_(0, inverse, contrib)
-        nonfinite = ~torch.isfinite(grad_rows).all(dim=-1)
-        nonzero = grad_rows.abs().sum(dim=-1) > 0
-        keep = nonfinite | nonzero
-        if bool(keep.any()):
-            self._pending_grads.append((unique_ids[keep], grad_rows[keep]))
+        ids_2d = local_ids.reshape(num_tokens, -1)
+        slots_per_tok = ids_2d.shape[1]
+        recorded: tuple[Tensor, Tensor] | None = None
+        if (
+            _use_triton_pkm(grad_out.device)
+            and slots_per_tok > 0
+            and num_tokens * slots_per_tok <= 2_147_483_647
+        ):
+            flat_ids = (
+                ids_2d.to(torch.int32)
+                if self.local_valid_rows < 2_147_483_647
+                else ids_2d
+            ).reshape(-1)
+            flat_w = weights.detach().float().contiguous().reshape(-1)
+            g_2d = (
+                grad_out.detach()
+                .float()
+                .contiguous()
+                .reshape(num_tokens, self.value_dim)
+            )
+            sorted_ids, perm = torch.sort(flat_ids)
+            unique_all, counts = torch.unique_consecutive(
+                sorted_ids, return_counts=True
+            )
+            ends = counts.cumsum(0)
+            starts = ends - counts
+            skip = 1 if unique_all.numel() > 0 and int(unique_all[0].item()) == 0 else 0
+            u_ids = unique_all[skip:].to(torch.int64)
+            n_runs = u_ids.numel()
+            if n_runs > 0:
+                r_starts = starts[skip:].to(torch.int32).contiguous()
+                r_ends = ends[skip:].to(torch.int32).contiguous()
+                grad_rows = torch.empty(
+                    (n_runs, self.value_dim),
+                    dtype=torch.float32,
+                    device=grad_out.device,
+                )
+                block_d = (
+                    256
+                    if self.value_dim >= 256
+                    else max(16, triton.next_power_of_2(self.value_dim))
+                )
+                _segment_sum_grad_kernel[
+                    (n_runs, triton.cdiv(self.value_dim, block_d))
+                ](
+                    perm.to(torch.int32).contiguous(),
+                    flat_w,
+                    g_2d,
+                    r_starts,
+                    r_ends,
+                    grad_rows,
+                    n_runs,
+                    M=slots_per_tok,
+                    D=self.value_dim,
+                    BLOCK_D=block_d,
+                )
+                recorded = (u_ids, grad_rows)
+        else:
+            w_2d = weights.detach().float().reshape(num_tokens, -1)
+            g_2d = grad_out.detach().float().reshape(num_tokens, self.value_dim)
+            mask = ids_2d > 0
+            if not bool(mask.any()):
+                return
+            tok_idx, slot_pos = mask.nonzero(as_tuple=True)
+            valid_ids = ids_2d[tok_idx, slot_pos]
+            valid_w = w_2d[tok_idx, slot_pos]
+            contrib = g_2d[tok_idx] * valid_w.unsqueeze(-1)
+            unique_ids, inverse = torch.unique(valid_ids, return_inverse=True)
+            grad_rows = torch.zeros(
+                (unique_ids.numel(), self.value_dim),
+                dtype=torch.float32,
+                device=valid_ids.device,
+            )
+            grad_rows.index_add_(0, inverse, contrib)
+            nonfinite = ~torch.isfinite(grad_rows).all(dim=-1)
+            nonzero = grad_rows.abs().sum(dim=-1) > 0
+            keep = nonfinite | nonzero
+            if bool(keep.any()):
+                recorded = (unique_ids[keep], grad_rows[keep])
+
+        if recorded is None:
+            return
+        if self._dense_grad_bf16 is not None:
+            self._fold_into_dense_bf16(recorded[0], recorded[1])
+            return
+        self._pending_grads.append(recorded)
+        if self._host_grad_dirty:
+            if len(self._pending_grads) >= 2:
+                self._flush_pending_to_host_fp16()
+            return
+        dense_threshold = max(65_536, self.local_valid_rows // 4)
+        if (
+            len(self._pending_grads) >= 2
+            and sum(ids.numel() for ids, _ in self._pending_grads) >= dense_threshold
+        ):
+            dev = self.values.device
+            dense_nbytes = self.local_valid_rows * self.value_dim * 2
+            use_device_dense = dev.type == "cpu"
+            if dev.type in {"xpu", "cuda"}:
+                max_dev_pools = 1 if self.rank == 0 else 2
+                backend_mod = getattr(torch, dev.type)
+                use_device_dense = len(
+                    _ACTIVE_DEVICE_GRAD_POOLS
+                ) < max_dev_pools and backend_mod.memory_allocated(
+                    dev
+                ) + dense_nbytes <= int(19.5 * (1024**3))
+            if use_device_dense:
+                self._dense_grad_bf16 = torch.zeros(
+                    (self.local_valid_rows, self.value_dim),
+                    dtype=torch.bfloat16,
+                    device=dev,
+                )
+                if dev.type != "cpu":
+                    _ACTIVE_DEVICE_GRAD_POOLS.add(self._pool_id)
+                for p_ids, p_grads in self._pending_grads:
+                    self._fold_into_dense_bf16(p_ids, p_grads)
+                self._pending_grads.clear()
+            else:
+                self._flush_pending_to_host_fp16()
 
     @torch.no_grad()
     def _coalesce_pending(self) -> tuple[Tensor, Tensor] | None:
@@ -662,6 +1038,18 @@ class UltraMemV2ValuePool(nn.Module):
 
     @torch.no_grad()
     def has_nonfinite_sparse_grad(self) -> bool:
+        if self._saw_nonfinite_grad:
+            return True
+        if self._dense_grad_bf16 is not None and not bool(
+            torch.isfinite(self._dense_grad_bf16).all()
+        ):
+            return True
+        if (
+            self._host_grad_fp16 is not None
+            and self._host_grad_dirty
+            and not bool(torch.isfinite(self._host_grad_fp16).all())
+        ):
+            return True
         for _, grad_rows in self._pending_grads:
             if not bool(torch.isfinite(grad_rows).all()):
                 return True
@@ -673,11 +1061,100 @@ class UltraMemV2ValuePool(nn.Module):
     ) -> bool:
         """Apply row-wise Adagrad with deterministic bf16 SR to active local rows."""
         if not self.sparse_trainable or float(lr) * self.sparse_lr_multiplier == 0.0:
-            self._pending_grads.clear()
+            self.zero_sparse_grad()
             return False
         self.step_count += 1
+        effective_lr = float(lr) * self.sparse_lr_multiplier
+        if self._host_grad_dirty and self._host_grad_fp16 is not None:
+            if self._pending_grads:
+                self._flush_pending_to_host_fp16()
+            if self._saw_nonfinite_grad:
+                self.zero_sparse_grad()
+                return False
+            host_buf = self._host_grad_fp16
+            inv_scale = 1.0 / self._host_grad_scale
+            dev = self.values.device
+            any_updated = False
+            chunk_rows = 65_536
+            for start in range(0, self.local_valid_rows, chunk_rows):
+                end = min(start + chunk_rows, self.local_valid_rows)
+                g_chunk = host_buf[start:end].to(device=dev)
+                nz = g_chunk.abs().sum(dim=-1) > 0
+                if not bool(nz.any()):
+                    continue
+                rel = nz.nonzero(as_tuple=True)[0]
+                slot_ids = rel + start
+                active_ids = slot_ids + 1
+                grad_rows = g_chunk[rel].float().mul_(inv_scale)
+                row_mean_sq = grad_rows.pow(2).mean(dim=-1)
+                self.row_sum_sq.index_add_(0, slot_ids, row_mean_sq)
+                denom = (
+                    self.row_sum_sq[slot_ids]
+                    .sqrt()
+                    .add_(self.adagrad_eps)
+                    .unsqueeze(-1)
+                )
+                updated_fp32 = (
+                    self.values.data[active_ids]
+                    .float()
+                    .addcdiv_(grad_rows, denom, value=-effective_lr)
+                )
+                rounded = stochastic_round_bf16_indexed(
+                    updated_fp32,
+                    slot_ids + self.shard_start,
+                    seed,
+                    update_index,
+                    stream_id,
+                )
+                self.values.data[active_ids] = rounded
+                any_updated = True
+            self.zero_sparse_grad()
+            self.values.data[0].zero_()
+            return any_updated
+
+        if self._dense_grad_bf16 is not None:
+            dense_buf = self._dense_grad_bf16
+            self.zero_sparse_grad()
+            any_updated = False
+            chunk_rows = 32_768
+            for start in range(0, self.local_valid_rows, chunk_rows):
+                end = min(start + chunk_rows, self.local_valid_rows)
+                g_chunk = dense_buf[start:end]
+                nz = g_chunk.abs().sum(dim=-1) > 0
+                if not bool(nz.any()):
+                    continue
+                rel = nz.nonzero(as_tuple=True)[0]
+                slot_ids = rel + start
+                active_ids = slot_ids + 1
+                grad_rows = g_chunk[rel].float()
+                row_mean_sq = grad_rows.pow(2).mean(dim=-1)
+                self.row_sum_sq.index_add_(0, slot_ids, row_mean_sq)
+                denom = (
+                    self.row_sum_sq[slot_ids]
+                    .sqrt()
+                    .add_(self.adagrad_eps)
+                    .unsqueeze(-1)
+                )
+                updated_fp32 = (
+                    self.values.data[active_ids]
+                    .float()
+                    .addcdiv_(grad_rows, denom, value=-effective_lr)
+                )
+                rounded = stochastic_round_bf16_indexed(
+                    updated_fp32,
+                    slot_ids + self.shard_start,
+                    seed,
+                    update_index,
+                    stream_id,
+                )
+                self.values.data[active_ids] = rounded
+                any_updated = True
+            del dense_buf
+            self.values.data[0].zero_()
+            return any_updated
+
         coalesced = self._coalesce_pending()
-        self._pending_grads.clear()
+        self.zero_sparse_grad()
         if coalesced is None:
             return False
         active_ids, grad_rows = coalesced
@@ -690,7 +1167,6 @@ class UltraMemV2ValuePool(nn.Module):
         row_mean_sq = grad_rows.pow(2).mean(dim=-1)
         self.row_sum_sq.index_add_(0, slot_ids, row_mean_sq)
         denom = self.row_sum_sq[slot_ids].sqrt().add_(self.adagrad_eps).unsqueeze(-1)
-        effective_lr = float(lr) * self.sparse_lr_multiplier
         updated_fp32 = (
             self.values.data[active_ids]
             .float()
@@ -897,8 +1373,8 @@ class UltraMemV2FFN(nn.Module):
         s1 = torch.bmm(q1.transpose(0, 1), k1.transpose(1, 2)).transpose(0, 1) * scale
         s2 = torch.bmm(q2.transpose(0, 1), k2.transpose(1, 2)).transpose(0, 1) * scale
 
-        top_s1, top_i1 = torch.topk(s1.float(), k=self.top_m, dim=-1)
-        top_s2, top_i2 = torch.topk(s2.float(), k=self.top_m, dim=-1)
+        top_s1, top_i1 = _router_topk_op(s1.float(), self.top_m)
+        top_s2, top_i2 = _router_topk_op(s2.float(), self.top_m)
 
         flat_i1 = top_i1 + self._head_subkey_offsets
         flat_i2 = top_i2 + self._head_subkey_offsets
@@ -922,7 +1398,7 @@ class UltraMemV2FFN(nn.Module):
             top_i1.unsqueeze(-1) * self.num_subkeys + top_i2.unsqueeze(-2)
         ).reshape(n_tokens, self.num_heads, self.top_m * self.top_m)
 
-        topk_scores, topk_pos = torch.topk(cand_scores, k=self.top_k, dim=-1)
+        topk_scores, topk_pos = _router_topk_op(cand_scores, self.top_k)
         topk_ids = torch.gather(cand_ids, dim=-1, index=topk_pos)
         topk_probs = torch.softmax(topk_scores, dim=-1)
         weights = topk_probs * (1.0 / self.num_heads)
