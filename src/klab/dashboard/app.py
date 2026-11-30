@@ -701,9 +701,12 @@ def evaluation_changes(points: list[dict[str, object]]) -> list[dict[str, object
     return changes
 
 
-def evaluation(view: DashboardSnapshot) -> None:
+def evaluation(view: DashboardSnapshot, root: Path) -> None:
+    from klab.dashboard.capability_view import render_capabilities
+
     st.header("Evaluation")
     _, selected_ids = selected(view)
+    render_capabilities(root, selected_ids)
     points = [
         point
         for point in _rows_for(view.metrics, selected_ids)
@@ -1385,7 +1388,7 @@ def render(root: Path, page: str) -> None:
         ),
         "overview": lambda value: overview(value, root),
         "training": lambda value: training(value, root),
-        "evaluation": evaluation,
+        "evaluation": lambda value: evaluation(value, root),
         "architecture": architecture_diagnostics,
         "engram": lambda value: engram_view.engram_page(
             value, selected(value)[1], list(value.runs)

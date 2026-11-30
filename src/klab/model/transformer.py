@@ -301,8 +301,22 @@ class DenseLM(nn.Module):
         # Called before every block runs, including its recomputation during
         # backward. Training uses it to stop an update that outgrows the device.
         self.before_block: Callable[[], None] | None = None
+        self._bypass_engram = False
 
     _initialize = staticmethod(initialize_module)
+
+    @property
+    def bypass_engram(self) -> bool:
+        return self._bypass_engram
+
+    @bypass_engram.setter
+    def bypass_engram(self, enabled: bool) -> None:
+        if enabled and (self.training or self.config.memory != "ngram"):
+            raise ValueError("Engram bypass needs an evaluation-mode ngram model")
+        if enabled != self._bypass_engram:
+            self._bypass_engram = enabled
+            # Projected keys and values may include memory from preceding blocks.
+            self._cache_owner = object()
 
     def _apply_memory(
         self,
@@ -315,6 +329,8 @@ class DenseLM(nn.Module):
         position_mask: Tensor | None = None,
         block_index: int | None = None,
     ) -> Tensor:
+        if self.bypass_engram:
+            return hidden
         extra_key = str(block_index)
         memory = self.memory
         if extra_key in self.extra_memories:
@@ -779,7 +795,7 @@ class DenseLM(nn.Module):
                 raise ValueError(
                     "byte_addresses must match cached input IDs in shape and device"
                 )
-        if getattr(self.memory, "conv", None) is not None:
+        if not self.bypass_engram and getattr(self.memory, "conv", None) is not None:
             expected_history = (
                 cache.batch_size,
                 self.memory.conv_history_length,
@@ -805,7 +821,7 @@ class DenseLM(nn.Module):
         expected_extra = {
             key
             for key, memory in self.extra_memories.items()
-            if getattr(memory, "conv", None) is not None
+            if not self.bypass_engram and getattr(memory, "conv", None) is not None
         }
         if set(cache.memory_histories) - expected_extra or (
             cache.length and set(cache.memory_histories) != expected_extra

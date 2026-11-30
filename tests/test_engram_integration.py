@@ -46,6 +46,38 @@ def model_config(tmp_path: Path, mode: str, **changes) -> ModelConfig:
     )
 
 
+def test_engram_bypass_matches_the_same_backbone_in_both_generation_paths(tmp_path):
+    config = model_config(tmp_path, "identity")
+    attention = AttentionConfig()
+    hybrid = DenseLM(config, attention).eval()
+    backbone = DenseLM(
+        ModelConfig(
+            vocab_size=config.vocab_size,
+            hidden_dim=config.hidden_dim,
+            num_layers=config.num_layers,
+            num_heads=config.num_heads,
+            ffn_dim=config.ffn_dim,
+            max_seq_len=config.max_seq_len,
+        ),
+        attention,
+    ).eval()
+    weights = hybrid.state_dict()
+    backbone.load_state_dict({key: weights[key] for key in backbone.state_dict()})
+    ids = torch.tensor([[4, 6, 5, 0, 2, 3]])
+    with torch.no_grad():
+        enabled = hybrid(ids)
+        _, enabled_cache = hybrid.forward_cached(ids[:, :3], cache_capacity=8)
+        hybrid.bypass_engram = True
+        with pytest.raises(ValueError, match="generation cache belongs"):
+            hybrid.forward_cached(ids[:, 3:], cache=enabled_cache)
+        bypassed = hybrid(ids)
+        first, cache = hybrid.forward_cached(ids[:, :3], cache_capacity=8)
+        last, _ = hybrid.forward_cached(ids[:, 3:], cache=cache)
+        torch.testing.assert_close(bypassed, backbone(ids))
+        torch.testing.assert_close(torch.cat([first, last], dim=1), bypassed)
+        assert not torch.equal(enabled, bypassed)
+
+
 # Token mapping and gate transform are independent; each value runs once.
 @pytest.mark.parametrize(
     ("mode", "transform"),

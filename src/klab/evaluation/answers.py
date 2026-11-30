@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Annotated, Literal
 from pydantic import Field, StringConstraints, model_validator
 
 from klab.config.models import StrictModel
+from klab.evaluation.capabilities import CAPABILITY_IDS, CAPABILITY_REGISTRY_VERSION
 from klab.evaluation.generation_request import generate_result
 from klab.evaluation.inference import InferenceRun
 
@@ -57,6 +59,8 @@ class AnswerItem(StrictModel):
 class AnswerPanel(StrictModel):
     schema_version: Literal[1]
     name: Label
+    capability_panel: bool = False
+    split: Literal["development", "final"] = "development"
     max_new_tokens: Annotated[int, Field(strict=True, ge=1, le=32)]
     items: Annotated[list[AnswerItem], Field(min_length=1, max_length=2000)]
 
@@ -64,6 +68,12 @@ class AnswerPanel(StrictModel):
     def distinct_ids(self):
         if len({item.id for item in self.items}) != len(self.items):
             raise ValueError("answer item IDs must be unique")
+        if self.capability_panel:
+            unknown = {item.category for item in self.items} - CAPABILITY_IDS
+            if unknown:
+                raise ValueError(
+                    f"unknown capability IDs: {', '.join(sorted(unknown))}"
+                )
         return self
 
 
@@ -75,7 +85,48 @@ def read_answers(path: Path) -> tuple[AnswerPanel, str]:
     return AnswerPanel.model_validate_json(data), hashlib.sha256(data).hexdigest()
 
 
-def score_answers(loaded: InferenceRun, panel: AnswerPanel, digest: str) -> dict:
+def _accuracy(correct: int, items: int) -> dict:
+    """Wilson score interval over items, conditional on this checkpoint and panel."""
+    rate = correct / items
+    z = 1.959963984540054
+    denominator = 1 + z**2 / items
+    center = (rate + z**2 / (2 * items)) / denominator
+    radius = z * math.sqrt(rate * (1 - rate) / items + z**2 / (4 * items**2))
+    return {
+        "accuracy": rate,
+        "item_wilson_95": [
+            max(0.0, (center - radius) / denominator),
+            min(1.0, (center + radius) / denominator),
+        ],
+    }
+
+
+def score_answers(
+    loaded: InferenceRun, panel: AnswerPanel, digest: str, *, engram_off: bool = False
+) -> dict:
+    if engram_off:
+        from klab.model.transformer import DenseLM
+
+        if not panel.capability_panel:
+            raise ValueError("Engram bypass requires a capability answer panel")
+        if (
+            not isinstance(loaded.model, DenseLM)
+            or loaded.config.model.memory != "ngram"
+        ):
+            raise ValueError("Engram bypass requires a PyTorch ngram memory checkpoint")
+        original = loaded.model.bypass_engram
+        loaded.model.bypass_engram = True
+        try:
+            return _score_answers(loaded, panel, digest, engram_condition="bypassed")
+        finally:
+            loaded.model.bypass_engram = original
+    condition = "enabled" if loaded.config.model.memory == "ngram" else "not_configured"
+    return _score_answers(loaded, panel, digest, engram_condition=condition)
+
+
+def _score_answers(
+    loaded: InferenceRun, panel: AnswerPanel, digest: str, *, engram_condition: str
+) -> dict:
     results = []
     categories = defaultdict(list)
     kinds = defaultdict(list)
@@ -130,6 +181,22 @@ def score_answers(loaded: InferenceRun, panel: AnswerPanel, digest: str) -> dict
             ),
         }
 
+    capability_report = {}
+    if panel.capability_panel:
+        capability_report = {
+            "capability_registry_version": CAPABILITY_REGISTRY_VERSION,
+            "split": panel.split,
+            "evaluation_mode": "weights_only_answer",
+            "lexical_engram": engram_condition,
+            "capabilities": {
+                key: {
+                    **summarize(rows),
+                    **_accuracy(sum(row["correct"] for row in rows), len(rows)),
+                }
+                for key, rows in sorted(categories.items())
+            },
+            "unmeasured_capabilities": sorted(CAPABILITY_IDS - categories.keys()),
+        }
     return {
         "source": "standalone_answers",
         "identity": loaded.identity,
@@ -142,5 +209,6 @@ def score_answers(loaded: InferenceRun, panel: AnswerPanel, digest: str) -> dict
             "categories": {key: summarize(rows) for key, rows in categories.items()},
             "kinds": {key: summarize(rows) for key, rows in kinds.items()},
             "items": results,
+            **capability_report,
         },
     }

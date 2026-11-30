@@ -1158,6 +1158,12 @@ def _train(args: argparse.Namespace) -> None:
 def _eval(args: argparse.Namespace) -> None:
     from klab.evaluation.inference import load_run, write_inference_result
 
+    if args.engram_off and (
+        args.answers is None
+        or not args.checkpoint
+        or Path(args.checkpoint).name in {"latest.json", "best.json"}
+    ):
+        raise ValueError("--engram-off requires --answers and a named --checkpoint")
     if args.decision_calibration is not None and args.decisions is None:
         raise ValueError("--decision-calibration requires --decisions")
     if args.gradient_against is not None and args.panel is None:
@@ -1282,6 +1288,8 @@ def _eval(args: argparse.Namespace) -> None:
         from klab.evaluation.answers import read_answers, score_answers
 
         panel, digest = read_answers(args.answers)
+        if args.engram_off and not panel.capability_panel:
+            raise ValueError("--engram-off requires a capability answer panel")
         loaded = load_run(
             args.run_id,
             Path(args.runs_dir),
@@ -1291,7 +1299,7 @@ def _eval(args: argparse.Namespace) -> None:
             hash_training_state=False,
             hash_run_data=False,
         )
-        result = score_answers(loaded, panel, digest)
+        result = score_answers(loaded, panel, digest, engram_off=args.engram_off)
         path = write_inference_result(loaded.run, "answers", result)
         print(json.dumps({**result, "output": str(path)}, indent=2))
         return
@@ -3440,6 +3448,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         help="Run directory (default: selected persistent state root/runs)",
     )
     evaluation.add_argument("--checkpoint")
+    evaluation.add_argument(
+        "--engram-off",
+        action="store_true",
+        help="Bypass lexical Engram during a named PyTorch capability answer evaluation",
+    )
     evaluation_kind = evaluation.add_mutually_exclusive_group()
     evaluation_kind.add_argument(
         "--panel", type=Path, help="Pinned development heldout panel JSON"
