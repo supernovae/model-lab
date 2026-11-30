@@ -8,6 +8,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -20,6 +21,11 @@ from klab.config.models import StrictModel
 from klab.data.conversations import iter_rendered_conversations, render_conversation
 from klab.documents import read_document
 from klab.policy_synthesis import simulators
+from klab.policy_synthesis.output import (
+    TeacherOutput,
+    program_error_code,
+    teacher_response_format,
+)
 from klab.result_publication import sync_directory
 from klab.safe_io import rename_noreplace, write_canonical_json
 from klab.tools.protocol import strip_invisible_unicode_tags
@@ -68,6 +74,7 @@ class Teacher(StrictModel):
     model: str = Field(min_length=1, max_length=256)
     revision: str = Field(pattern=r"^[a-f0-9]{40}$|^[a-f0-9]{64}$")
     temperature: float = Field(0.2, ge=0, le=2, allow_inf_nan=False)
+    response_format: TeacherOutput = "text"
 
     @field_validator("endpoint")
     @classmethod
@@ -145,21 +152,24 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def teacher_generator(teacher: Teacher, max_new_tokens: int) -> Generate:
+def teacher_generator(
+    teacher: Teacher, max_new_tokens: int, *, response_format: dict | None
+) -> Generate:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
     def generate(messages: Chat, seed: int) -> tuple[str, int, int]:
+        body = {
+            "model": teacher.model,
+            "messages": messages,
+            "seed": seed,
+            "max_tokens": max_new_tokens,
+            "temperature": teacher.temperature,
+        }
+        if response_format is not None:
+            body["response_format"] = response_format
         request = urllib.request.Request(
             teacher.endpoint,
-            data=canonical_json(
-                {
-                    "model": teacher.model,
-                    "messages": messages,
-                    "seed": seed,
-                    "max_tokens": max_new_tokens,
-                    "temperature": teacher.temperature,
-                }
-            ),
+            data=canonical_json(body),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -299,10 +309,12 @@ def synthesize(
         raw, input_tokens, output_tokens = generate(messages, seed)
         program = None
         error = None
+        error_code = None
         try:
             program = simulators.parse_program(raw.strip(), task.family)
         except ValueError as failure:
             error = str(failure)
+            error_code = program_error_code(raw, failure)
         development = _episodes(task, task.development, program)
         row = {
             "attempt": index,
@@ -313,6 +325,7 @@ def synthesize(
             if program
             else None,
             "error": error,
+            "error_code": error_code,
             "development": development,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
@@ -356,6 +369,9 @@ def _aggregate(rows: list[dict]) -> dict:
         "completion_rate": successes / len(trials),
         "invalid_program_rate": sum(row["error"] is not None for row in rows)
         / len(rows),
+        "invalid_program_counts": dict(
+            Counter(row["error_code"] for row in rows if row["error_code"] is not None)
+        ),
         "heldout_steps": -negative_steps,
         "development_steps": sum(
             episode["steps"] for row in rows for episode in row["development"]
@@ -452,13 +468,23 @@ def collect(config: Collection, output: Path) -> dict:
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = output.with_name(f".{output.name}.incomplete")
     staging.mkdir()
-    generate = teacher_generator(config.teacher, config.max_new_tokens)
+    response_formats = {
+        family: teacher_response_format(config.teacher.response_format, family)
+        for family in sorted({task.family for task in config.tasks})
+    }
+    generators = {
+        family: teacher_generator(
+            config.teacher, config.max_new_tokens, response_format=response_format
+        )
+        for family, response_format in response_formats.items()
+    }
     protocol = config.model_dump(
         mode="json", exclude={"replay_train", "replay_validation"}
     )
     identity = {
         "format": FORMAT,
         "protocol": protocol,
+        "response_formats": response_formats,
         "layouts": sorted(layout_digests(config)),
         "simulator_sha256": simulator_digest(),
         "source_sha256": source_identity()["sha256"],
@@ -493,7 +519,7 @@ def collect(config: Collection, output: Path) -> dict:
                             seed=seed,
                             with_source=condition == "source",
                             revisions=config.revisions,
-                            generate=generate,
+                            generate=generators[task.family],
                             retain=retain,
                         )
                         _append(journal, {**context, "evaluation": result})

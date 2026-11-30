@@ -49,10 +49,13 @@ def collection(tmp_path, monkeypatch, capsys):
                 program = BUILD if "Build and test" in user else RERUN
             else:
                 program = {"rules": [], "default": {"action": "execute"}}
+            content = json.dumps(program)
+            if program["default"]["action"] == "execute" and "Build and test" in user:
+                content = "```json\n" + content + "\n```"
             response = json.dumps(
                 {
                     "model": request["model"],
-                    "choices": [{"message": {"content": json.dumps(program)}}],
+                    "choices": [{"message": {"content": content}}],
                     "usage": {"prompt_tokens": 100, "completion_tokens": 40},
                 }
             ).encode()
@@ -96,6 +99,7 @@ def collection(tmp_path, monkeypatch, capsys):
                             "endpoint": f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
                             "model": "fixture",
                             "revision": "a" * 40,
+                            "response_format": "json_schema",
                         },
                     }
                 )
@@ -193,6 +197,22 @@ def test_policy_collection_revises_and_exports_verified_chat(
     assert receipt["trace_pairs"] == receipt["validation_traces"] == 1
     interface = receipt["metrics"]["interface"]["overall"]
     assert interface["attempts"][0]["invalid_program_rate"] == 1.0
+    assert interface["attempts"][0]["invalid_program_counts"] == {
+        "markdown_fence": 1,
+        "invalid_action": 1,
+    }
+    assert receipt["protocol"]["teacher"]["response_format"] == "json_schema"
+    for family, offset in (("build_test", 0), ("targeted_rerun", 4)):
+        declared = receipt["response_formats"][family]
+        assert declared == calls[offset]["response_format"]
+        assert all(
+            call["response_format"] == declared for call in calls[offset : offset + 4]
+        )
+        assert declared["json_schema"]["name"] == f"{family}_program"
+    assert (
+        receipt["response_formats"]["build_test"]
+        != receipt["response_formats"]["targeted_rerun"]
+    )
     assert (
         interface["attempts"][1]["completion_rate"]
         == interface["selected"]["completion_rate"]
