@@ -1462,6 +1462,8 @@ class RunConfig(StrictModel):
     @model_validator(mode="after")
     def validate_cross_section(self) -> RunConfig:
         matched = self.training.matched_stories
+        if self.dataset.chat_packing == "isolated" and matched is not None:
+            raise ValueError("isolated chat packing requires the standard block loader")
         if (
             self.training.mixture_prepared_storage == "references"
             and self.training.mixture_loader != "references"
