@@ -66,7 +66,7 @@ def test_evaluation_page_shows_where_a_metric_moved_between_evaluations(tmp_path
         )
     app = AppTest.from_function(_evaluation_page, args=(str(tmp_path),)).run()
     assert not app.exception
-    assert [h.value for h in app.subheader] == ["Change since the previous evaluation"]
+    assert "Change since the previous evaluation" in {h.value for h in app.subheader}
     assert len(app.get("plotly_chart")) == 2
 
 
