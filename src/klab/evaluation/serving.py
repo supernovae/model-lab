@@ -291,6 +291,7 @@ class LocalInference:
             self.lock.release()
 
     def system_one(self, payload: Any, *, cancellation: threading.Event) -> dict:
+        from klab.decisions import DecisionContextError
         from klab.evaluation.systemone import SystemOneRequest
 
         if self.decision_readout is None:
@@ -299,7 +300,7 @@ class LocalInference:
             request = SystemOneRequest.model_validate(payload)
             questions = list(request.decisions())
         except (ValueError, UnicodeError, RecursionError) as error:
-            raise APIError("invalid text decision request") from error
+            raise APIError("invalid text decision request", 422) from error
         if request.model != self.model_id:
             raise APIError(
                 "model must match an ID returned by /v1/models", 404, "model_not_found"
@@ -314,8 +315,10 @@ class LocalInference:
                     values, tokens = self.decision_readout.log_probs(
                         decision, list(range(len(labels)))
                     )
-                except ValueError as error:
-                    raise APIError(str(error)) from error
+                except DecisionContextError as error:
+                    raise APIError(
+                        str(error), 422, "context_length_exceeded"
+                    ) from error
                 prompt_tokens += tokens
                 answers[key] = question.answer(labels, values)
         return {

@@ -20,8 +20,13 @@ class SystemOneQuestion(StrictModel):
     @model_validator(mode="after")
     def validate_criteria(self) -> SystemOneQuestion:
         if self.type == "noul":
-            if self.criteria is not None:
-                raise ValueError("noul accepts instructions")
+            if self.criteria is not None and (
+                not isinstance(self.criteria, dict)
+                or set(self.criteria) != {"true", "false"}
+            ):
+                raise ValueError(
+                    "noul criteria must contain true and false descriptions"
+                )
         else:
             expected = dict if self.type == "choice" else list
             if not isinstance(self.criteria, expected) or not 2 <= len(
@@ -35,10 +40,15 @@ class SystemOneQuestion(StrictModel):
         return self
 
     def decision(self, key: str, state: str) -> tuple[DecisionQuestion, list[str]]:
+        instructions = self.instructions
         match self.type:
             case "noul":
                 kind = "truth"
                 labels = options = ["no", "yes"]
+                if self.criteria is not None:
+                    instructions += (
+                        f"\nYes: {self.criteria['true']}\nNo: {self.criteria['false']}"
+                    )
             case "choice":
                 kind = "choice"
                 labels = list(self.criteria)
@@ -51,7 +61,7 @@ class SystemOneQuestion(StrictModel):
                     for label, criterion in zip(labels, self.criteria, strict=True)
                 ]
         return DecisionQuestion(
-            id=key, kind=kind, state=state, question=self.instructions, options=options
+            id=key, kind=kind, state=state, question=instructions, options=options
         ), labels
 
     def answer(self, labels: list[str], values: list[float]) -> dict:

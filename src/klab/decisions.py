@@ -116,6 +116,10 @@ def read_decisions(path: Path) -> tuple[list[Decision], str]:
     return items, digest.hexdigest()
 
 
+class DecisionContextError(ValueError):
+    """The decision prompt is longer than the verified checkpoint context."""
+
+
 class DecisionReadout:
     """Run just the checkpoint's last-position, legal-option projections."""
 
@@ -173,7 +177,9 @@ class DecisionReadout:
         if context[-len(self.marker) :] != self.marker:
             raise ValueError(f"decision {item.id!r} has an ambiguous assistant marker")
         if len(context) > loaded.config.model.max_seq_len:
-            raise ValueError(f"decision {item.id!r} exceeds checkpoint context")
+            raise DecisionContextError(
+                f"decision {item.id!r} exceeds checkpoint context"
+            )
         inputs = torch.tensor([context], dtype=torch.long, device=loaded.device)
         indices = torch.tensor(
             self.option_tokens[: len(order)], dtype=torch.long, device=loaded.device

@@ -126,11 +126,29 @@ def test_typed_decisions_use_verified_checkpoint_and_native_serving(
                             "bay-0": "The closed bay",
                         },
                     },
+                    "fact": {
+                        "type": "noul",
+                        "instructions": "Is Bay 17 open?",
+                        "criteria": {"true": "Open", "false": "Closed"},
+                    },
                 },
             },
         )
         assert status == 200
         assert response["usage"]["completion_tokens"] == 0
+        assert 0 <= response["answers"]["fact"]["noul"] <= 1
+        refused, _ = request(
+            server,
+            "/v1/systemone",
+            {
+                "model": "test-model",
+                "state": "unknown " * 300,
+                "questions": {
+                    "fact": {"type": "noul", "instructions": "Is this known?"}
+                },
+            },
+        )
+        assert refused == 422
         distribution = response["answers"]["decision"]["probabilities"]
         assert sum(distribution.values()) == pytest.approx(1)
         assert list(distribution.values()) == pytest.approx(

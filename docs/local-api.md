@@ -97,6 +97,8 @@ curl --fail-with-body http://127.0.0.1:8000/v1/systemone \
 Use `choice` with a mapping of labels to descriptions, `score` with an
 ordered list of descriptions, or `noul` for a yes/no probability.
 Put the descriptions in `criteria` and the question in `instructions`.
+A `noul` question may supply `true` and `false` descriptions.
+Inputs beyond native context return HTTP 422.
 The `state` accepts text or structured JSON. One request can name up to
 32 questions. Lab performs one model forward per question, returns zero
 completion tokens, and sums actual prompt tokens across forwards.
