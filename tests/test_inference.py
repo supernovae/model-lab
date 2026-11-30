@@ -114,11 +114,12 @@ def test_generated_answers_score_only_complete_answer_lines(
     declaration = {
         "schema_version": 1,
         "name": "generated-answers",
+        "capability_panel": True,
         "max_new_tokens": 4,
         "items": [
             {
                 "id": name,
-                "category": "mechanism",
+                "category": "reasoning.deduction",
                 "prompt": f"{name}? Answer:",
                 "kind": kind,
                 "accepted": [key],
@@ -149,6 +150,12 @@ def test_generated_answers_score_only_complete_answer_lines(
         main()
     result = json.loads(capsys.readouterr().out)
     report = result["answers"]
+    assert report["capability_registry_version"] == 1
+    assert report["evaluation_mode"] == "weights_only_answer"
+    deduction = report["capabilities"]["reasoning.deduction"]
+    assert deduction["accuracy"] == 0.5
+    assert deduction["item_wilson_95"][0] < 0.5 < deduction["item_wilson_95"][1]
+    assert "language.syntax" in report["unmeasured_capabilities"]
     assert [row["correct"] for row in report["items"]] == [
         True,
         False,
@@ -172,6 +179,7 @@ def test_generated_answers_score_only_complete_answer_lines(
     pointer = json.loads((root / "original/checkpoints/latest.json").read_text())
     assert result["identity"]["checkpoint_sha256"] == pointer["manifest_sha256"]
     assert result["identity"]["run_data_hashed"] is False
+    check_capability_view(root, result)
 
     # The real decoder must refuse to crop a prompt to fit the generation budget.
     declaration["items"][0]["prompt"] = "answer " * 100
@@ -180,6 +188,33 @@ def test_generated_answers_score_only_complete_answer_lines(
         main()
     assert list(saved.parent.glob("answers-*.json")) == [saved]
     check_study_evidence(tmp_path, root, saved, result, monkeypatch, capsys)
+
+
+def render_capability_panel(runs):
+    from pathlib import Path
+
+    from klab.dashboard.capability_view import render_capabilities
+
+    render_capabilities(Path(runs), ["original"])
+
+
+def check_capability_view(root, result):
+    from streamlit.testing.v1 import AppTest
+
+    from klab.evaluation.inference import write_inference_result
+
+    final = {
+        **result,
+        "answers": {**result["answers"], "name": "final-panel", "split": "final"},
+    }
+    final_path = write_inference_result(root / "original", "answers", final)
+    try:
+        view = AppTest.from_function(render_capability_panel, args=(str(root),)).run()
+        assert not view.exception
+        assert len(view.selectbox[0].options) == 1
+        assert view.dataframe[0].value["capability"].tolist() == ["reasoning.deduction"]
+    finally:
+        final_path.unlink()
 
 
 def render_study_panel(path, runs, lab):

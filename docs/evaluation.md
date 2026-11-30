@@ -163,6 +163,29 @@ training and validation payloads. Use a fixed prompt and decoding budget when
 comparing checkpoints. This score measures the requested answer format on the
 declared tasks. Keep separate development and final families.
 
+Set `"capability_panel": true` to use the capability registry in
+`klab.evaluation.capabilities.CAPABILITIES`. Each item's category is then a
+registered identifier such as `language.coreference` or `context.override`.
+The JSON artifact provides per-capability counts, accuracy, a Wilson interval
+over items, and the registry IDs that were unmeasured. Treat intervals from
+related items as descriptive and measure training uncertainty using paired
+seeds. These are weights-only answer scores. For execution, use the tool or
+simulator evaluator and retain its separate result artifact.
+
+Evaluate a named generation with `--checkpoint` to compare points over training.
+The run's Evaluation view displays development curves grouped by the exact
+panel digest. Set `"split": "final"` on the held-back declaration so the dashboard
+excludes it. Keep that file separate from development selection and sampling.
+
+For a PyTorch lexical Engram checkpoint, evaluate the same generation and
+panel again with `--engram-off`. This bypasses all lexical Engram residual
+injections during generation while retaining the verified checkpoint and any
+other model components. The dashboard shows each condition as a separate
+series. The bypass measures inference dependence under a fixed checkpoint.
+Use a separately trained backbone control to test the effect of training
+with Engram. Snapshot loading is shared by both conditions, so this comparison
+does not measure the resource savings of removing the tables.
+
 ### Bits per byte
 
 Loss per token depends on the tokenizer: a larger vocabulary makes tokens
