@@ -14,11 +14,13 @@ import socket
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 from typing import Any
 
+from klab.canonical import reject_duplicate_keys
 from klab.evaluation.chat import ChatMessage, prepare_chat_prompt
 from klab.evaluation.generation_request import GenerationCancelled, generate_result
 from klab.evaluation.inference import InferenceRun
@@ -79,6 +81,9 @@ class LocalInference:
         loaded: InferenceRun,
         model_id: str | None = None,
         limits: ServerLimits | None = None,
+        *,
+        decisions: bool = False,
+        decision_temperature: float = 1.0,
     ):
         self.loaded = loaded
         self.model_id = model_id or (
@@ -93,6 +98,13 @@ class LocalInference:
         self.limits = limits or ServerLimits()
         self.lock = threading.Lock()
         self.closing = threading.Event()
+        self.decision_readout = None
+        if decisions:
+            from klab.decisions import DecisionReadout
+
+            self.decision_readout = DecisionReadout(
+                loaded, temperature=decision_temperature
+            )
 
     def models(self) -> dict[str, Any]:
         return {
@@ -110,6 +122,11 @@ class LocalInference:
                         "streaming": False,
                         "chat_format": "chat_transcript_v1",
                         "sampling": ["temperature", "top_k", "seed"],
+                        **(
+                            {"decision_temperature": self.decision_readout.temperature}
+                            if self.decision_readout
+                            else {}
+                        ),
                     },
                 }
             ],
@@ -203,15 +220,7 @@ class LocalInference:
                 "prompt and requested completion exceed native context; reduce input or max_tokens"
             )
 
-        def cancelled() -> bool:
-            return cancellation.is_set() or self.closing.is_set()
-
-        while not self.lock.acquire(timeout=0.05):
-            if cancelled():
-                raise GenerationCancelled("request cancelled while waiting for model")
-        try:
-            if cancelled():
-                raise GenerationCancelled("request cancelled before generation")
+        with self._model_slot(cancellation) as cancelled:
             result = generate_result(
                 self.loaded.model,
                 self.loaded.tokenizer,
@@ -230,8 +239,6 @@ class LocalInference:
                 engine=self.loaded.engine,
                 cancellation=cancelled,
             )
-        finally:
-            self.lock.release()
         text = result.text[len(prompt) :]
         if chat:
             text = text.strip()
@@ -265,6 +272,59 @@ class LocalInference:
                     "use_cache": True,
                     "context_length": self.loaded.config.model.max_seq_len,
                 },
+            },
+        }
+
+    @contextmanager
+    def _model_slot(self, cancellation: threading.Event):
+        def cancelled() -> bool:
+            return cancellation.is_set() or self.closing.is_set()
+
+        while not self.lock.acquire(timeout=0.05):
+            if cancelled():
+                raise GenerationCancelled("request cancelled while waiting for model")
+        try:
+            if cancelled():
+                raise GenerationCancelled("request cancelled before inference")
+            yield cancelled
+        finally:
+            self.lock.release()
+
+    def system_one(self, payload: Any, *, cancellation: threading.Event) -> dict:
+        from klab.evaluation.systemone import SystemOneRequest
+
+        if self.decision_readout is None:
+            raise APIError("unknown endpoint", 404, "not_found")
+        try:
+            request = SystemOneRequest.model_validate(payload)
+            questions = list(request.decisions())
+        except (ValueError, UnicodeError, RecursionError) as error:
+            raise APIError("invalid text decision request") from error
+        if request.model != self.model_id:
+            raise APIError(
+                "model must match an ID returned by /v1/models", 404, "model_not_found"
+            )
+        answers = {}
+        prompt_tokens = 0
+        with self._model_slot(cancellation) as cancelled:
+            for key, question, decision, labels in questions:
+                if cancelled():
+                    raise GenerationCancelled("request cancelled between decisions")
+                try:
+                    values, tokens = self.decision_readout.log_probs(
+                        decision, list(range(len(labels)))
+                    )
+                except ValueError as error:
+                    raise APIError(str(error)) from error
+                prompt_tokens += tokens
+                answers[key] = question.answer(labels, values)
+        return {
+            "model": self.model_id,
+            "answers": answers,
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": 0,
+                "total_tokens": prompt_tokens,
             },
         }
 
@@ -448,7 +508,11 @@ class LocalRequestHandler(BaseHTTPRequestHandler):
         cancelled = self.cancelled
         try:
             self._validate_authority()
-            if self.path not in {"/v1/completions", "/v1/chat/completions"}:
+            if self.path not in {
+                "/v1/completions",
+                "/v1/chat/completions",
+                "/v1/systemone",
+            }:
                 raise APIError("unknown endpoint", 404, "not_found")
             if self.headers.get("Transfer-Encoding") is not None:
                 raise APIError(
@@ -481,14 +545,24 @@ class LocalRequestHandler(BaseHTTPRequestHandler):
             if len(raw) != size:
                 raise APIError("incomplete request body")
             try:
-                payload = json.loads(raw)
+                payload = json.loads(
+                    raw,
+                    object_pairs_hook=reject_duplicate_keys
+                    if self.path == "/v1/systemone"
+                    else None,
+                )
             except (ValueError, UnicodeError, RecursionError) as error:
                 raise APIError("invalid JSON body") from error
-            result = self.server.inference.complete(
-                payload,
-                chat=self.path == "/v1/chat/completions",
-                cancellation=cancelled,
-            )
+            if self.path == "/v1/systemone":
+                result = self.server.inference.system_one(
+                    payload, cancellation=cancelled
+                )
+            else:
+                result = self.server.inference.complete(
+                    payload,
+                    chat=self.path == "/v1/chat/completions",
+                    cancellation=cancelled,
+                )
             if cancelled.is_set():
                 raise GenerationCancelled("request deadline or disconnect")
             self._reply(200, result)

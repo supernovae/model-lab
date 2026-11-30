@@ -80,6 +80,27 @@ dropping history. Its full prompt plus requested output budget must fit the
 native context. This differs from terminal chat, which can drop complete oldest
 turns and reports the dropped count.
 
+## Serve typed decisions
+
+Enable the text decision endpoint on a compatible native checkpoint. Supply
+`--decision-temperature` with the value measured for this exact checkpoint
+if you fit one on a separate calibration split.
+
+```sh
+klab serve "$RUN_ID" --runs-dir "$RUNS" --checkpoint "$CHECKPOINT" \
+  --backend cpu --model-id local-model --decisions
+curl --fail-with-body http://127.0.0.1:8000/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local-model","state":"Bay 1 is free.","questions":{"space":{"type":"noul","instructions":"Is Bay 1 available?"}}}'
+```
+
+Use `choice` with a mapping of labels to descriptions, `score` with an
+ordered list of descriptions, or `noul` for a yes/no probability.
+Put the descriptions in `criteria` and the question in `instructions`.
+The `state` accepts text or structured JSON. One request can name up to
+32 questions. Lab performs one model forward per question, returns zero
+completion tokens, and sums actual prompt tokens across forwards.
+
 ## Supported request contract
 
 | Field / capability | Behavior |

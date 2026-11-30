@@ -191,6 +191,21 @@ def run_episode(
     *,
     on_action: Callable[[list[Item], str, int | None, int], None] | None = None,
 ) -> dict:
+    return run_controller(
+        task,
+        seed,
+        lambda items, _remaining: decide(program, items),
+        on_action=on_action,
+    )
+
+
+def run_controller(
+    task: Task,
+    seed: int,
+    choose: Callable[[list[Item], int], tuple[str, int | None]],
+    *,
+    on_action: Callable[[list[Item], str, int | None, int], None] | None = None,
+) -> dict:
     world = layout(task, seed)
     if task.family == "build_test":
         primary: set[int] = set()
@@ -215,7 +230,7 @@ def run_episode(
     last_decision = None
     while len(completed) < task.size and steps < task.step_limit:
         items = observe()
-        action, target = decide(program, items)
+        action, target = choose(items, task.size - len(completed))
         if on_action is not None:
             on_action(items, action, target, task.size - len(completed))
         if target is None:

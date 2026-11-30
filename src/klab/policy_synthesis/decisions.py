@@ -10,13 +10,14 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from klab.canonical import canonical_json
+from klab.canonical import canonical_digest, canonical_json
 from klab.config.models import StrictModel
 from klab.data.decisions import build_chat
-from klab.decisions import LABELS, Decision
+from klab.decisions import LABELS, Decision, DecisionQuestion, DecisionReadout
 from klab.documents import read_document
 from klab.policy_synthesis import simulators
 from klab.policy_synthesis.study import simulator_digest, verify_collection
+from klab.training.manifest import sha256_file
 
 
 class PolicyDecisionStudy(StrictModel):
@@ -70,61 +71,75 @@ def _programs(bundle: Path, receipt: dict, config: PolicyDecisionStudy) -> dict:
     return programs
 
 
-def _episode_decisions(
-    task: simulators.Task, seed: int, program: simulators.Program
-) -> list[Decision]:
-    family = task.family
-    episode = simulators.episode_digest(task, seed)
-    simulator = simulators.SIMULATORS[family]
-    action_text = {
+def _actions(task: simulators.Task) -> dict[tuple[str, int | None], str]:
+    actions = {
         (action, target): f"{action} item {target + 1}"
-        for action in simulator.actions
+        for action in simulators.SIMULATORS[task.family].actions
         if action != "stop"
         for target in range(task.size)
     }
-    action_text["stop", None] = "stop"
-    options = list(action_text.values())
+    actions["stop", None] = "stop"
+    return actions
+
+
+def _initial_state(task: simulators.Task, seed: int) -> list[dict]:
     layout = simulators.layout(task, seed)
-    if family == "build_test":
-        layout_text = [
+    if task.family == "build_test":
+        return [
             {"dependencies": [p + 1 for p in dependencies], "cached": cached}
             for dependencies, cached in layout
         ]
-    else:
-        layout_text = [
-            {
-                "initial_status": (
-                    "already passing",
-                    "transient failure",
-                    "requires repair",
-                )[fault]
-            }
-            for (fault,) in layout
-        ]
+    return [
+        {
+            "initial_status": (
+                "already passing",
+                "transient failure",
+                "requires repair",
+            )[fault]
+        }
+        for (fault,) in layout
+    ]
+
+
+def _question(task, key, initial, items, options) -> DecisionQuestion:
+    goal = simulators.SIMULATORS[task.family].goal
+    state = canonical_json(
+        {
+            "goal": goal,
+            "items": [
+                {"item": index, **metadata, **observed}
+                for index, (metadata, observed) in enumerate(
+                    zip(initial, items, strict=True), start=1
+                )
+            ],
+        }
+    ).decode()
+    return DecisionQuestion(
+        id=key,
+        kind="choice",
+        state=state,
+        question="Which action should be taken next?",
+        options=options,
+    )
+
+
+def _episode_decisions(
+    task: simulators.Task, seed: int, program: simulators.Program
+) -> list[Decision]:
+    episode = simulators.episode_digest(task, seed)
+    actions = _actions(task)
+    options = list(actions.values())
+    initial = _initial_state(task, seed)
     rows = []
 
     def on_action(items, action, target, remaining):
-        state = canonical_json(
-            {
-                "goal": simulator.goal,
-                "items": [
-                    {"item": index, **initial, **observed}
-                    for index, (initial, observed) in enumerate(
-                        zip(layout_text, items, strict=True), start=1
-                    )
-                ],
-            }
-        ).decode()
-        index = options.index(action_text[action, target])
+        question = _question(task, f"{episode}:{len(rows)}", initial, items, options)
+        index = options.index(actions[action, target])
         rows.append(
             Decision(
-                id=f"{episode}:{len(rows)}",
+                **question.model_dump(),
                 group=episode,
-                category=family,
-                kind="choice",
-                state=state,
-                question="Which action should be taken next?",
-                options=options,
+                category=task.family,
                 target=[float(i == index) for i in range(len(options))],
                 complexity=max(1, remaining),
             )
@@ -166,6 +181,7 @@ def export_policy_decisions(
         loss_mode=config.loss_mode,
         metadata={
             "policy_receipt_sha256": receipt["receipt_sha256"],
+            "collection_layouts": receipt["layouts"],
             "condition": config.condition,
             "attempt": config.attempt,
             "teacher_seed": config.teacher_seed,
@@ -173,6 +189,116 @@ def export_policy_decisions(
             "complexity": "unfinished items, floored at one",
         },
     )
+
+
+class DecisionRollout(StrictModel):
+    training_actions: Path
+    rollout_tasks: list[simulators.Task] = Field(min_length=1, max_length=64)
+    option_seed: int = Field(default=1, ge=0, lt=2**32)
+
+
+def _rollout(readout, task, seed, episode, option_seed) -> dict:
+    import random
+
+    actions = _actions(task)
+    keys = list(actions)
+    options = list(actions.values())
+    initial = _initial_state(task, seed)
+    world = simulators.layout(task, seed)
+    if task.family == "build_test":
+        minimum_steps = task.size + sum(not cached for _, cached in world)
+    else:
+        minimum_steps = sum(fault for (fault,) in world)
+    rng = random.Random(canonical_digest([option_seed, episode]))
+    order = rng.sample(range(len(options)), k=len(options))
+    forward_count = 0
+
+    def choose(items, _remaining):
+        nonlocal forward_count
+        question = _question(task, episode, initial, items, options)
+        values, _ = readout.log_probs(question, order)
+        forward_count += 1
+        pick = max(range(len(values)), key=values.__getitem__)
+        return keys[order[pick]]
+
+    result = simulators.run_controller(task, seed, choose)
+    return {
+        "task": task.id,
+        "family": task.family,
+        "seed": seed,
+        "layout": episode,
+        "minimum_steps": minimum_steps,
+        "forward_passes": forward_count,
+        **result,
+    }
+
+
+def score_rollouts(loaded, path: Path) -> dict:
+    config = DecisionRollout.model_validate(read_document(path))
+    bundle = path.parent / config.training_actions
+    receipt = read_document(bundle / "receipt.json")
+    body = {key: value for key, value in receipt.items() if key != "receipt_sha256"}
+    if (
+        receipt.get("format") != "klab-decision-chat-v1"
+        or canonical_digest(body) != receipt.get("receipt_sha256")
+        or not receipt.get("episodes")
+    ):
+        raise ValueError("rollouts require a verified simulator action receipt")
+    for name in ("train.decisions.jsonl", "validation.decisions.jsonl"):
+        if sha256_file(bundle / name) != receipt["outputs"].get(name):
+            raise ValueError(f"training action bundle digest differs: {name}")
+    seen = set(receipt.get("collection_layouts", ()))
+    seen.update(episode for split in receipt["episodes"].values() for episode in split)
+    tasks = {task.id for task in config.rollout_tasks}
+    if len(tasks) != len(config.rollout_tasks):
+        raise ValueError("rollout tasks must have unique IDs")
+    prepared = []
+    for task in config.rollout_tasks:
+        if 2 * task.size + 1 > len(LABELS):
+            raise ValueError("too many simulator actions for the decision readout")
+        for seed in task.development + task.heldout:
+            episode = simulators.episode_digest(task, seed)
+            if episode in seen:
+                raise ValueError(
+                    f"rollout includes a reused simulator layout: {task.id}, seed {seed}"
+                )
+            seen.add(episode)
+            prepared.append((task, seed, episode))
+    readout = DecisionReadout(loaded)
+    outcomes = [
+        _rollout(readout, task, seed, episode, config.option_seed)
+        for task, seed, episode in prepared
+    ]
+
+    def summarize(rows: list[dict]) -> dict:
+        successful = [row for row in rows if row["success"]]
+        return {
+            "episodes": len(rows),
+            "success_rate": len(successful) / len(rows),
+            "mean_forward_passes": sum(row["forward_passes"] for row in rows)
+            / len(rows),
+            "mean_excess_success_steps": (
+                sum(row["steps"] - row["minimum_steps"] for row in successful)
+                / len(successful)
+                if successful
+                else None
+            ),
+        }
+
+    return {
+        "source": "decision_rollouts",
+        "identity": loaded.identity,
+        "rollouts": {
+            "config": config.model_dump(mode="json"),
+            "training_actions_sha256": receipt["receipt_sha256"],
+            "overall": summarize(outcomes),
+            "families": {
+                family: summarize([row for row in outcomes if row["family"] == family])
+                for family in sorted({row["family"] for row in outcomes})
+            },
+            "items": outcomes,
+        },
+    }
 
 
 def register_policy_decisions(commands: argparse._SubParsersAction) -> None:

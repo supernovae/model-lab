@@ -15,7 +15,7 @@ from klab.config.models import (
 )
 from klab.data.decision_import import DecisionImport
 from klab.documents import parse_document
-from klab.policy_synthesis.decisions import PolicyDecisionStudy
+from klab.policy_synthesis.decisions import DecisionRollout, PolicyDecisionStudy
 from klab.policy_synthesis.evaluation import PolicyEvaluation
 from klab.policy_synthesis.study import Collection
 
@@ -28,6 +28,7 @@ KINDS = {
     "policy-evaluation": PolicyEvaluation,
     "decision-import": DecisionImport,
     "policy-decisions": PolicyDecisionStudy,
+    "decision-rollouts": DecisionRollout,
 }
 
 
@@ -88,6 +89,8 @@ def declaration_kind(document: object) -> str | None:
         return "tokenizer"
     if {"decision_source", "decision_columns"} <= keys:
         return "decision-import"
+    if {"training_actions", "rollout_tasks"} <= keys:
+        return "decision-rollouts"
     if {"policy_collection", "decision_tasks"} <= keys:
         return "policy-decisions"
     if {"tasks", "teacher", "validation_tasks"} <= keys:
