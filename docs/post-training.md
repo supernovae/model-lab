@@ -418,6 +418,18 @@ kind map, split names, row and byte limits, license and attribution. Use
 klab data import-decisions source.yaml --output decision-chat
 ```
 
+Use `decision_columns.layout: paired_truth` for a row with original and
+edited evidence. Map both state and label columns plus the shared question.
+The labels must be opposite hard yes/no answers. Both views share a split
+group and enter the bundle together. List-valued evidence keeps a pair only
+when one entry changed. An optional validation column requires `valid: true`.
+
+Use `decision_columns.layout: system_one` for a row with a shared state and
+question and answer objects keyed by question ID. The objects can be JSON
+strings. Map incoming `noul`, `choice` and `score` through `kinds`; the importer
+retains the target probabilities and gives all questions in a source row the
+same split group. Set the category column to null to use the Hub config name.
+
 A verified [policy synthesis](#policy-synthesis-from-readable-simulator-source)
 bundle can provide action labels. A declaration names the bundle relative to
 the file, the teacher seed, the source or interface condition, and the first
