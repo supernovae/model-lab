@@ -13,7 +13,9 @@ from klab.config.models import (
     RunConfig,
     TokenizerTrainConfig,
 )
+from klab.data.decision_import import DecisionImport
 from klab.documents import parse_document
+from klab.policy_synthesis.decisions import PolicyDecisionStudy
 from klab.policy_synthesis.evaluation import PolicyEvaluation
 from klab.policy_synthesis.study import Collection
 
@@ -24,6 +26,8 @@ KINDS = {
     "tokenizer": TokenizerTrainConfig,
     "policy-collection": Collection,
     "policy-evaluation": PolicyEvaluation,
+    "decision-import": DecisionImport,
+    "policy-decisions": PolicyDecisionStudy,
 }
 
 
@@ -82,6 +86,10 @@ def declaration_kind(document: object) -> str | None:
         return "run"
     if {"vocab_size", "output_dir", "dataset"} <= keys:
         return "tokenizer"
+    if {"decision_source", "decision_columns"} <= keys:
+        return "decision-import"
+    if {"policy_collection", "decision_tasks"} <= keys:
+        return "policy-decisions"
     if {"tasks", "teacher", "validation_tasks"} <= keys:
         return "policy-collection"
     if {"tasks", "collection"} <= keys:

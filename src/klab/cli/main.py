@@ -1207,6 +1207,23 @@ def _eval(args: argparse.Namespace) -> None:
         return
     if args.output is not None:
         raise ValueError("--output requires --panel")
+    if args.decisions is not None:
+        from klab.decisions import read_decisions, score_decisions
+
+        items, digest = read_decisions(args.decisions)
+        loaded = load_run(
+            args.run_id,
+            Path(args.runs_dir),
+            args.checkpoint,
+            args.backend,
+            authorization=args.runtime_authorization,
+            hash_training_state=False,
+            hash_run_data=False,
+        )
+        result = score_decisions(loaded, items, digest)
+        path = write_inference_result(loaded.run, "decisions", result)
+        print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
+        return
     if args.policy_synthesis is not None:
         from klab.policy_synthesis.evaluation import evaluate_policies, load_evaluation
 
@@ -3166,6 +3183,7 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     register_dataset_sources(data_commands)
     register_coverage(data_commands)
     register_loader_benchmark(data_commands)
+    from klab.data.decisions import register_decisions
     from klab.data.engram_sizing import register_parser as register_engram_sizing
     from klab.data.rho1 import register_parser as register_score_rho1
     from klab.data.rsd import register_distill_rsd
@@ -3175,6 +3193,7 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     register_score_rho1(data_commands)
     register_distill_rsd(data_commands, runs_dir_default)
     register_policy_synthesis(data_commands)
+    register_decisions(data_commands)
     data_prepare.set_defaults(handler=_data_prepare)
     data_tokens = data_commands.add_parser(
         "tokens",
@@ -3400,6 +3419,9 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     )
     evaluation_kind.add_argument(
         "--ranking", type=Path, help="Score declared answer choices from JSON"
+    )
+    evaluation_kind.add_argument(
+        "--decisions", type=Path, help="Score typed decision distributions from JSONL"
     )
     evaluation_kind.add_argument(
         "--policy-synthesis",

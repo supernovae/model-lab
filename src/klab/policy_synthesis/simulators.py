@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -183,7 +184,13 @@ def decide(program: Program, items: list[Item]) -> tuple[str, int | None]:
     return "stop", None
 
 
-def run_episode(task: Task, seed: int, program: Program) -> dict:
+def run_episode(
+    task: Task,
+    seed: int,
+    program: Program,
+    *,
+    on_action: Callable[[list[Item], str, int | None, int], None] | None = None,
+) -> dict:
     world = layout(task, seed)
     if task.family == "build_test":
         primary: set[int] = set()
@@ -209,6 +216,8 @@ def run_episode(task: Task, seed: int, program: Program) -> dict:
     while len(completed) < task.size and steps < task.step_limit:
         items = observe()
         action, target = decide(program, items)
+        if on_action is not None:
+            on_action(items, action, target, task.size - len(completed))
         if target is None:
             break
         outcome = step(items, action, target)
@@ -218,6 +227,8 @@ def run_episode(task: Task, seed: int, program: Program) -> dict:
             "outcome": outcome,
         }
         steps += 1
+    if on_action is not None and len(completed) == task.size:
+        on_action(observe(), "stop", None, 0)
     return {
         "success": len(completed) == task.size,
         "steps": steps,
