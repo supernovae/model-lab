@@ -8,15 +8,16 @@ capability experiment. [Policy synthesis guide](../../docs/post-training.md#poli
 
 ## Collect a fixture bundle
 
-Copy the recipe and the shared instruction examples into a fresh directory
-outside Git. Start the fixture teacher in its own terminal.
+With the Lab environment activated, copy the recipe and the shared
+instruction examples into a fresh directory outside Git. Start the fixture
+teacher in its own terminal.
 
 ```sh
 PILOT="$HOME/klab-policy-pilot"
 mkdir -p "$PILOT"
 cp -r examples/policy-synthesis examples/post-training "$PILOT/"
 cd "$PILOT/policy-synthesis"
-python3 fixture_teacher.py
+python fixture_teacher.py
 ```
 
 In a second terminal with the Lab environment activated, collect and verify
