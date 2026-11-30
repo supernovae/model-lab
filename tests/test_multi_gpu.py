@@ -709,6 +709,38 @@ def test_a_process_is_confined_to_its_own_xpu_before_enumeration(
     assert "ZE_AFFINITY_MASK" not in os.environ
 
 
+def test_confined_xpu_checkpoint_records_configured_rng_device(tmp_path, monkeypatch):
+    from klab import device_visibility as visibility
+
+    config = _make_run_config(tmp_path)
+    engine = PyTorchEngine()
+    engine.initialize(config)
+    visible = torch.device("xpu:0")
+    generator_state = torch.tensor([7], dtype=torch.uint8)
+
+    def get_rng_state(device):
+        assert device == visible
+        return generator_state
+
+    monkeypatch.setattr(torch.xpu, "get_rng_state", get_rng_state)
+    monkeypatch.setenv(visibility.MARKER, "xpu:2")
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2")
+    try:
+        engine.device = visible
+        engine.config = config.model_copy(
+            update={
+                "runtime": config.runtime.model_copy(
+                    update={"backend": "xpu", "device_index": 2}
+                )
+            }
+        )
+        exported = engine.export_training_state()
+        assert exported.rng["device_index"] == 2
+        assert torch.equal(exported.rng["device_rng"], generator_state)
+    finally:
+        engine.close()
+
+
 def _weights(engine: PyTorchEngine) -> dict[str, torch.Tensor]:
     source = engine.export_weights()
     weights = {

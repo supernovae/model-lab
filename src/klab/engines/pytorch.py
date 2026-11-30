@@ -14,6 +14,7 @@ import numpy as np
 import torch
 from torch.nn import functional
 
+from klab import device_visibility
 from klab.config.models import AdamWConfig, MuonAdamWConfig, RunConfig
 from klab.engines.base import (
     CanonicalTensor,
@@ -100,7 +101,7 @@ def _rng_state(device: torch.device, backend: str) -> dict[str, object]:
         "numpy_cached_gaussian": float(numpy_state[4]),
         "torch": torch.get_rng_state(),
         "device_type": backend,
-        "device_index": device.index or 0,
+        "device_index": device_visibility.physical_index(backend, device.index or 0),
         "device_rng": device_rng,
     }
 
