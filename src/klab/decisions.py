@@ -184,10 +184,12 @@ class DecisionReadout:
         indices = torch.tensor(
             self.option_tokens[: len(order)], dtype=torch.long, device=loaded.device
         )
-        with torch.inference_mode(), precision_context(loaded.config, loaded.device):
-            hidden, _ = loaded.model.forward_with_aux(inputs, return_hidden=True)
-            weights = loaded.model.output.weight.index_select(0, indices)
-            logits = torch.nn.functional.linear(hidden[0, -1], weights).float()
+        with torch.inference_mode():
+            with precision_context(loaded.config, loaded.device):
+                hidden, _ = loaded.model.forward_with_aux(inputs, return_hidden=True)
+            # Close option logits can round to the same reduced-precision value.
+            weights = loaded.model.output.weight.index_select(0, indices).float()
+            logits = torch.nn.functional.linear(hidden[0, -1].float(), weights)
             values = torch.log_softmax(logits / self.temperature, dim=-1).tolist()
         if not all(math.isfinite(value) for value in values):
             raise ValueError(f"decision {item.id!r} produced nonfinite probabilities")
@@ -332,6 +334,7 @@ def _score_item(readout: DecisionReadout, item: Decision) -> dict:
     row.update(
         {
             "probabilities": dict(zip(item.options, probabilities, strict=True)),
+            "rotated_probabilities": dict(zip(item.options, reordered, strict=True)),
             "accuracy": accuracy,
             "confidence": math.exp(top),
             "nll": -sum(
@@ -374,6 +377,7 @@ def score_decisions(
         "decisions": {
             "dataset_sha256": digest,
             "protocol": "chatml-single-token-v1",
+            "option_projection_precision": "fp32",
             "temperature": temperature,
             "calibration": calibration,
             "overall": _summary(rows),
