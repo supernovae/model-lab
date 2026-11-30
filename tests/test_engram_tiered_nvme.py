@@ -15,11 +15,13 @@ from klab.address_hash import engram_table_sizes
 from klab.config.loading import load_config
 from klab.config.models import RunConfig
 from klab.data.engram_sizing import EngramSetup, analyze, write_result
+from klab.evaluation.inference import load_run
 from klab.memory import estimate_memory, validate_offload_headroom
 from klab.model.engram_nvme import (
     AlignedDirectFile,
     TieredNVMeEngramStore,
     sparse_device_engram_tables,
+    tiered_nvme_store_of,
 )
 from klab.model.inspection import (
     inspection_report,
@@ -390,6 +392,63 @@ def test_tiered_nvme_training_lookahead_and_exact_resume(
     resumed_id = train(resumed_cfg, resume=step2_ckpt)
     resumed_dir = tmp_path / f"resume_{storage_dtype}" / resumed_id
     _assert_bit_exact_final_checkpoint(full_dir, resumed_dir)
+
+
+def test_tiered_engram_inference_and_frozen_promotion_use_the_named_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KLAB_WORK_DIR", str(tmp_path / "work"))
+    update = TieredNVMeEngramStore.step_sparse_adagrad
+
+    def seed_learned_row(store, lr, update_index, seed):
+        if store.sparse_trainable:
+            store.record_sparse_grad(torch.tensor([0]), torch.ones(1, store.memory_dim))
+        return update(store, lr, update_index, seed)
+
+    monkeypatch.setattr(TieredNVMeEngramStore, "step_sparse_adagrad", seed_learned_row)
+    baseline = write_smoke_inputs(tmp_path)
+    parent = _make_engram_config(
+        tmp_path,
+        baseline_yaml=baseline,
+        max_steps=2,
+        checkpoint_every=1,
+        memory_storage="tiered_nvme",
+        memory_io_mode="madvise",
+        nvme_dir=tmp_path / "parent-nvme",
+    )
+    train(parent, run_id="parent")
+    run = parent.logging.root_dir / "parent"
+    checkpoint = next((run / "checkpoints").glob("step_00000001_*"))
+    original = TieredNVMeEngramStore.verify_checkpoint(
+        checkpoint / "engram_nvme_snapshot"
+    )
+    assert original["touched_rows"] > 0
+
+    loaded = load_run("parent", parent.logging.root_dir, str(checkpoint), "cpu")
+    store = tiered_nvme_store_of(loaded.model)
+    assert store is not None and store.nvme_dir != parent.model.memory_nvme_dir
+    expected = store.snapshot_checkpoint(tmp_path / "inference-snapshot")
+    assert expected["touched_rows"] == original["touched_rows"]
+    assert expected["step"] == 0
+
+    child = parent.model_copy(
+        update={
+            "model": parent.model.model_copy(
+                update={"memory_nvme_dir": tmp_path / "child-nvme"}
+            ),
+            "optimizer": parent.optimizer.model_copy(
+                update={"memory_table_lr_multiplier": 0.0}
+            ),
+        }
+    )
+    train(child, run_id="child", promote=checkpoint)
+    child_checkpoint = parent.logging.root_dir / "child" / "checkpoints"
+    promoted = CheckpointManager(child_checkpoint.parent).load(
+        child_checkpoint / "latest.json", "promote"
+    )
+    assert promoted.engram_nvme_snapshot_dir is not None
+    actual = TieredNVMeEngramStore.verify_checkpoint(promoted.engram_nvme_snapshot_dir)
+    assert actual["sha256"] == expected["sha256"]
 
 
 def test_tiered_nvme_sharded_zero2_single_hot_cache_and_resume(tmp_path: Path) -> None:

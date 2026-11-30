@@ -1426,7 +1426,9 @@ class TieredNVMeEngramStore:
                 )
         return manifest
 
-    def restore_checkpoint(self, src_dir: Path) -> None:
+    def restore_checkpoint(
+        self, src_dir: Path, *, restore_optimizer: bool = True
+    ) -> None:
         """Stream an authenticated incremental NVMe snapshot back into this store."""
         manifest = self.verify_checkpoint(src_dir)
         if (
@@ -1443,7 +1445,7 @@ class TieredNVMeEngramStore:
         if len(bitmap) != self.bitmap_bytes:
             raise ValueError("tiered NVMe snapshot bitmap length mismatch")
         self.initialized_bitmap[:] = bitmap
-        self.step_count = int(manifest["step"])
+        self.step_count = int(manifest["step"]) if restore_optimizer else 0
 
         # Stream touched rows directly into NVMe backing files
         touched_path = src / "touched_rows.bin"
@@ -1465,6 +1467,12 @@ class TieredNVMeEngramStore:
                     .reshape(n, 4)
                     .copy()
                 )
+                if not restore_optimizer:
+                    raw_a[:] = (
+                        np.full(n, self.adagrad_init, dtype=np.float32)
+                        .view(np.uint8)
+                        .reshape(n, 4)
+                    )
                 self.weights_file.write_rows(gids * self.row_bytes, raw_w)
                 self.adagrad_file.write_rows(gids * 4, raw_a)
                 restored_count += n

@@ -1627,13 +1627,15 @@ class PyTorchEngine:
             return None
         return store.snapshot_checkpoint(destination)
 
-    def restore_tiered_engram(self, source: Any) -> None:
+    def restore_tiered_engram(
+        self, source: Any, *, restore_optimizer: bool = True
+    ) -> None:
         """Restore ``tiered_nvme`` Engram tables from an authenticated NVMe snapshot."""
         _, _, model, _, _ = self._ready()
         store = tiered_nvme_store_of(model)
         if store is None:
             raise ValueError("tiered_nvme snapshot provided for non-tiered model")
-        store.restore_checkpoint(source)
+        store.restore_checkpoint(source, restore_optimizer=restore_optimizer)
 
     def close(self) -> None:
         if self.model is not None:
