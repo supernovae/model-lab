@@ -13,7 +13,7 @@ from klab.canonical import canonical_digest
 from klab.cli.main import main
 from klab.config.models import DatasetConfig, RunConfig, TokenizerTrainConfig
 from klab.data.tokenizer import train_tokenizer
-from klab.decisions import LABELS
+from klab.decisions import LABELS, Decision, DecisionReadout
 from klab.evaluation.inference import load_run
 from klab.training.manifest import sha256_file
 from klab.training.trainer import train
@@ -178,6 +178,31 @@ def test_typed_decisions_use_verified_checkpoint_and_native_serving(
         assert list(distribution.values()) == pytest.approx(
             list(result["items"][0]["probabilities"].values())
         )
+    assert (
+        result["items"][0]["rotated_probabilities"].keys()
+        == result["items"][0]["probabilities"].keys()
+    )
+    assert sum(result["items"][0]["rotated_probabilities"].values()) == pytest.approx(1)
+
+    import torch
+
+    readout = DecisionReadout(loaded)
+    head = torch.nn.Linear(1, loaded.config.model.vocab_size, bias=False)
+    with torch.no_grad():
+        head.weight[readout.option_tokens[0], 0] = 40
+        head.weight[readout.option_tokens[1], 0] = 40.03
+    monkeypatch.setattr(loaded.model, "output", head)
+    monkeypatch.setattr(
+        loaded.model,
+        "forward_with_aux",
+        lambda *_args, **_kwargs: (torch.ones(1, 1, 1), None),
+    )
+    monkeypatch.setattr(
+        "klab.runtime.precision_context",
+        lambda *_: torch.autocast("cpu", dtype=torch.bfloat16),
+    )
+    values, _ = readout.log_probs(Decision.model_validate(decision(17)), [0, 1])
+    assert values[1] - values[0] == pytest.approx(0.03, abs=1e-5)
 
 
 def test_decision_preparation_refuses_group_overlap(tmp_path, monkeypatch, capsys):

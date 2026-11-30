@@ -46,7 +46,10 @@ The readout encodes the same ChatML prompt used in
 projects the final hidden state onto just the 2–26 answer tokens and normalizes
 those scores. It uses a native PyTorch model with the standard output head,
 ChatML control tokens, and a context large enough for the complete prompt.
+The legal-option projection uses FP32 so nearby logits remain distinct
+when the model uses reduced precision for the forward pass.
 Each evaluation row is also scored with the option order rotated by one place.
+Both probability maps use the original option names.
 Context refusals stay in the accuracy denominator and receive zero credit.
 Probability and calibration metrics use answered rows, and the report gives
 their coverage. Temperature fitting requires all calibration prompts to fit.
