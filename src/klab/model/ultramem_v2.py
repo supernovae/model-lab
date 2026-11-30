@@ -124,15 +124,26 @@ def stochastic_round_bf16_indexed(
 
 
 def _deterministic_init_rows(
-    global_ids: Tensor, value_dim: int, device: torch.device, seed: int = 0
+    global_ids: Tensor,
+    value_dim: int,
+    device: torch.device,
+    seed: int = 0,
+    *,
+    chunk_rows: int = 16384,
 ) -> Tensor:
     """Deterministic zero-mean bf16 row initialization independent of shard layout."""
-    if global_ids.numel() == 0:
+    total = int(global_ids.numel())
+    if total == 0:
         return torch.empty((0, value_dim), dtype=torch.bfloat16, device=device)
+    out = torch.empty((total, value_dim), dtype=torch.bfloat16, device=device)
     cols = torch.arange(value_dim, device=device, dtype=torch.int64)
-    # Uniform in [-1, 1] scaled to std ~= 0.02 (sqrt(3) * 0.02 ~= 0.034641)
-    u = _hash_u16(global_ids, cols, seed, 0, 0).float() / 32767.5 - 1.0
-    return (u * (math.sqrt(3.0) * 0.02)).to(torch.bfloat16)
+    scale = math.sqrt(3.0) * 0.02
+    for start in range(0, total, chunk_rows):
+        end = min(start + chunk_rows, total)
+        # Uniform in [-1, 1] scaled to std ~= 0.02 (sqrt(3) * 0.02 ~= 0.034641)
+        u = _hash_u16(global_ids[start:end], cols, seed, 0, 0).float() / 32767.5 - 1.0
+        out[start:end].copy_((u * scale).to(torch.bfloat16))
+    return out
 
 
 def _use_distributed(pool: UltraMemV2ValuePool) -> bool:
@@ -216,8 +227,22 @@ def _lookup_forward_impl(
         all_weights = all_weights_flat.view(world, n_tokens, num_heads, top_k)
     in_shard = (all_ids >= shard_start) & (all_ids < shard_end)
     local_ids = torch.where(in_shard, all_ids - shard_start + 1, zero)
-    gathered = functional.embedding(local_ids, values)
-    partial_out = (gathered.float() * all_weights.unsqueeze(-1)).sum(dim=(2, 3))
+    partial_out = torch.empty(
+        (world, n_tokens, value_dim), dtype=torch.float32, device=values.device
+    )
+    chunk_tokens = 1024
+    for src_rank in range(world):
+        for t_start in range(0, n_tokens, chunk_tokens):
+            t_end = min(t_start + chunk_tokens, n_tokens)
+            gathered_chunk = functional.embedding(
+                local_ids[src_rank, t_start:t_end], values
+            )
+            partial_out[src_rank, t_start:t_end].copy_(
+                (
+                    gathered_chunk.float()
+                    * all_weights[src_rank, t_start:t_end].unsqueeze(-1)
+                ).sum(dim=(1, 2))
+            )
     out_flat = torch.empty(
         n_tokens * value_dim, dtype=torch.float32, device=values.device
     )
@@ -320,8 +345,24 @@ def _lookup_backward_impl(
         all_grad_out = all_grad_out_flat.view(world, n_tokens, value_dim)
     in_shard = (all_ids >= shard_start) & (all_ids < shard_end)
     local_ids = torch.where(in_shard, all_ids - shard_start + 1, zero)
-    gathered = functional.embedding(local_ids, values)
-    partial_gw = (gathered.float() * all_grad_out.unsqueeze(2).unsqueeze(3)).sum(dim=-1)
+    partial_gw = torch.empty(
+        (world, n_tokens, num_heads, top_k),
+        dtype=torch.float32,
+        device=values.device,
+    )
+    chunk_tokens = 1024
+    for src_rank in range(world):
+        for t_start in range(0, n_tokens, chunk_tokens):
+            t_end = min(t_start + chunk_tokens, n_tokens)
+            gathered_chunk = functional.embedding(
+                local_ids[src_rank, t_start:t_end], values
+            )
+            partial_gw[src_rank, t_start:t_end].copy_(
+                (
+                    gathered_chunk.float()
+                    * all_grad_out[src_rank, t_start:t_end].unsqueeze(1).unsqueeze(2)
+                ).sum(dim=-1)
+            )
     gw_flat = torch.empty(
         n_tokens * num_heads * top_k, dtype=torch.float32, device=values.device
     )
@@ -504,17 +545,20 @@ class UltraMemV2ValuePool(nn.Module):
         """Deterministically initialize this rank's local shard from global row IDs."""
         self.values.data.zero_()
         if self.local_valid_rows > 0:
-            global_ids = torch.arange(
-                self.shard_start,
-                self.shard_end,
-                device=self.values.device,
-                dtype=torch.int64,
-            )
-            self.values.data[1 : 1 + self.local_valid_rows].copy_(
-                _deterministic_init_rows(
-                    global_ids, self.value_dim, self.values.device, seed=seed
+            chunk_rows = 16384
+            for offset in range(0, self.local_valid_rows, chunk_rows):
+                count = min(chunk_rows, self.local_valid_rows - offset)
+                global_ids = torch.arange(
+                    self.shard_start + offset,
+                    self.shard_start + offset + count,
+                    device=self.values.device,
+                    dtype=torch.int64,
                 )
-            )
+                self.values.data[1 + offset : 1 + offset + count].copy_(
+                    _deterministic_init_rows(
+                        global_ids, self.value_dim, self.values.device, seed=seed
+                    )
+                )
         self.row_sum_sq.fill_(self.adagrad_init)
         self.step_count = 0
         self._pending_grads.clear()
