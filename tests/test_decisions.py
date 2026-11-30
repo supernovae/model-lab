@@ -9,10 +9,13 @@ import pytest
 from test_serving import request, running
 from test_training import config
 
+from klab.canonical import canonical_digest
 from klab.cli.main import main
 from klab.config.models import DatasetConfig, RunConfig, TokenizerTrainConfig
 from klab.data.tokenizer import train_tokenizer
+from klab.decisions import LABELS
 from klab.evaluation.inference import load_run
+from klab.training.manifest import sha256_file
 from klab.training.trainer import train
 
 
@@ -182,3 +185,53 @@ def test_decision_preparation_refuses_group_overlap(tmp_path, monkeypatch, capsy
             output,
         )
     assert not output.exists()
+
+
+def test_prepare_decisions_mixes_shards_and_rotates_only_training(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("KLAB_WORK_DIR", str(tmp_path / "state"))
+    first = decision(1, options=["north", "east", "west"], target=[0, 1, 0])
+    second = decision(2)
+    train = write_data(tmp_path / "train.jsonl", [first])
+    extra = write_data(tmp_path / "extra.jsonl", [second])
+    validation = write_data(tmp_path / "val.jsonl", [decision(3)])
+    base = ["data", "prepare-decisions", "--train", train, "--validation", validation]
+    original = tmp_path / "original"
+    cli(monkeypatch, *base, "--output", original)
+    capsys.readouterr()
+    augmented = tmp_path / "augmented"
+    cli(
+        monkeypatch,
+        *base,
+        "--train",
+        extra,
+        "--rotate-train-options",
+        "--output",
+        augmented,
+    )
+    receipt = json.loads(capsys.readouterr().out)
+    digests = [sha256_file(tmp_path / name) for name in ("train.jsonl", "extra.jsonl")]
+    assert receipt["train_shards"] == digests
+    assert receipt["inputs"]["train"] == canonical_digest(digests)
+    assert receipt["train_option_order"] == "cyclic"
+    assert receipt["rendered_training_rows"] == 5
+    assert receipt["rows"] == {"train": 2, "validation": 1}
+    assert (augmented / "validation.jsonl").read_bytes() == (
+        original / "validation.jsonl"
+    ).read_bytes()
+
+    labels = []
+    for line in (augmented / "train.jsonl").read_text().splitlines():
+        prompt, reply = json.loads(line)["messages"]
+        options = json.loads(prompt["content"])["options"]
+        if len(options) == 3:
+            label = reply["content"]
+            assert options[label] == "east"
+            labels.append(label)
+    assert sorted(labels) == list(LABELS[:3])
+
+    duplicate = tmp_path / "duplicate"
+    with pytest.raises(SystemExit, match="duplicate training decision ID"):
+        cli(monkeypatch, *base, "--train", train, "--output", duplicate)
+    assert not duplicate.exists()

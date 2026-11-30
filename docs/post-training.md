@@ -391,6 +391,14 @@ The original distributions remain in the decision JSONL for evaluation.
 Each choice order is seeded independently of the sampled outcome. Lab checks
 that groups, IDs and exact decision inputs do not cross splits.
 
+Repeat `--train` to combine shards. When combining shards, the receipt records
+their SHA-256 digests in input order and hashes that ordered list as the
+training input. Use `--rotate-train-options` to render every cyclic rotation
+of each training item's seeded order. These views share one sampled semantic
+answer, so it appears under each legal label once. Lab shuffles the views
+using the supplied seed and reports their count as `rendered_training_rows`.
+Validation still uses one seeded view per item.
+
 For public data already in this form, `klab data import-decisions` uses the
 pinned Hub reader. The declaration supplies an immutable repository revision,
 configuration, allowed categories, a column mapping, an incoming-to-native
