@@ -406,6 +406,15 @@ The original distributions remain in the decision JSONL for evaluation.
 Each choice order is seeded independently of the sampled outcome. Lab checks
 that groups, IDs and exact decision inputs do not cross splits.
 
+For independent questions, set `dataset.chat_packing: isolated` to give each
+conversation its own training and validation row. All turns in the same
+conversation can attend to their history. Choose `training.seq_len` large
+enough to fit the longest rendered conversation including EOS. Lab rejects
+longer records and masks padding and transitions between rows. Keep the
+default `contiguous` as a denser comparison, and compare standalone decision
+scores at the same supervised-target budget. Padding uses prepared storage and
+counts toward the dataset split's token cap.
+
 Repeat `--train` to combine shards. When combining shards, the receipt records
 their SHA-256 digests in input order and hashes that ordered list as the
 training input. Use `--rotate-train-options` to render every cyclic rotation

@@ -231,6 +231,11 @@ def packing_identity(config: RunConfig) -> dict[str, object]:
         "memory": config.model.memory,
         "memory_table_size": config.model.memory_table_size,
         "memory_ngram_size": config.model.memory_ngram_size,
+        **(
+            {"chat_row_tokens": config.training.seq_len}
+            if config.dataset.chat_packing == "isolated"
+            else {}
+        ),
         # Preference pairs are padded to rows of this many tokens.
         **(
             {"pair_row_tokens": config.training.seq_len}
@@ -605,6 +610,7 @@ def _collect(
     input_file: SourceFile | None = None,
     telemetry: PreparationTelemetry | None = None,
     role_ids_sink: list[np.ndarray] | None = None,
+    chat_row_tokens: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, dict[str, int]]:
     with ExitStack() as packing:
         max_documents = (
@@ -620,6 +626,9 @@ def _collect(
         eos = tokenizer.token_to_id("<eos>")
         if eos is None:
             raise ValueError("tokenizer has no <eos> special token")
+        pad = tokenizer.token_to_id("<pad>") if chat_row_tokens else eos
+        if pad is None:
+            raise ValueError("isolated chat packing requires a <pad> token")
         saved = {}
         if frontier is not None:
             assert (
@@ -738,7 +747,8 @@ def _collect(
             },
         ) as progress:
             while (
-                stats["acquired_documents"] < max_documents and len(values) < max_tokens
+                stats["acquired_documents"] < max_documents
+                and len(values) + chat_row_tokens < max_tokens
             ):
                 if (
                     checkpoint_io is not None
@@ -857,6 +867,23 @@ def _collect(
                     if selected_count < len(encoding.ids):
                         stats["truncated_documents"] += 1
                     raw_ids_for_bytes = encoding.ids
+                padding = 0
+                if chat_row_tokens:
+                    required = len(raw_ids_for_bytes) + 1
+                    if required > chat_row_tokens:
+                        raise ValueError(
+                            f"{split} chat record {stats['acquired_documents']} needs "
+                            f"{required} tokens including EOS; training.seq_len "
+                            f"is {chat_row_tokens}"
+                        )
+                    padding = chat_row_tokens - required
+                    # A flat next-token block also sees the first target of the
+                    # following row. Keep that boundary out of its loss.
+                    selected_supervision[0] = False
+                    selected.extend([pad] * padding)
+                    selected_supervision.extend([False] * padding)
+                    if rendered.segments and role_ids_sink is not None:
+                        role_ids_sink[-1] = np.pad(role_ids_sink[-1], (0, padding))
                 if byte_addresses is not None:
                     assert byte_ngram_size is not None
                     prefix = bytearray()
@@ -870,6 +897,7 @@ def _collect(
                             )
                         )
                     byte_addresses.append(0)
+                    byte_addresses.extend([0] * padding)
                 values.extend(selected)
                 supervision.extend(selected_supervision)
                 stats["retained_documents"] += 1
@@ -884,6 +912,14 @@ def _collect(
                             "retained_tokens": len(values),
                         },
                     )
+            if chat_row_tokens:
+                # The block loader reads one lookahead token for the final row.
+                values.append(pad)
+                supervision.append(False)
+                if byte_addresses is not None:
+                    byte_addresses.append(0)
+                if role_ids_sink is not None and role_ids_sink:
+                    role_ids_sink.append(np.zeros(1, dtype=np.uint8))
             if pending_checkpoint is not None:
                 pending_checkpoint.result()
             if frontier is not None and (
@@ -3506,11 +3542,15 @@ def _prepare_data(
         train_role_chunks: list[np.ndarray] = []
         validation_role_chunks: list[np.ndarray] = []
         collect_roles = config.dataset.source == "local_chat"
+        chat_row_tokens = (
+            config.training.seq_len if config.dataset.chat_packing == "isolated" else 0
+        )
         train, train_supervision, train_byte, train_stats = _collect(
             config.dataset,
             tokenizer,
             "train",
             role_ids_sink=train_role_chunks if collect_roles else None,
+            chat_row_tokens=chat_row_tokens,
             **settings,
         )
         validation, validation_supervision, validation_byte, validation_stats = (
@@ -3519,6 +3559,7 @@ def _prepare_data(
                 tokenizer,
                 "validation",
                 role_ids_sink=validation_role_chunks if collect_roles else None,
+                chat_row_tokens=chat_row_tokens,
                 **settings,
             )
         )
