@@ -1,0 +1,47 @@
+schema_version: 2
+name: policy-smoke-parent
+seed: 1
+model:
+  vocab_size: 512
+  hidden_dim: 64
+  num_layers: 2
+  num_heads: 4
+  ffn_dim: 192
+  max_seq_len: 4096
+tokenizer:
+  path: work/tokenizer/tokenizer.json
+dataset:
+  source: local_chat
+  chat_template: agentic_v1
+  license: CC0-1.0 (example conversations written for this repository)
+  train_path: ../post-training/data/chat-train.jsonl
+  validation_path: ../post-training/data/chat-validation.jsonl
+  cache_dir: work/data
+  train_max_documents: 200
+  validation_max_documents: 40
+  train_max_tokens: 65536
+  validation_max_tokens: 8192
+training:
+  seq_len: 128
+  max_steps: 20
+  max_tokens: 2048
+  micro_batch_size: 1
+  gradient_accumulation: 1
+optimizer:
+  name: adamw
+  peak: 0.003
+  floor: 0.0003
+  warmup_steps: 2
+  weight_decay: 0.0
+evaluation:
+  every_steps: 20
+  max_batches: 2
+checkpoint:
+  every_steps: 20
+logging:
+  root_dir: work/runs
+  every_steps: 10
+runtime:
+  engine: pytorch
+  backend: cpu
+  precision: fp32

@@ -1,0 +1,4 @@
+kind: delta
+question: Does supervised tuning on verified revisions transfer to new layouts?
+set:
+  dataset.train_path: state/policy-synthesis/smoke/revised.jsonl

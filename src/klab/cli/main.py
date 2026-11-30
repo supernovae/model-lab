@@ -1207,6 +1207,30 @@ def _eval(args: argparse.Namespace) -> None:
         return
     if args.output is not None:
         raise ValueError("--output requires --panel")
+    if args.policy_synthesis is not None:
+        from klab.policy_synthesis.evaluation import evaluate_policies, load_evaluation
+
+        if not args.checkpoint or Path(args.checkpoint).suffix == ".json":
+            raise SystemExit(
+                "klab: policy synthesis evaluation requires an explicit checkpoint generation"
+            )
+        try:
+            suite, receipt = load_evaluation(args.policy_synthesis)
+        except (OSError, ValueError) as error:
+            raise SystemExit(f"klab: {error}") from None
+        loaded = load_run(
+            args.run_id,
+            Path(args.runs_dir),
+            args.checkpoint,
+            args.backend,
+            authorization=args.runtime_authorization,
+            hash_training_state=False,
+            hash_run_data=False,
+        )
+        result = evaluate_policies(loaded, suite, receipt)
+        path = write_inference_result(loaded.run, "policy_synthesis", result)
+        print(json.dumps({**result, "output": str(path)}, indent=2))
+        return
     if args.answers is not None:
         from klab.evaluation.answers import read_answers, score_answers
 
@@ -3145,10 +3169,12 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     from klab.data.engram_sizing import register_parser as register_engram_sizing
     from klab.data.rho1 import register_parser as register_score_rho1
     from klab.data.rsd import register_distill_rsd
+    from klab.policy_synthesis.cli import register_policy_synthesis
 
     register_engram_sizing(data_commands)
     register_score_rho1(data_commands)
     register_distill_rsd(data_commands, runs_dir_default)
+    register_policy_synthesis(data_commands)
     data_prepare.set_defaults(handler=_data_prepare)
     data_tokens = data_commands.add_parser(
         "tokens",
@@ -3374,6 +3400,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     )
     evaluation_kind.add_argument(
         "--ranking", type=Path, help="Score declared answer choices from JSON"
+    )
+    evaluation_kind.add_argument(
+        "--policy-synthesis",
+        type=Path,
+        help="Evaluate policy synthesis on a simulator suite",
     )
     evaluation_kind.add_argument(
         "--tool-use",
@@ -3892,6 +3923,8 @@ def _read_only_command(args: argparse.Namespace) -> bool:
         return True
     if args.command == "data" and args.data_command == "prepared-inputs":
         return args.inputs_command == "verify"
+    if args.command == "data" and args.data_command == "synthesize-policies":
+        return args.verify is not None
     if args.command == "runtime":
         return args.runtime_command in {"probe", "status"}
     if args.command == "attempt":

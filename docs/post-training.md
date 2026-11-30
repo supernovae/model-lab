@@ -36,6 +36,12 @@ forms. The parent must have the same
 architecture and tokenizer. The run's manifest records the parent run and
 checkpoint digest.
 
+For tiered NVMe Engram, promotion restores the selected checkpoint's table
+values into the child run's working store and initializes fresh row-wise
+Adagrad accumulators. Point the child at its own `model.memory_nvme_dir`.
+Native inference restores the selected table into disposable work-directory
+scratch. Include that storage and the Engram hot cache when sizing generation.
+
 Resuming a stage (`--resume`, `--recover`, `--extend-budget`) continues the
 stage's own state; the parent is not loaded again as the model.
 
@@ -283,6 +289,87 @@ klab data distill-rsd --config distill-rsd.yaml --json
 - **Verified output:** writes atomically published `local_chat` v2 splits
   (`train.jsonl`, `validation.jsonl` with automatic `<|effort_*|>` labels and
   STI sanitization), `excluded.jsonl`, and a sealed `receipt.json`.
+
+## Policy synthesis from readable simulator source
+
+Run the complete collection, training and evaluation path on a laptop with
+the [small-model example](../examples/policy-synthesis/README.md). The same
+recipe can use a registered ROCm runtime.
+
+Policy synthesis uses a fixed coding teacher to write a decision program from
+simulator source and revise it from development feedback. Lab runs each
+program against synthetic dependency-graph build/test tasks or simulated test
+failure and rerun tasks. The program consists of ordered JSON rules over
+boolean observations. Only declared simulator actions can run. The method
+adapts the source-access comparison in [Zhang et al., §3](https://arxiv.org/pdf/2611.34656#page=4).
+
+```yaml
+teacher:
+  endpoint: http://127.0.0.1:8000/v1/chat/completions
+  model: local-coder
+  revision: "REPLACE_WITH_PINNED_REVISION_OR_WEIGHT_DIGEST"
+seeds: [1, 2, 3]
+revisions: 2
+max_new_tokens: 512
+validation_tasks: [rerun]
+tasks:
+  - id: build
+    family: build_test
+    size: 6
+    step_limit: 12
+    development: [11, 12]
+    heldout: [21, 22]
+  - id: rerun
+    family: targeted_rerun
+    size: 8
+    step_limit: 16
+    development: [11, 12]
+    heldout: [21, 22]
+```
+
+Bind the served model name and its pinned commit or weight digest. The local
+OpenAI-compatible endpoint must report its model name and token usage. The
+revision is the operator's record of the weights served. Optional
+`replay_train` and `replay_validation` paths are relative to the declaration
+and both must use assistant-only chat records.
+
+```sh
+klab config validate collection.yaml --kind policy-collection
+klab data synthesize-policies collection.yaml --id developer-pilot
+klab data synthesize-policies --verify "$KLAB_WORK_DIR/policy-synthesis/developer-pilot"
+```
+
+The bundle reports source and interface-only results at every attempt and
+for the policy selected on development. It keeps attempted programs and
+reports held-out completion, invalid output, simulator steps, teacher tokens
+and time. Held-out episodes never enter the revision prompt. The receipt
+checks every member's digest, and a failed or interrupted collection leaves
+its journal in a sibling `.incomplete` directory.
+
+When `training_inputs_ready` is true, compare `one-shot.jsonl` and
+`revised.jsonl` as `local_chat` training inputs with the same
+`validation.jsonl`. Both arms use the same set of tasks that passed
+development as a one-shot program and as a revision. In revised conversations
+the earlier program and feedback are user context, and the verified reply
+receives assistant-only loss. Trace exports and checkpoint evaluation use
+the `agentic_v1` direct-answer effort setting for the JSON reply. Check
+comparable supervised-target budgets before interpreting the result.
+
+For checkpoint evaluation, declare a `collection` bundle path and a
+`tasks` list with new layouts. Set `seeds`, `revisions`, and
+`max_new_tokens` once for the comparison. Final evaluation declares
+`phase: final` and `development_suite` naming the earlier development
+declaration. Lab checks that layouts are fresh and the generation budgets
+match. Choose the checkpoint generations before opening the final suite.
+
+```sh
+klab config validate development.yaml --kind policy-evaluation
+klab eval RUN_ID --runs-dir RUNS --checkpoint GENERATION --policy-synthesis development.yaml
+```
+
+Results record checkpoint and suite identity next to per-task outcomes.
+Measure performance on other coding and tool-use tasks with their own
+evaluations.
 
 ## Verifiable-reward GRPO (RLVR)
 

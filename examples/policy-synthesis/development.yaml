@@ -1,0 +1,17 @@
+collection: state/policy-synthesis/smoke
+seeds: [1]
+revisions: 1
+max_new_tokens: 256
+tasks:
+  - id: build-5
+    family: build_test
+    size: 5
+    step_limit: 10
+    development: [30]
+    heldout: [40, 41]
+  - id: rerun-8
+    family: targeted_rerun
+    size: 8
+    step_limit: 16
+    development: [30]
+    heldout: [40, 41]
