@@ -308,6 +308,7 @@ teacher:
   endpoint: http://127.0.0.1:8000/v1/chat/completions
   model: local-coder
   revision: "REPLACE_WITH_PINNED_REVISION_OR_WEIGHT_DIGEST"
+  response_format: json_schema
 seeds: [1, 2, 3]
 revisions: 2
 max_new_tokens: 512
@@ -333,6 +334,15 @@ revision is the operator's record of the weights served. Optional
 `replay_train` and `replay_validation` paths are relative to the declaration
 and both must use assistant-only chat records.
 
+Choose `teacher.response_format` for the provider and keep it fixed across
+source and interface-only conditions. `json_schema` asks a compatible
+endpoint to constrain the response to the simulator's public rule structure,
+actions, and Boolean observations. It allows `stop` with an empty filter.
+`json_object` constrains JSON syntax alone. `text` is the default and omits
+the request field. Lab records the exact request format for each family and
+validates every returned program locally. A server that rejects the option
+ends the collection and leaves its journal for inspection.
+
 ```sh
 klab config validate collection.yaml --kind policy-collection
 klab data synthesize-policies collection.yaml --id developer-pilot
@@ -342,7 +352,12 @@ klab data synthesize-policies --verify "$KLAB_WORK_DIR/policy-synthesis/develope
 The bundle reports source and interface-only results at every attempt and
 for the policy selected on development. It keeps attempted programs and
 reports held-out completion, invalid output, simulator steps, teacher tokens
-and time. Held-out episodes never enter the revision prompt. The receipt
+and time. Invalid outputs are counted by reason, including Markdown fences,
+malformed JSON, invalid structure, and disallowed actions or filters.
+Compare valid-program rate alongside completion and token cost. A valid
+program can still fail a workflow or regress after feedback. Start with a
+small development suite to check both rates before collecting training traces.
+Held-out episodes never enter the revision prompt. The receipt
 checks every member's digest, and a failed or interrupted collection leaves
 its journal in a sibling `.incomplete` directory.
 
