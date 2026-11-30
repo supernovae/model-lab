@@ -196,32 +196,40 @@ class DecisionReadout:
 
 def _summary(rows: list[dict]) -> dict:
     count = len(rows)
+    scored = [row for row in rows if "error" not in row]
     metrics = {
-        field: sum(row[field] for row in rows) / count
-        for field in ("accuracy", "chance", "nll", "brier", "option_order_tv")
+        "items": count,
+        "answered": len(scored),
+        "answer_coverage": len(scored) / count,
+        "accuracy": sum(row["accuracy"] for row in rows) / count,
+        "chance": sum(row["chance"] for row in rows) / count,
     }
-    bins = [[] for _ in range(10)]
-    for row in rows:
-        bins[min(9, int(row["confidence"] * 10))].append(row)
-    metrics["ece"] = (
-        sum(
-            abs(sum(row["accuracy"] - row["confidence"] for row in bucket))
-            for bucket in bins
+    for field in ("nll", "brier", "option_order_tv"):
+        metrics[field] = (
+            sum(row[field] for row in scored) / len(scored) if scored else None
         )
-        / count
-    )
-    ranked = sorted(rows, key=lambda row: row["confidence"], reverse=True)
+    bins = [0.0] * 10
+    for row in scored:
+        index = min(9, int(row["confidence"] * 10))
+        bins[index] += row["accuracy"] - row["confidence"]
+    metrics["ece"] = sum(map(abs, bins)) / len(scored) if scored else None
+    ranked = sorted(scored, key=lambda row: row["confidence"], reverse=True)
     for coverage in (0.5, 0.8, 0.9):
-        cutoff = ranked[math.ceil(count * coverage) - 1]["confidence"]
-        kept = [row for row in ranked if row["confidence"] >= cutoff]
+        requested = math.ceil(count * coverage)
+        kept = ranked
+        if 0 < requested < len(ranked):
+            cutoff = ranked[requested - 1]["confidence"]
+            kept = [row for row in ranked if row["confidence"] >= cutoff]
         metrics[f"at_{int(100 * coverage)}_percent_coverage"] = {
             "coverage": len(kept) / count,
-            "accuracy": sum(row["accuracy"] for row in kept) / len(kept),
+            "accuracy": sum(row["accuracy"] for row in kept) / len(kept)
+            if kept
+            else None,
         }
-    ordinal = [row["ordinal_mae"] for row in rows if "ordinal_mae" in row]
+    ordinal = [row["ordinal_mae"] for row in scored if "ordinal_mae" in row]
     if ordinal:
         metrics["ordinal_mae"] = sum(ordinal) / len(ordinal)
-    return {"items": count, **metrics}
+    return metrics
 
 
 def fit_temperature(loaded, items: list[Decision], digest: str) -> dict:
@@ -271,39 +279,38 @@ def fit_temperature(loaded, items: list[Decision], digest: str) -> dict:
     }
 
 
-def score_decisions(
-    loaded, items: list[Decision], digest: str, *, calibration=None
-) -> dict:
+def _score_item(readout: DecisionReadout, item: Decision) -> dict:
     from klab.probes.scoring import tie_credit
 
-    temperature = calibration["temperature"] if calibration else 1.0
-    readout = DecisionReadout(loaded, temperature=temperature)
-    rows = []
-    groups = defaultdict(list)
-    for item in items:
-        size = len(item.options)
-        order = list(range(size))
-        rotated = order[1:] + order[:1]
+    size = len(item.options)
+    order = list(range(size))
+    rotated = order[1:] + order[:1]
+    row = {
+        "id": item.id,
+        "group": item.group,
+        "category": item.category,
+        "kind": item.kind,
+        "complexity": item.complexity,
+        "chance": 1 / size,
+    }
+    try:
         log_probs, _ = readout.log_probs(item, order)
         rotated_log_probs, _ = readout.log_probs(item, rotated)
-        probabilities = [math.exp(log_prob) for log_prob in log_probs]
-        reordered = [math.exp(rotated_log_probs[index - 1]) for index in order]
-        top = max(log_probs)
-        # With soft labels, accuracy is the expected credit under the reference distribution.
-        scores = dict(zip(item.options, log_probs, strict=True))
-        accuracy = sum(
-            mass * tie_credit(scores, option)
-            for option, mass in zip(item.options, item.target, strict=True)
-        )
-        row = {
-            "id": item.id,
-            "group": item.group,
-            "category": item.category,
-            "kind": item.kind,
-            "complexity": item.complexity,
+    except DecisionContextError:
+        return {**row, "error": "context_length_exceeded", "accuracy": 0.0}
+    probabilities = [math.exp(log_prob) for log_prob in log_probs]
+    reordered = [math.exp(rotated_log_probs[index - 1]) for index in order]
+    top = max(log_probs)
+    # With soft labels, accuracy is the expected credit under the reference distribution.
+    scores = dict(zip(item.options, log_probs, strict=True))
+    accuracy = sum(
+        mass * tie_credit(scores, option)
+        for option, mass in zip(item.options, item.target, strict=True)
+    )
+    row.update(
+        {
             "probabilities": dict(zip(item.options, probabilities, strict=True)),
             "accuracy": accuracy,
-            "chance": 1 / size,
             "confidence": math.exp(top),
             "nll": -sum(
                 q * value for q, value in zip(item.target, log_probs, strict=True)
@@ -316,11 +323,24 @@ def score_decisions(
             )
             / 2,
         }
-        if item.kind == "ordinal":
-            expected = sum(i * p for i, p in enumerate(probabilities))
-            row["ordinal_mae"] = sum(
-                q * abs(expected - i) for i, q in enumerate(item.target)
-            )
+    )
+    if item.kind == "ordinal":
+        expected = sum(i * p for i, p in enumerate(probabilities))
+        row["ordinal_mae"] = sum(
+            q * abs(expected - i) for i, q in enumerate(item.target)
+        )
+    return row
+
+
+def score_decisions(
+    loaded, items: list[Decision], digest: str, *, calibration=None
+) -> dict:
+    temperature = calibration["temperature"] if calibration else 1.0
+    readout = DecisionReadout(loaded, temperature=temperature)
+    rows = []
+    groups = defaultdict(list)
+    for item in items:
+        row = _score_item(readout, item)
         groups["category", item.category].append(row)
         groups["kind", item.kind].append(row)
         if item.complexity is not None:

@@ -47,6 +47,9 @@ projects the final hidden state onto just the 2–26 answer tokens and normalize
 those scores. It uses a native PyTorch model with the standard output head,
 ChatML control tokens, and a context large enough for the complete prompt.
 Each evaluation row is also scored with the option order rotated by one place.
+Context refusals stay in the accuracy denominator and receive zero credit.
+Probability and calibration metrics use answered rows, and the report gives
+their coverage. Temperature fitting requires all calibration prompts to fit.
 
 The result records soft-reference top-choice accuracy with fractional ties,
 chance accuracy, cross-entropy (NLL), multiclass Brier score, ten-bin top-label

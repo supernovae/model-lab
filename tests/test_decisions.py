@@ -97,6 +97,12 @@ def test_typed_decisions_use_verified_checkpoint_and_native_serving(
     settings = RunConfig.model_validate(options)
     train(settings, run_id="decisions")
     capsys.readouterr()
+    evaluation_path = tmp_path / "evaluation.jsonl"
+    evaluation_path.write_text(
+        (tmp_path / "val.jsonl").read_text()
+        + json.dumps(decision(20, state="unknown " * 300))
+        + "\n"
+    )
     cli(
         monkeypatch,
         "eval",
@@ -104,9 +110,12 @@ def test_typed_decisions_use_verified_checkpoint_and_native_serving(
         "--runs-dir",
         settings.logging.root_dir,
         "--decisions",
-        validation_path,
+        evaluation_path,
     )
     result = json.loads(capsys.readouterr().out)["decisions"]
+    assert result["overall"]["items"] == 4
+    assert result["overall"]["answer_coverage"] == 0.75
+    assert result["items"][-1]["error"] == "context_length_exceeded"
     assert result["slices"]["complexity"]["2"]["items"] == 1
     assert set(result["slices"]["kind"]) == {"choice", "ordinal", "truth"}
     loaded = load_run("decisions", settings.logging.root_dir)
