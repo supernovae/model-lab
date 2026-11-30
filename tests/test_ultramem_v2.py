@@ -343,21 +343,94 @@ def test_ultramem_v2_torch_compile_fullgraph_and_ffn_only_checkpointing(
         ffn.val_expand.weight.fill_(0.05)
 
     x = torch.randn(2, 8, cfg.model.hidden_dim, requires_grad=True)
+    grad_target = torch.randn_like(x)
     eager_out = ffn(x)
+    (eager_out * grad_target).sum().backward()
+    eager_x_grad = x.grad.detach().clone()
+    eager_param_grads = {
+        name: p.grad.detach().clone()
+        for name, p in ffn.named_parameters()
+        if p.grad is not None
+    }
+    eager_pending = ffn.pool._coalesce_pending()
+    assert eager_pending is not None
+    ffn.zero_grad(set_to_none=True)
     ffn.pool.zero_sparse_grad()
 
     compiled_ffn = torch.compile(ffn, fullgraph=True)
     for step in range(2):
+        ffn.zero_grad(set_to_none=True)
         ffn.pool.zero_sparse_grad()
         x_in = x.detach().clone().requires_grad_(True)
         out = compiled_ffn(x_in)
         if step == 0:
             assert torch.allclose(out, eager_out, atol=1e-5, rtol=1e-5)
-        out.sum().backward()
+            (out * grad_target).sum().backward()
+            assert x_in.grad is not None
+            assert torch.allclose(x_in.grad, eager_x_grad, atol=1e-5, rtol=1e-5)
+            for name, ref_grad in eager_param_grads.items():
+                got_grad = dict(ffn.named_parameters())[name].grad
+                assert got_grad is not None, f"missing compiled grad for {name}"
+                assert torch.allclose(got_grad, ref_grad, atol=1e-5, rtol=1e-5), name
+            comp_pending = ffn.pool._coalesce_pending()
+            assert comp_pending is not None
+            assert torch.equal(comp_pending[0], eager_pending[0])
+            assert torch.allclose(
+                comp_pending[1], eager_pending[1], atol=1e-5, rtol=1e-5
+            )
+        else:
+            out.sum().backward()
         assert ffn.pool.values.grad is None
         assert len(ffn.pool._pending_grads) == 1
         assert ffn.pool.step_sparse_adagrad(0.05, step + 1, seed=7, stream_id=0)
         assert torch.count_nonzero(ffn.pool.values[0]) == 0
+
+    # Multi-microbatch streaming coalescing preserves exact sparse Adagrad updates
+    ffn.pool.zero_sparse_grad()
+    ids_a = torch.tensor([[1, 3], [2, 0]], dtype=torch.long)
+    ids_b = torch.tensor([[3, 4], [1, 2]], dtype=torch.long)
+    w_a = torch.tensor([[0.5, 0.5], [1.0, 0.0]], dtype=torch.float32)
+    w_b = torch.tensor([[0.25, 0.75], [0.4, 0.6]], dtype=torch.float32)
+    g_a = torch.ones((2, ffn.value_dim), dtype=torch.float32)
+    g_b = torch.full((2, ffn.value_dim), 2.0, dtype=torch.float32)
+    ffn.pool.record_sparse_grad(ids_a, w_a, g_a)
+    ffn.pool.record_sparse_grad(ids_b, w_b, g_b)
+    coalesced = ffn.pool._coalesce_pending()
+    assert coalesced is not None
+    c_ids, c_grads = coalesced
+    assert c_ids.tolist() == [1, 2, 3, 4]
+    assert torch.allclose(c_grads[0], torch.full((ffn.value_dim,), 0.5 + 0.8))
+    assert torch.allclose(c_grads[1], torch.full((ffn.value_dim,), 1.0 + 1.2))
+    assert torch.allclose(c_grads[2], torch.full((ffn.value_dim,), 0.5 + 0.5))
+    assert torch.allclose(c_grads[3], torch.full((ffn.value_dim,), 1.5))
+
+    # Host FP16 overflow accumulator matches direct sparse Adagrad update and catches nonfinite grads
+    ref_vals = ffn.pool.values.detach().clone()
+    ref_sq = ffn.pool.row_sum_sq.detach().clone()
+    assert ffn.pool.step_sparse_adagrad(0.05, 10, seed=7, stream_id=0)
+    expected_vals = ffn.pool.values.detach().clone()
+    expected_sq = ffn.pool.row_sum_sq.detach().clone()
+
+    with torch.no_grad():
+        ffn.pool.values.copy_(ref_vals)
+        ffn.pool.row_sum_sq.copy_(ref_sq)
+    ffn.pool.zero_sparse_grad()
+    ffn.pool.record_sparse_grad(ids_a, w_a, g_a)
+    ffn.pool._flush_pending_to_host_fp16()
+    ffn.pool.record_sparse_grad(ids_b, w_b, g_b)
+    assert ffn.pool.step_sparse_adagrad(0.05, 10, seed=7, stream_id=0)
+    assert torch.allclose(ffn.pool.row_sum_sq, expected_sq, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(
+        ffn.pool.values.float(), expected_vals.float(), atol=2e-2, rtol=1e-2
+    )
+
+    ffn.pool.zero_sparse_grad()
+    ffn.pool.record_sparse_grad(
+        ids_a, w_a, torch.full((2, ffn.value_dim), float("inf"))
+    )
+    ffn.pool._flush_pending_to_host_fp16()
+    assert ffn.pool.has_nonfinite_sparse_grad() is True
+    ffn.pool.zero_sparse_grad()
 
     # End-to-end engine step with compile_transformer_blocks + ffn_only checkpointing
     engine = PyTorchEngine()

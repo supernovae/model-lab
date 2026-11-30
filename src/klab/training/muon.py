@@ -24,6 +24,7 @@ import torch
 from torch import nn
 
 from klab.training.reduced_precision import (
+    adamw_step_tensor,
     seeded_generator,
     stochastic_round_bf16,
 )
@@ -334,30 +335,20 @@ class MuonAdamW(torch.optim.Optimizer):
                             )
                     state["step"] += 1
                     count = int(state["step"].item())
-                    gradient = parameter.grad.float()
-                    first, second = state["exp_avg"], state["exp_avg_sq"]
-                    first32 = first.float() if narrow_state else first
-                    second32 = second.float() if narrow_state else second
-                    narrow_weights = parameter.dtype == torch.bfloat16
-                    p32 = parameter.float() if narrow_weights else parameter
-                    first32.lerp_(gradient, 1.0 - beta1)
-                    second32.mul_(beta2).addcmul_(gradient, gradient, value=1.0 - beta2)
-                    p32.mul_(1.0 - lr * weight_decay)
-                    denominator = (
-                        second32.sqrt() / math.sqrt(1.0 - beta2**count)
-                    ).add_(eps)
-                    p32.addcdiv_(first32, denominator, value=-lr / (1.0 - beta1**count))
-                    if narrow_state or narrow_weights:
-                        generator = seeded_generator(
-                            parameter.device,
-                            self.seed,
-                            count,
-                            self._stream[parameter],
-                        )
-                        if narrow_state:
-                            first.copy_(stochastic_round_bf16(first32, generator))
-                            second.copy_(stochastic_round_bf16(second32, generator))
-                        if narrow_weights:
-                            parameter.copy_(stochastic_round_bf16(p32, generator))
+                    adamw_step_tensor(
+                        parameter,
+                        parameter.grad,
+                        state["exp_avg"],
+                        state["exp_avg_sq"],
+                        lr=lr,
+                        weight_decay=weight_decay,
+                        beta1=float(beta1),
+                        beta2=float(beta2),
+                        eps=eps,
+                        count=count,
+                        narrow_state=narrow_state,
+                        seed=self.seed,
+                        stream=self._stream[parameter],
+                    )
             else:
                 raise ValueError(f"unknown MuonAdamW parameter group kind: {kind!r}")
