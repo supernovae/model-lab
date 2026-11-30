@@ -57,6 +57,9 @@ calibration error (ECE), accuracy at selected coverage levels, and mean total
 variation under rotation. Ordinal absolute error measures the distance of the
 expected predicted level from the reference levels, weighted by reference
 probability. Results include slices by kind, category and declared complexity.
+For hard-labeled truth rows, the report gives yes and no recall and their
+mean as `truth_balanced_accuracy`. A context refusal counts as a miss.
+Balanced accuracy is null if either hard label is absent.
 One fixed-temperature calibration fit minimizes NLL on a separate file;
 Lab refuses overlap between those files by group, ID and exact content.
 Record which checkpoint, calibration and evaluation files supplied the result.

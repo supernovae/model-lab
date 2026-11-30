@@ -103,7 +103,11 @@ def test_typed_decisions_use_verified_checkpoint_and_native_serving(
     evaluation_path = tmp_path / "evaluation.jsonl"
     evaluation_path.write_text(
         (tmp_path / "val.jsonl").read_text()
-        + json.dumps(decision(20, state="unknown " * 300))
+        + json.dumps(decision(21, kind="truth", options=["no", "yes"]))
+        + "\n"
+        + json.dumps(
+            decision(20, state="unknown " * 300, kind="truth", options=["yes", "no"])
+        )
         + "\n"
     )
     cli(
@@ -116,9 +120,17 @@ def test_typed_decisions_use_verified_checkpoint_and_native_serving(
         evaluation_path,
     )
     result = json.loads(capsys.readouterr().out)["decisions"]
-    assert result["overall"]["items"] == 4
-    assert result["overall"]["answer_coverage"] == 0.75
+    assert result["overall"]["items"] == 5
+    assert result["overall"]["answer_coverage"] == 0.8
     assert result["items"][-1]["error"] == "context_length_exceeded"
+    assert result["slices"]["kind"]["truth"]["truth_recall"] == {
+        "yes": {"items": 1, "recall": 0.0},
+        "no": {"items": 1, "recall": result["items"][-2]["accuracy"]},
+    }
+    assert (
+        result["overall"]["truth_balanced_accuracy"]
+        == result["items"][-2]["accuracy"] / 2
+    )
     assert result["slices"]["complexity"]["2"]["items"] == 1
     assert set(result["slices"]["kind"]) == {"choice", "ordinal", "truth"}
     loaded = load_run("decisions", settings.logging.root_dir)
@@ -235,3 +247,45 @@ def test_prepare_decisions_mixes_shards_and_rotates_only_training(
     with pytest.raises(SystemExit, match="duplicate training decision ID"):
         cli(monkeypatch, *base, "--train", train, "--output", duplicate)
     assert not duplicate.exists()
+
+
+def test_prepare_decisions_balances_hard_truth_per_category(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("KLAB_WORK_DIR", str(tmp_path / "state"))
+    truth = {"kind": "truth", "options": ["no", "yes"]}
+    train = write_data(
+        tmp_path / "train.jsonl",
+        [
+            decision(1, **truth),
+            decision(2, **truth),
+            decision(3, target=[0, 1], **truth),
+            decision(4, target=[0.3, 0.7], **truth),
+            decision(5),
+        ],
+    )
+    validation = write_data(tmp_path / "val.jsonl", [decision(6)])
+    bundle = tmp_path / "bundle"
+    cli(
+        monkeypatch,
+        "data",
+        "prepare-decisions",
+        "--train",
+        train,
+        "--validation",
+        validation,
+        "--balance-train-truth",
+        "--rotate-train-options",
+        "--output",
+        bundle,
+    )
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["train_truth_balance"] == {
+        "dispatch": {"before": {"yes": 1, "no": 2}, "after": {"yes": 2, "no": 2}}
+    }
+    assert receipt["rows"]["train"] == 5
+    assert receipt["rendered_training_rows"] == 12
+    assert len((bundle / "train.decisions.jsonl").read_text().splitlines()) == 5
+    renders = (bundle / "train.jsonl").read_text().splitlines()
+    assert sum("Bay 3 is open" in line for line in renders) == 4
+    assert sum("Bay 4 is open" in line for line in renders) == 2

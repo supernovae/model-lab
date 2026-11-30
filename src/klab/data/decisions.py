@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import random
+from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -70,16 +71,45 @@ def _samples(
         yield item, order, selected
 
 
-def chat_rows(
-    items: list[Decision], *, loss_mode: str, seed: int, rotate_options: bool = False
+def _balance_truth(
+    samples: list[tuple[Decision, list[int], int]], seed: int
+) -> tuple[list[tuple[Decision, list[int], int]], dict]:
+    buckets = defaultdict(lambda: {"yes": [], "no": []})
+    for sample in samples:
+        item, _, selected = sample
+        if item.kind == "truth" and item.target[selected] == 1:
+            buckets[item.category][item.options[selected].lower()].append(sample)
+    extras = []
+    counts = {}
+    for category, bucket in buckets.items():
+        before = {label: len(rows) for label, rows in bucket.items()}
+        size = max(before.values())
+        if not min(before.values()):
+            raise ValueError(f"truth balancing needs both hard labels in {category!r}")
+        rng = random.Random(canonical_digest([seed, category, "truth-balance"]))
+        for rows in bucket.values():
+            rng.shuffle(rows)
+            extras.extend(rows[index % len(rows)] for index in range(size - len(rows)))
+        counts[category] = {"before": before, "after": {"yes": size, "no": size}}
+    return samples + extras, counts
+
+
+def _render_chat(
+    samples: Iterable[tuple[Decision, list[int], int]],
+    *,
+    loss_mode: str,
+    seed: int,
+    rotate_options: bool = False,
+    shuffle: bool = False,
 ) -> Iterator[dict]:
-    samples: Iterable[tuple[Decision, list[int], int]] = _samples(items, seed)
     if rotate_options:
-        views = [
+        samples = (
             (item, order[offset:] + order[:offset], selected)
             for item, order, selected in samples
             for offset in range(len(order))
-        ]
+        )
+    if rotate_options or shuffle:
+        views = list(samples)
         random.Random(seed).shuffle(views)
         samples = views
     for item, order, selected in samples:
@@ -94,6 +124,7 @@ def build_chat(
     loss_mode: str,
     seed: int,
     rotate_train_options: bool = False,
+    balance_train_truth: bool = False,
 ) -> dict:
     require_disjoint(splits)
     files = {}
@@ -103,19 +134,32 @@ def build_chat(
         files[f"{split}.decisions.jsonl"] = (
             row.model_dump(mode="json") for row in rows
         )
-        if split in {"train", "validation"}:
-            files[f"{split}.jsonl"] = chat_rows(
-                rows,
+        if split == "train" and (rotate_train_options or balance_train_truth):
+            samples = list(_samples(rows, seed))
+            if balance_train_truth:
+                samples, counts = _balance_truth(samples, seed)
+                metadata = {**metadata, "train_truth_balance": counts}
+            metadata = {
+                **metadata,
+                "rendered_training_rows": (
+                    sum(len(order) for _, order, _ in samples)
+                    if rotate_train_options
+                    else len(samples)
+                ),
+            }
+            files["train.jsonl"] = _render_chat(
+                samples,
                 loss_mode=loss_mode,
                 seed=seed,
-                rotate_options=rotate_train_options and split == "train",
+                rotate_options=rotate_train_options,
+                shuffle=balance_train_truth,
+            )
+        elif split in {"train", "validation"}:
+            files[f"{split}.jsonl"] = _render_chat(
+                _samples(rows, seed), loss_mode=loss_mode, seed=seed
             )
     if rotate_train_options:
-        metadata = {
-            **metadata,
-            "train_option_order": "cyclic",
-            "rendered_training_rows": sum(len(row.options) for row in splits["train"]),
-        }
+        metadata = {**metadata, "train_option_order": "cyclic"}
     return publish(
         root,
         files,
@@ -145,6 +189,11 @@ def register_decisions(commands: argparse._SubParsersAction) -> None:
         "--rotate-train-options",
         action="store_true",
         help="Render every cyclic option rotation for training rows",
+    )
+    parser.add_argument(
+        "--balance-train-truth",
+        action="store_true",
+        help="Oversample the minority hard yes/no label within each training category",
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
@@ -191,6 +240,7 @@ def _prepare(args: argparse.Namespace) -> None:
             loss_mode=args.loss_mode,
             seed=args.seed,
             rotate_train_options=args.rotate_train_options,
+            balance_train_truth=args.balance_train_truth,
         )
     except (OSError, ValueError) as error:
         raise SystemExit(f"klab: {error}") from None

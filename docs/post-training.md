@@ -399,6 +399,15 @@ answer, so it appears under each legal label once. Lab shuffles the views
 using the supplied seed and reports their count as `rendered_training_rows`.
 Validation still uses one seeded view per item.
 
+`--balance-train-truth` repeats minority-label examples until hard yes/no
+labels have equal counts within each training category. Every source
+decision stays in the bundle. Soft targets, choice and ordinal rows keep
+their original sampling weight. Each affected category needs examples of
+both hard labels. The receipt stores the counts before and after balancing,
+and the shuffle uses the preparation seed. Combine this option with
+`--rotate-train-options` to shuffle the balanced views and train each
+answer under each possible letter.
+
 For public data already in this form, `klab data import-decisions` uses the
 pinned Hub reader. The declaration supplies an immutable repository revision,
 configuration, allowed categories, a column mapping, an incoming-to-native

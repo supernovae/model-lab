@@ -229,6 +229,26 @@ def _summary(rows: list[dict]) -> dict:
     ordinal = [row["ordinal_mae"] for row in scored if "ordinal_mae" in row]
     if ordinal:
         metrics["ordinal_mae"] = sum(ordinal) / len(ordinal)
+    truth = [row for row in rows if "truth_label" in row]
+    if truth:
+        recall = {}
+        for label in ("yes", "no"):
+            references = [row for row in truth if row["truth_label"] == label]
+            recall[label] = {
+                "items": len(references),
+                "recall": (
+                    sum(row["accuracy"] for row in references) / len(references)
+                    if references
+                    else None
+                ),
+            }
+        metrics["truth_recall"] = recall
+        values = [
+            value["recall"] for value in recall.values() if value["recall"] is not None
+        ]
+        metrics["truth_balanced_accuracy"] = (
+            sum(values) / len(values) if len(values) == 2 else None
+        )
     return metrics
 
 
@@ -293,6 +313,8 @@ def _score_item(readout: DecisionReadout, item: Decision) -> dict:
         "complexity": item.complexity,
         "chance": 1 / size,
     }
+    if item.kind == "truth" and 1 in item.target:
+        row["truth_label"] = item.options[item.target.index(1)].lower()
     try:
         log_probs, _ = readout.log_probs(item, order)
         rotated_log_probs, _ = readout.log_probs(item, rotated)
