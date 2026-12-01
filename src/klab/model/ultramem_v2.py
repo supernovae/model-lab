@@ -216,13 +216,27 @@ def stochastic_round_bf16_indexed(
     seed: int,
     step: int,
     stream_id: int,
+    *,
+    chunk_rows: int = 32_768,
 ) -> Tensor:
     """Round FP32 ``[U, D_v]`` rows to bf16 using per-global-row deterministic SR."""
-    cols = torch.arange(value.shape[-1], device=value.device, dtype=torch.int64)
-    noise = _hash_u16(global_ids, cols, seed, step, stream_id)
-    bits = value.contiguous().view(torch.int32)
-    rounded = (bits + noise) & -(1 << 16)
-    return rounded.view(torch.float32).to(torch.bfloat16)
+    n_rows, width = int(value.shape[0]), int(value.shape[-1])
+    if n_rows == 0:
+        return torch.empty((0, width), dtype=torch.bfloat16, device=value.device)
+    cols = torch.arange(width, device=value.device, dtype=torch.int64)
+    if n_rows <= chunk_rows:
+        noise = _hash_u16(global_ids, cols, seed, step, stream_id)
+        bits = value.contiguous().view(torch.int32)
+        rounded = (bits + noise) & -(1 << 16)
+        return rounded.view(torch.float32).to(torch.bfloat16)
+    out = torch.empty((n_rows, width), dtype=torch.bfloat16, device=value.device)
+    for start in range(0, n_rows, chunk_rows):
+        end = min(start + chunk_rows, n_rows)
+        noise = _hash_u16(global_ids[start:end], cols, seed, step, stream_id)
+        bits = value[start:end].contiguous().view(torch.int32)
+        rounded = (bits + noise) & -(1 << 16)
+        out[start:end] = rounded.view(torch.float32).to(torch.bfloat16)
+    return out
 
 
 def _deterministic_init_rows(
@@ -848,45 +862,64 @@ class UltraMemV2ValuePool(nn.Module):
         if not bool(torch.isfinite(grad_rows).all()):
             self._saw_nonfinite_grad = True
         assert self._dense_grad_bf16 is not None
-        slot_ids = u_ids - 1
         self._dense_grad_draws += 1
-        acc_fp32 = self._dense_grad_bf16[slot_ids].float().add_(grad_rows)
-        self._dense_grad_bf16[slot_ids] = stochastic_round_bf16_indexed(
-            acc_fp32,
-            slot_ids + self.shard_start,
-            0,
-            self.step_count,
-            self._dense_grad_draws,
-        )
+        n_rows = int(u_ids.numel())
+        chunk_rows = 32_768
+        for start in range(0, n_rows, chunk_rows):
+            end = min(start + chunk_rows, n_rows)
+            slot_chunk = u_ids[start:end] - 1
+            acc_fp32 = (
+                self._dense_grad_bf16[slot_chunk].float().add_(grad_rows[start:end])
+            )
+            self._dense_grad_bf16[slot_chunk] = stochastic_round_bf16_indexed(
+                acc_fp32,
+                slot_chunk + self.shard_start,
+                0,
+                self.step_count,
+                self._dense_grad_draws,
+            )
 
     @torch.no_grad()
     def _flush_pending_to_host_fp16(self) -> None:
-        coalesced = self._coalesce_pending()
-        self._pending_grads.clear()
-        if coalesced is None:
+        if not self._pending_grads:
             return
-        u_ids, grad_rows = coalesced
-        if not bool(torch.isfinite(grad_rows).all()):
-            self._saw_nonfinite_grad = True
-            return
+        max_abs = 0.0
+        for _, grad_rows in self._pending_grads:
+            if not bool(torch.isfinite(grad_rows).all()):
+                self._saw_nonfinite_grad = True
+                self._pending_grads.clear()
+                return
+            if grad_rows.numel() > 0:
+                entry_max = float(grad_rows.abs().amax().item())
+                max_abs = max(max_abs, entry_max)
         if self._host_grad_fp16 is None:
-            self._host_grad_fp16 = torch.zeros(
+            self._host_grad_fp16 = torch.empty(
                 (self.local_valid_rows, self.value_dim),
                 dtype=torch.float16,
                 device="cpu",
             )
-        max_abs = float(grad_rows.abs().amax().item()) if grad_rows.numel() > 0 else 0.0
+            self._host_grad_fp16.fill_(0)
         while (
             max_abs * self._host_grad_scale > 8192.0 and self._host_grad_scale > 1e-30
         ):
             self._host_grad_scale *= 0.125
             if self._host_grad_dirty:
                 self._host_grad_fp16.mul_(0.125)
-        slot_cpu = (u_ids - 1).to(device="cpu", dtype=torch.int64)
-        grad_cpu = (grad_rows * self._host_grad_scale).to(
-            device="cpu", dtype=torch.float16
-        )
-        self._host_grad_fp16.index_add_(0, slot_cpu, grad_cpu)
+        chunk_rows = 65_536
+        while self._pending_grads:
+            u_ids, grad_rows = self._pending_grads.pop(0)
+            n = u_ids.numel()
+            for start in range(0, n, chunk_rows):
+                end = min(start + chunk_rows, n)
+                slot_cpu = (u_ids[start:end] - 1).to(device="cpu", dtype=torch.int64)
+                grad_cpu = (
+                    grad_rows[start:end]
+                    .mul(self._host_grad_scale)
+                    .to(dtype=torch.float16)
+                    .to(device="cpu")
+                )
+                self._host_grad_fp16.index_add_(0, slot_cpu, grad_cpu)
+            del u_ids, grad_rows
         self._host_grad_dirty = True
 
     @torch.no_grad()
@@ -986,26 +1019,40 @@ class UltraMemV2ValuePool(nn.Module):
             return
         self._pending_grads.append(recorded)
         if self._host_grad_dirty:
-            if len(self._pending_grads) >= 2:
-                self._flush_pending_to_host_fp16()
+            self._flush_pending_to_host_fp16()
             return
         dense_threshold = max(65_536, self.local_valid_rows // 4)
+        pending_nbytes = sum(
+            (ids.numel() * ids.element_size()) + (g.numel() * g.element_size())
+            for ids, g in self._pending_grads
+        )
         if (
             len(self._pending_grads) >= 2
             and sum(ids.numel() for ids, _ in self._pending_grads) >= dense_threshold
-        ):
+        ) or pending_nbytes >= 1024 * 1024 * 1024:
             dev = self.values.device
             dense_nbytes = self.local_valid_rows * self.value_dim * 2
             use_device_dense = dev.type == "cpu"
             if dev.type in {"xpu", "cuda"}:
-                max_dev_pools = 1 if self.rank == 0 else 2
+                max_dev_pools = (
+                    1 if (self.rank == 0 or dense_nbytes >= 2 * (1024**3)) else 2
+                )
                 backend_mod = getattr(torch, dev.type)
+                projected_bytes = (
+                    backend_mod.memory_allocated(dev) - pending_nbytes + dense_nbytes
+                )
                 use_device_dense = len(
                     _ACTIVE_DEVICE_GRAD_POOLS
-                ) < max_dev_pools and backend_mod.memory_allocated(
-                    dev
-                ) + dense_nbytes <= int(19.5 * (1024**3))
+                ) < max_dev_pools and projected_bytes <= int(26.5 * (1024**3))
             if use_device_dense:
+                self._host_grad_fp16 = None
+                self._host_grad_dirty = False
+                if dev.type in {"xpu", "cuda"}:
+                    backend_mod = getattr(torch, dev.type)
+                    if backend_mod.memory_reserved(dev) - backend_mod.memory_allocated(
+                        dev
+                    ) >= 2 * (1024**3):
+                        backend_mod.empty_cache()
                 self._dense_grad_bf16 = torch.zeros(
                     (self.local_valid_rows, self.value_dim),
                     dtype=torch.bfloat16,
@@ -1013,9 +1060,10 @@ class UltraMemV2ValuePool(nn.Module):
                 )
                 if dev.type != "cpu":
                     _ACTIVE_DEVICE_GRAD_POOLS.add(self._pool_id)
-                for p_ids, p_grads in self._pending_grads:
+                while self._pending_grads:
+                    p_ids, p_grads = self._pending_grads.pop(0)
                     self._fold_into_dense_bf16(p_ids, p_grads)
-                self._pending_grads.clear()
+                    del p_ids, p_grads
             else:
                 self._flush_pending_to_host_fp16()
 
@@ -1040,16 +1088,25 @@ class UltraMemV2ValuePool(nn.Module):
     def has_nonfinite_sparse_grad(self) -> bool:
         if self._saw_nonfinite_grad:
             return True
-        if self._dense_grad_bf16 is not None and not bool(
-            torch.isfinite(self._dense_grad_bf16).all()
-        ):
-            return True
-        if (
-            self._host_grad_fp16 is not None
-            and self._host_grad_dirty
-            and not bool(torch.isfinite(self._host_grad_fp16).all())
-        ):
-            return True
+        chunk_rows = 65_536
+        if self._dense_grad_bf16 is not None:
+            n = self._dense_grad_bf16.shape[0]
+            for start in range(0, n, chunk_rows):
+                if not bool(
+                    torch.isfinite(
+                        self._dense_grad_bf16[start : min(start + chunk_rows, n)]
+                    ).all()
+                ):
+                    return True
+        if self._host_grad_fp16 is not None and self._host_grad_dirty:
+            n = self._host_grad_fp16.shape[0]
+            for start in range(0, n, chunk_rows):
+                if not bool(
+                    torch.isfinite(
+                        self._host_grad_fp16[start : min(start + chunk_rows, n)]
+                    ).all()
+                ):
+                    return True
         for _, grad_rows in self._pending_grads:
             if not bool(torch.isfinite(grad_rows).all()):
                 return True
@@ -1163,20 +1220,30 @@ class UltraMemV2ValuePool(nn.Module):
             return False
         active_ids = active_ids[nonzero]
         grad_rows = grad_rows[nonzero]
-        slot_ids = active_ids - 1
-        row_mean_sq = grad_rows.pow(2).mean(dim=-1)
-        self.row_sum_sq.index_add_(0, slot_ids, row_mean_sq)
-        denom = self.row_sum_sq[slot_ids].sqrt().add_(self.adagrad_eps).unsqueeze(-1)
-        updated_fp32 = (
-            self.values.data[active_ids]
-            .float()
-            .addcdiv_(grad_rows, denom, value=-effective_lr)
-        )
-        global_ids = slot_ids + self.shard_start
-        rounded = stochastic_round_bf16_indexed(
-            updated_fp32, global_ids, seed, update_index, stream_id
-        )
-        self.values.data[active_ids] = rounded
+        n_active = int(active_ids.numel())
+        chunk_rows = 32_768
+        for start in range(0, n_active, chunk_rows):
+            end = min(start + chunk_rows, n_active)
+            act_chunk = active_ids[start:end]
+            slot_chunk = act_chunk - 1
+            g_chunk = grad_rows[start:end]
+            row_mean_sq = g_chunk.pow(2).mean(dim=-1)
+            self.row_sum_sq.index_add_(0, slot_chunk, row_mean_sq)
+            denom = (
+                self.row_sum_sq[slot_chunk].sqrt().add_(self.adagrad_eps).unsqueeze(-1)
+            )
+            updated_fp32 = (
+                self.values.data[act_chunk]
+                .float()
+                .addcdiv_(g_chunk, denom, value=-effective_lr)
+            )
+            self.values.data[act_chunk] = stochastic_round_bf16_indexed(
+                updated_fp32,
+                slot_chunk + self.shard_start,
+                seed,
+                update_index,
+                stream_id,
+            )
         self.values.data[0].zero_()
         return True
 

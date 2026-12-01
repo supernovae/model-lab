@@ -281,7 +281,9 @@ def _seal(
     )
 
 
-def _check_current(probe: dict[str, object], python: Path) -> None:
+def _check_current(
+    probe: dict[str, object], python: Path, *, check_devices: bool = True
+) -> None:
     if Path(sys.executable).resolve() != python.resolve():
         raise ValueError(
             "profile/worker Python differs from running interpreter; execute under selected python"
@@ -306,6 +308,8 @@ def _check_current(probe: dict[str, object], python: Path) -> None:
         raise ValueError(
             "selected interpreter/Torch/device/source identity changed since probe"
         )
+    if not check_devices:
+        return
     # A fresh process without this one's confinement sees the devices as the
     # authorizing probe did.
     devices = _probe(
@@ -344,7 +348,7 @@ def authorize_profile(profile: RuntimeProfile, config: Any) -> RuntimeAuthorizat
             raise ValueError(
                 "runtime profile device name requirement does not match selected device"
             )
-    _check_current(probe, profile.python)
+    _check_current(probe, profile.python, check_devices=False)
     if requirements.bf16 is False and probe.get("bf16_supported") is not False:
         raise ValueError(
             "BF16 unsupported requirement cannot be proven by this runtime"
@@ -398,7 +402,7 @@ def authorize_worker(definition: Any, config: Any) -> RuntimeAuthorization:
     _match(
         config, definition.engine, definition.backend, definition.device_index, probe
     )
-    _check_current(probe, definition.python)
+    _check_current(probe, definition.python, check_devices=False)
     return _seal("worker", definition.model_dump(mode="json"), probe)
 
 

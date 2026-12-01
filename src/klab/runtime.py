@@ -620,6 +620,28 @@ def _probe_runtime(
         )
     if result.get("tested_precision") != precision:
         raise ValueError("runtime probe returned an invalid precision result")
+    expected_features = _expected_probe_features(
+        engine=engine,
+        backend=backend,
+        optimizer=optimizer,
+        checkpointing=checkpointing,
+        activation_offload=activation_offload,
+        attention=attention,
+    )
+    if result.get("tested_features") != expected_features:
+        raise ValueError("runtime probe returned invalid feature evidence")
+    return result
+
+
+def _expected_probe_features(
+    *,
+    engine: str,
+    backend: str,
+    optimizer: str,
+    checkpointing: bool,
+    activation_offload: bool = False,
+    attention: str = "dense",
+) -> list[str]:
     expected_features = ["forward_backward_optimizer", f"optimizer:{optimizer}"]
     if attention == "block_sparse" and (
         engine == "mlx" or (engine == "pytorch" and backend == "rocm")
@@ -629,9 +651,39 @@ def _probe_runtime(
         expected_features.append("activation_checkpointing")
     if activation_offload:
         expected_features.append("activation_offload")
-    if result.get("tested_features") != expected_features:
-        raise ValueError("runtime probe returned invalid feature evidence")
-    return result
+    return expected_features
+
+
+def _reusable_authorized_runtime(
+    authorization: RuntimeAuthorization | None,
+    *,
+    engine: str,
+    backend: str,
+    device_index: int,
+    precision: str,
+    torch_device: str | None,
+    expected_features: list[str],
+) -> RuntimeInfo | None:
+    if authorization is None:
+        return None
+    tested_data = authorization.as_dict().get("tested_runtime")
+    if not isinstance(tested_data, dict):
+        return None
+    try:
+        info = RuntimeInfo.from_dict(tested_data)
+    except KeyError, TypeError, ValueError:
+        return None
+    if (
+        info.engine == engine
+        and info.backend == backend
+        and info.device_index == device_index
+        and info.torch_device == torch_device
+        and info.tested_precisions == (precision,)
+        and info.tested_features == tuple(expected_features)
+        and info.validated_at is not None
+    ):
+        return info
+    return None
 
 
 def _validated_probe_info(
@@ -673,13 +725,37 @@ def _resolved_precision(requested: str) -> str:
     return requested
 
 
-def _validate_mlx_runtime(config: Any) -> RuntimeInfo:
+def _validate_mlx_runtime(
+    config: Any, *, authorization: RuntimeAuthorization | None = None
+) -> RuntimeInfo:
     """Validate semantic support in-process, then probe a fixed tiny native graph."""
     from klab.engines.mlx_policy import validate as validate_mlx
 
     validate_mlx(config)
     runtime = config.runtime
     precision = _resolved_precision(runtime.precision)
+    attention = (
+        "block_sparse"
+        if "block_sparse" in getattr(config, "attention_kinds", ())
+        else "dense"
+    )
+    reused = _reusable_authorized_runtime(
+        authorization,
+        engine="mlx",
+        backend="metal",
+        device_index=runtime.device_index,
+        precision=precision,
+        torch_device=None,
+        expected_features=_expected_probe_features(
+            engine="mlx",
+            backend="metal",
+            optimizer=config.optimizer.name,
+            checkpointing=runtime.memory.activation_checkpointing.enabled,
+            attention=attention,
+        ),
+    )
+    if reused is not None:
+        return reused
     result = _probe_runtime(
         engine="mlx",
         backend="metal",
@@ -687,11 +763,7 @@ def _validate_mlx_runtime(config: Any) -> RuntimeInfo:
         precision=precision,
         optimizer=config.optimizer.name,
         checkpointing=runtime.memory.activation_checkpointing.enabled,
-        attention=(
-            "block_sparse"
-            if "block_sparse" in config.attention_kinds
-            else config.attention.kind
-        ),
+        attention=attention,
     )
     return _validated_probe_info(
         result,
@@ -712,7 +784,7 @@ def validate_runtime(
     require_authorization(config, authorization)
     runtime = config.runtime
     if runtime.engine == "mlx":
-        return _validate_mlx_runtime(config)
+        return _validate_mlx_runtime(config, authorization=authorization)
     if runtime.engine != "pytorch":
         raise ValueError(f"unsupported runtime engine: {runtime.engine}")
     backend = _auto_backend() if runtime.backend == "auto" else runtime.backend
@@ -737,6 +809,30 @@ def validate_runtime(
         raise ValueError(f"fp16 requires a supported GradScaler on {backend}")
     if runtime.memory.activation_offload.enabled and backend == "cpu":
         raise ValueError("activation offload is meaningless on CPU")
+    attention = (
+        "block_sparse"
+        if "block_sparse" in getattr(config, "attention_kinds", ())
+        else "dense"
+    )
+    torch_dev_str = str(torch_device_for(backend, runtime.device_index))
+    reused = _reusable_authorized_runtime(
+        authorization,
+        engine="pytorch",
+        backend=backend,
+        device_index=runtime.device_index,
+        precision=precision,
+        torch_device=torch_dev_str,
+        expected_features=_expected_probe_features(
+            engine="pytorch",
+            backend=backend,
+            optimizer=config.optimizer.name,
+            checkpointing=runtime.memory.activation_checkpointing.enabled,
+            activation_offload=runtime.memory.activation_offload.enabled,
+            attention=attention,
+        ),
+    )
+    if reused is not None:
+        return reused
     result = _probe_runtime(
         engine="pytorch",
         backend=backend,
@@ -745,6 +841,7 @@ def validate_runtime(
         optimizer=config.optimizer.name,
         checkpointing=runtime.memory.activation_checkpointing.enabled,
         activation_offload=runtime.memory.activation_offload.enabled,
+        attention=attention,
     )
     return _validated_probe_info(
         result,
@@ -752,7 +849,7 @@ def validate_runtime(
         backend=backend,
         device_index=runtime.device_index,
         precision=precision,
-        torch_device=str(torch_device_for(backend, runtime.device_index)),
+        torch_device=torch_dev_str,
     )
 
 

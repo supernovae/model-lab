@@ -44,9 +44,12 @@ def _resolve_paths(value: Any, base: Path, key: str | None = None) -> Any:
     return value
 
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
 def _load[T: BaseModel](path: Path, model_type: type[T]) -> T:
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raw = yaml.load(path.read_text(encoding="utf-8"), Loader=_YAML_LOADER)
     except OSError as error:
         raise ValueError(
             f"cannot read config {path}: {error.strerror or error}"
@@ -75,7 +78,7 @@ def load_config(path: Path, *, expected_sha256: str | None = None) -> RunConfig:
                     f"config {path} differs from its authenticated file digest"
                 )
             content = captured.decode("utf-8")
-        raw = yaml.safe_load(content)
+        raw = yaml.load(content, Loader=_YAML_LOADER)
     except OSError as error:
         raise ValueError(
             f"cannot read config {path}: {error.strerror or error}"
