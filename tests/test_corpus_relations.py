@@ -750,3 +750,88 @@ def test_structural_representations_round_trip_and_compare(
     with pytest.raises(ValueError, match="contains a directed cycle"):
         compile_view(**structure, **{**hierarchy, "hierarchy_predicate": "world:cycle"})
     assert lab.json(*command, "--plan")["candidate"] is False
+
+
+def test_reviewed_anchors_reach_relation_compiler(tmp_path, monkeypatch, capsys):
+    from klab.corpus.relation_anchors import anchor_records
+
+    lab = Lab(tmp_path, monkeypatch, capsys)
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    doc = upstream / "reference.txt"
+    doc.write_bytes(
+        b"Reference introduction\r\nA lazy wrapper returns an iterator.\r\n"
+    )
+    declaration = tmp_path / "anchors.json"
+    item = {
+        "path": "reference.txt",
+        "sha256": sha256_file(doc),
+        "claims": [
+            {
+                "quote": "A lazy wrapper returns an iterator.\r\n",
+                "assertion": triple("test:wrapper", "returns", "test:iterator"),
+            },
+            {
+                "quote": "\nA lazy wrapper returns an iterator.\n",
+                "assertion": triple("test:wrapper", "returns", "test:iterator"),
+            },
+        ],
+    }
+    declaration.write_bytes(canonical_json({"documents": [item]}))
+    output = tmp_path / "anchored.jsonl"
+    args = (
+        "corpus",
+        "relations",
+        "anchor",
+        str(declaration),
+        "--source-root",
+        str(upstream),
+        "--output",
+        str(output),
+    )
+    pinned = lab.json(*args)
+    assert lab.json(*args) == pinned
+    assert pinned["max_rows"] == 1
+    assert json.loads(output.read_bytes())["source_id"] == "reference.txt#L2-L2"
+
+    scope = pin(
+        tmp_path,
+        "scope.jsonl",
+        [
+            {"id": name, "family": "test:reference", "split": "train"}
+            for name in ("test:wrapper", "test:iterator")
+        ],
+    )
+    spec = {
+        "scope": scope,
+        "sources": [
+            {
+                **pinned,
+                "id": "reference",
+                "format": "records",
+                "license": "CC0-1.0",
+                "uri": "https://example.com/spec",
+                "origin": "structured",
+            }
+        ],
+        "max_index_bytes": 4 * 1024**2,
+        "max_shard_output_bytes": 1024**2,
+    }
+    relations = tmp_path / "relations.json"
+    relations.write_bytes(canonical_json(spec))
+    index = lab.json("corpus", "relations", "extract", str(relations))
+    config = tmp_path / "compiler.json"
+    config.write_bytes(
+        canonical_json({"target": "triples", "max_sequences": 8, "max_bytes": 4096})
+    )
+    compiled = lab.json("corpus", "relations", "compile", index["key"], str(config))
+    assert "test:iterator" in (Path(compiled["path"]) / "train.jsonl").read_text()
+
+    doc.write_bytes(doc.read_bytes() * 2)
+    with pytest.raises(ValueError, match="digest or size mismatch"):
+        anchor_records(declaration, upstream, output)
+    item["sha256"] = sha256_file(doc)
+    declaration.write_bytes(canonical_json({"documents": [item]}))
+    with pytest.raises(ValueError, match="must match exactly once"):
+        anchor_records(declaration, upstream, output)
+    assert sha256_file(output) == pinned["sha256"]

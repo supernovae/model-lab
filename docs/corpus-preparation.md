@@ -5509,6 +5509,20 @@ outside that contract. Invalid syntax and unresolvable relative prefixes are
 reported against the pinned source. The interpreter version is part of the
 index and Python shard keys. Source modules are parsed without loading them.
 
+### Anchor reviewed claims to source text
+
+`klab corpus relations anchor anchors.json --source-root CHECKOUT --output WORK/assertions.jsonl`
+materializes explicit records from a reviewed mapping. The declaration contains
+`documents`, each with a relative `path`, the file's SHA-256 `sha256`, and
+`claims` containing an exact `quote` and a typed `assertion`. Each quote must
+occur once in the pinned UTF-8 file (CRLF is normalized in both after digest
+verification). The full quote is used to check uniqueness; the line span in
+`source_id` excludes surrounding whitespace. The adapter prints the row count
+and digest for a `records` source. Put the upstream
+revision and rights in that source declaration, and use the ordinary relation
+scope, index and compilers. An anchor proves the evidence is present; a human
+reviews whether it supports the assertion. No source code is imported or run.
+
 ```bash
 klab corpus relations extract relations.json --plan
 klab corpus relations extract relations.json --workers 4
