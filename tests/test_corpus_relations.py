@@ -774,8 +774,14 @@ def test_reviewed_anchors_reach_relation_compiler(tmp_path, monkeypatch, capsys)
     declaration.write_bytes(canonical_json({"documents": [item]}))
     output = tmp_path / "anchored.jsonl"
     args = (
-        "corpus", "relations", "anchor", str(declaration),
-        "--source-root", str(upstream), "--output", str(output),
+        "corpus",
+        "relations",
+        "anchor",
+        str(declaration),
+        "--source-root",
+        str(upstream),
+        "--output",
+        str(output),
     )
     pinned = lab.json(*args)
     assert lab.json(*args) == pinned
@@ -783,7 +789,8 @@ def test_reviewed_anchors_reach_relation_compiler(tmp_path, monkeypatch, capsys)
     assert json.loads(output.read_bytes())["source_id"] == "reference.txt#L2-L2"
 
     scope = pin(
-        tmp_path, "scope.jsonl",
+        tmp_path,
+        "scope.jsonl",
         [
             {"id": name, "family": "test:reference", "split": "train"}
             for name in ("test:wrapper", "test:iterator")
@@ -793,8 +800,11 @@ def test_reviewed_anchors_reach_relation_compiler(tmp_path, monkeypatch, capsys)
         "scope": scope,
         "sources": [
             {
-                **pinned, "id": "reference", "format": "records",
-                "license": "CC0-1.0", "uri": "https://example.com/spec",
+                **pinned,
+                "id": "reference",
+                "format": "records",
+                "license": "CC0-1.0",
+                "uri": "https://example.com/spec",
                 "origin": "structured",
             }
         ],
