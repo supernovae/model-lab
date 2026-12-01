@@ -36,10 +36,11 @@ regression would make you stop or change the intervention.
   a from-scratch comparison, start both arms fresh with paired seeds. Check
   the actual resolved config before relying on either comparison.
 
-First do a short [training qualification](training.md) on the intended
-runtime and data path. Check for an update, a readable checkpoint, and a
-successful resume if you plan to continue the run. Use this to find
-setup failures and measure throughput, not to pick a winner.
+Start with a [smoke run](training.md#smoke-runs) on the intended runtime and
+data path. A disposable pilot with `klab stage CONFIG --through warmup`
+measures real updates, throughput and memory. Check for a readable checkpoint
+and a successful resume if you plan to continue the run. Use the pilot to find
+setup failures, not to pick a winner.
 
 ## 3. Test the behavior at checkpoints
 
@@ -77,9 +78,9 @@ klab try DELTA.yaml --vs BASELINE.yaml
 klab report TRY_ID --json
 ```
 
-Use the exact baseline and candidate checkpoints from the result record when
-doing follow-up scoring; a bare run ID can resolve to newer weights. See
-[Results](results.md). Use [paired sweeps](lab-mode.md#sweeps) to see whether
+For follow-up scoring, take the exact paths from `arms.baseline.checkpoint`
+and `arms.candidate.checkpoint` in the JSON report. A bare run ID can resolve
+to newer weights. See [Results](results.md). Use [paired sweeps](lab-mode.md#sweeps) to see whether
 the result repeats across seeds.
 
 | Result | Next move |
