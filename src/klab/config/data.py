@@ -77,6 +77,9 @@ class DatasetConfig(StrictModel):
     chat_template: str | ChatTemplate = Field(
         default="plain", exclude_if=lambda value: value == "plain"
     )
+    chat_packing: Literal["contiguous", "isolated"] = Field(
+        default="contiguous", exclude_if=lambda value: value == "contiguous"
+    )
     # Optional default system identity injected when a caller omits a system turn.
     default_system_prompt: str | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -145,6 +148,8 @@ class DatasetConfig(StrictModel):
 
     @model_validator(mode="after")
     def validate_source(self) -> DatasetConfig:
+        if self.chat_packing == "isolated" and self.source != "local_chat":
+            raise ValueError("dataset.chat_packing=isolated requires source=local_chat")
         if (
             self.default_system_prompt is not None
             and not self.default_system_prompt.strip()

@@ -483,6 +483,7 @@ def test_isolated_soft_decisions_calibration_and_serving(tmp_path, monkeypatch, 
     data_cfg = DatasetConfig(
         source="local_chat",
         chat_template="chatml",
+        chat_packing="isolated",
         license="CC0-1.0",
         train_path=bundle / "train.jsonl",
         validation_path=bundle / "validation.jsonl",
@@ -512,13 +513,12 @@ def test_isolated_soft_decisions_calibration_and_serving(tmp_path, monkeypatch, 
         max_tokens=8,
         micro_batch_size=2,
         gradient_accumulation=2,
-        isolate_documents=True,
         decision_brier_weight=0.25,
     )
     options["optimizer"]["warmup_steps"] = 0
     settings = RunConfig.model_validate(options)
 
-    # Refusal check: a document exceeding seq_len must fail closed under isolate_documents.
+    # Refusal check: a document exceeding seq_len must fail closed under chat_packing=isolated.
     too_small = settings.model_copy(
         update={
             "dataset": settings.dataset.model_copy(
@@ -527,7 +527,7 @@ def test_isolated_soft_decisions_calibration_and_serving(tmp_path, monkeypatch, 
             "training": settings.training.model_copy(update={"seq_len": 24}),
         }
     )
-    with pytest.raises(ValueError, match="longest isolated document needs"):
+    with pytest.raises(ValueError, match="including EOS"):
         prepare_data(too_small, load_tokenizer(tok_path))
 
     # Context-isolation check (#817): mutating conversation 0 leaves conversation 1's

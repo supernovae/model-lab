@@ -236,15 +236,15 @@ def packing_identity(config: RunConfig) -> dict[str, object]:
         "memory": config.model.memory,
         "memory_table_size": config.model.memory_table_size,
         "memory_ngram_size": config.model.memory_ngram_size,
+        **(
+            {"chat_row_tokens": config.training.seq_len}
+            if config.dataset.chat_packing == "isolated"
+            else {}
+        ),
         # Preference pairs are padded to rows of this many tokens.
         **(
             {"pair_row_tokens": config.training.seq_len}
             if config.dataset.source == "local_preference"
-            else {}
-        ),
-        **(
-            {"isolated_row_tokens": config.training.seq_len}
-            if config.training.isolate_documents
             else {}
         ),
         **(
@@ -654,7 +654,7 @@ def _collect(
     input_file: SourceFile | None = None,
     telemetry: PreparationTelemetry | None = None,
     role_ids_sink: list[np.ndarray] | None = None,
-    isolate_seq_len: int | None = None,
+    chat_row_tokens: int = 0,
     decisions_sink: dict[str, object] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, dict[str, int]]:
     with ExitStack() as packing:
@@ -671,15 +671,9 @@ def _collect(
         eos = tokenizer.token_to_id("<eos>")
         if eos is None:
             raise ValueError("tokenizer has no <eos> special token")
-        pad: int | None = None
-        if isolate_seq_len is not None:
-            if frontier is not None or root is not None:
-                raise ValueError(
-                    "document isolation does not use streaming mixture frontiers"
-                )
-            pad = tokenizer.token_to_id("<pad>")
-            if pad is None:
-                raise ValueError("document isolation requires a <pad> special token")
+        pad = tokenizer.token_to_id("<pad>") if chat_row_tokens else eos
+        if pad is None:
+            raise ValueError("isolated chat packing requires a <pad> token")
         saved = {}
         if frontier is not None:
             assert (
@@ -786,7 +780,6 @@ def _collect(
         encoded_tokens = reused_encoded_tokens = saved.get("encoded_tokens", 0)
         source_digest = _packing_digest(frontier, saved.get("source_hash"))
         started = time.monotonic()
-        longest_isolated = 0
         with progress_phase(
             f"data_{split}_document_iteration_and_collection",
             completed_work=reused_documents,
@@ -799,13 +792,9 @@ def _collect(
             },
         ) as progress:
             while (
-                stats["acquired_documents"] < max_documents and len(values) < max_tokens
+                stats["acquired_documents"] < max_documents
+                and len(values) + chat_row_tokens < max_tokens
             ):
-                if (
-                    isolate_seq_len is not None
-                    and len(values) + isolate_seq_len + 1 > max_tokens
-                ):
-                    break
                 if (
                     checkpoint_io is not None
                     and frontier.writable
@@ -886,18 +875,22 @@ def _collect(
                     raw_ids_for_bytes = encoding.ids
                     encoding_offsets = encoding.offsets
                 encoded_tokens += len(raw_ids_for_bytes)
-                if isolate_seq_len is not None:
-                    assert pad is not None
+                padding = 0
+                if chat_row_tokens:
                     if pad in raw_ids_for_bytes:
                         raise ValueError(
-                            f"{split}: an isolated document contains the <pad> token"
+                            f"{split} chat record {stats['acquired_documents']} "
+                            "contains the <pad> token"
                         )
-                    row_needed = len(raw_ids_for_bytes) + 1
-                    longest_isolated = max(longest_isolated, row_needed)
-                    if row_needed > isolate_seq_len:
-                        continue
+                    required = len(raw_ids_for_bytes) + 1
+                    if required > chat_row_tokens:
+                        raise ValueError(
+                            f"{split} chat record {stats['acquired_documents']} needs "
+                            f"{required} tokens including EOS; training.seq_len "
+                            f"is {chat_row_tokens}"
+                        )
                     selected_count = len(raw_ids_for_bytes)
-                    trailing_pads = isolate_seq_len - row_needed
+                    padding = chat_row_tokens - required
                     doc_sup_selected = (
                         base_supervision[:selected_count]
                         if base_supervision is not None
@@ -909,19 +902,20 @@ def _collect(
                         rendered.loss_mode == "assistant_only"
                         and bool(rendered.supervision_spans)
                     )
-                    selected = [*raw_ids_for_bytes, eos, *([pad] * trailing_pads)]
+                    selected = [*raw_ids_for_bytes, eos, *([pad] * padding)]
                     selected_supervision = [
                         *doc_sup_selected,
                         supervise_eos,
-                        *([False] * trailing_pads),
+                        *([False] * padding),
                     ]
+                    # A flat next-token block also sees the first target of the
+                    # following row. Keep that boundary out of its loss.
                     selected_supervision[0] = False
                 else:
                     remaining = max_tokens - len(values)
                     if remaining <= 1:
                         break
                     selected_count = min(len(raw_ids_for_bytes), remaining - 1)
-                    trailing_pads = 0
                     doc_sup_selected = (
                         base_supervision[:selected_count]
                         if base_supervision is not None
@@ -945,7 +939,7 @@ def _collect(
                             [
                                 *raw_roles[:selected_count],
                                 eos_role,
-                                *([0] * trailing_pads),
+                                *([0] * padding),
                             ],
                             dtype=np.uint8,
                         )
@@ -1007,8 +1001,7 @@ def _collect(
                             )
                         )
                     byte_addresses.append(0)
-                    if trailing_pads:
-                        byte_addresses.extend([0] * trailing_pads)
+                    byte_addresses.extend([0] * padding)
                 values.extend(selected)
                 supervision.extend(selected_supervision)
                 stats["retained_documents"] += 1
@@ -1023,23 +1016,16 @@ def _collect(
                             "retained_tokens": len(values),
                         },
                     )
-            if isolate_seq_len is not None:
-                if longest_isolated > isolate_seq_len:
-                    raise ValueError(
-                        f"{split}: the longest isolated document needs "
-                        f"{longest_isolated} tokens; raise training.seq_len from "
-                        f"{isolate_seq_len} or remove the documents that do not fit"
-                    )
-                if values:
-                    assert pad is not None
-                    values.append(pad)
-                    supervision.append(False)
-                    if byte_addresses is not None:
-                        byte_addresses.append(0)
-                    if role_ids_sink is not None and role_ids_sink:
-                        role_ids_sink.append(np.asarray([0], dtype=np.uint8))
-                    if decisions_sink is not None:
-                        decisions_sink["index"].append(-1)
+            if chat_row_tokens:
+                # The block loader reads one lookahead token for the final row.
+                values.append(pad)
+                supervision.append(False)
+                if byte_addresses is not None:
+                    byte_addresses.append(0)
+                if role_ids_sink is not None and role_ids_sink:
+                    role_ids_sink.append(np.zeros(1, dtype=np.uint8))
+                if decisions_sink is not None:
+                    decisions_sink["index"].append(-1)
             if pending_checkpoint is not None:
                 pending_checkpoint.result()
             if frontier is not None and (
@@ -3675,8 +3661,8 @@ def _prepare_data(
         train_role_chunks: list[np.ndarray] = []
         validation_role_chunks: list[np.ndarray] = []
         collect_roles = config.dataset.source == "local_chat"
-        isolate_seq_len = (
-            config.training.seq_len if config.training.isolate_documents else None
+        chat_row_tokens = (
+            config.training.seq_len if config.dataset.chat_packing == "isolated" else 0
         )
         train_decisions: dict[str, object] | None = (
             {
@@ -3705,7 +3691,7 @@ def _prepare_data(
             tokenizer,
             "train",
             role_ids_sink=train_role_chunks if collect_roles else None,
-            isolate_seq_len=isolate_seq_len,
+            chat_row_tokens=chat_row_tokens,
             decisions_sink=train_decisions,
             **settings,
         )
@@ -3715,7 +3701,7 @@ def _prepare_data(
                 tokenizer,
                 "validation",
                 role_ids_sink=validation_role_chunks if collect_roles else None,
-                isolate_seq_len=isolate_seq_len,
+                chat_row_tokens=chat_row_tokens,
                 decisions_sink=validation_decisions,
                 **settings,
             )
@@ -3804,8 +3790,8 @@ def _prepare_data(
         if min(train_positions, len(validation)) < config.training.seq_len + 1:
             raise ValueError("prepared split lacks a full next-token block")
     mask_enabled = (
-        config.training.isolate_documents
-        or decisions_enabled
+        decisions_enabled
+        or config.dataset.chat_packing == "isolated"
         or config.dataset.source
         in {
             "local_token_mixture",

@@ -1256,14 +1256,14 @@ def _train_impl(
                 "prepared with loss_mode='decision_kl'"
             )
         isolated_pad_id: int | None = None
-        if config.training.isolate_documents:
+        if config.dataset.chat_packing == "isolated":
             isolated_pad_id = load_tokenizer(
                 artifact_source / "tokenizer.json"
                 if artifact_source
                 else config.tokenizer.path
             ).token_to_id("<pad>")
             if isolated_pad_id is None:
-                raise ValueError("training.isolate_documents requires a <pad> token")
+                raise ValueError("isolated chat packing requires a <pad> token")
         dataset = TokenBlockDataset(
             train_ids,
             config.training.seq_len,

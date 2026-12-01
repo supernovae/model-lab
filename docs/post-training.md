@@ -405,15 +405,21 @@ Point a `local_chat` run with `chat_template: chatml` at the bundle's
 full reference probability vector over the `2..26` legal options in FP32, so
 training and validation minimize exact `K`-way cross-entropy (plus optional
 `training.decision_brier_weight` multiclass Brier loss) instead of sampling a
-single hard draw over the full vocabulary. Set `training.isolate_documents: true`
-to pad each rendered conversation to `training.seq_len` so every example starts
-at position zero and causal attention never crosses conversation boundaries; a
-conversation that exceeds `training.seq_len` is refused.
+single hard draw over the full vocabulary.
 For `assistant_only` and `all_tokens`, one seeded draw per reference
 distribution supplies a hard training target, while the original distributions
 remain in the decision JSONL for evaluation.
 Each choice order is seeded independently of the sampled outcome. Lab checks
 that groups, IDs and exact decision inputs do not cross splits.
+
+For independent questions, set `dataset.chat_packing: isolated` to give each
+conversation its own training and validation row. All turns in the same
+conversation can attend to their history. Choose `training.seq_len` large
+enough to fit the longest rendered conversation including EOS. Lab rejects
+longer records and masks padding and transitions between rows. Keep the
+default `contiguous` as a denser comparison, and compare standalone decision
+scores at the same supervised-target budget. Padding uses prepared storage and
+counts toward the dataset split's token cap.
 
 Repeat `--train` to combine shards. When combining shards, the receipt records
 their SHA-256 digests in input order and hashes that ordered list as the
