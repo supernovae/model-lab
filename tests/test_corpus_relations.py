@@ -770,7 +770,11 @@ def test_reviewed_anchors_reach_relation_compiler(tmp_path, monkeypatch, capsys)
             {
                 "quote": "A lazy wrapper returns an iterator.\r\n",
                 "assertion": triple("test:wrapper", "returns", "test:iterator"),
-            }
+            },
+            {
+                "quote": "\nA lazy wrapper returns an iterator.\n",
+                "assertion": triple("test:wrapper", "returns", "test:iterator"),
+            },
         ],
     }
     declaration.write_bytes(canonical_json({"documents": [item]}))

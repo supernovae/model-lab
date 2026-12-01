@@ -65,15 +65,18 @@ def anchor_records(declaration: Path, source_root: Path, output: Path) -> dict:
         ]
         for claim in doc.claims:
             quote = claim.quote.replace("\r\n", "\n")
-            if not quote.strip():
+            evidence = quote.strip()
+            if not evidence:
                 raise ValueError(f"anchor quote must contain text: {doc.path}")
             index = content.find(quote)
             if index < 0 or content.find(quote, index + 1) >= 0:
                 raise ValueError(
                     f"anchor must match exactly once: {doc.path}: {claim.quote!r}"
                 )
-            start = bisect_right(line_starts, index)
-            end = bisect_right(line_starts, index + len(quote) - 1)
+            # Match the full quote, but leave boundary whitespace out of the span.
+            evidence_index = index + len(quote) - len(quote.lstrip())
+            start = bisect_right(line_starts, evidence_index)
+            end = bisect_right(line_starts, evidence_index + len(evidence) - 1)
             rows.add(
                 canonical_json(
                     {
