@@ -197,3 +197,25 @@ def test_flex_attention_matches_sdpa_forward_and_backward_on_xpu() -> None:
         results.append((output, inputs.grad))
     torch.testing.assert_close(results[1][0], results[0][0], atol=3e-2, rtol=3e-2)
     torch.testing.assert_close(results[1][1], results[0][1], atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.xpu
+def test_flex_gqa_variable_length_inference_matches_sdpa_on_xpu() -> None:
+    """Variable-length GQA evaluation prompts must not trigger FlexAttention tile errors."""
+    torch.manual_seed(11)
+    device = torch.device("xpu", 0)
+    sdpa = (
+        DenseAttention(256, 16, 512, 10_000.0, num_kv_heads=4, implementation="sdpa")
+        .to(device, dtype=torch.bfloat16)
+        .eval()
+    )
+    flex = (
+        DenseAttention(256, 16, 512, 10_000.0, num_kv_heads=4, implementation="flex")
+        .to(device, dtype=torch.bfloat16)
+        .eval()
+    )
+    flex.load_state_dict(sdpa.state_dict())
+    with torch.inference_mode():
+        for length in (19, 97, 257):
+            prompt = torch.randn(1, length, 256, device=device, dtype=torch.bfloat16)
+            torch.testing.assert_close(flex(prompt), sdpa(prompt), atol=1e-3, rtol=1e-3)
