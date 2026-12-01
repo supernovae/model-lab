@@ -5522,6 +5522,15 @@ revision and rights in that source declaration, and use the ordinary relation
 scope, index and compilers. An anchor proves the evidence is present; a human
 reviews whether it supports the assertion. No source code is imported or run.
 
+`klab corpus relations python-lessons DECLARATION --output PAIRS.jsonl`
+is a bounded executable lesson qualifier for pinned explicit Python
+assertions. A declaration includes the usual pin and cases of one supported
+operation, with bounded integer inputs and an alternative input. Each pair
+has the same measured outcomes in conventional and worked-lesson renderings,
+plus reviewed spans and assertion digests in sidecar fields. The compiler
+does not execute user-authored Python or claim that changes to input literals
+provide independent program shapes.
+
 ```bash
 klab corpus relations extract relations.json --plan
 klab corpus relations extract relations.json --workers 4

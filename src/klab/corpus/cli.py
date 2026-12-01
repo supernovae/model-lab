@@ -314,6 +314,10 @@ def _run(args: argparse.Namespace) -> None:
             from klab.corpus.relation_anchors import anchor_records
 
             result = anchor_records(args.declaration, args.source_root, args.output)
+        elif args.relation_command == "python-lessons":
+            from klab.corpus.python_lessons import compile_lessons
+
+            result = compile_lessons(args.declaration, args.output)
         elif args.relation_command == "extract":
             result = extract_relations(root, args.declaration, plan_only=args.plan)
         elif args.relation_command == "compile":
@@ -1350,6 +1354,12 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     anchor.add_argument("--source-root", type=Path, required=True)
     anchor.add_argument("--output", type=Path, required=True)
     anchor.set_defaults(handler=_handle, work_dir=None)
+    lessons = relation_sub.add_parser(
+        "python-lessons", help="Compile paired, executable Python semantic examples"
+    )
+    lessons.add_argument("declaration", type=Path)
+    lessons.add_argument("--output", type=Path, required=True)
+    lessons.set_defaults(handler=_handle, work_dir=None)
     extract = relation_sub.add_parser(
         "extract", help="Build an index from pinned source shards"
     )
