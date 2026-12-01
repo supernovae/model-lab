@@ -310,7 +310,11 @@ def _run(args: argparse.Namespace) -> None:
         from klab.corpus.relation_compile import CompileRelations, compile_relations
         from klab.corpus.relations import extract_relations, inspect_relations
 
-        if args.relation_command == "extract":
+        if args.relation_command == "anchor":
+            from klab.corpus.relation_anchors import anchor_records
+
+            result = anchor_records(args.declaration, args.source_root, args.output)
+        elif args.relation_command == "extract":
             result = extract_relations(root, args.declaration, plan_only=args.plan)
         elif args.relation_command == "compile":
             options = CompileRelations.model_validate_json(args.options.read_bytes())
@@ -1339,6 +1343,12 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "relations", help="Extract, compile and inspect typed assertions"
     )
     relation_sub = relations.add_subparsers(dest="relation_command", required=True)
+    anchor = relation_sub.add_parser(
+        "anchor", help="Materialize reviewed assertions from pinned source anchors"
+    )
+    anchor.add_argument("declaration", type=Path)
+    anchor.add_argument("--source-root", type=Path, required=True)
+    anchor.add_argument("--output", type=Path, required=True)
     extract = relation_sub.add_parser(
         "extract", help="Build an index from pinned source shards"
     )
@@ -1373,7 +1383,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     comparisons.add_argument("key", nargs="?", metavar="KEY")
     comparisons.add_argument("--limit", type=int)
     comparisons.add_argument("--after")
-    for command in (extract, compile_command, inspect, comparison, comparisons):
+    for command in (anchor, extract, compile_command, inspect, comparison, comparisons):
         command.add_argument("--work-dir", type=Path)
         command.add_argument(
             "--cold",
