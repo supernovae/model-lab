@@ -102,7 +102,10 @@ class DenseAttention(nn.Module):
         gqa = self.num_kv_heads != self.num_heads
         if self.window_size is not None and length > self.window_size:
             output = self._windowed(query, key, value)
-        elif self.implementation == "flex":
+        elif self.implementation == "flex" and (
+            x.device.type == "cpu"
+            or (self.training and torch.is_grad_enabled() and length % 128 == 0)
+        ):
             if self._flex_mask is None or self._flex_mask.shape[-1] != length:
                 self.reserve_flex_mask(length, x.device)
             # Inductor cannot compile flex attention for the CPU, which is where a
@@ -111,7 +114,7 @@ class DenseAttention(nn.Module):
             output = attend(
                 query, key, value, block_mask=self._flex_mask, enable_gqa=gqa
             )
-        elif self.implementation == "sdpa":
+        elif self.implementation in {"sdpa", "flex"}:
             output = functional.scaled_dot_product_attention(
                 query, key, value, dropout_p=0.0, is_causal=True, enable_gqa=gqa
             )
@@ -139,7 +142,7 @@ class DenseAttention(nn.Module):
         self, query: Tensor, key: Tensor, value: Tensor, allowed: Tensor
     ) -> Tensor:
         """Attend ``query`` to ``key``/``value`` where ``allowed[query, key]``."""
-        if self.implementation == "sdpa":
+        if self.implementation in {"sdpa", "flex"}:
             return functional.scaled_dot_product_attention(
                 query,
                 key,
