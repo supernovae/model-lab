@@ -654,31 +654,87 @@ def _expected_probe_features(
     return expected_features
 
 
-def _reusable_authorized_runtime(
-    authorization: RuntimeAuthorization | None,
+def _probe_request_dict(
     *,
     engine: str,
     backend: str,
     device_index: int,
     precision: str,
+    optimizer: str,
+    checkpointing: bool,
+    activation_offload: bool = False,
+    attention: str = "dense",
+) -> dict[str, object]:
+    return {
+        "engine": engine,
+        "backend": backend,
+        "device_index": device_index,
+        "precision": precision,
+        "optimizer": optimizer,
+        "checkpointing": checkpointing,
+        "activation_offload": activation_offload,
+        "attention": attention,
+    }
+
+
+def probe_request_for_config(config: Any) -> dict[str, object]:
+    """Build the exact probe parameter dict that :func:`validate_runtime` uses."""
+    runtime = config.runtime
+    precision = _resolved_precision(runtime.precision)
+    if runtime.engine == "mlx":
+        attention = (
+            "block_sparse"
+            if "block_sparse" in getattr(config, "attention_kinds", ())
+            else "dense"
+        )
+        return _probe_request_dict(
+            engine="mlx",
+            backend="metal",
+            device_index=runtime.device_index,
+            precision=precision,
+            optimizer=config.optimizer.name,
+            checkpointing=runtime.memory.activation_checkpointing.enabled,
+            activation_offload=False,
+            attention=attention,
+        )
+    backend = _auto_backend() if runtime.backend == "auto" else runtime.backend
+    return _probe_request_dict(
+        engine="pytorch",
+        backend=backend,
+        device_index=runtime.device_index,
+        precision=precision,
+        optimizer=config.optimizer.name,
+        checkpointing=runtime.memory.activation_checkpointing.enabled,
+        activation_offload=runtime.memory.activation_offload.enabled,
+        attention="dense",
+    )
+
+
+def _reusable_authorized_runtime(
+    authorization: RuntimeAuthorization | None,
+    *,
+    probe_request: Mapping[str, object],
     torch_device: str | None,
     expected_features: list[str],
 ) -> RuntimeInfo | None:
     if authorization is None:
         return None
-    tested_data = authorization.as_dict().get("tested_runtime")
-    if not isinstance(tested_data, dict):
+    cached = authorization.tested_probe()
+    if cached is None:
+        return None
+    saved_request, tested_data = cached
+    if saved_request != dict(probe_request) or not isinstance(tested_data, dict):
         return None
     try:
         info = RuntimeInfo.from_dict(tested_data)
     except KeyError, TypeError, ValueError:
         return None
     if (
-        info.engine == engine
-        and info.backend == backend
-        and info.device_index == device_index
+        info.engine == probe_request["engine"]
+        and info.backend == probe_request["backend"]
+        and info.device_index == probe_request["device_index"]
         and info.torch_device == torch_device
-        and info.tested_precisions == (precision,)
+        and info.tested_precisions == (probe_request["precision"],)
         and info.tested_features == tuple(expected_features)
         and info.validated_at is not None
     ):
@@ -739,12 +795,19 @@ def _validate_mlx_runtime(
         if "block_sparse" in getattr(config, "attention_kinds", ())
         else "dense"
     )
-    reused = _reusable_authorized_runtime(
-        authorization,
+    probe_request = _probe_request_dict(
         engine="mlx",
         backend="metal",
         device_index=runtime.device_index,
         precision=precision,
+        optimizer=config.optimizer.name,
+        checkpointing=runtime.memory.activation_checkpointing.enabled,
+        activation_offload=False,
+        attention=attention,
+    )
+    reused = _reusable_authorized_runtime(
+        authorization,
+        probe_request=probe_request,
         torch_device=None,
         expected_features=_expected_probe_features(
             engine="mlx",
@@ -809,18 +872,20 @@ def validate_runtime(
         raise ValueError(f"fp16 requires a supported GradScaler on {backend}")
     if runtime.memory.activation_offload.enabled and backend == "cpu":
         raise ValueError("activation offload is meaningless on CPU")
-    attention = (
-        "block_sparse"
-        if "block_sparse" in getattr(config, "attention_kinds", ())
-        else "dense"
-    )
     torch_dev_str = str(torch_device_for(backend, runtime.device_index))
-    reused = _reusable_authorized_runtime(
-        authorization,
+    probe_request = _probe_request_dict(
         engine="pytorch",
         backend=backend,
         device_index=runtime.device_index,
         precision=precision,
+        optimizer=config.optimizer.name,
+        checkpointing=runtime.memory.activation_checkpointing.enabled,
+        activation_offload=runtime.memory.activation_offload.enabled,
+        attention="dense",
+    )
+    reused = _reusable_authorized_runtime(
+        authorization,
+        probe_request=probe_request,
         torch_device=torch_dev_str,
         expected_features=_expected_probe_features(
             engine="pytorch",
@@ -828,7 +893,6 @@ def validate_runtime(
             optimizer=config.optimizer.name,
             checkpointing=runtime.memory.activation_checkpointing.enabled,
             activation_offload=runtime.memory.activation_offload.enabled,
-            attention=attention,
         ),
     )
     if reused is not None:
@@ -841,7 +905,6 @@ def validate_runtime(
         optimizer=config.optimizer.name,
         checkpointing=runtime.memory.activation_checkpointing.enabled,
         activation_offload=runtime.memory.activation_offload.enabled,
-        attention=attention,
     )
     return _validated_probe_info(
         result,

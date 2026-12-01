@@ -46,6 +46,25 @@ def current_ultramem_shard() -> tuple[int, int, bool]:
     return _SHARD_CONTEXT.get()
 
 
+_DEVICE_MEMORY_FRACTIONS: dict[tuple[str, int], float] = {}
+
+
+def record_device_memory_fraction(
+    device_type: str, device_index: int | None, fraction: float
+) -> None:
+    """Record the per-process allocator cap fraction applied to an accelerator."""
+    idx = 0 if device_index is None else int(device_index)
+    _DEVICE_MEMORY_FRACTIONS[(device_type, idx)] = float(fraction)
+
+
+def device_memory_fraction(
+    device_type: str, device_index: int | None, *, default: float = 0.90
+) -> float:
+    """Return the configured allocator cap fraction for ``(device_type, idx)``."""
+    idx = 0 if device_index is None else int(device_index)
+    return _DEVICE_MEMORY_FRACTIONS.get((device_type, idx), default)
+
+
 class UltraMemV2Params(BaseModel):
     """Strict parameters for the ``ffn.ultramem_v2`` Product-Key Memory block."""
 

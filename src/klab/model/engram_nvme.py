@@ -886,16 +886,9 @@ class TieredNVMeEngramStore:
         usable_bytes = max(bytes_per_slot, budget_bytes - self.bitmap_bytes)
         self.max_hot_rows = min(self.total_rows, max(1, usable_bytes // bytes_per_slot))
 
-        self.cache_weights = torch.empty(
+        self.cache_weights = torch.zeros(
             (self.max_hot_rows, self.memory_dim), dtype=torch.bfloat16
         )
-        # Fault physical pages at store creation when the cache is multi-GiB so
-        # MemoryMonitor's post-step-1 host baseline measures steady-state RSS
-        # rather than mistaking normal hot-cache warm-up for host memory spill.
-        if self.max_hot_rows * self.memory_dim * 2 >= 256 * 1024 * 1024:
-            self.cache_weights.fill_(0)
-        else:
-            self.cache_weights.zero_()
         self.cache_row_sum_sq = torch.full(
             (self.max_hot_rows,), self.adagrad_init, dtype=torch.float32
         )
