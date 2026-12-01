@@ -395,11 +395,29 @@ def pilot_config(
             terminal_step=steps,
             terminal_targets=payload["training"]["max_tokens"],
         )
-    payload["optimizer"]["warmup_steps"] = min(config.optimizer.warmup_steps, steps - 1)
+    warmup = min(config.optimizer.warmup_steps, steps - 1)
+    payload["optimizer"]["warmup_steps"] = warmup
     if payload["optimizer"].get("decay_steps") is not None:
         payload["optimizer"]["decay_steps"] = min(
             payload["optimizer"]["decay_steps"], steps
         )
+    if payload["training"].get("stable_steps"):
+        max_stable = (
+            max(0, steps - warmup - 1)
+            if payload["optimizer"].get("lr_schedule", "cosine") == "cosine"
+            else max(0, steps - warmup)
+        )
+        payload["training"]["stable_steps"] = min(
+            payload["training"]["stable_steps"], max_stable
+        )
+    if payload["optimizer"].get("wsd_decay_steps") is not None:
+        remaining = steps - warmup - payload["training"].get("stable_steps", 0)
+        if remaining > 0:
+            payload["optimizer"]["wsd_decay_steps"] = min(
+                payload["optimizer"]["wsd_decay_steps"], remaining
+            )
+        else:
+            payload["optimizer"].pop("wsd_decay_steps", None)
     payload["logging"]["root_dir"] = str(root / "pilots" / purpose)
     # The pilot verifies one timing and gradient row per update.
     payload["logging"]["every_steps"] = 1

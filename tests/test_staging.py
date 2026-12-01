@@ -132,6 +132,29 @@ def test_pilot_retention_is_isolated_from_full_run(
     assert RunConfig.model_validate(original) == config
 
 
+@pytest.mark.parametrize("lr_schedule", ["wsd", "cosine"])
+def test_pilot_config_clamps_wsd_and_stable_steps(
+    tmp_path: Path, lr_schedule: str
+) -> None:
+    config = _config(tmp_path, retention=False)
+    payload = config.model_dump(mode="json")
+    payload["training"].update(
+        max_steps=100,
+        max_tokens=100
+        * payload["training"]["micro_batch_size"]
+        * payload["training"]["gradient_accumulation"]
+        * payload["training"]["seq_len"],
+        stable_steps=70,
+    )
+    payload["optimizer"].update(lr_schedule=lr_schedule, warmup_steps=10)
+    if lr_schedule == "wsd":
+        payload["optimizer"]["wsd_decay_steps"] = 20
+    wsd_cfg = RunConfig.model_validate(payload)
+    for purpose in ("smoke", "warmup"):
+        pilot = staging_module.pilot_config(wsd_cfg, purpose, tmp_path / "stage")
+        assert pilot.training.max_steps == getattr(wsd_cfg.staging, f"{purpose}_steps")
+
+
 def test_warmup_pilots_are_isolated_and_bundle_is_self_contained(
     tmp_path: Path,
 ) -> None:
