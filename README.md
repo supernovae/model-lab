@@ -11,6 +11,7 @@
 <p align="center">
   <a href="docs/build.md">Build a model</a> ·
   <a href="docs/lab-mode.md">Test a change</a> ·
+  <a href="docs/researching-with-model-lab.md">Research guide</a> ·
   <a href="#supported-features-matrix">Supported features</a> ·
   <a href="docs/README.md">All guides</a>
 </p>
