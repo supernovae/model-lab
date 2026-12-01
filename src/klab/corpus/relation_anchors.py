@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -55,15 +56,24 @@ def anchor_records(declaration: Path, source_root: Path, output: Path) -> dict:
             raw = stream.read(MAX_SOURCE_BYTES + 1)
         if len(raw) > MAX_SOURCE_BYTES or sha256(raw).hexdigest() != doc.sha256:
             raise ValueError(f"anchor source digest or size mismatch: {doc.path}")
-        content = raw.decode("utf-8").replace("\r\n", "\n")
+        try:
+            content = raw.decode("utf-8").replace("\r\n", "\n")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"anchor source is not UTF-8: {doc.path}") from error
+        line_starts = [0] + [
+            offset + 1 for offset, char in enumerate(content) if char == "\n"
+        ]
         for claim in doc.claims:
-            index = content.find(claim.quote)
-            if index < 0 or content.find(claim.quote, index + 1) >= 0:
+            quote = claim.quote.replace("\r\n", "\n")
+            if not quote.strip():
+                raise ValueError(f"anchor quote must contain text: {doc.path}")
+            index = content.find(quote)
+            if index < 0 or content.find(quote, index + 1) >= 0:
                 raise ValueError(
                     f"anchor must match exactly once: {doc.path}: {claim.quote!r}"
                 )
-            start = content.count("\n", 0, index) + 1
-            end = start + claim.quote.count("\n")
+            start = bisect_right(line_starts, index)
+            end = bisect_right(line_starts, index + len(quote) - 1)
             rows.add(
                 canonical_json(
                     {

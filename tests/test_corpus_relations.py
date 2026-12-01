@@ -759,14 +759,14 @@ def test_reviewed_anchors_reach_relation_compiler(tmp_path, monkeypatch, capsys)
     upstream = tmp_path / "upstream"
     upstream.mkdir()
     doc = upstream / "reference.txt"
-    doc.write_bytes(b"Reference introduction\nA lazy wrapper returns an iterator.\n")
+    doc.write_bytes(b"Reference introduction\r\nA lazy wrapper returns an iterator.\r\n")
     declaration = tmp_path / "anchors.json"
     item = {
         "path": "reference.txt",
         "sha256": sha256_file(doc),
         "claims": [
             {
-                "quote": "A lazy wrapper returns an iterator.",
+                "quote": "A lazy wrapper returns an iterator.\r\n",
                 "assertion": triple("test:wrapper", "returns", "test:iterator"),
             }
         ],

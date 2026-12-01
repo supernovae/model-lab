@@ -1349,6 +1349,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     anchor.add_argument("declaration", type=Path)
     anchor.add_argument("--source-root", type=Path, required=True)
     anchor.add_argument("--output", type=Path, required=True)
+    anchor.set_defaults(handler=_handle, work_dir=None)
     extract = relation_sub.add_parser(
         "extract", help="Build an index from pinned source shards"
     )
@@ -1383,7 +1384,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     comparisons.add_argument("key", nargs="?", metavar="KEY")
     comparisons.add_argument("--limit", type=int)
     comparisons.add_argument("--after")
-    for command in (anchor, extract, compile_command, inspect, comparison, comparisons):
+    for command in (extract, compile_command, inspect, comparison, comparisons):
         command.add_argument("--work-dir", type=Path)
         command.add_argument(
             "--cold",

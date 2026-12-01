@@ -5515,7 +5515,7 @@ index and Python shard keys. Source modules are parsed without loading them.
 materializes explicit records from a reviewed mapping. The declaration contains
 `documents`, each with a relative `path`, the file's SHA-256 `sha256`, and
 `claims` containing an exact `quote` and a typed `assertion`. Each quote must
-occur once in the pinned UTF-8 file (CRLF is normalized after digest
+occur once in the pinned UTF-8 file (CRLF is normalized in both after digest
 verification). The adapter keeps the source path and line span in `source_id`
 and prints the row count and digest for a `records` source. Put the upstream
 revision and rights in that source declaration, and use the ordinary relation
