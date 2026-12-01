@@ -234,6 +234,7 @@ def _convert_grouped(
     selected = []
     seen = set()
     categories = set(declaration.allowed_categories)
+    wildcard_category = "*" in categories
     for row in itertools.islice(rows, declaration.max_source_rows):
         counts["source_rows"] += 1
         paired = isinstance(columns, PairedTruthColumns)
@@ -245,7 +246,7 @@ def _convert_grouped(
                 if columns.category
                 else declaration.decision_source.config
             )
-        if category not in categories:
+        if not wildcard_category and category not in categories:
             counts["category_excluded"] += 1
             continue
         records = (
