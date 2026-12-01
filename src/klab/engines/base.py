@@ -38,6 +38,8 @@ class Microbatch:
     rho1_keep_fraction: float | None = None
     rho1_min_weight: float | None = None
     role_ids: np.ndarray | None = None
+    decision_targets: np.ndarray | None = None
+    decision_option_tokens: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)

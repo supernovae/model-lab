@@ -36,6 +36,7 @@ from klab.engines.multi_device import (
 from klab.engines.output_head import (
     chunked_output_head_cross_entropy,
     chunked_output_head_token_losses,
+    decision_readout_loss,
 )
 from klab.engines.sharded import ShardGroup
 from klab.evaluation.positions import PositionLoss
@@ -541,19 +542,20 @@ def evaluate_batches(
                 if observer is not None and (
                     objective is not None
                     or config.runtime.output_head_chunk_tokens is not None
+                    or batch.decision_targets is not None
                 ):
                     raise ValueError(
                         "evaluation.gradient_bottleneck needs the full logits: "
-                        "unset runtime.output_head_chunk_tokens and the "
-                        "custom training objective"
+                        "unset runtime.output_head_chunk_tokens, decision_kl, and "
+                        "the custom training objective"
                     )
+                targets_in_batch = int(np.count_nonzero(batch.targets != -100))
                 if objective is not None:
                     if positions is not None:
                         positions.unavailable = (
                             "the training objective scores whole batches, "
                             "not single targets"
                         )
-                    targets_in_batch = int(np.count_nonzero(batch.targets != -100))
                     with (
                         engram_prefetch_context(bundle)
                         if bundle is not None
@@ -574,16 +576,40 @@ def evaluate_batches(
                     if batch.role_ids is None
                     else torch.from_numpy(batch.role_ids).to(device)
                 )
+                position_mask, _ = microbatch_position_mask(
+                    batch, device, targets_in_batch
+                )
                 with (
                     engram_prefetch_context(bundle)
                     if bundle is not None
                     else nullcontext()
                 ):
-                    if config.runtime.output_head_chunk_tokens is not None:
+                    if batch.decision_targets is not None:
+                        assert batch.decision_option_tokens is not None
                         hidden, _ = model.forward_with_aux(
                             x,
                             byte_addresses=addresses,
                             return_hidden=True,
+                            position_mask=position_mask,
+                            role_ids=role_ids,
+                        )
+                        loss = decision_readout_loss(
+                            hidden,
+                            y,
+                            model.output.weight,
+                            batch.decision_option_tokens,
+                            batch.decision_targets,
+                            lambda: precision_context(config, device),
+                            brier_weight=0.0,
+                            weighted=False,
+                            per_position=positions is not None,
+                        )
+                    elif config.runtime.output_head_chunk_tokens is not None:
+                        hidden, _ = model.forward_with_aux(
+                            x,
+                            byte_addresses=addresses,
+                            return_hidden=True,
+                            position_mask=position_mask,
                             role_ids=role_ids,
                         )
                         head = (
@@ -600,7 +626,10 @@ def evaluate_batches(
                         )
                     else:
                         logits = model.forward_with_aux(
-                            x, byte_addresses=addresses, role_ids=role_ids
+                            x,
+                            byte_addresses=addresses,
+                            position_mask=position_mask,
+                            role_ids=role_ids,
                         )[0]
                         if observer is not None:
                             observer(logits, y)
@@ -614,7 +643,7 @@ def evaluate_batches(
                     positions.add(loss.view_as(y), y)
                     loss = loss.sum()
                 total_loss += float(loss)
-                total_targets += int(np.count_nonzero(batch.targets != -100))
+                total_targets += targets_in_batch
                 count += 1
     finally:
         if prefetcher is not None:
@@ -981,13 +1010,26 @@ class PyTorchEngine:
                             activation_checkpointing=config.runtime.memory.activation_checkpointing.enabled,
                             diagnostics=config.logging.architecture_diagnostics,
                             return_hidden=config.runtime.compile_output_head_loss
-                            or head_chunk is not None,
+                            or head_chunk is not None
+                            or batch.decision_targets is not None,
                             position_mask=position_mask,
                             role_ids=role_ids,
                         )
                     diagnostics = architecture_metrics(model)
                     monitor.sample("forward")
-                    if config.runtime.compile_output_head_loss:
+                    if batch.decision_targets is not None:
+                        assert batch.decision_option_tokens is not None
+                        ce_sum = decision_readout_loss(
+                            logits,
+                            y,
+                            model.output.weight,
+                            batch.decision_option_tokens,
+                            batch.decision_targets,
+                            lambda: precision_context(config, device),
+                            brier_weight=config.training.decision_brier_weight,
+                            weighted=True,
+                        )
+                    elif config.runtime.compile_output_head_loss:
                         ce_sum = self._compiled_output_head_loss(
                             logits, y, model.output.weight
                         )
@@ -1187,13 +1229,26 @@ class PyTorchEngine:
                                 activation_checkpointing=config.runtime.memory.activation_checkpointing.enabled,
                                 diagnostics=config.logging.architecture_diagnostics,
                                 return_hidden=config.runtime.compile_output_head_loss
-                                or head_chunk is not None,
+                                or head_chunk is not None
+                                or batch.decision_targets is not None,
                                 position_mask=position_mask,
                                 role_ids=role_ids,
                             )
                         diagnostics = architecture_metrics(model)
                         monitor.sample("forward")
-                        if batch.loss_weights is not None:
+                        if batch.decision_targets is not None:
+                            assert batch.decision_option_tokens is not None
+                            ce_sum = decision_readout_loss(
+                                logits,
+                                y,
+                                model.output.weight,
+                                batch.decision_option_tokens,
+                                batch.decision_targets,
+                                lambda: precision_context(config, device),
+                                brier_weight=config.training.decision_brier_weight,
+                                weighted=True,
+                            )
+                        elif batch.loss_weights is not None:
                             from klab.engines.output_head import (
                                 chunked_output_head_weighted_cross_entropy,
                                 weighted_cross_entropy_from_logits,

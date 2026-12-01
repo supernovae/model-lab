@@ -309,6 +309,41 @@ def required_arrays(
             ):
                 raise ValueError("role_ids shape differs from token IDs")
             result[f"{split}_role_ids.npy"] = (entry, "uint8", 1)
+    decision_targets = manifest.get("decision_targets")
+    if decision_targets is not None:
+        option_ids = (
+            decision_targets.get("option_token_ids")
+            if isinstance(decision_targets, dict)
+            else None
+        )
+        if (
+            not isinstance(decision_targets, dict)
+            or decision_targets.get("kind") != "legal-option-probs-v1"
+            or not isinstance(option_ids, list)
+            or len(option_ids) != 26
+            or any(
+                isinstance(v, bool) or not isinstance(v, int) or v < 0
+                for v in option_ids
+            )
+            or len(set(option_ids)) != 26
+        ):
+            raise ValueError("invalid decision_targets descriptor")
+        for split in ("train", "validation"):
+            idx_entry = decision_targets.get(f"{split}_index")
+            tgt_entry = decision_targets.get(f"{split}_targets")
+            tgt_shape = tgt_entry.get("shape") if isinstance(tgt_entry, dict) else None
+            if (
+                not isinstance(idx_entry, dict)
+                or idx_entry.get("shape") != manifest[split].get("shape")
+                or not isinstance(tgt_entry, dict)
+                or not isinstance(tgt_shape, list)
+                or len(tgt_shape) != 2
+                or tgt_shape[0] < 1
+                or tgt_shape[1] != 27
+            ):
+                raise ValueError("decision_targets shape mismatch")
+            result[f"{split}_decision_index.npy"] = (idx_entry, "int32", 1)
+            result[f"{split}_decision_targets.npy"] = (tgt_entry, "float32", 2)
     return result
 
 

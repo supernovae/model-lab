@@ -1051,6 +1051,14 @@ class TrainingConfig(StrictModel):
         default_factory=lambda: ObjectiveConfig(),
         exclude_if=lambda value: value == ObjectiveConfig(),
     )
+    isolate_documents: bool = Field(default=False, exclude_if=lambda value: not value)
+    decision_brier_weight: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=10.0,
+        allow_inf_nan=False,
+        exclude_if=lambda value: value == 0.0,
+    )
     token_loss_weighting: Literal["uniform", "rho1"] = Field(
         default="uniform", exclude_if=lambda value: value == "uniform"
     )
@@ -1105,6 +1113,14 @@ class TrainingConfig(StrictModel):
                 raise ValueError(
                     "training.token_loss_weighting=rho1 cannot be combined with matched_stories"
                 )
+        if self.isolate_documents and self.matched_stories is not None:
+            raise ValueError(
+                "training.isolate_documents cannot be combined with matched_stories"
+            )
+        if self.decision_brier_weight > 0 and self.objective != ObjectiveConfig():
+            raise ValueError(
+                "training.decision_brier_weight requires the default next-token objective"
+            )
         return self
 
 
@@ -1515,6 +1531,21 @@ class RunConfig(StrictModel):
 
         objective = registered_objective(self.training.objective.kind)
         paired_data = self.dataset.source == "local_preference"
+        if self.training.isolate_documents and (
+            self.dataset.source not in {"local_chat", "huggingface", "synthetic"}
+            or self.runtime.engine != "pytorch"
+        ):
+            raise ValueError(
+                "training.isolate_documents requires runtime.engine=pytorch and "
+                "dataset.source in {'local_chat', 'huggingface', 'synthetic'}"
+            )
+        if self.training.decision_brier_weight > 0 and (
+            self.dataset.source != "local_chat" or self.runtime.engine != "pytorch"
+        ):
+            raise ValueError(
+                "training.decision_brier_weight requires runtime.engine=pytorch and "
+                "dataset.source=local_chat"
+            )
         if objective.pairs != paired_data and (
             objective.pairs or objective.kind != DEFAULT_KIND
         ):

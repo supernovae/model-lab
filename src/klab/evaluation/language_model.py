@@ -90,10 +90,8 @@ def evaluate(
         with mode, autocast or nullcontext():
             limit = min(len(dataset), batch_size * max_batches)
             for start in range(0, limit, batch_size):
-                records = [
-                    dataset.numpy_microblock(i)
-                    for i in range(start, min(start + batch_size, limit))
-                ]
+                indices = range(start, min(start + batch_size, limit))
+                records = [dataset.numpy_microblock(i) for i in indices]
                 if not records:
                     continue
                 inputs, targets, addresses = zip(*records, strict=True)
@@ -104,15 +102,33 @@ def evaluate(
                     model_inputs["byte_addresses"] = torch.from_numpy(
                         np.stack(addresses)
                     ).to(device)
+                role_rows = [dataset.numpy_block_role_ids(i) for i in indices]
+                if role_rows[0] is not None:
+                    model_inputs["role_ids"] = torch.from_numpy(np.stack(role_rows)).to(
+                        device
+                    )
                 if before_batch is not None:
                     before_batch(x.numel())
                 logits = model(x, **model_inputs)
-                loss = functional.cross_entropy(
-                    logits.float().flatten(0, 1),
-                    y.flatten(),
-                    ignore_index=-100,
-                    reduction="sum" if positions is None else "none",
-                )
+                if dataset.decision_option_tokens is not None:
+                    from klab.engines.output_head import decision_loss_from_logits
+
+                    dec_rows = [dataset.numpy_block_decisions(i) for i in indices]
+                    loss = decision_loss_from_logits(
+                        logits,
+                        y,
+                        dataset.decision_option_tokens,
+                        np.stack(dec_rows),
+                        weighted=False,
+                        per_position=positions is not None,
+                    )
+                else:
+                    loss = functional.cross_entropy(
+                        logits.float().flatten(0, 1),
+                        y.flatten(),
+                        ignore_index=-100,
+                        reduction="sum" if positions is None else "none",
+                    )
                 if positions is not None:
                     positions.add(loss.view_as(y), y)
                     loss = loss.sum()

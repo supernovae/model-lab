@@ -30,7 +30,10 @@ from torch.nn import functional
 from klab.config.models import RunConfig
 from klab.device_visibility import child_environment
 from klab.engines.base import Microbatch
-from klab.engines.output_head import chunked_output_head_cross_entropy
+from klab.engines.output_head import (
+    chunked_output_head_cross_entropy,
+    decision_readout_loss,
+)
 from klab.model.inspection import architecture_metrics
 from klab.model.transformer import DenseLM
 from klab.runtime import precision_context, synchronize
@@ -115,6 +118,12 @@ def masked_copy(batch: Microbatch) -> Microbatch:
         byte_addresses=batch.byte_addresses,
         position_mask=batch.position_mask,
         role_ids=batch.role_ids,
+        decision_targets=(
+            np.full_like(batch.decision_targets, -1.0)
+            if batch.decision_targets is not None
+            else None
+        ),
+        decision_option_tokens=batch.decision_option_tokens,
     )
 
 
@@ -205,12 +214,25 @@ def execute_replica_microbatches(
                 activation_checkpointing=config.runtime.memory.activation_checkpointing.enabled,
                 diagnostics=config.logging.architecture_diagnostics,
                 return_hidden=config.runtime.compile_output_head_loss
-                or head_chunk is not None,
+                or head_chunk is not None
+                or batch.decision_targets is not None,
                 position_mask=position_mask,
                 role_ids=role_ids,
             )
         diagnostics = architecture_metrics(model)
-        if batch.loss_weights is not None:
+        if batch.decision_targets is not None:
+            assert batch.decision_option_tokens is not None
+            ce_sum = decision_readout_loss(
+                logits,
+                y,
+                model.output.weight,
+                batch.decision_option_tokens,
+                batch.decision_targets,
+                lambda: precision_context(config, device),
+                brier_weight=config.training.decision_brier_weight,
+                weighted=True,
+            )
+        elif batch.loss_weights is not None:
             from klab.engines.output_head import (
                 chunked_output_head_weighted_cross_entropy,
                 weighted_cross_entropy_from_logits,

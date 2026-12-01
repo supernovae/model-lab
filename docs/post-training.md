@@ -401,18 +401,27 @@ Point a `local_chat` run with `chat_template: chatml` at the bundle's
 `train.jsonl` and `validation.jsonl`. The default
 `--loss-mode assistant_only` supervises the choice and reply ending.
 `--loss-mode all_tokens` learns the full conversation from scratch.
-One seeded draw per reference distribution supplies a hard training target.
-The original distributions remain in the decision JSONL for evaluation.
+`--loss-mode decision_kl` supervises only the answer letter and stores the
+full reference probability vector over the `2..26` legal options in FP32, so
+training and validation minimize exact `K`-way cross-entropy (plus optional
+`training.decision_brier_weight` multiclass Brier loss) instead of sampling a
+single hard draw over the full vocabulary. Set `training.isolate_documents: true`
+to pad each rendered conversation to `training.seq_len` so every example starts
+at position zero and causal attention never crosses conversation boundaries; a
+conversation that exceeds `training.seq_len` is refused.
+For `assistant_only` and `all_tokens`, one seeded draw per reference
+distribution supplies a hard training target, while the original distributions
+remain in the decision JSONL for evaluation.
 Each choice order is seeded independently of the sampled outcome. Lab checks
 that groups, IDs and exact decision inputs do not cross splits.
 
 Repeat `--train` to combine shards. When combining shards, the receipt records
 their SHA-256 digests in input order and hashes that ordered list as the
 training input. Use `--rotate-train-options` to render every cyclic rotation
-of each training item's seeded order. These views share one sampled semantic
-answer, so it appears under each legal label once. Lab shuffles the views
-using the supplied seed and reports their count as `rendered_training_rows`.
-Validation still uses one seeded view per item.
+of each training item's seeded order. Add `--balance-rotations` with
+`--loss-mode decision_kl` to weight each rotated view by `1 / len(options)` so
+high-arity questions do not outweigh binary ones. Validation still uses one
+seeded view per item.
 
 `--balance-train-truth` repeats minority-label examples until hard yes/no
 labels have equal counts within each training category. Every source
@@ -425,9 +434,16 @@ answer under each possible letter.
 
 For public data already in this form, `klab data import-decisions` uses the
 pinned Hub reader. The declaration supplies an immutable repository revision,
-configuration, allowed categories, a column mapping, an incoming-to-native
-kind map, split names, row and byte limits, license and attribution. Use
-`klab config validate DECLARATION --kind decision-import` to check it.
+configuration, allowed categories (or `["*"]`), a column mapping, an
+incoming-to-native kind map, split names, row and byte limits, `loss_mode`,
+license and attribution. Standard `DecisionColumns` mappings may also set
+`option_id` alongside `option_text`, `fallback_label` for integer labels when
+soft targets are null, `state_is_json` as a boolean or boolean column name, and
+`license_column` / `language_column` paired with `allowed_licenses`,
+`allowed_languages`, and `include_null_language`. When an upstream dataset
+publishes a single split, `group_split_fractions` partitions rows deterministically
+by `group` into `train`, `validation`, and optional `calibration` or `test`
+splits. Use `klab config validate DECLARATION --kind decision-import` to check it.
 
 ```sh
 klab data import-decisions source.yaml --output decision-chat

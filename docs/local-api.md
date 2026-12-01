@@ -83,12 +83,14 @@ turns and reports the dropped count.
 ## Serve typed decisions
 
 Enable the text decision endpoint on a compatible native checkpoint. Supply
-`--decision-temperature` with the value measured for this exact checkpoint
-if you fit one on a separate calibration split.
+`--decision-temperature` for a scalar temperature, or `--decision-calibration`
+with either a separate calibration decision JSONL or a matching
+`klab eval --decisions` result JSON measured for this exact checkpoint.
 
 ```sh
 klab serve "$RUN_ID" --runs-dir "$RUNS" --checkpoint "$CHECKPOINT" \
-  --backend cpu --model-id local-model --decisions
+  --backend cpu --model-id local-model --decisions \
+  --decision-calibration calibration.decisions.jsonl
 curl --fail-with-body http://127.0.0.1:8000/v1/systemone \
   -H 'Content-Type: application/json' \
   -d '{"model":"local-model","state":"Bay 1 is free.","questions":{"space":{"type":"noul","instructions":"Is Bay 1 available?"}}}'

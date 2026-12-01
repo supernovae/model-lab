@@ -420,3 +420,310 @@ def test_prepare_decisions_balances_hard_truth_per_category(
     renders = (bundle / "train.jsonl").read_text().splitlines()
     assert sum("Bay 3 is open" in line for line in renders) == 4
     assert sum("Bay 4 is open" in line for line in renders) == 2
+
+
+def test_isolated_soft_decisions_calibration_and_serving(tmp_path, monkeypatch, capsys):
+    import numpy as np
+    import torch
+
+    from klab.data.packing import TokenBlockDataset, prepare_data
+    from klab.data.tokenizer import load_tokenizer
+    from klab.decisions import load_decision_calibration
+
+    monkeypatch.setenv("KLAB_WORK_DIR", str(tmp_path / "state"))
+    train_rows = [
+        decision(1, target=[0.25, 0.75]),
+        decision(
+            2,
+            options=["north", "east", "west"],
+            target=[0.1, 0.7, 0.2],
+        ),
+        decision(3, kind="truth", options=["no", "yes"], target=[0.15, 0.85]),
+        decision(4, kind="ordinal", options=["0: idle", "1: busy"], target=[0.4, 0.6]),
+    ]
+    val_rows = [
+        decision(11, target=[0.2, 0.8]),
+        decision(12, kind="truth", options=["no", "yes"], target=[0.1, 0.9]),
+        decision(13, kind="ordinal", options=["0: idle", "1: busy"], target=[0.3, 0.7]),
+    ]
+    cal_rows = [
+        decision(21, kind="truth", options=["no", "yes"], target=[0.0, 1.0]),
+        decision(22, kind="truth", options=["no", "yes"], target=[0.0, 1.0]),
+        decision(23, kind="truth", options=["no", "yes"], target=[0.0, 1.0]),
+        decision(24, kind="truth", options=["no", "yes"], target=[1.0, 0.0]),
+        decision(25, target=[1.0, 0.0]),
+        decision(26, target=[0.0, 1.0]),
+        decision(27, target=[1.0, 0.0]),
+        decision(28, target=[0.0, 1.0]),
+    ]
+    train_path = write_data(tmp_path / "soft-train.jsonl", train_rows)
+    val_path = write_data(tmp_path / "soft-val.jsonl", val_rows)
+    cal_path = write_data(tmp_path / "soft-cal.jsonl", cal_rows)
+    bundle = tmp_path / "soft-bundle"
+    cli(
+        monkeypatch,
+        "data",
+        "prepare-decisions",
+        "--train",
+        train_path,
+        "--validation",
+        val_path,
+        "--loss-mode",
+        "decision_kl",
+        "--rotate-train-options",
+        "--balance-rotations",
+        "--output",
+        bundle,
+    )
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["loss_mode"] == "decision_kl"
+    assert receipt["train_rotation_weighting"] == "inverse_option_count"
+    assert receipt["rendered_training_rows"] == 9
+
+    data_cfg = DatasetConfig(
+        source="local_chat",
+        chat_template="chatml",
+        license="CC0-1.0",
+        train_path=bundle / "train.jsonl",
+        validation_path=bundle / "validation.jsonl",
+        cache_dir=tmp_path / "prepared-soft",
+        train_max_documents=16,
+        validation_max_documents=8,
+        train_max_tokens=4096,
+        validation_max_tokens=2048,
+    )
+    tok_path = train_tokenizer(
+        TokenizerTrainConfig(
+            schema_version=1,
+            vocab_size=320,
+            min_frequency=1,
+            max_documents=16,
+            output_dir=tmp_path / "soft-tok",
+            dataset=data_cfg,
+        )
+    )
+    options = config(tmp_path).model_dump()
+    options["dataset"] = data_cfg.model_dump()
+    options["tokenizer"]["path"] = tok_path
+    options["model"].update(vocab_size=320, max_seq_len=256)
+    options["training"].update(
+        seq_len=160,
+        max_steps=2,
+        max_tokens=8,
+        micro_batch_size=2,
+        gradient_accumulation=2,
+        isolate_documents=True,
+        decision_brier_weight=0.25,
+    )
+    options["optimizer"]["warmup_steps"] = 0
+    settings = RunConfig.model_validate(options)
+
+    # Refusal check: a document exceeding seq_len must fail closed under isolate_documents.
+    too_small = settings.model_copy(
+        update={
+            "dataset": settings.dataset.model_copy(
+                update={"cache_dir": tmp_path / "prepared-too-small"}
+            ),
+            "training": settings.training.model_copy(update={"seq_len": 24}),
+        }
+    )
+    with pytest.raises(ValueError, match="longest isolated document needs"):
+        prepare_data(too_small, load_tokenizer(tok_path))
+
+    # Context-isolation check (#817): mutating conversation 0 leaves conversation 1's
+    # packed block and model logits bitwise identical.
+    alt_lines = (bundle / "train.jsonl").read_text().splitlines()
+    first_obj = json.loads(alt_lines[0])
+    first_obj["messages"][0]["content"] = (
+        '{"kind":"choice","options":{"A":"north","B":"east"},'
+        '"question":"Different preceding context entirely?","state":"Bay 999 overflow."}'
+    )
+    alt_train = tmp_path / "alt-train.jsonl"
+    alt_train.write_text("\n".join([json.dumps(first_obj), *alt_lines[1:]]) + "\n")
+    alt_settings = settings.model_copy(
+        update={
+            "dataset": settings.dataset.model_copy(
+                update={
+                    "train_path": alt_train,
+                    "cache_dir": tmp_path / "prepared-alt",
+                }
+            )
+        }
+    )
+    tok = load_tokenizer(tok_path)
+    prep_a = prepare_data(settings, tok)
+    prep_b = prepare_data(alt_settings, tok)
+    ds_a = TokenBlockDataset(
+        prep_a.train,
+        settings.training.seq_len,
+        supervision=prep_a.train_supervision,
+        decision_index=prep_a.train_decision_index,
+        decision_targets=prep_a.train_decision_targets,
+        decision_option_tokens=prep_a.decision_option_tokens,
+    )
+    ds_b = TokenBlockDataset(
+        prep_b.train,
+        alt_settings.training.seq_len,
+        supervision=prep_b.train_supervision,
+        decision_index=prep_b.train_decision_index,
+        decision_targets=prep_b.train_decision_targets,
+        decision_option_tokens=prep_b.decision_option_tokens,
+    )
+    in_a, tgt_a, _ = ds_a.numpy_block(1)
+    in_b, tgt_b, _ = ds_b.numpy_block(1)
+    assert np.array_equal(in_a, in_b)
+    assert np.array_equal(tgt_a, tgt_b)
+    assert np.array_equal(ds_a.numpy_block_decisions(1), ds_b.numpy_block_decisions(1))
+
+    train(settings, run_id="soft-decisions")
+    capsys.readouterr()
+    loaded = load_run("soft-decisions", settings.logging.root_dir)
+    with torch.no_grad():
+        logits_a = loaded.model(torch.from_numpy(in_a).unsqueeze(0))
+        logits_b = loaded.model(torch.from_numpy(in_b).unsqueeze(0))
+    assert torch.equal(logits_a, logits_b)
+
+    cli(
+        monkeypatch,
+        "eval",
+        "soft-decisions",
+        "--runs-dir",
+        settings.logging.root_dir,
+        "--decisions",
+        val_path,
+        "--decision-calibration",
+        cal_path,
+    )
+    eval_out = json.loads(capsys.readouterr().out)["decisions"]
+    cal = eval_out["calibration"]
+    assert set(cal["kind_temperatures"]) == {"choice", "truth"}
+    assert "truth_yes_bias" in cal
+    eval_artifacts = sorted((loaded.run / "evaluations").glob("decisions-*.json"))
+    assert eval_artifacts
+    reloaded_cal = load_decision_calibration(loaded, eval_artifacts[-1])
+    assert reloaded_cal["kind_temperatures"] == cal["kind_temperatures"]
+    assert reloaded_cal["truth_yes_bias"] == pytest.approx(cal["truth_yes_bias"])
+
+    with running(
+        loaded,
+        decisions=True,
+        decision_temperature=float(cal["temperature"]),
+        decision_calibration=reloaded_cal,
+    ) as server:
+        status, response = request(
+            server,
+            "/v1/systemone",
+            {
+                "model": "test-model",
+                "state": val_rows[1]["state"],
+                "questions": {
+                    "fact": {
+                        "type": "noul",
+                        "instructions": val_rows[1]["question"],
+                    }
+                },
+            },
+        )
+        assert status == 200
+        assert response["answers"]["fact"]["noul"] == pytest.approx(
+            eval_out["items"][1]["probabilities"]["yes"], abs=1e-5
+        )
+
+
+def test_import_decisions_license_language_and_group_split(
+    tmp_path, monkeypatch, capsys
+):
+    from klab.data import sources
+
+    monkeypatch.setenv("KLAB_WORK_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(sources, "hub_identity", lambda *args, **kwargs: {})
+    upstream = [
+        {
+            "example_id": f"ex-{i}",
+            "group_id": f"grp-{i}",
+            "task_family": f"family-{i % 2}",
+            "decision_type": "truth" if i % 2 == 0 else "choice",
+            "state": json.dumps({"bay": i}),
+            "state_is_json": True,
+            "question": f"Is bay {i} ready?",
+            "options": (
+                [
+                    {"option_id": "no", "text": "No"},
+                    {"option_id": "yes", "text": "Yes"},
+                ]
+                if i % 2 == 0
+                else [
+                    {"option_id": "left", "text": "Left bay"},
+                    {"option_id": "right", "text": "Right bay"},
+                ]
+            ),
+            "target_distribution": [0.2, 0.8] if i % 2 == 0 else None,
+            "label": 1,
+            "source_license": "mit" if i < 10 else "cc-by-nc-4.0",
+            "language": None if i == 0 else ("en" if i < 11 else "de"),
+        }
+        for i in range(12)
+    ]
+    upstream.append(
+        {
+            **upstream[0],
+            "example_id": "ex-bad-truth",
+            "group_id": "grp-bad",
+            "options": [
+                {"option_id": "maybe", "text": "Maybe"},
+                {"option_id": "yes", "text": "Yes"},
+            ],
+        }
+    )
+    monkeypatch.setattr(sources, "stream_hub", lambda *args, **kwargs: iter(upstream))
+    decl = tmp_path / "bank.json"
+    decl.write_text(
+        json.dumps(
+            {
+                "decision_source": {
+                    "kind": "huggingface",
+                    "repo_id": "example/bank",
+                    "revision": "b" * 40,
+                    "config": "default",
+                },
+                "license": "MIT",
+                "attribution": "Permissive slice",
+                "decision_columns": {
+                    "id": "example_id",
+                    "group": "group_id",
+                    "category": "task_family",
+                    "kind": "decision_type",
+                    "state": "state",
+                    "question": "question",
+                    "options": "options",
+                    "target": "target_distribution",
+                    "option_id": "option_id",
+                    "option_text": "text",
+                    "fallback_label": "label",
+                    "state_is_json": "state_is_json",
+                    "license_column": "source_license",
+                    "language_column": "language",
+                },
+                "kinds": {"choice": "choice", "truth": "truth"},
+                "allowed_categories": ["*"],
+                "allowed_licenses": ["mit", "apache-2.0"],
+                "allowed_languages": ["en"],
+                "include_null_language": True,
+                "splits": {"train": "train"},
+                "group_split_fractions": {"validation": 0.3},
+                "loss_mode": "decision_kl",
+                "max_source_rows": 50,
+                "max_selected_rows": 50,
+            }
+        )
+    )
+    out = tmp_path / "bank-out"
+    cli(monkeypatch, "data", "import-decisions", decl, "--output", out)
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["selection"]["train"]["license_excluded"] == 2
+    assert receipt["selection"]["train"]["truth_options_excluded"] == 1
+    assert sum(receipt["rows"].values()) == 10
+    assert receipt["rows"]["train"] > 0 and receipt["rows"]["validation"] > 0
+    first_chat = json.loads((out / "train.jsonl").read_text().splitlines()[0])
+    assert first_chat["loss_mode"] == "decision_kl"
+    assert "decision_target" in first_chat
