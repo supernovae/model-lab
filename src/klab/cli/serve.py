@@ -17,8 +17,16 @@ def serve(args: argparse.Namespace) -> None:
 
     if not 0 <= args.port <= 65535:
         raise ValueError("port must be between 0 and 65535")
-    if args.decision_temperature != 1.0 and not args.decisions:
-        raise ValueError("--decision-temperature requires --decisions")
+    if (
+        args.decision_temperature != 1.0 or args.decision_calibration is not None
+    ) and not args.decisions:
+        raise ValueError(
+            "--decision-temperature and --decision-calibration require --decisions"
+        )
+    if args.decision_temperature != 1.0 and args.decision_calibration is not None:
+        raise ValueError(
+            "pass either --decision-temperature or --decision-calibration, not both"
+        )
     limits = ServerLimits(
         args.max_new_tokens,
         args.max_request_bytes,
@@ -33,12 +41,20 @@ def serve(args: argparse.Namespace) -> None:
         authorization=args.runtime_authorization,
         quantized=args.quantized,
     )
+    decision_calibration = None
+    if args.decision_calibration is not None:
+        from klab.decisions import load_decision_calibration
+
+        decision_calibration = load_decision_calibration(
+            loaded, args.decision_calibration
+        )
     inference = LocalInference(
         loaded,
         args.model_id,
         limits,
         decisions=args.decisions,
         decision_temperature=args.decision_temperature,
+        decision_calibration=decision_calibration,
     )
     with LocalHTTPServer((args.host, args.port), inference) as server:
         print(
@@ -91,6 +107,12 @@ def add_command(commands: argparse._SubParsersAction, runs_dir_default: str) -> 
         help="Enable typed text decisions at /v1/systemone",
     )
     parser.add_argument("--decision-temperature", type=float, default=1.0)
+    parser.add_argument(
+        "--decision-calibration",
+        type=Path,
+        metavar="PATH",
+        help="Decision calibration JSONL or a matching klab eval --decisions JSON",
+    )
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--max-request-bytes", type=int, default=65536)
     parser.add_argument("--request-timeout", type=float, default=60.0)

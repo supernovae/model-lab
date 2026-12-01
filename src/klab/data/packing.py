@@ -129,6 +129,11 @@ class PreparedData:
     rho1_metadata: dict[str, object] | None = None
     train_role_ids: np.ndarray | None = None
     validation_role_ids: np.ndarray | None = None
+    train_decision_index: np.ndarray | None = None
+    train_decision_targets: np.ndarray | None = None
+    validation_decision_index: np.ndarray | None = None
+    validation_decision_targets: np.ndarray | None = None
+    decision_option_tokens: tuple[int, ...] | None = None
 
     @property
     def train_tokens(self) -> int:
@@ -500,6 +505,8 @@ def load_prepared_data(
         if has_roles
         else None
     )
+    decision_meta = manifest.get("decision_targets")
+    has_decisions = isinstance(decision_meta, dict)
     data = PreparedData(
         root,
         np.load(train, mmap_mode="r", allow_pickle=False)
@@ -525,6 +532,43 @@ def load_prepared_data(
         rho1_metadata=rho1_meta if isinstance(rho1_meta, dict) else None,
         train_role_ids=train_role_ids,
         validation_role_ids=validation_role_ids,
+        train_decision_index=(
+            np.load(
+                root / "train_decision_index.npy", mmap_mode="r", allow_pickle=False
+            )
+            if has_decisions
+            else None
+        ),
+        train_decision_targets=(
+            np.load(
+                root / "train_decision_targets.npy", mmap_mode="r", allow_pickle=False
+            )
+            if has_decisions
+            else None
+        ),
+        validation_decision_index=(
+            np.load(
+                root / "validation_decision_index.npy",
+                mmap_mode="r",
+                allow_pickle=False,
+            )
+            if has_decisions
+            else None
+        ),
+        validation_decision_targets=(
+            np.load(
+                root / "validation_decision_targets.npy",
+                mmap_mode="r",
+                allow_pickle=False,
+            )
+            if has_decisions
+            else None
+        ),
+        decision_option_tokens=(
+            tuple(int(v) for v in decision_meta["option_token_ids"])
+            if has_decisions
+            else None
+        ),
     )
     if mixture_schedule is not None and mixture_schedule.projection_files:
         from klab.corpus.mixture_projection import verify_projection_replay
@@ -611,6 +655,7 @@ def _collect(
     telemetry: PreparationTelemetry | None = None,
     role_ids_sink: list[np.ndarray] | None = None,
     chat_row_tokens: int = 0,
+    decisions_sink: dict[str, object] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, dict[str, int]]:
     with ExitStack() as packing:
         max_documents = (
@@ -800,6 +845,9 @@ def _collect(
                 source_digest.update(encoded_bytes)
                 source_digest.update(b"\0")
                 encode_started = time.monotonic()
+                raw_roles: list[int] | None = None
+                base_supervision: list[bool] | None = None
+                encoding_offsets: list[tuple[int, int]] | None = None
                 if rendered.segments:
                     from klab.tools.protocol import encode_untrusted_literal
 
@@ -818,57 +866,22 @@ def _collect(
                         doc_sup.extend([seg.supervised] * len(seg_ids))
                         doc_roles.extend([seg.role_id] * len(seg_ids))
                     encoding_seconds += time.monotonic() - encode_started
-                    encoded_tokens += len(doc_ids)
-                    remaining = max_tokens - len(values)
-                    if remaining <= 1:
-                        break
-                    selected_count = min(len(doc_ids), remaining - 1)
-                    selected = doc_ids[:selected_count] + [eos]
-                    selected_supervision = doc_sup[:selected_count]
-                    selected_supervision.append(
-                        rendered.loss_mode == "all_tokens"
-                        or (
-                            selected_count == len(doc_ids)
-                            and bool(rendered.supervision_spans)
-                        )
-                    )
-                    if role_ids_sink is not None:
-                        eos_role = (
-                            doc_roles[selected_count - 1] if selected_count else 0
-                        )
-                        role_ids_sink.append(
-                            np.asarray(
-                                doc_roles[:selected_count] + [eos_role],
-                                dtype=np.uint8,
-                            )
-                        )
-                    if selected_count < len(doc_ids):
-                        stats["truncated_documents"] += 1
                     raw_ids_for_bytes = doc_ids
+                    base_supervision = doc_sup
+                    raw_roles = doc_roles
                 else:
                     encoding = tokenizer.encode(document, add_special_tokens=False)
                     encoding_seconds += time.monotonic() - encode_started
-                    encoded_tokens += len(encoding.ids)
-                    remaining = max_tokens - len(values)
-                    if remaining <= 1:
-                        break
-                    selected_count = min(len(encoding.ids), remaining - 1)
-                    selected = encoding.ids[:selected_count] + [eos]
-                    selected_supervision = _supervision_for_encoding(
-                        rendered, encoding.offsets, selected_count
-                    )
-                    selected_supervision.append(
-                        rendered.loss_mode == "all_tokens"
-                        or (
-                            selected_count == len(encoding.ids)
-                            and bool(rendered.supervision_spans)
-                        )
-                    )
-                    if selected_count < len(encoding.ids):
-                        stats["truncated_documents"] += 1
                     raw_ids_for_bytes = encoding.ids
+                    encoding_offsets = encoding.offsets
+                encoded_tokens += len(raw_ids_for_bytes)
                 padding = 0
                 if chat_row_tokens:
+                    if pad in raw_ids_for_bytes:
+                        raise ValueError(
+                            f"{split} chat record {stats['acquired_documents']} "
+                            "contains the <pad> token"
+                        )
                     required = len(raw_ids_for_bytes) + 1
                     if required > chat_row_tokens:
                         raise ValueError(
@@ -876,14 +889,105 @@ def _collect(
                             f"{required} tokens including EOS; training.seq_len "
                             f"is {chat_row_tokens}"
                         )
+                    selected_count = len(raw_ids_for_bytes)
                     padding = chat_row_tokens - required
+                    doc_sup_selected = (
+                        base_supervision[:selected_count]
+                        if base_supervision is not None
+                        else _supervision_for_encoding(
+                            rendered, encoding_offsets or [], selected_count
+                        )
+                    )
+                    supervise_eos = rendered.loss_mode == "all_tokens" or (
+                        rendered.loss_mode == "assistant_only"
+                        and bool(rendered.supervision_spans)
+                    )
+                    selected = [*raw_ids_for_bytes, eos, *([pad] * padding)]
+                    selected_supervision = [
+                        *doc_sup_selected,
+                        supervise_eos,
+                        *([False] * padding),
+                    ]
                     # A flat next-token block also sees the first target of the
                     # following row. Keep that boundary out of its loss.
                     selected_supervision[0] = False
-                    selected.extend([pad] * padding)
-                    selected_supervision.extend([False] * padding)
-                    if rendered.segments and role_ids_sink is not None:
-                        role_ids_sink[-1] = np.pad(role_ids_sink[-1], (0, padding))
+                else:
+                    remaining = max_tokens - len(values)
+                    if remaining <= 1:
+                        break
+                    selected_count = min(len(raw_ids_for_bytes), remaining - 1)
+                    doc_sup_selected = (
+                        base_supervision[:selected_count]
+                        if base_supervision is not None
+                        else _supervision_for_encoding(
+                            rendered, encoding_offsets or [], selected_count
+                        )
+                    )
+                    supervise_eos = rendered.loss_mode == "all_tokens" or (
+                        rendered.loss_mode == "assistant_only"
+                        and selected_count == len(raw_ids_for_bytes)
+                        and bool(rendered.supervision_spans)
+                    )
+                    selected = raw_ids_for_bytes[:selected_count] + [eos]
+                    selected_supervision = [*doc_sup_selected, supervise_eos]
+                    if selected_count < len(raw_ids_for_bytes):
+                        stats["truncated_documents"] += 1
+                if role_ids_sink is not None and raw_roles is not None:
+                    eos_role = raw_roles[selected_count - 1] if selected_count else 0
+                    role_ids_sink.append(
+                        np.asarray(
+                            [
+                                *raw_roles[:selected_count],
+                                eos_role,
+                                *([0] * padding),
+                            ],
+                            dtype=np.uint8,
+                        )
+                    )
+                if decisions_sink is not None:
+                    if rendered.decision_target is not None:
+                        decisions_sink["saw_decision_kl"] = True
+                        if decisions_sink["option_token_ids"] is None:
+                            from klab.decisions import decision_option_tokens
+
+                            decisions_sink["option_token_ids"] = decision_option_tokens(
+                                tokenizer, config.template
+                            )
+                        option_token_ids = decisions_sink["option_token_ids"]
+                        sup_positions = [
+                            idx for idx, flag in enumerate(selected_supervision) if flag
+                        ]
+                        if not sup_positions and selected_count < len(
+                            raw_ids_for_bytes
+                        ):
+                            decisions_sink["index"].extend([-1] * len(selected))
+                        else:
+                            if (
+                                len(sup_positions) != 1
+                                or sup_positions[0] < 1
+                                or selected[sup_positions[0]]
+                                not in option_token_ids[: len(rendered.decision_target)]
+                            ):
+                                raise ValueError(
+                                    "decision_kl conversation must supervise a single "
+                                    "legal option token after a non-empty prompt"
+                                )
+                            pos = sup_positions[0]
+                            row_id = len(decisions_sink["targets"])
+                            decisions_sink["targets"].append(
+                                [
+                                    *rendered.decision_target,
+                                    *([-1.0] * (26 - len(rendered.decision_target))),
+                                    rendered.decision_weight,
+                                ]
+                            )
+                            doc_idx = [-1] * len(selected)
+                            doc_idx[pos] = row_id
+                            decisions_sink["index"].extend(doc_idx)
+                    else:
+                        if any(selected_supervision):
+                            decisions_sink["saw_other_supervised"] = True
+                        decisions_sink["index"].extend([-1] * len(selected))
                 if byte_addresses is not None:
                     assert byte_ngram_size is not None
                     prefix = bytearray()
@@ -920,6 +1024,8 @@ def _collect(
                     byte_addresses.append(0)
                 if role_ids_sink is not None and role_ids_sink:
                     role_ids_sink.append(np.zeros(1, dtype=np.uint8))
+                if decisions_sink is not None:
+                    decisions_sink["index"].append(-1)
             if pending_checkpoint is not None:
                 pending_checkpoint.result()
             if frontier is not None and (
@@ -3109,6 +3215,14 @@ def _prepare_data(
                 verification_mode=verification_mode,
                 mixture_schedule=mixture_schedule if reference_storage else None,
             )
+            if (
+                config.training.decision_brier_weight > 0
+                and cached.decision_option_tokens is None
+            ):
+                raise ValueError(
+                    "training.decision_brier_weight > 0 requires local_chat data "
+                    "prepared with loss_mode='decision_kl'"
+                )
             if export is not None:
                 export.require_unchanged()
             if local_sources is not None:
@@ -3315,6 +3429,11 @@ def _prepare_data(
     )
     train_role_arr: np.ndarray | None = None
     validation_role_arr: np.ndarray | None = None
+    train_decision_idx_arr: np.ndarray | None = None
+    train_decision_tgt_arr: np.ndarray | None = None
+    validation_decision_idx_arr: np.ndarray | None = None
+    validation_decision_tgt_arr: np.ndarray | None = None
+    decision_option_tokens_arr: tuple[int, ...] | None = None
     if token_stores is not None:
         results = {}
         for split, (store, documents, tokens) in token_stores.items():
@@ -3545,12 +3664,35 @@ def _prepare_data(
         chat_row_tokens = (
             config.training.seq_len if config.dataset.chat_packing == "isolated" else 0
         )
+        train_decisions: dict[str, object] | None = (
+            {
+                "option_token_ids": None,
+                "index": [],
+                "targets": [],
+                "saw_decision_kl": False,
+                "saw_other_supervised": False,
+            }
+            if collect_roles
+            else None
+        )
+        validation_decisions: dict[str, object] | None = (
+            {
+                "option_token_ids": None,
+                "index": [],
+                "targets": [],
+                "saw_decision_kl": False,
+                "saw_other_supervised": False,
+            }
+            if collect_roles
+            else None
+        )
         train, train_supervision, train_byte, train_stats = _collect(
             config.dataset,
             tokenizer,
             "train",
             role_ids_sink=train_role_chunks if collect_roles else None,
             chat_row_tokens=chat_row_tokens,
+            decisions_sink=train_decisions,
             **settings,
         )
         validation, validation_supervision, validation_byte, validation_stats = (
@@ -3560,6 +3702,7 @@ def _prepare_data(
                 "validation",
                 role_ids_sink=validation_role_chunks if collect_roles else None,
                 chat_row_tokens=chat_row_tokens,
+                decisions_sink=validation_decisions,
                 **settings,
             )
         )
@@ -3575,7 +3718,52 @@ def _prepare_data(
             and sum(len(c) for c in validation_role_chunks) == len(validation)
             else None
         )
+        if (
+            train_decisions is not None
+            and validation_decisions is not None
+            and (
+                train_decisions["saw_decision_kl"]
+                or validation_decisions["saw_decision_kl"]
+            )
+        ):
+            if (
+                not train_decisions["saw_decision_kl"]
+                or not validation_decisions["saw_decision_kl"]
+                or train_decisions["saw_other_supervised"]
+                or validation_decisions["saw_other_supervised"]
+                or not train_decisions["targets"]
+                or not validation_decisions["targets"]
+            ):
+                raise ValueError(
+                    "decision_kl requires both train and validation splits to "
+                    "supervise decision_kl conversations exclusively"
+                )
+            decision_option_tokens_arr = train_decisions["option_token_ids"]
+            train_decision_idx_arr = np.asarray(
+                train_decisions["index"], dtype=np.int32
+            )
+            train_decision_tgt_arr = np.asarray(
+                train_decisions["targets"], dtype=np.float32
+            )
+            validation_decision_idx_arr = np.asarray(
+                validation_decisions["index"], dtype=np.int32
+            )
+            validation_decision_tgt_arr = np.asarray(
+                validation_decisions["targets"], dtype=np.float32
+            )
     roles_enabled = train_role_arr is not None and validation_role_arr is not None
+    decisions_enabled = (
+        train_decision_idx_arr is not None
+        and train_decision_tgt_arr is not None
+        and validation_decision_idx_arr is not None
+        and validation_decision_tgt_arr is not None
+        and decision_option_tokens_arr is not None
+    )
+    if config.training.decision_brier_weight > 0 and not decisions_enabled:
+        raise ValueError(
+            "training.decision_brier_weight > 0 requires local_chat data prepared "
+            "with loss_mode='decision_kl'"
+        )
     unpadded = (
         config.training.matched_stories is not None
         and config.training.matched_stories.unpadded_documents
@@ -3601,14 +3789,20 @@ def _prepare_data(
         )
         if min(train_positions, len(validation)) < config.training.seq_len + 1:
             raise ValueError("prepared split lacks a full next-token block")
-    mask_enabled = config.dataset.source in {
-        "local_token_mixture",
-        "local_preference",
-    } or (
-        config.dataset.source == "local_chat"
-        and (
-            not bool(np.all(train_supervision))
-            or not bool(np.all(validation_supervision))
+    mask_enabled = (
+        decisions_enabled
+        or config.dataset.chat_packing == "isolated"
+        or config.dataset.source
+        in {
+            "local_token_mixture",
+            "local_preference",
+        }
+        or (
+            config.dataset.source == "local_chat"
+            and (
+                not bool(np.all(train_supervision))
+                or not bool(np.all(validation_supervision))
+            )
         )
     )
     if config.dataset.source not in {
@@ -3642,6 +3836,27 @@ def _prepare_data(
             )
             proofs["validation_role_ids.npy"] = _atomic_array(
                 temporary_root / "validation_role_ids.npy", validation_role_arr
+            )
+        if decisions_enabled:
+            assert (
+                train_decision_idx_arr is not None
+                and train_decision_tgt_arr is not None
+                and validation_decision_idx_arr is not None
+                and validation_decision_tgt_arr is not None
+            )
+            proofs["train_decision_index.npy"] = _atomic_array(
+                temporary_root / "train_decision_index.npy", train_decision_idx_arr
+            )
+            proofs["train_decision_targets.npy"] = _atomic_array(
+                temporary_root / "train_decision_targets.npy", train_decision_tgt_arr
+            )
+            proofs["validation_decision_index.npy"] = _atomic_array(
+                temporary_root / "validation_decision_index.npy",
+                validation_decision_idx_arr,
+            )
+            proofs["validation_decision_targets.npy"] = _atomic_array(
+                temporary_root / "validation_decision_targets.npy",
+                validation_decision_tgt_arr,
             )
     attributions = {
         "huggingface": {
@@ -3771,6 +3986,32 @@ def _prepare_data(
                 }
             }
             if roles_enabled
+            else {}
+        ),
+        **(
+            {
+                "decision_targets": {
+                    "kind": "legal-option-probs-v1",
+                    "option_token_ids": list(decision_option_tokens_arr or ()),
+                    "train_index": metadata(
+                        temporary_root / "train_decision_index.npy"
+                    ),
+                    "train_targets": metadata(
+                        temporary_root / "train_decision_targets.npy",
+                        dtype=np.dtype(np.float32),
+                        dimensions=2,
+                    ),
+                    "validation_index": metadata(
+                        temporary_root / "validation_decision_index.npy"
+                    ),
+                    "validation_targets": metadata(
+                        temporary_root / "validation_decision_targets.npy",
+                        dtype=np.dtype(np.float32),
+                        dimensions=2,
+                    ),
+                }
+            }
+            if decisions_enabled
             else {}
         ),
     }
@@ -4021,6 +4262,9 @@ class TokenBlockDataset:
         loss_weights: np.ndarray | None = None,
         rho1_metadata: Mapping[str, object] | None = None,
         role_ids: np.ndarray | None = None,
+        decision_index: np.ndarray | None = None,
+        decision_targets: np.ndarray | None = None,
+        decision_option_tokens: tuple[int, ...] | None = None,
     ) -> None:
         if ids.ndim != 1 or ids.dtype != np.dtype(np.int32):
             raise ValueError("packed IDs must be one-dimensional int32")
@@ -4038,11 +4282,27 @@ class TokenBlockDataset:
             raise ValueError("loss weights array must align with packed IDs")
         if role_ids is not None and len(role_ids) != len(ids):
             raise ValueError("role_ids array must align with packed IDs")
+        if (decision_index is None) != (decision_targets is None) or (
+            decision_index is None
+        ) != (decision_option_tokens is None):
+            raise ValueError(
+                "decision_index, decision_targets, and decision_option_tokens "
+                "must be set together"
+            )
+        if decision_index is not None and len(decision_index) != len(ids):
+            raise ValueError("decision_index array must align with packed IDs")
+        if decision_targets is not None and (
+            decision_targets.ndim != 2 or decision_targets.shape[1] != 27
+        ):
+            raise ValueError("decision_targets array must have shape [N, 27]")
         self.ids, self.seq_len = ids, seq_len
         self.byte_addresses, self.supervision = byte_addresses, supervision
         self.loss_weights = loss_weights
         self.rho1_metadata = rho1_metadata
         self.role_ids = role_ids
+        self.decision_index = decision_index
+        self.decision_targets = decision_targets
+        self.decision_option_tokens = decision_option_tokens
         candidates = (len(ids) - 1) // seq_len
         self.block_indices = (
             np.arange(candidates, dtype=np.int64)
@@ -4085,6 +4345,7 @@ class TokenBlockDataset:
             self.supervision,
             self.byte_addresses,
             self.loss_weights,
+            self.decision_index,
         ):
             mapped = getattr(array, "_mmap", None)
             if mapped is None or not hasattr(mapped, "madvise"):
@@ -4148,6 +4409,21 @@ class TokenBlockDataset:
         block = int(self.block_indices[index])
         start = block * self.seq_len
         return np.asarray(self.role_ids[start : start + self.seq_len], dtype=np.int64)
+
+    def numpy_block_decisions(self, index: int) -> np.ndarray | None:
+        """Per-target legal-option target probabilities + weight ``[seq_len, 27]`` in float32, or None."""
+        if self.decision_index is None or self.decision_targets is None:
+            return None
+        block = int(self.block_indices[index])
+        start = block * self.seq_len
+        idx = np.asarray(
+            self.decision_index[start + 1 : start + self.seq_len + 1], dtype=np.int64
+        )
+        out = np.full((self.seq_len, 27), -1.0, dtype=np.float32)
+        valid = idx >= 0
+        if np.any(valid):
+            out[valid] = np.asarray(self.decision_targets[idx[valid]], dtype=np.float32)
+        return out
 
     def __getitem__(
         self, index: int

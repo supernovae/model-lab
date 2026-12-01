@@ -187,7 +187,7 @@ def _check_training_storage(
 
 
 def _stack_optional(
-    records: list[tuple[np.ndarray, ...]],
+    records: list[tuple[object, ...]],
     field: int,
 ) -> np.ndarray | None:
     values = [record[field] if len(record) > field else None for record in records]
@@ -196,6 +196,17 @@ def _stack_optional(
     if any(value is None for value in values):
         raise ValueError("microbatch sidecars must be present consistently")
     return np.stack([value for value in values if value is not None])
+
+
+def _scale_decision_weights(
+    decision_row: np.ndarray | None, labels: np.ndarray, scale: float
+) -> np.ndarray | None:
+    if decision_row is None:
+        return None
+    out = decision_row.copy()
+    active = (labels != -100) & (out[..., 0] >= 0.0)
+    out[active, 26] *= scale
+    return out
 
 
 def _copy_artifacts(
@@ -1236,6 +1247,23 @@ def _train_impl(
                 if config.training.rho1_min_weight is not None
                 else float(data.rho1_metadata["min_weight"])
             )
+        if (
+            config.training.decision_brier_weight > 0
+            and data.decision_option_tokens is None
+        ):
+            raise ValueError(
+                "training.decision_brier_weight > 0 requires local_chat data "
+                "prepared with loss_mode='decision_kl'"
+            )
+        isolated_pad_id: int | None = None
+        if config.dataset.chat_packing == "isolated":
+            isolated_pad_id = load_tokenizer(
+                artifact_source / "tokenizer.json"
+                if artifact_source
+                else config.tokenizer.path
+            ).token_to_id("<pad>")
+            if isolated_pad_id is None:
+                raise ValueError("isolated chat packing requires a <pad> token")
         dataset = TokenBlockDataset(
             train_ids,
             config.training.seq_len,
@@ -1244,6 +1272,9 @@ def _train_impl(
             loss_weights=data.train_loss_weights if rho1_enabled else None,
             rho1_metadata=data.rho1_metadata if rho1_enabled else None,
             role_ids=data.train_role_ids,
+            decision_index=data.train_decision_index,
+            decision_targets=data.train_decision_targets,
+            decision_option_tokens=data.decision_option_tokens,
         )
         matched = config.training.matched_stories
         if matched is not None:
@@ -1299,6 +1330,9 @@ def _train_impl(
             data.validation_byte_addresses,
             data.validation_supervision,
             role_ids=data.validation_role_ids,
+            decision_index=data.validation_decision_index,
+            decision_targets=data.validation_decision_targets,
+            decision_option_tokens=data.decision_option_tokens,
         )
         if matched is not None and matched.unpadded_documents:
             if any(
@@ -2355,7 +2389,29 @@ def _train_impl(
                     if all(r is not None for r in val_roles)
                     else None
                 )
+                val_decisions = [
+                    selected.numpy_block_decisions(index)
+                    if isinstance(selected, TokenBlockDataset)
+                    else None
+                    for index in batch_indices
+                ]
+                stacked_val_decisions = (
+                    np.stack(val_decisions)
+                    if all(d is not None for d in val_decisions)
+                    else None
+                )
+                val_option_tokens = (
+                    selected.decision_option_tokens
+                    if isinstance(selected, TokenBlockDataset)
+                    else None
+                )
                 inputs = np.stack([record[0] for record in records])
+                val_position_mask = (
+                    inputs != isolated_pad_id
+                    if isolated_pad_id is not None
+                    and isinstance(selected, TokenBlockDataset)
+                    else None
+                )
                 if AttemptBudget.forward_allocation_active_from_environment():
                     AttemptBudget.reserve_forward_from_environment(
                         f"validation:{run_id}:{validation_pass_index}:{name}:{emitted}",
@@ -2366,7 +2422,10 @@ def _train_impl(
                     inputs,
                     np.stack([record[1] for record in records]),
                     _stack_optional(records, 2),
+                    position_mask=val_position_mask,
                     role_ids=stacked_val_roles,
+                    decision_targets=stacked_val_decisions,
+                    decision_option_tokens=val_option_tokens,
                 )
                 if progress_total:
                     emit_pilot_progress(
@@ -2646,17 +2705,54 @@ def _train_impl(
                             if isinstance(dataset, TokenBlockDataset)
                             else None
                         )
+                        dec_row = (
+                            dataset.numpy_block_decisions(index)
+                            if isinstance(dataset, TokenBlockDataset)
+                            else None
+                        )
                         labels = targets.copy()
                         available = int(np.count_nonzero(labels != -100))
                         allowed = min(remaining - valid_targets, available)
                         if allowed < available:
                             flat = labels.reshape(-1)
                             flat[np.flatnonzero(flat != -100)[allowed:]] = -100
-                        records.append((inputs, labels, addresses, loss_w, role_row))
+                            if dec_row is not None:
+                                dec_row = dec_row.copy()
+                                dec_row[labels == -100] = -1.0
+                        records.append(
+                            (inputs, labels, addresses, loss_w, role_row, dec_row)
+                        )
                         committed_cursor = candidate_cursor
                         valid_targets += allowed
                         if valid_targets == remaining:
                             break
+                    if (
+                        records
+                        and len(records[0]) > 5
+                        and records[0][5] is not None
+                        and valid_targets > 0
+                    ):
+                        total_decision_weight = sum(
+                            float(
+                                r[5][(r[1] != -100) & (r[5][..., 0] >= 0.0), 26].sum()
+                            )
+                            for r in records
+                            if len(r) > 5 and r[5] is not None
+                        )
+                        if total_decision_weight > 0.0:
+                            scale = float(valid_targets) / total_decision_weight
+                            if abs(scale - 1.0) > 1e-7:
+                                records = [
+                                    (
+                                        r[0],
+                                        r[1],
+                                        r[2],
+                                        r[3],
+                                        r[4],
+                                        _scale_decision_weights(r[5], r[1], scale),
+                                    )
+                                    for r in records
+                                ]
                 if valid_targets == 0:
                     raise RuntimeError(
                         "selected training window has no supervised targets"
@@ -2665,62 +2761,47 @@ def _train_impl(
                     isinstance(dataset, MatchedStoryDataset)
                     and config.training.matched_stories.document_batching == "padded"
                 )
-                microbatches = (
-                    []
-                    if padded_documents
-                    else [
-                        Microbatch(
-                            np.stack(
-                                [
-                                    record[0]
-                                    for record in records[
-                                        offset : offset
-                                        + config.training.micro_batch_size
-                                    ]
-                                ]
-                            ),
-                            np.stack(
-                                [
-                                    record[1]
-                                    for record in records[
-                                        offset : offset
-                                        + config.training.micro_batch_size
-                                    ]
-                                ]
-                            ),
-                            _stack_optional(
-                                records[
-                                    offset : offset + config.training.micro_batch_size
-                                ],
-                                2,
-                            ),
-                            loss_weights=(
-                                _stack_optional(
-                                    records[
-                                        offset : offset
-                                        + config.training.micro_batch_size
-                                    ],
-                                    3,
-                                )
-                                if rho1_enabled
-                                else None
-                            ),
-                            rho1_keep_fraction=rho1_keep_fraction
-                            if rho1_enabled
-                            else None,
-                            rho1_min_weight=rho1_min_weight if rho1_enabled else None,
-                            role_ids=_stack_optional(
-                                records[
-                                    offset : offset + config.training.micro_batch_size
-                                ],
-                                4,
-                            ),
-                        )
-                        for offset in range(
-                            0, len(records), config.training.micro_batch_size
-                        )
-                    ]
+                train_option_tokens = (
+                    dataset.decision_option_tokens
+                    if isinstance(dataset, TokenBlockDataset)
+                    else None
                 )
+                microbatches = []
+                if not padded_documents:
+                    for offset in range(
+                        0, len(records), config.training.micro_batch_size
+                    ):
+                        chunk_records = records[
+                            offset : offset + config.training.micro_batch_size
+                        ]
+                        batch_inputs = np.stack([record[0] for record in chunk_records])
+                        microbatches.append(
+                            Microbatch(
+                                batch_inputs,
+                                np.stack([record[1] for record in chunk_records]),
+                                _stack_optional(chunk_records, 2),
+                                position_mask=(
+                                    batch_inputs != isolated_pad_id
+                                    if isolated_pad_id is not None
+                                    and isinstance(dataset, TokenBlockDataset)
+                                    else None
+                                ),
+                                loss_weights=(
+                                    _stack_optional(chunk_records, 3)
+                                    if rho1_enabled
+                                    else None
+                                ),
+                                rho1_keep_fraction=rho1_keep_fraction
+                                if rho1_enabled
+                                else None,
+                                rho1_min_weight=rho1_min_weight
+                                if rho1_enabled
+                                else None,
+                                role_ids=_stack_optional(chunk_records, 4),
+                                decision_targets=_stack_optional(chunk_records, 5),
+                                decision_option_tokens=train_option_tokens,
+                            )
+                        )
                 if (
                     isinstance(dataset, MatchedStoryDataset)
                     and config.training.matched_stories.document_batching == "padded"

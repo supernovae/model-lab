@@ -53,9 +53,21 @@ def request(server, path, body=None, *, raw=None, headers=None):
 
 
 @contextmanager
-def running(loaded, *, decisions=False, **limits):
+def running(
+    loaded,
+    *,
+    decisions=False,
+    decision_temperature=1.0,
+    decision_calibration=None,
+    **limits,
+):
     app = LocalInference(
-        loaded, "test-model", ServerLimits(**limits), decisions=decisions
+        loaded,
+        "test-model",
+        ServerLimits(**limits),
+        decisions=decisions,
+        decision_temperature=decision_temperature,
+        decision_calibration=decision_calibration,
     )
     with LocalHTTPServer(("127.0.0.1", 0), app) as server:
         thread = threading.Thread(

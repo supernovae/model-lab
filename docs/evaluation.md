@@ -52,7 +52,10 @@ Each evaluation row is also scored with the option order rotated by one place.
 Both probability maps use the original option names.
 Context refusals stay in the accuracy denominator and receive zero credit.
 Probability and calibration metrics use answered rows, and the report gives
-their coverage. Temperature fitting requires all calibration prompts to fit.
+their coverage. `--decision-calibration` fits a global temperature, per-kind
+temperatures (`choice`, `truth`, `ordinal` when at least four calibration items
+of that kind are present), and an additive `truth_yes_bias` in logit space on
+`truth` items; all calibration prompts must fit native context.
 
 The result records soft-reference top-choice accuracy with fractional ties,
 chance accuracy, cross-entropy (NLL), multiclass Brier score, ten-bin top-label

@@ -84,6 +84,7 @@ class LocalInference:
         *,
         decisions: bool = False,
         decision_temperature: float = 1.0,
+        decision_calibration: dict[str, Any] | None = None,
     ):
         self.loaded = loaded
         self.model_id = model_id or (
@@ -103,7 +104,9 @@ class LocalInference:
             from klab.decisions import DecisionReadout
 
             self.decision_readout = DecisionReadout(
-                loaded, temperature=decision_temperature
+                loaded,
+                temperature=decision_temperature,
+                calibration=decision_calibration,
             )
 
     def models(self) -> dict[str, Any]:
@@ -123,7 +126,16 @@ class LocalInference:
                         "chat_format": "chat_transcript_v1",
                         "sampling": ["temperature", "top_k", "seed"],
                         **(
-                            {"decision_temperature": self.decision_readout.temperature}
+                            {
+                                "decision_temperature": self.decision_readout.temperature,
+                                **(
+                                    {
+                                        "decision_calibration": self.decision_readout.calibration
+                                    }
+                                    if self.decision_readout.calibration is not None
+                                    else {}
+                                ),
+                            }
                             if self.decision_readout
                             else {}
                         ),

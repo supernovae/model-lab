@@ -50,6 +50,8 @@ class RenderedConversation:
     supervision_spans: tuple[tuple[int, int], ...]
     loss_mode: str
     segments: tuple[ConversationSegment, ...] = ()
+    decision_target: tuple[float, ...] | None = None
+    decision_weight: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -504,13 +506,87 @@ def _agentic_v2_document(
     )
 
 
+def _validate_decision_v2(
+    record: dict[str, object],
+    messages: list[object],
+    path: Path,
+    line_number: int,
+) -> tuple[tuple[float, ...], float]:
+    import math
+    import string
+
+    raw_target = record.get("decision_target")
+    if not isinstance(raw_target, list) or not 2 <= len(raw_target) <= len(
+        string.ascii_uppercase
+    ):
+        raise _error(
+            path,
+            line_number,
+            "decision_kl requires decision_target with 2..26 option probabilities",
+        )
+    target: list[float] = []
+    for item in raw_target:
+        if (
+            isinstance(item, bool)
+            or not isinstance(item, (int, float))
+            or not math.isfinite(float(item))
+            or not 0.0 <= float(item) <= 1.0
+        ):
+            raise _error(
+                path,
+                line_number,
+                "decision_target entries must be finite probabilities in [0, 1]",
+            )
+        target.append(float(item))
+    if not math.isclose(sum(target), 1.0, abs_tol=1e-6):
+        raise _error(path, line_number, "decision_target probabilities must sum to 1")
+    raw_weight = record.get("decision_weight", 1.0)
+    if (
+        isinstance(raw_weight, bool)
+        or not isinstance(raw_weight, (int, float))
+        or not math.isfinite(float(raw_weight))
+        or not 0.0 < float(raw_weight) <= 100.0
+    ):
+        raise _error(
+            path, line_number, "decision_weight must be a finite number in (0, 100]"
+        )
+    assistant_turns = [
+        m for m in messages if isinstance(m, dict) and m.get("role") == "assistant"
+    ]
+    if (
+        len(assistant_turns) != 1
+        or not isinstance(messages[-1], dict)
+        or (messages[-1].get("role") != "assistant")
+    ):
+        raise _error(
+            path,
+            line_number,
+            "decision_kl requires a single terminal assistant label turn",
+        )
+    reply = str(assistant_turns[0].get("content", "")).strip()
+    if reply not in set(string.ascii_uppercase[: len(target)]):
+        raise _error(
+            path,
+            line_number,
+            "decision_kl assistant content must be a legal option label A..Z",
+        )
+    return tuple(target), float(raw_weight)
+
+
 def _v2_document(
     record: dict[str, object],
     path: Path,
     line_number: int,
     template: ChatTemplate = PLAIN,
 ) -> RenderedConversation:
-    allowed_top = {"format_version", "loss_mode", "messages", "tools"}
+    allowed_top = {
+        "format_version",
+        "loss_mode",
+        "messages",
+        "tools",
+        "decision_target",
+        "decision_weight",
+    }
     required_top = {"format_version", "loss_mode", "messages"}
     if (
         not required_top.issubset(record)
@@ -521,15 +597,26 @@ def _v2_document(
         raise _error(
             path,
             line_number,
-            "v2 record must contain exactly format_version=2, loss_mode, and messages (plus optional tools)",
+            "v2 record must contain format_version=2, loss_mode, and messages",
         )
     loss_mode = record["loss_mode"]
     if not isinstance(loss_mode, str) or loss_mode not in {
         "assistant_only",
         "all_tokens",
+        "decision_kl",
     }:
         raise _error(
-            path, line_number, "v2 loss_mode must be assistant_only or all_tokens"
+            path,
+            line_number,
+            "v2 loss_mode must be assistant_only, all_tokens, or decision_kl",
+        )
+    if loss_mode != "decision_kl" and (
+        "decision_target" in record or "decision_weight" in record
+    ):
+        raise _error(
+            path,
+            line_number,
+            "decision_target and decision_weight require loss_mode=decision_kl",
         )
     messages = record["messages"]
     if not isinstance(messages, list):
@@ -539,6 +626,18 @@ def _v2_document(
         if "tools" in record and record["tools"] is not None
         else None
     )
+    decision_target: tuple[float, ...] | None = None
+    decision_weight = 1.0
+    if loss_mode == "decision_kl":
+        if tools is not None or template.name != "chatml":
+            raise _error(
+                path,
+                line_number,
+                "decision_kl requires chat_template=chatml without tools",
+            )
+        decision_target, decision_weight = _validate_decision_v2(
+            record, messages, path, line_number
+        )
     has_agentic_fields = any(
         isinstance(m, dict) and ("reasoning_content" in m or "effort" in m)
         for m in messages
@@ -615,7 +714,11 @@ def _v2_document(
                 answer = str(content).strip()
                 start = len(rendered)
                 rendered += template.answer_lead + answer + template.answer_tail
-                spans.append((start, len(rendered)))
+                if loss_mode == "decision_kl":
+                    lead_end = start + len(template.answer_lead)
+                    spans.append((lead_end, lead_end + len(answer)))
+                else:
+                    spans.append((start, len(rendered)))
                 expect_user = True
                 continue
             if set(message) != {"role", "content", "tool_calls"} or (
@@ -689,8 +792,10 @@ def _v2_document(
         )
     return RenderedConversation(
         rendered,
-        tuple(spans) if loss_mode == "assistant_only" else ((0, len(rendered)),),
+        tuple(spans) if loss_mode != "all_tokens" else ((0, len(rendered)),),
         str(loss_mode),
+        decision_target=decision_target,
+        decision_weight=decision_weight,
     )
 
 

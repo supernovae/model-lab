@@ -172,3 +172,116 @@ def chunked_output_head_weighted_cross_entropy(
     return total, {
         f"rho1/{key.removeprefix('rho1_')}": value for key, value in diag.items()
     }
+
+
+def decision_loss_from_opt_logits(
+    opt_logits: torch.Tensor,
+    targets: torch.Tensor,
+    active: torch.Tensor,
+    dt: torch.Tensor,
+    *,
+    brier_weight: float = 0.0,
+    weighted: bool = True,
+    per_position: bool = False,
+) -> torch.Tensor:
+    target_probs = dt[active, :26]
+    legal_mask = target_probs >= 0.0
+    masked_logits = opt_logits.masked_fill(~legal_mask, float("-inf"))
+    lse = torch.logsumexp(masked_logits, dim=-1, keepdim=True)
+    safe_diff = torch.where(legal_mask, opt_logits - lse, torch.zeros_like(opt_logits))
+    clean_targets = torch.where(
+        legal_mask, target_probs, torch.zeros_like(target_probs)
+    )
+    per_item = -(clean_targets * safe_diff).sum(dim=-1)
+    if brier_weight > 0.0:
+        probs = torch.where(
+            legal_mask, torch.exp(safe_diff), torch.zeros_like(safe_diff)
+        )
+        brier = torch.where(
+            legal_mask, (probs - clean_targets) ** 2, torch.zeros_like(probs)
+        ).sum(dim=-1)
+        per_item = per_item + float(brier_weight) * brier
+    if weighted:
+        per_item = per_item * dt[active, 26]
+    if per_position:
+        out = torch.zeros_like(targets, dtype=torch.float32)
+        out[active] = per_item
+        return out
+    return per_item.sum()
+
+
+def decision_loss_from_logits(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    option_tokens: tuple[int, ...],
+    decision_targets: Any,
+    *,
+    brier_weight: float = 0.0,
+    weighted: bool = False,
+    per_position: bool = False,
+) -> torch.Tensor:
+    """Legal-option FP32 cross-entropy from full ``[batch, seq_len, vocab]`` logits."""
+    device = logits.device
+    dt = torch.as_tensor(decision_targets, device=device, dtype=torch.float32)
+    active = (targets != -100) & (dt[..., 0] >= 0.0)
+    if bool(torch.any((targets != -100) & ~active)):
+        raise ValueError("decision_targets missing for an unmasked target position")
+    if not bool(active.any()):
+        if per_position:
+            return torch.zeros_like(targets, dtype=torch.float32)
+        return logits.float().sum() * 0.0
+    opt_idx = torch.tensor(option_tokens, device=device, dtype=torch.long)
+    opt_logits = logits[active].float().index_select(-1, opt_idx)
+    return decision_loss_from_opt_logits(
+        opt_logits,
+        targets,
+        active,
+        dt,
+        brier_weight=brier_weight,
+        weighted=weighted,
+        per_position=per_position,
+    )
+
+
+def decision_readout_loss(
+    hidden: torch.Tensor,
+    targets: torch.Tensor,
+    weight: torch.Tensor,
+    option_tokens: tuple[int, ...],
+    decision_targets: Any,
+    precision: Callable[[], Any],
+    *,
+    brier_weight: float = 0.0,
+    weighted: bool = True,
+    per_position: bool = False,
+) -> torch.Tensor:
+    """Legal-option FP32 cross-entropy (+ optional Brier score) at decision positions.
+
+    Projects only the active decision hidden states onto the output vocabulary under
+    ``precision``, slices the 26 option columns in FP32, masks inactive options, and
+    reduces without materializing full ``[batch, seq_len, vocab]`` logits.
+    """
+    device = hidden.device
+    dt = torch.as_tensor(decision_targets, device=device, dtype=torch.float32)
+    active = (targets != -100) & (dt[..., 0] >= 0.0)
+    if bool(torch.any((targets != -100) & ~active)):
+        raise ValueError("decision_targets missing for an unmasked target position")
+    if not bool(active.any()):
+        if per_position:
+            return torch.zeros_like(targets, dtype=torch.float32)
+        return (hidden.float().sum() + weight.float().sum()) * 0.0
+
+    active_hidden = hidden[active]
+    with precision():
+        active_logits = functional.linear(active_hidden, weight)
+    opt_idx = torch.tensor(option_tokens, device=device, dtype=torch.long)
+    opt_logits = active_logits.float().index_select(-1, opt_idx)
+    return decision_loss_from_opt_logits(
+        opt_logits,
+        targets,
+        active,
+        dt,
+        brier_weight=brier_weight,
+        weighted=weighted,
+        per_position=per_position,
+    )

@@ -73,7 +73,32 @@ class Decision(DecisionQuestion):
             raise ValueError("decision target must sum to one over the options")
         return self
 
-    def chat(self, order: list[int], index: int, *, loss_mode: str) -> dict:
+    def chat(
+        self,
+        order: list[int],
+        index: int,
+        *,
+        loss_mode: str,
+        decision_weight: float | None = None,
+    ) -> dict:
+        if loss_mode == "decision_kl":
+            ordered_target = [self.target[i] for i in order]
+            best = max(range(len(order)), key=ordered_target.__getitem__)
+            record = {
+                "format_version": 2,
+                "loss_mode": loss_mode,
+                "decision_target": ordered_target,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": self.user_message(order),
+                    },
+                    {"role": "assistant", "content": LABELS[best]},
+                ],
+            }
+            if decision_weight is not None:
+                record["decision_weight"] = decision_weight
+            return record
         return {
             "format_version": 2,
             "loss_mode": loss_mode,
@@ -126,13 +151,98 @@ class DecisionContextError(ValueError):
     """The decision prompt is longer than the verified checkpoint context."""
 
 
+def decision_option_tokens(tokenizer, template=TEMPLATE) -> list[int]:
+    """Verify and return the 26 distinct single-token IDs for A..Z after the prompt."""
+    if template.missing_special_tokens(tokenizer):
+        raise ValueError("decision readout requires the ChatML control tokens")
+
+    def encode(text: str) -> list[int]:
+        return tokenizer.encode(text, add_special_tokens=False).ids
+
+    marker = encode(template.generation_prompt)
+    suffix = encode(template.answer_tail)
+    option_tokens = []
+    for label in LABELS:
+        full = encode(template.generation_prompt + label + template.answer_tail)
+        start = len(marker)
+        if (
+            len(full) != start + 1 + len(suffix)
+            or full[:start] != marker
+            or full[start + 1 :] != suffix
+        ):
+            raise ValueError(
+                f"decision label {label!r} is not one token after the assistant marker"
+            )
+        option_tokens.append(full[start])
+    if len(set(option_tokens)) != len(LABELS):
+        raise ValueError("tokenizer has indistinguishable decision labels")
+    return option_tokens
+
+
+def _validate_calibration(calibration: dict) -> dict:
+    if not isinstance(calibration, dict):
+        raise TypeError("decision calibration must be a JSON object")
+    temp = calibration.get("temperature")
+    if (
+        isinstance(temp, bool)
+        or not isinstance(temp, (int, float))
+        or not (0.05 <= float(temp) <= 20.0)
+    ):
+        raise ValueError("decision temperature must be between 0.05 and 20")
+    kind_temps = calibration.get("kind_temperatures") or {}
+    if not isinstance(kind_temps, dict):
+        raise TypeError("kind_temperatures must be an object")
+    clean_kinds = {}
+    for kind, value in kind_temps.items():
+        if (
+            kind not in {"choice", "truth", "ordinal"}
+            or isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not 0.05 <= float(value) <= 20.0
+        ):
+            raise ValueError(f"invalid calibrated temperature for kind {kind!r}")
+        clean_kinds[kind] = float(value)
+    truth_bias = calibration.get("truth_yes_bias", 0.0)
+    if (
+        isinstance(truth_bias, bool)
+        or not isinstance(truth_bias, (int, float))
+        or not math.isfinite(float(truth_bias))
+        or abs(float(truth_bias)) > 20.0
+    ):
+        raise ValueError("truth_yes_bias must be a finite number in [-20, 20]")
+    return {
+        **calibration,
+        "temperature": float(temp),
+        **({"kind_temperatures": clean_kinds} if clean_kinds else {}),
+        "truth_yes_bias": float(truth_bias),
+    }
+
+
 class DecisionReadout:
     """Run just the checkpoint's last-position, legal-option projections."""
 
-    def __init__(self, loaded, *, temperature: float = 1.0):
+    def __init__(
+        self, loaded, *, temperature: float = 1.0, calibration: dict | None = None
+    ):
         if not 0.05 <= temperature <= 20:
             raise ValueError("decision temperature must be between 0.05 and 20")
-        self.temperature = temperature
+        validated = (
+            _validate_calibration(calibration) if calibration is not None else None
+        )
+        self.calibration = validated
+        self.temperature = (
+            validated["temperature"] if validated is not None else float(temperature)
+        )
+        self.kind_temperatures = (
+            dict(validated.get("kind_temperatures") or {})
+            if validated is not None
+            else {}
+        )
+        self.truth_yes_bias = (
+            float(validated.get("truth_yes_bias", 0.0))
+            if validated is not None
+            else 0.0
+        )
         config = loaded.config
         if (
             config.runtime.engine != "pytorch"
@@ -143,34 +253,15 @@ class DecisionReadout:
             raise ValueError(
                 "decision readout requires a native PyTorch output head without byte memory or role embeddings"
             )
-        if TEMPLATE.missing_special_tokens(loaded.tokenizer):
-            raise ValueError("decision readout requires the ChatML control tokens")
         self.loaded = loaded
         self.tokenizer = loaded.tokenizer
         self.marker = self.encode(TEMPLATE.generation_prompt)
-        suffix = self.encode(TEMPLATE.answer_tail)
-        self.option_tokens = []
-        for label in LABELS:
-            full = self.encode(
-                TEMPLATE.generation_prompt + label + TEMPLATE.answer_tail
-            )
-            start = len(self.marker)
-            if (
-                len(full) != start + 1 + len(suffix)
-                or full[:start] != self.marker
-                or full[start + 1 :] != suffix
-            ):
-                raise ValueError(
-                    f"decision label {label!r} is not one token after the assistant marker"
-                )
-            self.option_tokens.append(full[start])
-        if len(set(self.option_tokens)) != len(LABELS):
-            raise ValueError("tokenizer has indistinguishable decision labels")
+        self.option_tokens = decision_option_tokens(loaded.tokenizer, TEMPLATE)
 
     def encode(self, text: str) -> list[int]:
         return self.tokenizer.encode(text, add_special_tokens=False).ids
 
-    def log_probs(
+    def raw_logits(
         self, item: DecisionQuestion, order: list[int]
     ) -> tuple[list[float], int]:
         import torch
@@ -195,11 +286,31 @@ class DecisionReadout:
                 hidden, _ = loaded.model.forward_with_aux(inputs, return_hidden=True)
             # Close option logits can round to the same reduced-precision value.
             weights = loaded.model.output.weight.index_select(0, indices).float()
-            logits = torch.nn.functional.linear(hidden[0, -1].float(), weights)
-            values = torch.log_softmax(logits / self.temperature, dim=-1).tolist()
+            logits = torch.nn.functional.linear(hidden[0, -1].float(), weights).tolist()
+        if not all(math.isfinite(value) for value in logits):
+            raise ValueError(f"decision {item.id!r} produced nonfinite logits")
+        return logits, len(context)
+
+    def log_probs(
+        self, item: DecisionQuestion, order: list[int]
+    ) -> tuple[list[float], int]:
+        raw, token_count = self.raw_logits(item, order)
+        adjusted = list(raw)
+        if item.kind == "truth" and self.truth_yes_bias != 0.0:
+            yes_slot = next(
+                pos
+                for pos, idx in enumerate(order)
+                if item.options[idx].lower() == "yes"
+            )
+            adjusted[yes_slot] += self.truth_yes_bias
+        temp = self.kind_temperatures.get(item.kind, self.temperature)
+        scaled = [value / temp for value in adjusted]
+        peak = max(scaled)
+        normalizer = peak + math.log(sum(math.exp(value - peak) for value in scaled))
+        values = [value - normalizer for value in scaled]
         if not all(math.isfinite(value) for value in values):
             raise ValueError(f"decision {item.id!r} produced nonfinite probabilities")
-        return values, len(context)
+        return values, token_count
 
 
 def _summary(rows: list[dict]) -> dict:
@@ -260,51 +371,223 @@ def _summary(rows: list[dict]) -> dict:
     return metrics
 
 
-def fit_temperature(loaded, items: list[Decision], digest: str) -> dict:
+def _fit_scalar_inverse_temperature(
+    grouped_rows: list[tuple], count: int, *, prior_inv: float | None = None
+) -> tuple[float, float]:
     import numpy as np
 
-    groups = defaultdict(list)
-    readout = DecisionReadout(loaded)
-    for item in items:
-        log_probs, _ = readout.log_probs(item, list(range(len(item.options))))
-        groups[len(item.options)].append((log_probs, item.target))
-    values = [
-        tuple(map(np.asarray, zip(*rows, strict=True))) for rows in groups.values()
-    ]
-
-    def nll(inverse_temperature: float) -> float:
+    def raw_nll(inverse_temperature: float) -> float:
         total = 0.0
-        for log_probs, targets in values:
-            scores = log_probs * inverse_temperature
+        for logits, targets in grouped_rows:
+            scores = logits * inverse_temperature
             scores -= scores.max(axis=1, keepdims=True)
             total += float(
                 (
                     np.log(np.exp(scores).sum(axis=1)) - (targets * scores).sum(axis=1)
                 ).sum()
             )
-        return total / len(items)
+        return total / count
 
-    # Cross-entropy is convex in inverse temperature for fixed logits.
+    def objective(inverse_temperature: float) -> float:
+        penalty = (
+            0.0
+            if prior_inv is None
+            else 1e-3 * (math.log(inverse_temperature / prior_inv) ** 2)
+        )
+        return raw_nll(inverse_temperature) + penalty
+
     lower, upper = 0.05, 20.0
     for _ in range(45):
         left = (2 * lower + upper) / 3
         right = (lower + 2 * upper) / 3
-        if nll(left) <= nll(right):
+        if objective(left) <= objective(right):
             upper = right
         else:
             lower = left
     inverse = (lower + upper) / 2
-    before = nll(1.0)
-    after = nll(inverse)
-    if before <= after:
-        inverse, after = 1.0, before
-    return {
+    baseline = 1.0 if prior_inv is None else prior_inv
+    base_loss = raw_nll(baseline)
+    fitted_loss = raw_nll(inverse)
+    if base_loss <= fitted_loss:
+        return baseline, base_loss
+    return inverse, fitted_loss
+
+
+def _fit_truth_calibration(
+    deltas, yes_targets, base_inv: float
+) -> tuple[float, float, float]:
+    import numpy as np
+
+    def raw_nll(inv: float, bias: float) -> float:
+        scores = inv * (deltas + bias)
+        return float(np.mean(np.logaddexp(0.0, scores) - yes_targets * scores))
+
+    # Strictly convex in (w = inv, c = inv * bias) with ridge penalty.
+    w = float(np.clip(base_inv, 0.05, 20.0))
+    c = 0.0
+    reg = 1e-3
+    for _ in range(25):
+        eta = np.clip(w * deltas + c, -40.0, 40.0)
+        probs = 1.0 / (1.0 + np.exp(-eta))
+        diff = probs - yes_targets
+        grad_w = float(np.mean(diff * deltas)) + 2.0 * reg * (w - base_inv)
+        grad_c = float(np.mean(diff)) + 2.0 * reg * c
+        weight = probs * (1.0 - probs)
+        h_ww = float(np.mean(weight * deltas * deltas)) + 2.0 * reg
+        h_wc = float(np.mean(weight * deltas))
+        h_cc = float(np.mean(weight)) + 2.0 * reg
+        det = h_ww * h_cc - h_wc * h_wc
+        if det <= 1e-12:
+            break
+        step_w = (h_cc * grad_w - h_wc * grad_c) / det
+        step_c = (-h_wc * grad_w + h_ww * grad_c) / det
+        w = float(np.clip(w - step_w, 0.05, 20.0))
+        c = float(np.clip(c - step_c, -20.0 * w, 20.0 * w))
+        if abs(step_w) + abs(step_c) < 1e-7:
+            break
+    bias = float(np.clip(c / w, -20.0, 20.0))
+    base_loss = raw_nll(base_inv, 0.0)
+    fitted_loss = raw_nll(w, bias)
+    if base_loss <= fitted_loss:
+        return base_inv, 0.0, base_loss
+    return w, bias, fitted_loss
+
+
+def fit_temperature(loaded, items: list[Decision], digest: str) -> dict:
+    import numpy as np
+
+    groups = defaultdict(list)
+    by_kind: dict[str, dict[int, list[tuple[list[float], list[float]]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    truth_deltas: list[float] = []
+    truth_yes_targets: list[float] = []
+    readout = DecisionReadout(loaded)
+    for item in items:
+        order = list(range(len(item.options)))
+        raw, _ = readout.raw_logits(item, order)
+        # Log-softmax at T=1 is raw logits shifted by a constant; both have identical NLL.
+        groups[len(item.options)].append((raw, item.target))
+        by_kind[item.kind][len(item.options)].append((raw, item.target))
+        if item.kind == "truth":
+            yes_slot = next(
+                pos for pos, opt in enumerate(item.options) if opt.lower() == "yes"
+            )
+            no_slot = 1 - yes_slot
+            truth_deltas.append(raw[yes_slot] - raw[no_slot])
+            truth_yes_targets.append(item.target[yes_slot])
+    values = [
+        tuple(map(np.asarray, zip(*rows, strict=True))) for rows in groups.values()
+    ]
+    before_scores = []
+    for logits, targets in values:
+        shifted = logits - logits.max(axis=1, keepdims=True)
+        before_scores.append(
+            float(
+                (
+                    np.log(np.exp(shifted).sum(axis=1))
+                    - (targets * shifted).sum(axis=1)
+                ).sum()
+            )
+        )
+    before = sum(before_scores) / len(items)
+    inverse, global_after = _fit_scalar_inverse_temperature(values, len(items))
+
+    kind_temperatures: dict[str, float] = {}
+    truth_yes_bias = 0.0
+    total_calibrated = 0.0
+    for kind in ("choice", "truth", "ordinal"):
+        kind_groups = by_kind.get(kind)
+        if not kind_groups:
+            continue
+        kind_count = sum(len(rows) for rows in kind_groups.values())
+        kind_arrays = [
+            tuple(map(np.asarray, zip(*rows, strict=True)))
+            for rows in kind_groups.values()
+        ]
+        if kind == "truth" and kind_count >= 4:
+            inv_t, bias_t, loss_t = _fit_truth_calibration(
+                np.asarray(truth_deltas, dtype=np.float64),
+                np.asarray(truth_yes_targets, dtype=np.float64),
+                inverse,
+            )
+            kind_temperatures["truth"] = 1 / inv_t
+            truth_yes_bias = bias_t
+            total_calibrated += loss_t * kind_count
+        elif kind_count >= 4:
+            inv_k, loss_k = _fit_scalar_inverse_temperature(
+                kind_arrays, kind_count, prior_inv=inverse
+            )
+            kind_temperatures[kind] = 1 / inv_k
+            total_calibrated += loss_k * kind_count
+        else:
+            _, loss_k = _fit_scalar_inverse_temperature(
+                kind_arrays, kind_count, prior_inv=inverse
+            )
+            # With fewer than 4 items, keep the pooled inverse temperature.
+            sub_loss = 0.0
+            for logits, targets in kind_arrays:
+                scores = logits * inverse
+                scores -= scores.max(axis=1, keepdims=True)
+                sub_loss += float(
+                    (
+                        np.log(np.exp(scores).sum(axis=1))
+                        - (targets * scores).sum(axis=1)
+                    ).sum()
+                )
+            total_calibrated += sub_loss
+    calibrated_after = total_calibrated / len(items)
+    if global_after <= calibrated_after:
+        kind_temperatures = {}
+        truth_yes_bias = 0.0
+        calibrated_after = global_after
+    result = {
         "dataset_sha256": digest,
         "items": len(items),
         "temperature": 1 / inverse,
         "nll_before": before,
-        "nll_after": after,
+        "nll_after": calibrated_after,
     }
+    if kind_temperatures:
+        result["kind_temperatures"] = kind_temperatures
+    if truth_yes_bias != 0.0:
+        result["truth_yes_bias"] = truth_yes_bias
+    return result
+
+
+def load_decision_calibration(loaded, path: Path) -> dict:
+    """Load a verified calibration JSON for ``loaded`` or fit one from decision JSONL."""
+    raw_bytes = path.read_bytes()
+    stripped = raw_bytes.lstrip()
+    if stripped.startswith(b"{"):
+        try:
+            parsed = json.loads(
+                raw_bytes.decode("utf-8"), object_pairs_hook=reject_duplicate_keys
+            )
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and (
+            "temperature" in parsed or "decisions" in parsed
+        ):
+            if "identity" in parsed:
+                identity = parsed["identity"]
+                if (
+                    not isinstance(identity, dict)
+                    or identity.get("checkpoint_sha256")
+                    != loaded.identity["checkpoint_sha256"]
+                ):
+                    raise ValueError(
+                        "decision calibration file was fitted for a different checkpoint"
+                    )
+            decisions = parsed.get("decisions")
+            calibration = (
+                decisions.get("calibration") if isinstance(decisions, dict) else parsed
+            )
+            if not isinstance(calibration, dict):
+                raise ValueError("decision result file contains no fitted calibration")
+            return _validate_calibration(calibration)
+    cal_items, cal_digest = read_decisions(path)
+    return fit_temperature(loaded, cal_items, cal_digest)
 
 
 def _score_item(readout: DecisionReadout, item: Decision) -> dict:
@@ -368,7 +651,7 @@ def score_decisions(
     loaded, items: list[Decision], digest: str, *, calibration=None
 ) -> dict:
     temperature = calibration["temperature"] if calibration else 1.0
-    readout = DecisionReadout(loaded, temperature=temperature)
+    readout = DecisionReadout(loaded, temperature=temperature, calibration=calibration)
     rows = []
     groups = defaultdict(list)
     for item in items:

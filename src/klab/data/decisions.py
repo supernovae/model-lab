@@ -101,6 +101,7 @@ def _render_chat(
     loss_mode: str,
     seed: int,
     rotate_options: bool = False,
+    balance_rotations: bool = False,
     shuffle: bool = False,
 ) -> Iterator[dict]:
     if rotate_options:
@@ -114,7 +115,8 @@ def _render_chat(
         random.Random(seed).shuffle(views)
         samples = views
     for item, order, selected in samples:
-        yield item.chat(order, selected, loss_mode=loss_mode)
+        weight = (1.0 / len(order)) if (rotate_options and balance_rotations) else None
+        yield item.chat(order, selected, loss_mode=loss_mode, decision_weight=weight)
 
 
 def build_chat(
@@ -126,7 +128,12 @@ def build_chat(
     seed: int,
     rotate_train_options: bool = False,
     balance_train_truth: bool = False,
+    balance_rotations: bool = False,
 ) -> dict:
+    if balance_rotations and (not rotate_train_options or loss_mode != "decision_kl"):
+        raise ValueError(
+            "--balance-rotations requires --rotate-train-options and --loss-mode decision_kl"
+        )
     require_disjoint(splits)
     files = {}
     for split, rows in splits.items():
@@ -153,6 +160,7 @@ def build_chat(
                 loss_mode=loss_mode,
                 seed=seed,
                 rotate_options=rotate_train_options,
+                balance_rotations=balance_rotations,
                 shuffle=balance_train_truth,
             )
         elif split in {"train", "validation"}:
@@ -161,6 +169,8 @@ def build_chat(
             )
     if rotate_train_options:
         metadata = {**metadata, "train_option_order": "cyclic"}
+    if balance_rotations:
+        metadata = {**metadata, "train_rotation_weighting": "inverse_option_count"}
     return publish(
         root,
         files,
@@ -192,6 +202,11 @@ def register_decisions(commands: argparse._SubParsersAction) -> None:
         help="Render every cyclic option rotation for training rows",
     )
     parser.add_argument(
+        "--balance-rotations",
+        action="store_true",
+        help="Weight each rotated decision_kl training view by 1 / len(options)",
+    )
+    parser.add_argument(
         "--balance-train-truth",
         action="store_true",
         help="Oversample the minority hard yes/no label within each training category",
@@ -199,7 +214,7 @@ def register_decisions(commands: argparse._SubParsersAction) -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
         "--loss-mode",
-        choices=("assistant_only", "all_tokens"),
+        choices=("assistant_only", "all_tokens", "decision_kl"),
         default="assistant_only",
     )
     parser.add_argument("--seed", type=int, default=1)
@@ -242,6 +257,7 @@ def _prepare(args: argparse.Namespace) -> None:
             seed=args.seed,
             rotate_train_options=args.rotate_train_options,
             balance_train_truth=args.balance_train_truth,
+            balance_rotations=args.balance_rotations,
         )
     except (OSError, ValueError) as error:
         raise SystemExit(f"klab: {error}") from None

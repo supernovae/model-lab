@@ -60,13 +60,15 @@ class InferenceRun:
         root = self.run / "data"
         addresses = root / "validation_byte_addresses.npy"
         supervision = root / "validation_supervision.npy"
-        needs_mask = supervision_requires_mask(
-            json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-        )
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        needs_mask = supervision_requires_mask(manifest)
         if supervision.is_file() != needs_mask:
             raise ValueError(
                 "validation supervision inventory differs from packing descriptor"
             )
+        has_roles = manifest.get("role_ids") is not None
+        decision_meta = manifest.get("decision_targets")
+        has_decisions = isinstance(decision_meta, dict)
         return TokenBlockDataset(
             np.load(root / "validation.npy", mmap_mode="r", allow_pickle=False),
             self.config.training.seq_len,
@@ -76,6 +78,38 @@ class InferenceRun:
             np.load(supervision, mmap_mode="r", allow_pickle=False)
             if needs_mask
             else None,
+            role_ids=(
+                np.load(
+                    root / "validation_role_ids.npy",
+                    mmap_mode="r",
+                    allow_pickle=False,
+                )
+                if has_roles
+                else None
+            ),
+            decision_index=(
+                np.load(
+                    root / "validation_decision_index.npy",
+                    mmap_mode="r",
+                    allow_pickle=False,
+                )
+                if has_decisions
+                else None
+            ),
+            decision_targets=(
+                np.load(
+                    root / "validation_decision_targets.npy",
+                    mmap_mode="r",
+                    allow_pickle=False,
+                )
+                if has_decisions
+                else None
+            ),
+            decision_option_tokens=(
+                tuple(int(v) for v in decision_meta["option_token_ids"])
+                if has_decisions
+                else None
+            ),
         )
 
     def evaluate(
