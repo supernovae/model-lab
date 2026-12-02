@@ -71,19 +71,32 @@ accelerator environment: it replaces the vendor PyTorch.
 
 Matching versions do not mean identical kernels, numerics or speed.
 
-| Feature | PyTorch CPU | PyTorch MPS | PyTorch XPU / ROCm / CUDA | MLX Metal |
-| --- | --- | --- | --- | --- |
-| Dense training, evaluation, generation | Yes | Yes | Yes | Yes |
-| BF16 | Probe | Probe | Probe | No |
-| FP16 training | No | No | Probe with GradScaler | No |
-| Block-sparse attention | Reference | Reference | Reference kernels | Native |
-| MoE, Engram, MLA, sliding window | Yes | Yes | Yes | No |
-| Compiled transformer blocks | Opt-in | Not validated | Opt-in | No |
-| Probes and explorer | Yes | Yes | Yes | No |
+### Supported features matrix
 
 Discovery reports `tested_precisions` and `tested_features` only for what it
 exercised. Lab never switches device, precision, engine, tokenizer or model to
 make a run work.
+
+| Capability | PyTorch (`cpu` / `cuda` / `rocm` / `xpu`) | PyTorch (`mps`) | MLX (`metal`) | Multi-GPU (`runtime.parallel.mode`) | Guide |
+| --- | --- | --- | --- | --- | --- |
+| Dense, sliding-window & GQA attention | Yes (`sdpa` / `flex`, GQA) | Yes (`sdpa`) | Dense & `block_sparse` (equal Q/KV) | `replicated`, `zero1`, `zero2`, `fsdp` | [Architecture](architecture.md#attention) |
+| Latent (`mla`) & sparse (`block_sparse`, `local_selected`) | Yes (`local_selected` GQA) | Yes | `block_sparse` only | `replicated`, `zero1`, `zero2`, `fsdp` | [Sparse attention](sparse-attention.md) |
+| Shared-KV `trunk_loop`, `subspace_bus`, `pointer_head` & `jepa_head` | Yes (`torch.compile` static-shape) | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [Hybrid mechanisms](architecture.md#darkmatter-hybrid-mechanisms) |
+| Dense SwiGLU & routed `moe` feed-forward | Yes | Yes | Dense SwiGLU only | `replicated`, `zero1`, `zero2`, `fsdp` | [Architecture](architecture.md#feed-forward) |
+| `ultramem_v2` PKM & rank-`r` `fast_weight` operators | Yes (`shared_pool_group`, sparse Adagrad) | Yes | No | Memory-sharded over `zero1`, `zero2`, `fsdp` | [UltraMemV2](architecture.md#ultramemv2-product-key-memory) |
+| Engram memory (`ngram`, `byte`, `device` & `tiered_nvme`) | Yes (`bf16` / `fp8_e4m3_rowscale`, `o_direct` / `madvise`, hot cache, stream prefetch) | Yes (`device`) | `ngram` & `byte` (`device`, `adamw`) | `device`: all modes; `tiered_nvme`: `zero1`, `zero2`, `fsdp` | [Engram memory](engram.md) |
+| Per-layer schedules (`model.layers`) & external `klab.components` | Yes | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [Components](components.md) |
+| `adamw` & `adafactor` optimizers | Yes | Yes | `adamw` only | `adamw`: all modes; `adafactor`: `replicated` | [Memory](memory.md#adafactor) |
+| Hybrid Muon+AdamW (`muon_adamw`) | Yes (BF16 Newton-Schulz) | No | No | `replicated`, `zero1`, `zero2` | [Training](training.md#shard-the-model-across-the-devices) |
+| Pure BF16 master weights (`bf16_sr`) & BF16 moments (`state_dtype: bf16`) | Yes (resume-exact SR) | Yes | No | `replicated`, `zero1`, `zero2` (`gradient_dtype: bf16` single-device) | [Reduced precision](memory.md#reduced-precision-storage) |
+| Activation recomputation (`transformer_block`, `ffn_only`) | Yes (`ffn_only` + compiled `flex`) | Yes | `transformer_block` | `replicated`, `zero1`, `zero2`, `fsdp` | [Recomputation](memory.md#activation-recomputation) |
+| Optimizer state & activation offload | Yes | Yes | No | `replicated` (single-device activation offload) | [Offload](memory.md#optimizer-state-offload) |
+| Chunked (`output_head_chunk_tokens`) & factored (`output_head_rank`) head | Yes | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [Chunked head](memory.md#chunked-output-head) |
+| `semantic_knn` ordering, Rho-1 (`score-rho1`) & `GradientValve` (`score-routing`) | Yes | Yes | `semantic_knn` only | `replicated`, `zero1`, `zero2`, `fsdp` | [Token store](token-store.md#semantic-cluster-ordering-kind-semantic_knn) |
+| Warmup-Stable-Decay (`wsd`) & branchable cooldowns (`--wsd-decay-tokens`) | Yes | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [WSD](training.md#warmup-stable-decay-wsd--branchable-cooldowns) |
+| Multi-Token Prediction (`mtp_heads: 1`) & `--mtp-draft` speculation | Yes | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [MTP](architecture.md#multi-token-prediction-mtp) |
+| Agentic protocol (`agentic_v1`), `role_embeddings`, RSD (`distill-rsd`) & RLVR (`klab rlvr`) | Yes | SFT / chat / probes | Data / template only | Multi-device SFT; single-device RSD / RLVR | [Post-training](post-training.md#verifiable-reward-grpo-rlvr) |
+| Behavioral probes, GRMC telemetry (`klab grmc`) & checkpoint explorer | Yes | Yes | No | Single-device / rank-0 evaluation | [Probes](probes.md) |
 
 ## Register an interpreter
 
