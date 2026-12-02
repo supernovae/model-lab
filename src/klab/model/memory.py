@@ -382,9 +382,23 @@ class TokenNgramMemory(nn.Module):
         bundle = current_engram_prefetch(self.port_key)
         device = hidden.device
         if bundle is not None:
-            # Async H2D transfer of compact unique [U, D] vectors + inverse map
-            unique_dev = bundle.unique_vectors.to(device, non_blocking=True)
-            inv_dev = bundle.inverse_maps.to(device, non_blocking=True)
+            # Wait on secondary H2D DMA stream event when double-buffered on device,
+            # otherwise copy pinned host buffers asynchronously.
+            if (
+                bundle.ready_event is not None
+                and bundle.unique_vectors.device == device
+            ):
+                backend_mod = getattr(torch, device.type, None)
+                if backend_mod is not None and hasattr(backend_mod, "current_stream"):
+                    cur_stream = backend_mod.current_stream(device)
+                    cur_stream.wait_event(bundle.ready_event)
+                    bundle.unique_vectors.record_stream(cur_stream)
+                    bundle.inverse_maps.record_stream(cur_stream)
+                unique_dev = bundle.unique_vectors
+                inv_dev = bundle.inverse_maps
+            else:
+                unique_dev = bundle.unique_vectors.to(device, non_blocking=True)
+                inv_dev = bundle.inverse_maps.to(device, non_blocking=True)
             unique_gids_cpu = bundle.unique_global_ids
         else:
             if self._tiered_store is None:

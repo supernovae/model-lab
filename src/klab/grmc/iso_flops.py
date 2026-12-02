@@ -80,6 +80,16 @@ def compute_iso_flop_profile(
         kv_heads = int(layer_model.num_kv_heads or heads)
         head_dim = ld // heads
         kv_dim = kv_heads * head_dim
+        num_loops = (
+            int(layer_model.trunk_loop.num_loops)
+            if layer_model.trunk_loop is not None
+            else 1
+        )
+        loc_win = (
+            min(seq_len, int(layer_model.trunk_loop.local_window_size))
+            if layer_model.trunk_loop is not None
+            else 0
+        )
 
         # Attention projections + causal attention score/value contractions
         if layer_attn.latent_dim is not None:
@@ -87,8 +97,6 @@ def compute_iso_flop_profile(
             attn_proj_params = ld * ld + ld * lat + lat * ld + lat * ld
         else:
             attn_proj_params = ld * ld + 2 * (ld * kv_dim) + ld * ld
-        # Causal self-attention over average context length seq_len / 2:
-        # QK^T (2 * seq_len/2 * ld) + AV (2 * seq_len/2 * ld) = 2 * seq_len * ld
         eff_ctx = (
             min(seq_len, int(layer_attn.window_size))
             if layer_attn.kind == "sliding_window" and layer_attn.window_size
@@ -104,11 +112,22 @@ def compute_iso_flop_profile(
             )
         )
         attn_ctx_flops = 2 * eff_ctx * ld
+        # Pass 1 computes full QKV + out_proj; Passes 2..R reuse shared KV and add Q + out_proj + local window KV
         fwd_trunk_flops += 2 * attn_proj_params + attn_ctx_flops
+        if num_loops > 1:
+            extra_passes = num_loops - 1
+            extra_proj = ld * ld + ld * ld + 2 * (ld * kv_dim)
+            extra_ctx = 2 * eff_ctx * ld + 2 * loc_win * ld
+            fwd_trunk_flops += extra_passes * (2 * extra_proj + extra_ctx)
 
-        # Feed-forward & PKM fast-weight branch
+        if layer_model.subspace_bus is not None and layer_model.subspace_bus.enabled:
+            d_mem = layer_model.subspace_bus.memory_dim(ld)
+            d_work = ld - d_mem
+            fwd_trunk_flops += num_loops * (4 * d_work * d_mem)
+
+        # Feed-forward & PKM fast-weight branch (executed across num_loops passes)
         if layer_model.ffn == "dense":
-            fwd_trunk_flops += 2 * (3 * ld * lf)
+            fwd_trunk_flops += num_loops * 2 * (3 * ld * lf)
         elif layer_model.ffn == "moe":
             active_e = int(
                 layer_model.ffn_params.get(
@@ -123,10 +142,12 @@ def compute_iso_flop_profile(
             num_e = int(
                 layer_model.ffn_params.get("num_experts", layer_model.num_experts)
             )
-            fwd_trunk_flops += 2 * (ld * num_e + (active_e + shared_e) * (3 * ld * lf))
+            fwd_trunk_flops += (
+                num_loops * 2 * (ld * num_e + (active_e + shared_e) * (3 * ld * lf))
+            )
         elif layer_model.ffn == "ultramem_v2":
             # Dense SwiGLU trunk inside UltraMemV2FFN
-            fwd_trunk_flops += 2 * (3 * ld * lf)
+            fwd_trunk_flops += num_loops * 2 * (3 * ld * lf)
             pkm = UltraMemV2Params.model_validate(layer_model.ffn_params)
             dv = pkm.resolved_value_dim(ld)
             h_pkm = pkm.num_heads
@@ -136,26 +157,31 @@ def compute_iso_flop_profile(
             tk = pkm.top_k
             r = pkm.tucker_rank
 
-            # Fast-weight operator arithmetic FLOPs/token:
-            # 1) query_proj: 2 * ld * (2 * h_pkm * kd)
-            # 2) subkey scores s1, s2: 2 * (2 * h_pkm * kd * sub)
-            # 3) rank-r Tucker contraction (u1 @ core @ u2^T):
-            #    2 * h_pkm * (tm * r * r + tm * r * tm)
-            # 4) weighted value combination: 2 * h_pkm * tk * dv
-            # 5) mem_gate + val_expand: 2 * (ld * ld + dv * ld)
+            if pkm.operator_mode == "fast_weight":
+                op_inner = pkm.resolved_operator_inner_dim(ld)
+                readout_flops = (
+                    2 * (ld * op_inner + op_inner * ld)
+                    + 4 * op_inner
+                    + 2 * (2 * h_pkm * kd)
+                )
+            else:
+                readout_flops = 2 * (ld * ld + dv * ld)
+                if pkm.uses_abstain_gate:
+                    readout_flops += 2 * (2 * h_pkm * kd)
+
             pkm_flops = (
                 2 * ld * (2 * h_pkm * kd)
                 + 4 * h_pkm * kd * sub
                 + 2 * h_pkm * (tm * r * r + tm * tm * r)
                 + 2 * h_pkm * tk * dv
-                + 2 * (ld * ld + dv * ld)
+                + readout_flops
             )
-            fwd_fast_flops += pkm_flops
-            rows_this = h_pkm * tk
+            fwd_fast_flops += num_loops * pkm_flops
+            rows_this = num_loops * h_pkm * tk
             pkm_rows += rows_this
             pkm_bytes += rows_this * dv * 2  # BF16 table rows
         else:
-            fwd_trunk_flops += 2 * (3 * ld * lf)
+            fwd_trunk_flops += num_loops * 2 * (3 * ld * lf)
 
     # Output head (and optional MTP head)
     if m.output_head_rank is not None:
@@ -170,6 +196,13 @@ def compute_iso_flop_profile(
         fwd_trunk_flops += 2 * (2 * d * d + 4 * d * d + 3 * d * int(m.ffn_dim)) + (
             2 * d * seq_len
         )
+    if m.pointer_head is not None and m.pointer_head.enabled:
+        dp = int(m.pointer_head.proj_dim)
+        win = min(seq_len, int(m.pointer_head.max_window))
+        fwd_trunk_flops += 2 * (2 * d * dp + d) + 2 * win * dp
+    if m.jepa_head is not None and m.jepa_head.enabled:
+        dj = m.jepa_head.resolved_predictor_dim(d)
+        fwd_trunk_flops += int(m.jepa_head.num_steps) * 2 * (2 * d * dj)
 
     # Engram lexical memory projections vs O(1) table fetches
     engram_rows = 0

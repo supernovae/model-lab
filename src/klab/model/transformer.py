@@ -20,6 +20,7 @@ from klab.model.moe import diagnostic_writes_enabled, suppress_diagnostic_writes
 from klab.model.norm import RMSNorm
 
 if TYPE_CHECKING:
+    from klab.config.darkmatter import GradientRoutingConfig
     from klab.config.models import AttentionConfig, ModelConfig
 
 
@@ -63,6 +64,27 @@ class DecoderBlock(nn.Module):
         )
         self._attention_aux = _offers(self.attention, "forward_with_aux")
         self._ffn_aux = _offers(self.ffn, "forward_with_aux")
+        if model.subspace_bus is not None and model.subspace_bus.enabled:
+            from klab.model.darkmatter import SubspaceBusMixer
+
+            self.bus_mixer: SubspaceBusMixer | None = SubspaceBusMixer(
+                model.hidden_dim, model.subspace_bus, model.rms_norm_eps
+            )
+        else:
+            self.bus_mixer = None
+        if model.trunk_loop is not None and model.trunk_loop.num_loops > 1:
+            from klab.model.darkmatter import SharedKVLoopAdapter
+
+            self.loop_adapter: SharedKVLoopAdapter | None = SharedKVLoopAdapter(
+                model.hidden_dim,
+                model.num_heads,
+                model.num_kv_heads,
+                model.trunk_loop,
+            )
+            self.num_loops = int(model.trunk_loop.num_loops)
+        else:
+            self.loop_adapter = None
+            self.num_loops = 1
 
     def _attention_subblock(
         self,
@@ -70,9 +92,23 @@ class DecoderBlock(nn.Module):
         *,
         valid_target_mask: Tensor | None = None,
         diagnostics: Literal["scalar", "full"] = "scalar",
-    ) -> tuple[Tensor, Tensor]:
+        loop_index: int = 0,
+        shared_kv: tuple[Tensor, Tensor] | None = None,
+    ) -> tuple[Tensor, Tensor, tuple[Tensor, Tensor] | None]:
         attention_input = self.norm1(x)
-        if self._attention_aux:
+        next_kv = shared_kv
+        if self.loop_adapter is not None:
+            from klab.model.attention.dense import DenseAttention
+
+            assert isinstance(self.attention, DenseAttention)
+            attention, next_kv = self.loop_adapter.forward_pass(
+                self.attention,
+                attention_input,
+                loop_index=loop_index,
+                shared_kv=shared_kv,
+            )
+            auxiliary_loss = None
+        elif self._attention_aux:
             attention, auxiliary_loss = self.attention.forward_with_aux(
                 attention_input,
                 valid_target_mask=valid_target_mask,
@@ -82,7 +118,11 @@ class DecoderBlock(nn.Module):
             attention = self.attention(attention_input)
             auxiliary_loss = None
         x = x + attention
-        return x, x.new_zeros(()) if auxiliary_loss is None else auxiliary_loss
+        return (
+            x,
+            (x.new_zeros(()) if auxiliary_loss is None else auxiliary_loss),
+            next_kv,
+        )
 
     def _ffn_subblock(
         self,
@@ -90,15 +130,36 @@ class DecoderBlock(nn.Module):
         *,
         valid_target_mask: Tensor | None = None,
         diagnostics: Literal["scalar", "full"] = "scalar",
+        loop_index: int = 0,
+        trunk_valve_scale: Tensor | None = None,
+        mem_valve_scale: Tensor | None = None,
+        abstain_structural_weight: Tensor | None = None,
+        abstain_reg_weight: float = 0.0,
     ) -> tuple[Tensor, Tensor]:
-        if self._ffn_aux:
+        from klab.model.darkmatter import apply_gradient_valve
+        from klab.model.ultramem_v2 import UltraMemV2FFN
+
+        if isinstance(self.ffn, UltraMemV2FFN):
+            ffn_output, ffn_loss = self.ffn(
+                self.norm2(x),
+                loop_index=loop_index,
+                trunk_valve_scale=trunk_valve_scale,
+                mem_valve_scale=mem_valve_scale,
+                abstain_structural_weight=abstain_structural_weight,
+                abstain_reg_weight=abstain_reg_weight,
+                valid_target_mask=valid_target_mask,
+                return_aux=True,
+            )
+        elif self._ffn_aux:
             ffn_output, ffn_loss = self.ffn.forward_with_aux(
                 self.norm2(x),
                 valid_target_mask=valid_target_mask,
                 diagnostics=diagnostics,
             )
+            ffn_output = apply_gradient_valve(ffn_output, trunk_valve_scale)
         else:
             ffn_output = self.ffn(self.norm2(x))
+            ffn_output = apply_gradient_valve(ffn_output, trunk_valve_scale)
             ffn_loss = None
         return ffn_output, x.new_zeros(()) if ffn_loss is None else ffn_loss
 
@@ -110,41 +171,79 @@ class DecoderBlock(nn.Module):
         diagnostics: Literal["scalar", "full"] = "scalar",
         checkpoint_ffn: bool = False,
         on_ffn_recompute: Callable[[], None] | None = None,
+        trunk_valve_scale: Tensor | None = None,
+        mem_valve_scale: Tensor | None = None,
+        abstain_structural_weight: Tensor | None = None,
+        abstain_reg_weight: float = 0.0,
     ) -> tuple[Tensor, Tensor]:
-        x, auxiliary_loss = self._attention_subblock(
-            x, valid_target_mask=valid_target_mask, diagnostics=diagnostics
-        )
-        if checkpoint_ffn and self.training and torch.is_grad_enabled():
+        total_aux = x.new_zeros(())
+        shared_kv: tuple[Tensor, Tensor] | None = None
+        for loop_idx in range(self.num_loops):
+            x, attn_aux, shared_kv = self._attention_subblock(
+                x,
+                valid_target_mask=valid_target_mask,
+                diagnostics=diagnostics,
+                loop_index=loop_idx,
+                shared_kv=shared_kv,
+            )
+            if checkpoint_ffn and self.training and torch.is_grad_enabled():
 
-            def run_ffn(hidden: Tensor) -> tuple[Tensor, Tensor]:
-                if not diagnostic_writes_enabled() and on_ffn_recompute is not None:
-                    on_ffn_recompute()
-                return self._ffn_subblock(
-                    hidden,
+                def run_ffn(
+                    hidden: Tensor, cur_loop: int = loop_idx
+                ) -> tuple[Tensor, Tensor]:
+                    if not diagnostic_writes_enabled() and on_ffn_recompute is not None:
+                        on_ffn_recompute()
+                    return self._ffn_subblock(
+                        hidden,
+                        valid_target_mask=valid_target_mask,
+                        diagnostics=diagnostics,
+                        loop_index=cur_loop,
+                        trunk_valve_scale=trunk_valve_scale,
+                        mem_valve_scale=mem_valve_scale,
+                        abstain_structural_weight=abstain_structural_weight,
+                        abstain_reg_weight=abstain_reg_weight,
+                    )
+
+                def checkpoint_context() -> tuple[object, object]:
+                    return nullcontext(), suppress_diagnostic_writes()
+
+                ffn_output, ffn_loss = torch.utils.checkpoint.checkpoint(
+                    run_ffn,
+                    x,
+                    use_reentrant=False,
+                    preserve_rng_state=True,
+                    context_fn=checkpoint_context,
+                )
+            else:
+                ffn_output, ffn_loss = self._ffn_subblock(
+                    x,
                     valid_target_mask=valid_target_mask,
                     diagnostics=diagnostics,
+                    loop_index=loop_idx,
+                    trunk_valve_scale=trunk_valve_scale,
+                    mem_valve_scale=mem_valve_scale,
+                    abstain_structural_weight=abstain_structural_weight,
+                    abstain_reg_weight=abstain_reg_weight,
                 )
-
-            def checkpoint_context() -> tuple[object, object]:
-                return nullcontext(), suppress_diagnostic_writes()
-
-            ffn_output, ffn_loss = torch.utils.checkpoint.checkpoint(
-                run_ffn,
-                x,
-                use_reentrant=False,
-                preserve_rng_state=True,
-                context_fn=checkpoint_context,
-            )
-        else:
-            ffn_output, ffn_loss = self._ffn_subblock(
-                x, valid_target_mask=valid_target_mask, diagnostics=diagnostics
-            )
-        x = x + ffn_output
-        return x, auxiliary_loss + ffn_loss
+            if (
+                self.bus_mixer is not None
+                and type(self.ffn).__name__ == "UltraMemV2FFN"
+            ):
+                # Keep SwiGLU on full stream while Gate-Zero mixing cross-bus channels
+                x = x + ffn_output
+                x = self.bus_mixer(x)
+            else:
+                x = x + ffn_output
+                if self.bus_mixer is not None:
+                    x = self.bus_mixer(x)
+            total_aux = total_aux + attn_aux + ffn_loss
+        return x, total_aux
 
     @property
     def cache_backend(self) -> str | None:
         """Name of the attention's incremental cache layout, or ``None``."""
+        if self.loop_adapter is not None:
+            return None
         if not (
             _offers(self.attention, "create_cache")
             and _offers(self.attention, "forward_cached")
@@ -276,7 +375,27 @@ class DenseLM(nn.Module):
             self.mtp: MTPHead | None = MTPHead(model, attention)
         else:
             self.mtp = None
+        if model.pointer_head is not None and model.pointer_head.enabled:
+            from klab.model.darkmatter import CPLMPointerHead
+
+            self.pointer_head: CPLMPointerHead | None = CPLMPointerHead(
+                model.hidden_dim,
+                model.vocab_size,
+                model.pointer_head,
+                model.rms_norm_eps,
+            )
+        else:
+            self.pointer_head = None
+        if model.jepa_head is not None and model.jepa_head.enabled:
+            from klab.model.darkmatter import LatentJEPAHead
+
+            self.jepa_head: LatentJEPAHead | None = LatentJEPAHead(
+                model.hidden_dim, model.jepa_head, model.rms_norm_eps
+            )
+        else:
+            self.jepa_head = None
         self._last_trunk_hidden: Tensor | None = None
+        self._last_pointer_context: tuple[Tensor, Tensor] | None = None
         self._last_cached_hidden: Tensor | None = None
         if independent_memory:
             memory, extras = self.memory, self.extra_memories
@@ -328,6 +447,7 @@ class DenseLM(nn.Module):
         cache: GenerationCache | None = None,
         position_mask: Tensor | None = None,
         block_index: int | None = None,
+        mem_valve_scale: Tensor | None = None,
     ) -> Tensor:
         if self.bypass_engram:
             return hidden
@@ -369,10 +489,27 @@ class DenseLM(nn.Module):
             if mask is not None and getattr(memory, "conv", None) is not None:
                 raise ValueError("convolved token memory does not support memory_mask")
             updated = memory(hidden, token_ids, position_mask=position_mask)
+
+        delta = updated - hidden
+        if mem_valve_scale is not None:
+            from klab.model.darkmatter import apply_gradient_valve
+
+            delta = apply_gradient_valve(delta, mem_valve_scale)
+        if (
+            self.config.subspace_bus is not None
+            and self.config.subspace_bus.enabled
+            and len(self.blocks) > 0
+        ):
+            ref_block = (
+                self.blocks[block_index]
+                if block_index is not None and 0 <= block_index < len(self.blocks)
+                else self.blocks[0]
+            )
+            if ref_block.bus_mixer is not None:
+                delta = ref_block.bus_mixer.route_memory_delta(delta)
+        routed = hidden + delta
         return (
-            updated
-            if mask is None
-            else torch.where(mask.unsqueeze(-1), updated, hidden)
+            routed if mask is None else torch.where(mask.unsqueeze(-1), routed, hidden)
         )
 
     def forward_with_aux(
@@ -392,6 +529,8 @@ class DenseLM(nn.Module):
         return_hidden: bool = False,
         position_mask: Tensor | None = None,
         role_ids: Tensor | None = None,
+        routing_scores: Tensor | None = None,
+        gradient_routing: GradientRoutingConfig | None = None,
     ) -> tuple[Tensor, Tensor]:
         if input_ids.ndim != 2 or input_ids.shape[1] == 0:
             raise ValueError("input_ids must have shape [batch, non-empty sequence]")
@@ -413,6 +552,31 @@ class DenseLM(nn.Module):
         )
         if every_n < 1:
             raise ValueError("activation_checkpointing_every_n_layers must be >= 1")
+        trunk_valve: Tensor | None = None
+        mem_valve: Tensor | None = None
+        abstain_struct: Tensor | None = None
+        abstain_reg_w = 0.0
+        if (
+            gradient_routing is not None
+            and gradient_routing.enabled
+            and self.training
+            and torch.is_grad_enabled()
+        ):
+            from klab.model.darkmatter import (
+                compute_online_ngram_surprise_u8,
+                compute_valve_scales,
+            )
+
+            eff_scores = (
+                routing_scores
+                if routing_scores is not None
+                else compute_online_ngram_surprise_u8(input_ids)
+            )
+            trunk_valve, mem_valve, abstain_struct = compute_valve_scales(
+                eff_scores, gradient_routing
+            )
+            abstain_reg_w = float(gradient_routing.abstain_reg_weight)
+
         x = self.embedding(input_ids)
         if self.role_embedding is not None:
             if role_ids is None:
@@ -426,6 +590,7 @@ class DenseLM(nn.Module):
                 byte_addresses,
                 mask=memory_mask,
                 position_mask=position_mask,
+                mem_valve_scale=mem_valve,
             )
         auxiliary_loss = x.new_zeros(())
         for block_index, block in enumerate(self.blocks):
@@ -452,6 +617,10 @@ class DenseLM(nn.Module):
                         diagnostics=diagnostics,
                         checkpoint_ffn=True,
                         on_ffn_recompute=on_ffn_recompute,
+                        trunk_valve_scale=trunk_valve,
+                        mem_valve_scale=mem_valve,
+                        abstain_structural_weight=abstain_struct,
+                        abstain_reg_weight=abstain_reg_w,
                     )
                 else:
 
@@ -468,6 +637,10 @@ class DenseLM(nn.Module):
                             hidden,
                             valid_target_mask=valid_target_mask,
                             diagnostics=diagnostics,
+                            trunk_valve_scale=trunk_valve,
+                            mem_valve_scale=mem_valve,
+                            abstain_structural_weight=abstain_struct,
+                            abstain_reg_weight=abstain_reg_w,
                         )
 
                     def checkpoint_context() -> tuple[object, object]:
@@ -483,7 +656,13 @@ class DenseLM(nn.Module):
             else:
                 self._forward_block_calls += 1
                 x, block_aux = block.forward_with_aux(
-                    x, valid_target_mask=valid_target_mask, diagnostics=diagnostics
+                    x,
+                    valid_target_mask=valid_target_mask,
+                    diagnostics=diagnostics,
+                    trunk_valve_scale=trunk_valve,
+                    mem_valve_scale=mem_valve,
+                    abstain_structural_weight=abstain_struct,
+                    abstain_reg_weight=abstain_reg_w,
                 )
             if (
                 self.config.memory_injection == "after_block"
@@ -496,6 +675,7 @@ class DenseLM(nn.Module):
                     mask=memory_mask,
                     position_mask=position_mask,
                     block_index=block_index,
+                    mem_valve_scale=mem_valve,
                 )
             auxiliary_loss = auxiliary_loss + block_aux
         x = self.norm(x)
@@ -506,15 +686,34 @@ class DenseLM(nn.Module):
                 byte_addresses,
                 mask=memory_mask,
                 position_mask=position_mask,
+                mem_valve_scale=mem_valve,
+            )
+        if self.jepa_head is not None and self.training and torch.is_grad_enabled():
+            auxiliary_loss = (
+                auxiliary_loss
+                + self.jepa_head(x, valid_target_mask=valid_target_mask).float()
             )
         self._last_trunk_hidden = (
             x
             if (self.mtp is not None and self.training and torch.is_grad_enabled())
             else None
         )
+        raw_post_norm_hidden = x
+        self._last_pointer_context = (
+            (raw_post_norm_hidden, input_ids)
+            if (self.pointer_head is not None and return_hidden)
+            else None
+        )
         if self.output_down is not None:
             x = self.output_down(x)
-        return (x if return_hidden else self.output(x)), auxiliary_loss
+        if return_hidden:
+            return x, auxiliary_loss
+        out_logits = self.output(x)
+        if self.pointer_head is not None:
+            out_logits = self.pointer_head.mix_logits(
+                out_logits, raw_post_norm_hidden, input_ids
+            )
+        return out_logits, auxiliary_loss
 
     def architecture_metric_tensors(self) -> dict[str, Tensor]:
         """Detached scalar diagnostics from the most recent forward on this device.

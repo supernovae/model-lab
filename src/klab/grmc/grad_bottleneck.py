@@ -122,11 +122,23 @@ def measure_head_gradient_survival(
             if isinstance(bypass_mod, nn.Linear):
                 resolved_bypass = bypass_mod.weight.detach()
             else:
+                jepa_mod = getattr(model, "jepa_head", None)
+                jepa_in = (
+                    getattr(jepa_mod, "mlp_in", None) if jepa_mod is not None else None
+                )
+                ptr_mod = getattr(model, "pointer_head", None)
+                ptr_q = (
+                    getattr(ptr_mod, "q_proj", None) if ptr_mod is not None else None
+                )
                 mtp_mod = getattr(model, "mtp", None)
                 mtp_proj = (
                     getattr(mtp_mod, "proj", None) if mtp_mod is not None else None
                 )
-                if isinstance(mtp_proj, nn.Linear):
+                if isinstance(jepa_in, nn.Linear):
+                    resolved_bypass = jepa_in.weight.detach()
+                elif isinstance(ptr_q, nn.Linear):
+                    resolved_bypass = ptr_q.weight.detach()
+                elif isinstance(mtp_proj, nn.Linear):
                     resolved_bypass = mtp_proj.weight.detach()
 
         total_g_sq = 0.0

@@ -304,7 +304,10 @@ def measure_memory_health(
                         bsz, seq_len, hidden = x.shape
                         n_tok = bsz * seq_len
                         x_flat = x.reshape(n_tok, hidden)
-                        q = m.query_proj(x_flat).view(n_tok, m.num_heads, 2, m.key_dim)
+                        q_raw = m.query_proj(x_flat)
+                        if m.loop_query_offset is not None:
+                            q_raw = q_raw + m.loop_query_offset[0].to(dtype=q_raw.dtype)
+                        q = q_raw.view(n_tok, m.num_heads, 2, m.key_dim)
                         q1 = m.q1_norm(q[:, :, 0, :])
                         q2 = m.q2_norm(q[:, :, 1, :])
                         scale = m.key_dim**-0.5
@@ -372,17 +375,48 @@ def measure_memory_health(
                             .view(bsz, seq_len, m.value_dim)
                             .to(x.dtype)
                         )
-                        gate_act = F.silu(m.mem_gate(x))
-                        abstain = float(
-                            (gate_act.detach().float().abs() <= abstain_threshold)
-                            .float()
-                            .mean()
-                            .item()
-                        )
-                        abstain_fractions.append(abstain)
-
                         trunk_out = m.down(F.silu(m.gate(x)) * m.up(x)).float()
-                        fast_out = (gate_act * m.val_expand(pkm_out)).float()
+                        if m.operator_mode == "fast_weight":
+                            assert m.op_v_proj is not None and m.op_u_proj is not None
+                            assert (
+                                m.abstain_proj is not None
+                                and m.abstain_bias is not None
+                            )
+                            g_abs = torch.sigmoid(
+                                m.abstain_proj(q_raw).view(bsz, seq_len, 1)
+                                + m.abstain_bias.to(dtype=x.dtype)
+                            )
+                            abstain = float(
+                                (g_abs.detach().float() <= abstain_threshold)
+                                .float()
+                                .mean()
+                                .item()
+                            )
+                            abstain_fractions.append(abstain)
+                            r = m.operator_rank
+                            c_dim = m.operator_code_dim
+                            inner = m.operator_inner_dim
+                            codes = pkm_out[..., : 2 * inner].view(
+                                bsz, seq_len, 2, r, c_dim
+                            )
+                            u_codes, v_codes = codes[:, :, 0], codes[:, :, 1]
+                            h_v = m.op_v_proj(x).view(bsz, seq_len, r, c_dim)
+                            latent_r = (h_v * v_codes).sum(dim=-1) * (c_dim**-0.5)
+                            mod_u = (latent_r.unsqueeze(-1) * u_codes).reshape(
+                                bsz, seq_len, inner
+                            )
+                            fast_out = (g_abs * m.op_u_proj(mod_u)).float()
+                        else:
+                            assert m.mem_gate is not None and m.val_expand is not None
+                            gate_act = F.silu(m.mem_gate(x))
+                            abstain = float(
+                                (gate_act.detach().float().abs() <= abstain_threshold)
+                                .float()
+                                .mean()
+                                .item()
+                            )
+                            abstain_fractions.append(abstain)
+                            fast_out = (gate_act * m.val_expand(pkm_out)).float()
                         trunk_norm = float(trunk_out.norm(dim=-1).mean().item())
                         fast_norm = float(fast_out.norm(dim=-1).mean().item())
                         operator_ratios.append(fast_norm / max(trunk_norm, 1e-12))

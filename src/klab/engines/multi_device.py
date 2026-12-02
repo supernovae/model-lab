@@ -124,6 +124,7 @@ def masked_copy(batch: Microbatch) -> Microbatch:
             else None
         ),
         decision_option_tokens=batch.decision_option_tokens,
+        routing_scores=batch.routing_scores,
     )
 
 
@@ -194,6 +195,11 @@ def execute_replica_microbatches(
             else _to_device_async(batch.byte_addresses)
         )
         role_ids = None if batch.role_ids is None else _to_device_async(batch.role_ids)
+        routing_scores = (
+            None
+            if batch.routing_scores is None
+            else _to_device_async(batch.routing_scores)
+        )
         position_mask, position_count = microbatch_position_mask(
             batch, device, chunk_valid
         )
@@ -218,6 +224,8 @@ def execute_replica_microbatches(
                 or batch.decision_targets is not None,
                 position_mask=position_mask,
                 role_ids=role_ids,
+                routing_scores=routing_scores,
+                gradient_routing=config.training.gradient_routing,
             )
         diagnostics = architecture_metrics(model)
         if batch.decision_targets is not None:
@@ -267,6 +275,24 @@ def execute_replica_microbatches(
                     logits, y, ref_losses, keep_fraction=kf, min_weight=mw
                 )
             diagnostics = {**diagnostics, **rho1_diag}
+        elif model.pointer_head is not None and model._last_pointer_context is not None:
+            from klab.engines.output_head import (
+                chunked_output_head_pointer_cross_entropy,
+            )
+
+            raw_h, ptr_ids = model._last_pointer_context
+            model._last_pointer_context = None
+            ce_sum, ptr_diag = chunked_output_head_pointer_cross_entropy(
+                logits,
+                y,
+                model.output.weight,
+                model.pointer_head,
+                raw_h,
+                ptr_ids,
+                head_chunk or 2048,
+                lambda: precision_context(config, device),
+            )
+            diagnostics = {**diagnostics, **ptr_diag}
         elif config.runtime.compile_output_head_loss:
             loss_fn = replica.compiled_output_head_loss or output_head_loss_fn
             ce_sum = loss_fn(logits, y, model.output.weight)
@@ -277,6 +303,13 @@ def execute_replica_microbatches(
                 model.output.weight,
                 head_chunk,
                 lambda: precision_context(config, device),
+            )
+        elif model.pointer_head is not None:
+            ce_sum = functional.nll_loss(
+                logits.float().flatten(0, 1),
+                y.flatten(),
+                ignore_index=-100,
+                reduction="sum",
             )
         else:
             ce_sum = functional.cross_entropy(

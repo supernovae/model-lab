@@ -1250,6 +1250,16 @@ def _train_impl(
                 if config.training.rho1_min_weight is not None
                 else float(data.rho1_metadata["min_weight"])
             )
+        routing_reader = None
+        if (
+            config.training.gradient_routing is not None
+            and config.training.gradient_routing.enabled
+            and config.training.gradient_routing.mode == "sidecar"
+            and data.root is not None
+        ):
+            from klab.data.routing_sidecar import RoutingScoreSidecarReader
+
+            routing_reader = RoutingScoreSidecarReader(data.root)
         if (
             config.training.decision_brier_weight > 0
             and data.decision_option_tokens is None
@@ -2781,6 +2791,12 @@ def _train_impl(
                             if isinstance(dataset, TokenBlockDataset)
                             else None
                         )
+                        route_row = (
+                            routing_reader.block_scores(dataset, index)
+                            if routing_reader is not None
+                            and isinstance(dataset, TokenBlockDataset)
+                            else None
+                        )
                         labels = targets.copy()
                         available = int(np.count_nonzero(labels != -100))
                         allowed = min(remaining - valid_targets, available)
@@ -2791,7 +2807,15 @@ def _train_impl(
                                 dec_row = dec_row.copy()
                                 dec_row[labels == -100] = -1.0
                         records.append(
-                            (inputs, labels, addresses, loss_w, role_row, dec_row)
+                            (
+                                inputs,
+                                labels,
+                                addresses,
+                                loss_w,
+                                role_row,
+                                dec_row,
+                                route_row,
+                            )
                         )
                         committed_cursor = candidate_cursor
                         valid_targets += allowed
@@ -2821,6 +2845,7 @@ def _train_impl(
                                         r[3],
                                         r[4],
                                         _scale_decision_weights(r[5], r[1], scale),
+                                        *(r[6:] if len(r) > 6 else ()),
                                     )
                                     for r in records
                                 ]
@@ -2871,6 +2896,7 @@ def _train_impl(
                                 role_ids=_stack_optional(chunk_records, 4),
                                 decision_targets=_stack_optional(chunk_records, 5),
                                 decision_option_tokens=train_option_tokens,
+                                routing_scores=_stack_optional(chunk_records, 6),
                             )
                         )
                 if (

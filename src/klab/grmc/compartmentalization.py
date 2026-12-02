@@ -154,6 +154,7 @@ def memory_intervention(
 
     handles: list[torch.utils.hooks.RemovableHandle] = []
     saved_weights: list[tuple[nn.Parameter, Tensor]] = []
+    saved_flags: list[tuple[nn.Module, str, Any]] = []
 
     with ExitStack() as stack:
         stack.enter_context(torch.no_grad())
@@ -185,6 +186,12 @@ def memory_intervention(
             if mode == "zero_all_memory":
                 for name, module in model.named_modules():
                     if not name or not _is_pkm_module(name, module):
+                        continue
+                    if hasattr(module, "_zero_pkm_branch"):
+                        saved_flags.append(
+                            (module, "_zero_pkm_branch", module._zero_pkm_branch)
+                        )
+                        module._zero_pkm_branch = True  # type: ignore[assignment]
                         continue
                     if (
                         hasattr(module, "gate")
@@ -256,6 +263,8 @@ def memory_intervention(
         finally:
             for handle in handles:
                 handle.remove()
+            for mod, attr, prev in saved_flags:
+                setattr(mod, attr, prev)
             for param, original in saved_weights:
                 param.data.copy_(original)
 

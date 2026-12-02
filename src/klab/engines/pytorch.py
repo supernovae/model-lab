@@ -1003,6 +1003,11 @@ class PyTorchEngine:
                         if batch.role_ids is None
                         else torch.from_numpy(batch.role_ids).to(device)
                     )
+                    routing_scores = (
+                        None
+                        if batch.routing_scores is None
+                        else torch.from_numpy(batch.routing_scores).to(device)
+                    )
                     position_mask, position_count = microbatch_position_mask(
                         batch, device, chunk_valid
                     )
@@ -1019,6 +1024,8 @@ class PyTorchEngine:
                             or batch.decision_targets is not None,
                             position_mask=position_mask,
                             role_ids=role_ids,
+                            routing_scores=routing_scores,
+                            gradient_routing=config.training.gradient_routing,
                         )
                     diagnostics = architecture_metrics(model)
                     monitor.sample("forward")
@@ -1034,6 +1041,27 @@ class PyTorchEngine:
                             brier_weight=config.training.decision_brier_weight,
                             weighted=True,
                         )
+                    elif (
+                        model.pointer_head is not None
+                        and model._last_pointer_context is not None
+                    ):
+                        from klab.engines.output_head import (
+                            chunked_output_head_pointer_cross_entropy,
+                        )
+
+                        raw_h, ptr_ids = model._last_pointer_context
+                        model._last_pointer_context = None
+                        ce_sum, ptr_diag = chunked_output_head_pointer_cross_entropy(
+                            logits,
+                            y,
+                            model.output.weight,
+                            model.pointer_head,
+                            raw_h,
+                            ptr_ids,
+                            head_chunk or 2048,
+                            lambda: precision_context(config, device),
+                        )
+                        diagnostics = {**diagnostics, **ptr_diag}
                     elif config.runtime.compile_output_head_loss:
                         ce_sum = self._compiled_output_head_loss(
                             logits, y, model.output.weight
@@ -1045,6 +1073,13 @@ class PyTorchEngine:
                             model.output.weight,
                             head_chunk,
                             lambda: precision_context(config, device),
+                        )
+                    elif model.pointer_head is not None:
+                        ce_sum = functional.nll_loss(
+                            logits.float().flatten(0, 1),
+                            y.flatten(),
+                            ignore_index=-100,
+                            reduction="sum",
                         )
                     else:
                         ce_sum = functional.cross_entropy(
@@ -1142,6 +1177,7 @@ class PyTorchEngine:
                     pin_memory=(device.type in {"cuda", "xpu"}),
                     lookahead=config.model.memory_prefetch_lookahead,
                     max_workers=config.model.memory_prefetch_workers,
+                    target_device=device,
                 )
                 if tiered_store is not None and serial_batches
                 else None
@@ -1163,6 +1199,11 @@ class PyTorchEngine:
                         None
                         if batch.role_ids is None
                         else torch.from_numpy(batch.role_ids).to(device)
+                    )
+                    routing_scores = (
+                        None
+                        if batch.routing_scores is None
+                        else torch.from_numpy(batch.routing_scores).to(device)
                     )
                     position_mask, position_count = microbatch_position_mask(
                         batch, device, chunk_valid
@@ -1238,6 +1279,8 @@ class PyTorchEngine:
                                 or batch.decision_targets is not None,
                                 position_mask=position_mask,
                                 role_ids=role_ids,
+                                routing_scores=routing_scores,
+                                gradient_routing=config.training.gradient_routing,
                             )
                         diagnostics = architecture_metrics(model)
                         monitor.sample("forward")
@@ -1306,6 +1349,29 @@ class PyTorchEngine:
                                     min_weight=mw,
                                 )
                             diagnostics = {**diagnostics, **rho1_diag}
+                        elif (
+                            model.pointer_head is not None
+                            and model._last_pointer_context is not None
+                        ):
+                            from klab.engines.output_head import (
+                                chunked_output_head_pointer_cross_entropy,
+                            )
+
+                            raw_h, ptr_ids = model._last_pointer_context
+                            model._last_pointer_context = None
+                            ce_sum, ptr_diag = (
+                                chunked_output_head_pointer_cross_entropy(
+                                    logits,
+                                    y,
+                                    model.output.weight,
+                                    model.pointer_head,
+                                    raw_h,
+                                    ptr_ids,
+                                    head_chunk or 2048,
+                                    lambda: precision_context(config, device),
+                                )
+                            )
+                            diagnostics = {**diagnostics, **ptr_diag}
                         elif config.runtime.compile_output_head_loss:
                             ce_sum = self._compiled_output_head_loss(
                                 logits, y, model.output.weight
@@ -1317,6 +1383,13 @@ class PyTorchEngine:
                                 model.output.weight,
                                 head_chunk,
                                 lambda: precision_context(config, device),
+                            )
+                        elif model.pointer_head is not None:
+                            ce_sum = functional.nll_loss(
+                                logits.float().flatten(0, 1),
+                                y.flatten(),
+                                ignore_index=-100,
+                                reduction="sum",
                             )
                         else:
                             ce_sum = functional.cross_entropy(

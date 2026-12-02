@@ -12,6 +12,13 @@ from pydantic import (
     model_validator,
 )
 
+from klab.config.darkmatter import (
+    GradientRoutingConfig,
+    LatentJEPAHeadConfig,
+    PointerCopyHeadConfig,
+    SubspaceBusConfig,
+    TrunkLoopConfig,
+)
 from klab.config.data import (  # noqa: F401 - public re-exports
     DatasetConfig,
     TokenizerConfig,
@@ -446,6 +453,18 @@ class ModelConfig(StrictModel):
     )
     memory_prefetch_workers: int = Field(
         default=0, strict=True, ge=0, le=64, exclude_if=lambda value: value == 0
+    )
+    subspace_bus: SubspaceBusConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    trunk_loop: TrunkLoopConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    pointer_head: PointerCopyHeadConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    jepa_head: LatentJEPAHeadConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
 
     @property
@@ -1076,6 +1095,9 @@ class TrainingConfig(StrictModel):
         allow_inf_nan=False,
         exclude_if=lambda value: value is None,
     )
+    gradient_routing: GradientRoutingConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_serializer(mode="wrap")
     def _serialize_optional_experiment_fields(
@@ -1684,6 +1706,35 @@ class RunConfig(StrictModel):
         ):
             raise ValueError(
                 "training.token_loss_weighting=rho1 requires the PyTorch engine"
+            )
+        has_darkmatter_opts = bool(
+            (self.model.subspace_bus is not None and self.model.subspace_bus.enabled)
+            or (
+                self.model.trunk_loop is not None
+                and self.model.trunk_loop.num_loops > 1
+            )
+            or (self.model.pointer_head is not None and self.model.pointer_head.enabled)
+            or (self.model.jepa_head is not None and self.model.jepa_head.enabled)
+            or (
+                self.training.gradient_routing is not None
+                and self.training.gradient_routing.enabled
+            )
+        )
+        if has_darkmatter_opts and self.runtime.engine != "pytorch":
+            raise ValueError(
+                "DarkMatter subspace_bus, trunk_loop, pointer_head, jepa_head, "
+                "and gradient_routing require the PyTorch engine"
+            )
+        if (
+            self.model.trunk_loop is not None
+            and self.model.trunk_loop.num_loops > 1
+            and any(
+                layer_attn.kind not in {"dense", "sliding_window"}
+                for _, layer_attn in self.layer_specs
+            )
+        ):
+            raise ValueError(
+                "model.trunk_loop (num_loops > 1) requires dense or sliding_window attention"
             )
         if self.runtime.engine == "mlx" and (
             self.model.layers

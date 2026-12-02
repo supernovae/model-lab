@@ -52,6 +52,47 @@ def chunked_output_head_cross_entropy(
     return total
 
 
+def chunked_output_head_pointer_cross_entropy(
+    hidden: torch.Tensor,
+    targets: torch.Tensor,
+    weight: torch.Tensor,
+    pointer_head: Any,
+    raw_hidden: torch.Tensor,
+    input_ids: torch.Tensor,
+    chunk_tokens: int,
+    precision: Callable[[], Any],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Chunked differentiable vocab CE combined with ``CPLMPointerHead`` copy NLL."""
+
+    def chunk_token_ce(
+        chunk: torch.Tensor, labels: torch.Tensor, projection: torch.Tensor
+    ) -> torch.Tensor:
+        with precision():
+            logits = functional.linear(chunk, projection)
+        return functional.cross_entropy(
+            logits.float(), labels, ignore_index=-100, reduction="none"
+        )
+
+    flat_hidden = hidden.flatten(0, 1)
+    flat_targets = targets.flatten()
+    recompute = torch.is_grad_enabled() and (
+        flat_hidden.requires_grad or weight.requires_grad
+    )
+    parts: list[torch.Tensor] = []
+    eff_chunk = max(1, int(chunk_tokens))
+    for start in range(0, flat_hidden.shape[0], eff_chunk):
+        chunk = flat_hidden[start : start + eff_chunk]
+        labels = flat_targets[start : start + eff_chunk]
+        if recompute:
+            parts.append(
+                checkpoint(chunk_token_ce, chunk, labels, weight, use_reentrant=False)
+            )
+        else:
+            parts.append(chunk_token_ce(chunk, labels, weight))
+    vocab_ce = torch.cat(parts, dim=0).view_as(targets)
+    return pointer_head.target_nll_sum(vocab_ce, raw_hidden, input_ids, targets)
+
+
 @torch.no_grad()
 def chunked_output_head_token_losses(
     hidden: torch.Tensor,

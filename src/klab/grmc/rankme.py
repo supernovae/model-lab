@@ -225,65 +225,81 @@ def measure_bus_effective_ranks(
             else:
                 raise RuntimeError("could not capture hidden states for RankMe")
 
-            matching_deltas = [
-                d for d in memory_deltas if d.shape == combined_states.shape
-            ]
-            if matching_deltas:
-                memory_states = torch.stack(matching_deltas, dim=0).sum(dim=0)
-                working_states = combined_states - memory_states
+            sub_cfg = getattr(getattr(model, "config", None), "subspace_bus", None)
+            if sub_cfg is not None and getattr(sub_cfg, "enabled", False):
+                d_mem = sub_cfg.memory_dim(int(combined_states.shape[-1]))
+                d_work = int(combined_states.shape[-1]) - d_mem
+                working_states = combined_states[..., :d_work]
+                memory_states = combined_states[..., d_work:]
             else:
-                memory_states = (
-                    torch.zeros_like(combined_states) if has_memory_modules else None
-                )
-                working_states = combined_states
+                matching_deltas = [
+                    d for d in memory_deltas if d.shape == combined_states.shape
+                ]
+                if matching_deltas:
+                    memory_states = torch.stack(matching_deltas, dim=0).sum(dim=0)
+                    working_states = combined_states - memory_states
+                else:
+                    memory_states = (
+                        torch.zeros_like(combined_states)
+                        if has_memory_modules
+                        else None
+                    )
+                    working_states = combined_states
 
-        hidden_dim = int(working_states.shape[-1])
+        work_dim = int(working_states.shape[-1])
+        comb_dim = int(combined_states.shape[-1])
+        mem_dim = int(memory_states.shape[-1]) if memory_states is not None else 0
         if valid_mask is not None:
             mask_flat = valid_mask.reshape(-1).bool()
             if bool(mask_flat.any()):
-                working_flat = working_states.reshape(-1, hidden_dim)[mask_flat]
-                combined_flat = combined_states.reshape(-1, hidden_dim)[mask_flat]
+                working_flat = working_states.reshape(-1, work_dim)[mask_flat]
+                combined_flat = combined_states.reshape(-1, comb_dim)[mask_flat]
                 memory_flat = (
-                    memory_states.reshape(-1, hidden_dim)[mask_flat]
+                    memory_states.reshape(-1, mem_dim)[mask_flat]
                     if memory_states is not None
                     else None
                 )
             else:
-                working_flat = working_states.reshape(-1, hidden_dim)
-                combined_flat = combined_states.reshape(-1, hidden_dim)
+                working_flat = working_states.reshape(-1, work_dim)
+                combined_flat = combined_states.reshape(-1, comb_dim)
                 memory_flat = (
-                    memory_states.reshape(-1, hidden_dim)
+                    memory_states.reshape(-1, mem_dim)
                     if memory_states is not None
                     else None
                 )
         else:
-            working_flat = working_states.reshape(-1, hidden_dim)
-            combined_flat = combined_states.reshape(-1, hidden_dim)
+            working_flat = working_states.reshape(-1, work_dim)
+            combined_flat = combined_states.reshape(-1, comb_dim)
             memory_flat = (
-                memory_states.reshape(-1, hidden_dim)
+                memory_states.reshape(-1, mem_dim)
                 if memory_states is not None
                 else None
             )
 
         sampled_tokens = min(int(working_flat.shape[0]), max_tokens)
-        rank_cap = (
-            float(max(1, min(hidden_dim, sampled_tokens)))
+        work_cap = (
+            float(max(1, min(work_dim, sampled_tokens)))
             if sampled_tokens > 0
-            else float(max(1, hidden_dim))
+            else float(max(1, work_dim))
         )
         er_work = effective_rank(working_flat, max_tokens=max_tokens)
         er_comb = effective_rank(combined_flat, max_tokens=max_tokens)
         er_mem: float | None = None
         er_mem_ratio: float | None = None
         if memory_flat is not None:
+            mem_cap = (
+                float(max(1, min(mem_dim, sampled_tokens)))
+                if sampled_tokens > 0
+                else float(max(1, mem_dim))
+            )
             er_mem = effective_rank(memory_flat, max_tokens=max_tokens)
-            er_mem_ratio = er_mem / rank_cap
+            er_mem_ratio = er_mem / mem_cap
 
         return BusRankMetrics(
-            hidden_dim=hidden_dim,
+            hidden_dim=comb_dim,
             sampled_tokens=sampled_tokens,
             erank_working=er_work,
-            erank_working_ratio=er_work / rank_cap,
+            erank_working_ratio=er_work / work_cap,
             erank_memory=er_mem,
             erank_memory_ratio=er_mem_ratio,
             erank_combined=er_comb,

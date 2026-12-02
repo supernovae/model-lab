@@ -11,7 +11,7 @@ import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -82,6 +82,15 @@ class UltraMemV2Params(BaseModel):
     sparse_lr_multiplier: float = Field(default=1.0, ge=0.0)
     adagrad_eps: float = Field(default=1e-8, gt=0.0)
     adagrad_init: float = Field(default=1e-6, gt=0.0)
+    operator_mode: Literal["additive", "fast_weight"] = Field(
+        default="additive", exclude_if=lambda value: value == "additive"
+    )
+    operator_rank: int = Field(
+        default=8, strict=True, ge=1, le=128, exclude_if=lambda value: value == 8
+    )
+    abstain_gate: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value
+    )
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> UltraMemV2Params:
@@ -91,10 +100,22 @@ class UltraMemV2Params(BaseModel):
             raise ValueError("ultramem_v2 top_k cannot exceed top_m * top_m")
         if self.shared_pool_group is not None and not self.shared_pool_group.strip():
             raise ValueError("ultramem_v2 shared_pool_group must be non-empty")
+        if (
+            self.operator_mode == "fast_weight"
+            and self.value_dim is not None
+            and self.value_dim < 2 * self.operator_rank
+        ):
+            raise ValueError(
+                "ultramem_v2 fast_weight mode requires value_dim >= 2 * operator_rank"
+            )
         for field_name in ("sparse_lr_multiplier", "adagrad_eps", "adagrad_init"):
             if not math.isfinite(getattr(self, field_name)):
                 raise ValueError(f"ultramem_v2 {field_name} must be finite")
         return self
+
+    @property
+    def uses_abstain_gate(self) -> bool:
+        return bool(self.abstain_gate or self.operator_mode == "fast_weight")
 
     @property
     def total_slots(self) -> int:
@@ -104,6 +125,13 @@ class UltraMemV2Params(BaseModel):
         if self.value_dim is not None:
             return self.value_dim
         return max(1, hidden_dim // self.value_ratio)
+
+    def resolved_operator_code_dim(self, hidden_dim: int) -> int:
+        dv = self.resolved_value_dim(hidden_dim)
+        return max(1, dv // (2 * self.operator_rank))
+
+    def resolved_operator_inner_dim(self, hidden_dim: int) -> int:
+        return self.operator_rank * self.resolved_operator_code_dim(hidden_dim)
 
     def rows_per_rank(self, world_size: int) -> int:
         if world_size < 1:
@@ -125,6 +153,11 @@ def build(
         if isinstance(params, UltraMemV2Params)
         else UltraMemV2Params.model_validate(dict(params or {}))
     )
+    num_loops = (
+        int(model.trunk_loop.num_loops)
+        if getattr(model, "trunk_loop", None) is not None
+        else 1
+    )
     rank, world_size, shared_inputs = current_ultramem_shard()
     return UltraMemV2FFN(
         hidden_dim=model.hidden_dim,
@@ -134,4 +167,5 @@ def build(
         rank=rank,
         world_size=world_size,
         shared_inputs=shared_inputs,
+        num_loops=num_loops,
     )

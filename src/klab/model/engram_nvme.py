@@ -28,6 +28,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import mmap
 import os
 import threading
 import weakref
@@ -213,6 +214,9 @@ def _load_libc() -> ctypes.CDLL:
             ctypes.c_int,
         ]
         libc.posix_fadvise.restype = ctypes.c_int
+    if hasattr(libc, "madvise"):
+        libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        libc.madvise.restype = ctypes.c_int
     return libc
 
 
@@ -283,6 +287,20 @@ class AlignedDirectFile:
         current_size = os.fstat(self.fd).st_size
         if current_size < self.aligned_size:
             os.ftruncate(self.fd, self.aligned_size)
+        self._mmap_view: mmap.mmap | None = None
+        if io_mode == "madvise" and not self.direct_io_active:
+            try:
+                mm = mmap.mmap(self.fd, self.aligned_size, access=mmap.ACCESS_WRITE)
+                if hasattr(mm, "madvise") and hasattr(mmap, "MADV_RANDOM"):
+                    mm.madvise(mmap.MADV_RANDOM)
+                elif hasattr(_LIBC, "madvise"):
+                    addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+                    _LIBC.madvise(
+                        ctypes.c_void_p(addr), self.aligned_size, _MADV_RANDOM
+                    )
+                self._mmap_view = mm
+            except OSError:
+                self._mmap_view = None
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(
             max_workers=max(1, io_workers), thread_name_prefix="engram-nvme-io"
@@ -299,6 +317,10 @@ class AlignedDirectFile:
 
     def _pread_aligned(self, offset: int, length: int) -> bytes:
         assert offset % BLOCK_SIZE == 0 and length % BLOCK_SIZE == 0
+        if self._mmap_view is not None:
+            data = bytes(memoryview(self._mmap_view)[offset : offset + length])
+            self._evict_page_cache(offset, length)
+            return data
         buf = _AlignedBuffer(length)
         try:
             done = 0
@@ -450,6 +472,9 @@ class AlignedDirectFile:
         if not self._closed:
             self._closed = True
             self._pool.shutdown(wait=True)
+            if self._mmap_view is not None:
+                self._mmap_view.close()
+                self._mmap_view = None
             os.close(self.fd)
 
 
@@ -768,6 +793,7 @@ class PortPrefetchBundle:
     inverse_maps: Tensor  # int64 [num_streams, B, T] (CPU -> async H2D)
     unique_vectors: Tensor  # bf16 [U, memory_dim] (pinned CPU -> async H2D)
     addresses: tuple[Tensor, ...]  # per-stream local addresses [B, T] for diagnostics
+    ready_event: Any | None = None
 
 
 class _TieredLookupAutograd(torch.autograd.Function):
@@ -1658,12 +1684,26 @@ class EngramLookaheadPrefetcher:
         pin_memory: bool = False,
         lookahead: bool = True,
         max_workers: int = 0,
+        target_device: torch.device | None = None,
     ) -> None:
         self._store = store
         self._specs = _collect_port_specs(model)
         self._inputs = list(inputs_list)
         self._pin_memory = pin_memory
         self._lookahead = lookahead
+        self._target_device = target_device
+        self._backend_mod: Any | None = None
+        self._h2d_stream: Any | None = None
+        self._staged_device_bundles: dict[int, dict[str, PortPrefetchBundle]] = {}
+        if target_device is not None and target_device.type in {"cuda", "xpu"}:
+            mod = getattr(torch, target_device.type, None)
+            if mod is not None and hasattr(mod, "Stream") and hasattr(mod, "Event"):
+                try:
+                    self._h2d_stream = mod.Stream(device=target_device)
+                    self._backend_mod = mod
+                except RuntimeError:
+                    self._h2d_stream = None
+                    self._backend_mod = None
         if not lookahead or not self._inputs:
             self._workers = 0
             self._pool = None
@@ -1729,15 +1769,61 @@ class EngramLookaheadPrefetcher:
                 self._prefetch_one, self._inputs[index]
             )
 
+    def _stage_to_device_stream(
+        self, host_bundles: dict[str, PortPrefetchBundle]
+    ) -> dict[str, PortPrefetchBundle]:
+        if (
+            self._h2d_stream is None
+            or self._backend_mod is None
+            or self._target_device is None
+        ):
+            return host_bundles
+        staged: dict[str, PortPrefetchBundle] = {}
+        with self._backend_mod.stream(self._h2d_stream):
+            for key, b in host_bundles.items():
+                dev_vecs = b.unique_vectors.to(self._target_device, non_blocking=True)
+                dev_inv = b.inverse_maps.to(self._target_device, non_blocking=True)
+                ev = self._backend_mod.Event()
+                ev.record(self._h2d_stream)
+                staged[key] = PortPrefetchBundle(
+                    port_key=b.port_key,
+                    unique_global_ids=b.unique_global_ids,
+                    inverse_maps=dev_inv,
+                    unique_vectors=dev_vecs,
+                    addresses=b.addresses,
+                    ready_event=ev,
+                )
+        return staged
+
     def get(self, index: int) -> dict[str, PortPrefetchBundle]:
-        if self._pool is None:
-            return self._prefetch_one(self._inputs[index])
-        if index not in self._futures:
-            self._submit(index)
-        # Keep the sliding lookahead window full across worker threads
-        for nxt in range(index + 1, index + 1 + self._workers):
-            self._submit(nxt)
-        return self._futures.pop(index).result()
+        if index in self._staged_device_bundles:
+            current = self._staged_device_bundles.pop(index)
+        elif self._pool is None:
+            current = self._stage_to_device_stream(
+                self._prefetch_one(self._inputs[index])
+            )
+        else:
+            if index not in self._futures:
+                self._submit(index)
+            current = self._stage_to_device_stream(self._futures.pop(index).result())
+
+        if self._pool is not None:
+            # Keep the sliding lookahead window full across worker threads
+            for nxt in range(index + 1, index + 1 + self._workers):
+                self._submit(nxt)
+            # Double-buffer next microbatch onto the secondary H2D DMA stream
+            nxt_idx = index + 1
+            if (
+                self._h2d_stream is not None
+                and nxt_idx < len(self._inputs)
+                and nxt_idx not in self._staged_device_bundles
+            ):
+                fut = self._futures.get(nxt_idx)
+                if fut is not None and fut.done():
+                    self._staged_device_bundles[nxt_idx] = self._stage_to_device_stream(
+                        self._futures.pop(nxt_idx).result()
+                    )
+        return current
 
     def close(self) -> None:
         if self._pool is not None:
