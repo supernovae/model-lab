@@ -372,8 +372,9 @@ class CPLMPointerHead(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         """Compute per-position target copy probability ``[B, S]`` and gate ``[B, S]`` in bounded memory.
 
-        Never materializes ``[B, S, W, proj_dim]``; when ``S > max_window``, tiles
-        queries in blocks of ``_QUERY_BLOCK`` so peak intermediate is ``[B, Bq, Bq+W]``.
+        Always tiles queries in blocks of ``_QUERY_BLOCK`` (checkpointed when
+        gradients are enabled) so peak intermediate is ``[B, Bq, min(S, Bq+W)]``
+        regardless of whether ``S <= max_window`` or ``S > max_window``.
         """
         from torch.utils.checkpoint import checkpoint
 
@@ -381,17 +382,6 @@ class CPLMPointerHead(nn.Module):
         q, k, gate = self._gate_and_qk(hidden)
         scale = self.proj_dim**-0.5
         w = self.max_window
-
-        if seq_len <= w:
-            probs = self._block_window_probs(
-                q, k, q0=0, q1=seq_len, k0=0, max_window=w, scale=scale
-            )
-            matches = (input_ids[:, None, :] == safe_targets[:, :, None]).to(
-                dtype=torch.float32
-            )
-            p_copy = (probs * matches).sum(dim=-1).clamp(0.0, 1.0)
-            return p_copy, gate.squeeze(-1)
-
         recompute = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad)
         bq = self._QUERY_BLOCK
         parts: list[Tensor] = []
@@ -444,7 +434,7 @@ class CPLMPointerHead(nn.Module):
         log_p_vocab = F.log_softmax(vocab_logits.float(), dim=-1)
         copy_vocab = torch.zeros_like(log_p_vocab)
         safe_ids = input_ids.clamp(0, self.vocab_size - 1)
-        bq = seq_len if seq_len <= w else self._QUERY_BLOCK
+        bq = self._QUERY_BLOCK
         for q0 in range(0, seq_len, bq):
             q1 = min(seq_len, q0 + bq)
             k0 = max(0, q0 - w + 1)

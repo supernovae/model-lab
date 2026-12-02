@@ -37,6 +37,45 @@ def routing_sidecar_dir(prepared_root: Path) -> Path:
     return resolved.parent / f"{resolved.name}.routing"
 
 
+def resolve_routing_data_root(
+    data_root: Path,
+    *,
+    cache_dir: Path | None = None,
+    expected_manifest_sha256: str | None = None,
+) -> Path:
+    """Resolve the root whose sibling ``.routing`` directory backs ``data_root``.
+
+    Fresh and resumed runs carry ``<data_root>.routing/`` directly; runs launched
+    from a ``stage_bundle`` (where ``data_root`` is ``<bundle>/assets/data``) fall
+    back to a sibling ``*.routing/`` inside ``cache_dir`` authenticated by
+    ``expected_manifest_sha256``.
+    """
+    resolved = Path(data_root).resolve()
+    if (
+        routing_sidecar_dir(resolved).is_dir()
+        or cache_dir is None
+        or expected_manifest_sha256 is None
+    ):
+        return resolved
+    cache_resolved = Path(cache_dir).resolve()
+    if cache_resolved.is_dir():
+        for cand_sidecar in sorted(cache_resolved.glob("*.routing")):
+            mpath = cand_sidecar / ROUTING_MANIFEST_FILENAME
+            if not mpath.is_file():
+                continue
+            try:
+                payload = json.loads(mpath.read_text(encoding="utf-8"))
+            except OSError, ValueError:
+                continue
+            if (
+                isinstance(payload, dict)
+                and payload.get("prepared_manifest_sha256") == expected_manifest_sha256
+            ):
+                base_name = cand_sidecar.name.removesuffix(".routing")
+                return cache_resolved / base_name
+    return resolved
+
+
 def compute_ngram_entropy_scores_u8(
     tokens: np.ndarray,
     *,
@@ -304,6 +343,8 @@ class RoutingScoreSidecarReader:
         *,
         expected_num_tokens: int | None = None,
         expected_manifest_sha256: str | None = None,
+        expected_manifest_file_sha256: str | None = None,
+        expected_scores_file_sha256: str | None = None,
     ) -> None:
         self.root_dir = Path(root_dir).resolve()
         self.sidecar_dir = routing_sidecar_dir(self.root_dir)
@@ -313,6 +354,12 @@ class RoutingScoreSidecarReader:
             raise FileNotFoundError(
                 f"routing sidecar not found in {self.sidecar_dir}; run "
                 f"`klab data score-routing --prepared-root {self.root_dir}`"
+            )
+        if expected_manifest_file_sha256 is not None and (
+            sha256_file(self.manifest_path) != expected_manifest_file_sha256
+        ):
+            raise ValueError(
+                "routing_scores.manifest.json digest does not match run manifest"
             )
         raw = json.loads(
             self.manifest_path.read_text(encoding="utf-8"),
@@ -326,6 +373,11 @@ class RoutingScoreSidecarReader:
         actual_file_sha = sha256_file(self.scores_path)
         if actual_file_sha != raw.get("routing_scores_sha256"):
             raise ValueError("routing_scores.u8.npy digest does not match manifest")
+        if (
+            expected_scores_file_sha256 is not None
+            and actual_file_sha != expected_scores_file_sha256
+        ):
+            raise ValueError("routing_scores.u8.npy digest does not match run manifest")
         scores = np.load(self.scores_path, mmap_mode="r")
         manifest_tokens = int(raw.get("num_tokens", -1))
         if int(scores.shape[0]) != manifest_tokens:

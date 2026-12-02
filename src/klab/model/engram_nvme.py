@@ -34,7 +34,7 @@ import threading
 import weakref
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -290,7 +290,7 @@ class AlignedDirectFile:
         self._mmap_view: mmap.mmap | None = None
         if io_mode == "madvise" and not self.direct_io_active:
             try:
-                mm = mmap.mmap(self.fd, self.aligned_size, access=mmap.ACCESS_WRITE)
+                mm = mmap.mmap(self.fd, self.aligned_size, access=mmap.ACCESS_READ)
                 if hasattr(mm, "madvise") and hasattr(mmap, "MADV_RANDOM"):
                     mm.madvise(mmap.MADV_RANDOM)
                 elif hasattr(_LIBC, "madvise"):
@@ -312,6 +312,18 @@ class AlignedDirectFile:
         self.write_bytes = 0
 
     def _evict_page_cache(self, offset: int, length: int) -> None:
+        if self._mmap_view is not None and hasattr(self._mmap_view, "madvise"):
+            madv_dontneed = getattr(mmap, "MADV_DONTNEED", 4)
+            page = max(1, int(getattr(mmap, "PAGESIZE", BLOCK_SIZE)))
+            start = (offset // page) * page
+            end = min(
+                self.aligned_size,
+                ((offset + length + page - 1) // page) * page,
+            )
+            if end > start:
+                with suppress(OSError, ValueError):
+                    self._mmap_view.madvise(madv_dontneed, start, end - start)
+            return
         if not self.direct_io_active and hasattr(_LIBC, "posix_fadvise"):
             _LIBC.posix_fadvise(self.fd, offset, length, _POSIX_FADV_DONTNEED)
 

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -509,8 +510,16 @@ def test_darkmatter_block_torch_compile_fullgraph_and_trainer_e2e(
     sealed_real = build_routing_sidecar(real_prep_root)
     assert sealed_real["prepared_manifest_sha256"] is not None
     assert (
-        train(sidecar_cfg, run_id="darkmatter-sidecar-e2e") == "darkmatter-sidecar-e2e"
+        train(sidecar_cfg, run_id="darkmatter-sidecar-e2e", stop_after_step=1)
+        == "darkmatter-sidecar-e2e"
     )
+    parent_run_dir = sidecar_cfg.logging.root_dir / "darkmatter-sidecar-e2e"
+    parent_manifest = json.loads(
+        (parent_run_dir / "manifest.json").read_text(encoding="utf-8")
+    )
+    artifact_paths = {a["relative_path"] for a in parent_manifest["artifacts"]}
+    assert "data.routing/routing_scores.manifest.json" in artifact_paths
+    assert "data.routing/routing_scores.u8.npy" in artifact_paths
 
     no_rout_raw = dict(e2e_raw)
     no_rout_raw["training"] = {
@@ -521,3 +530,31 @@ def test_darkmatter_block_torch_compile_fullgraph_and_trainer_e2e(
         train(no_rout_cfg, run_id="darkmatter-post-sidecar-plain")
         == "darkmatter-post-sidecar-plain"
     )
+
+    # Verify resume reads and authenticates `runs/<id>/data.routing` (#835) even if cache sidecar is removed
+    import shutil
+
+    from klab.data.routing_sidecar import routing_sidecar_dir
+
+    shutil.rmtree(routing_sidecar_dir(real_prep_root))
+    latest_ckpt = parent_run_dir / "checkpoints" / "latest.json"
+    assert (
+        train(
+            sidecar_cfg,
+            run_id="darkmatter-sidecar-resumed",
+            resume=latest_ckpt,
+        )
+        == "darkmatter-sidecar-resumed"
+    )
+
+    # Tampering with parent run's sealed sidecar is caught on resume
+    run_scores_file = parent_run_dir / "data.routing" / "routing_scores.u8.npy"
+    raw_bytes = bytearray(run_scores_file.read_bytes())
+    raw_bytes[-1] ^= 0xFF
+    run_scores_file.write_bytes(bytes(raw_bytes))
+    with pytest.raises(ValueError, match="run artifact integrity failure"):
+        train(
+            sidecar_cfg,
+            run_id="darkmatter-sidecar-tampered-resume",
+            resume=latest_ckpt,
+        )
