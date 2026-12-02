@@ -1643,6 +1643,7 @@ class UltraMemV2FFN(nn.Module):
 
         if self.uses_abstain_gate:
             self.abstain_proj: nn.Linear | None = nn.Linear(q_dim, 1, bias=False)
+            self.abstain_proj._klab_zero_init = True  # type: ignore[attr-defined]
             self.abstain_bias: nn.Parameter | None = nn.Parameter(torch.zeros(1))
         else:
             self.abstain_proj = None
@@ -1675,6 +1676,8 @@ class UltraMemV2FFN(nn.Module):
             nn.init.zeros_(self.val_expand.weight)
         if self.op_u_proj is not None:
             nn.init.zeros_(self.op_u_proj.weight)
+        if self.abstain_proj is not None:
+            nn.init.zeros_(self.abstain_proj.weight)
         if self.abstain_bias is not None:
             nn.init.zeros_(self.abstain_bias)
         if self.loop_query_offset is not None:

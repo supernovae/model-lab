@@ -348,6 +348,8 @@ def measure_memory_health(
     abstain_fractions: list[float] = []
     operator_ratios: list[float] = []
     handles: list[torch.utils.hooks.RemovableHandle] = []
+    non_pad_mask = (targets != -100) | (input_ids != 0)
+    use_non_pad = bool(non_pad_mask.any())
 
     model.eval()
     try:
@@ -461,11 +463,16 @@ def measure_memory_health(
                                 m.abstain_proj(q_raw).view(bsz, seq_len, 1)
                                 + m.abstain_bias.to(dtype=x.dtype)
                             )
+                            is_abs = (
+                                g_abs.detach().float().squeeze(-1) <= abstain_threshold
+                            ).float()
                             abstain = float(
-                                (g_abs.detach().float() <= abstain_threshold)
-                                .float()
-                                .mean()
-                                .item()
+                                (
+                                    is_abs[non_pad_mask].mean()
+                                    if use_non_pad
+                                    and is_abs.shape == non_pad_mask.shape
+                                    else is_abs.mean()
+                                ).item()
                             )
                             abstain_fractions.append(abstain)
                             r = m.operator_rank

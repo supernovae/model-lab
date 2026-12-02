@@ -166,10 +166,11 @@ class SubspaceBusMixer(nn.Module):
         self.d_work = self.hidden_dim - self.d_mem
         self.norm_work = RMSNorm(self.d_work, rms_norm_eps)
         self.norm_mem = RMSNorm(self.d_mem, rms_norm_eps)
+        # Scalar gates start at exact zero (`tanh(0) = 0`) for Gate-Zero identity
+        # at step 0 while keeping linear weights N(0, 0.02) so gate gradients are
+        # non-zero from step 1 (avoiding a 0 * 0 saddle point).
         self.mem_to_work = nn.Linear(self.d_mem, self.d_work, bias=False)
-        self.mem_to_work._klab_zero_init = True  # type: ignore[attr-defined]
         self.work_to_mem = nn.Linear(self.d_work, self.d_mem, bias=False)
-        self.work_to_mem._klab_zero_init = True  # type: ignore[attr-defined]
         self.gate_mem_to_work = nn.Parameter(torch.zeros(1))
         self.gate_work_to_mem = nn.Parameter(torch.zeros(1))
         self.direct_work_gate = nn.Parameter(torch.zeros(1))
