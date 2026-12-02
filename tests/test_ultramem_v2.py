@@ -1192,6 +1192,9 @@ def test_ultramem_v2_shared_pool_streaming_host_fp16_flush_parity(
 
     assert pool_stream._grad_mode == "host"
     assert pool_stream._host_grad_dirty is True
+    assert pool_stream._host_finite_checked is False
+    assert pool_stream.has_nonfinite_sparse_grad() is False
+    assert pool_stream._host_finite_checked is True
     assert pool_stream._host_grad_scale < 64.0
     assert pool_stream._host_grad_touched is not None
     assert bool(pool_stream._host_grad_touched.any()) is True
@@ -1200,6 +1203,7 @@ def test_ultramem_v2_shared_pool_streaming_host_fp16_flush_parity(
         lr=1e-2, update_index=1, seed=42, stream_id=0
     )
     assert updated is True
+    assert pool_stream._host_finite_checked is False
     # Sticky host placement keeps the same CPU buffer across steps and clears touched mask
     assert pool_stream._grad_mode == "host"
     assert id(pool_stream._host_grad_fp16) == host_buf_id

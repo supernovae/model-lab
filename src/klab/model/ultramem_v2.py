@@ -803,6 +803,7 @@ class UltraMemV2ValuePool(nn.Module):
         self._host_grad_touched: Tensor | None = None
         self._host_grad_scale: float = 64.0
         self._host_grad_dirty: bool = False
+        self._host_finite_checked: bool = False
         self._dense_grad_draws: int = 0
         self._saw_nonfinite_grad: bool = False
         self._pool_id = _register_pool(self)
@@ -818,6 +819,7 @@ class UltraMemV2ValuePool(nn.Module):
         self._host_grad_touched = None
         self._host_grad_scale = 64.0
         self._host_grad_dirty = False
+        self._host_finite_checked = False
         self._dense_grad_draws = 0
         self._saw_nonfinite_grad = False
 
@@ -928,6 +930,7 @@ class UltraMemV2ValuePool(nn.Module):
                 self._host_grad_fp16.zero_()
             self._host_grad_dirty = False
         self._host_grad_scale = 64.0
+        self._host_finite_checked = False
         self._dense_grad_draws = 0
         self._saw_nonfinite_grad = False
 
@@ -1042,6 +1045,7 @@ class UltraMemV2ValuePool(nn.Module):
                 self._host_grad_touched[slot_cpu] = True
             del u_ids, grad_rows
         self._host_grad_dirty = True
+        self._host_finite_checked = False
 
     @torch.no_grad()
     def record_sparse_grad(
@@ -1164,9 +1168,15 @@ class UltraMemV2ValuePool(nn.Module):
                     backend_mod = getattr(torch, dev.type)
                     budget_bytes = _device_dense_grad_budget_bytes(dev)
                     alloc_now = int(backend_mod.memory_allocated(dev))
-                    if alloc_now + dense_nbytes <= budget_bytes:
+                    peak_fn = getattr(backend_mod, "max_memory_allocated", None)
+                    max_alloc = int(peak_fn(dev)) if peak_fn is not None else alloc_now
+                    peak_before_dense = max(alloc_now, max_alloc)
+                    if peak_before_dense + dense_nbytes <= budget_bytes:
                         admit_device = True
-                    elif alloc_now - pending_nbytes + dense_nbytes <= budget_bytes:
+                    elif (
+                        max_alloc <= alloc_now
+                        and alloc_now - pending_nbytes + dense_nbytes <= budget_bytes
+                    ):
                         # Offload pending draws to CPU before allocating the dense
                         # device buffer so live device bytes never exceed budget.
                         staged_cpu = [
@@ -1252,7 +1262,11 @@ class UltraMemV2ValuePool(nn.Module):
                         ).all()
                     ):
                         return True
-        if self._host_grad_fp16 is not None and self._host_grad_dirty:
+        if (
+            self._host_grad_fp16 is not None
+            and self._host_grad_dirty
+            and not self._host_finite_checked
+        ):
             if self._host_grad_touched is not None:
                 touched = self._host_grad_touched.nonzero(as_tuple=True)[0]
                 n_touched = int(touched.numel())
@@ -1261,6 +1275,7 @@ class UltraMemV2ValuePool(nn.Module):
                     if not bool(
                         torch.isfinite(self._host_grad_fp16.index_select(0, idx)).all()
                     ):
+                        self._saw_nonfinite_grad = True
                         return True
             else:
                 n = self._host_grad_fp16.shape[0]
@@ -1270,7 +1285,9 @@ class UltraMemV2ValuePool(nn.Module):
                             self._host_grad_fp16[start : min(start + chunk_rows, n)]
                         ).all()
                     ):
+                        self._saw_nonfinite_grad = True
                         return True
+            self._host_finite_checked = True
         for _, grad_rows in self._pending_grads:
             if not bool(torch.isfinite(grad_rows).all()):
                 return True
@@ -1309,13 +1326,14 @@ class UltraMemV2ValuePool(nn.Module):
                 else torch.arange(self.local_valid_rows, dtype=torch.int64)
             )
             n_touched = int(touched_slots.numel())
-            check_chunk = 65_536
-            for start in range(0, n_touched, check_chunk):
-                idx = touched_slots[start : min(start + check_chunk, n_touched)]
-                if not bool(torch.isfinite(host_buf.index_select(0, idx)).all()):
-                    self._saw_nonfinite_grad = True
-                    self.zero_sparse_grad()
-                    return False
+            if not self._host_finite_checked:
+                check_chunk = 65_536
+                for start in range(0, n_touched, check_chunk):
+                    idx = touched_slots[start : min(start + check_chunk, n_touched)]
+                    if not bool(torch.isfinite(host_buf.index_select(0, idx)).all()):
+                        self._saw_nonfinite_grad = True
+                        self.zero_sparse_grad()
+                        return False
             inv_scale = 1.0 / self._host_grad_scale
             dev = self.values.device
             any_updated = False
