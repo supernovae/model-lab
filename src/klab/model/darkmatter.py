@@ -338,59 +338,157 @@ class CPLMPointerHead(nn.Module):
         self.gate_proj._klab_zero_init = True  # type: ignore[attr-defined]
         self.gate_bias = nn.Parameter(torch.full((1,), -2.5))
 
-    def _copy_window_probs_and_gate(
-        self, hidden: Tensor, input_ids: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """Compute windowed causal copy probabilities ``[B, S, W]``, context IDs ``[B, S, W]``, and gate ``[B, S, 1]``."""
-        bsz, seq_len, _ = hidden.shape
+    _QUERY_BLOCK: int = 128
+
+    def _gate_and_qk(self, hidden: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         q = self.q_norm(self.q_proj(hidden)).float()
         k = self.k_norm(self.k_proj(hidden)).float()
         gate = (
             torch.sigmoid(self.gate_proj(hidden).float() + self.gate_bias.float())
             * self.max_copy_prob
         )  # [B, S, 1]
+        return q, k, gate
 
+    @staticmethod
+    def _block_window_probs(
+        q_blk: Tensor,
+        k_blk: Tensor,
+        *,
+        q0: int,
+        q1: int,
+        k0: int,
+        max_window: int,
+        scale: float,
+    ) -> Tensor:
+        scores = torch.matmul(q_blk, k_blk.transpose(-1, -2)) * scale  # [B, Bq, K_len]
+        q_pos = torch.arange(q0, q1, device=q_blk.device)[:, None]
+        k_pos = torch.arange(k0, q1, device=q_blk.device)[None, :]
+        in_win = (k_pos <= q_pos) & (k_pos > q_pos - max_window)
+        scores = scores.masked_fill(~in_win[None, :, :], float("-inf"))
+        return torch.softmax(scores, dim=-1)
+
+    def _copy_target_probs_and_gate(
+        self, hidden: Tensor, input_ids: Tensor, safe_targets: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        """Compute per-position target copy probability ``[B, S]`` and gate ``[B, S]`` in bounded memory.
+
+        Never materializes ``[B, S, W, proj_dim]``; when ``S > max_window``, tiles
+        queries in blocks of ``_QUERY_BLOCK`` so peak intermediate is ``[B, Bq, Bq+W]``.
+        """
+        from torch.utils.checkpoint import checkpoint
+
+        _, seq_len, _ = hidden.shape
+        q, k, gate = self._gate_and_qk(hidden)
         scale = self.proj_dim**-0.5
-        if seq_len <= self.max_window:
-            scores = torch.matmul(q, k.transpose(-1, -2)) * scale  # [B, S, S]
-            pos = torch.arange(seq_len, device=hidden.device)
-            causal = pos[:, None] >= pos[None, :]
-            scores = scores.masked_fill(~causal[None, :, :], float("-inf"))
-            probs = torch.softmax(scores, dim=-1)
-            ctx_ids = input_ids[:, None, :].expand(bsz, seq_len, seq_len)
-            return probs, ctx_ids, gate
-
         w = self.max_window
-        k_pad = F.pad(k, (0, 0, w - 1, 0), value=0.0)
-        k_win = k_pad.unfold(dimension=1, size=w, step=1).transpose(
-            -1, -2
-        )  # [B, S, w, dp]
-        scores = torch.einsum("bsd,bswd->bsw", q, k_win) * scale
-        t_idx = torch.arange(seq_len, device=hidden.device)[:, None]
-        w_idx = torch.arange(w, device=hidden.device)[None, :]
-        src_pos = t_idx - (w - 1 - w_idx)
-        valid_src = src_pos >= 0
-        scores = scores.masked_fill(~valid_src[None, :, :], float("-inf"))
-        probs = torch.softmax(scores, dim=-1)
-        ids_pad = F.pad(input_ids, (w - 1, 0), value=0)
-        ctx_ids = ids_pad.unfold(dimension=1, size=w, step=1)  # [B, S, w]
-        return probs, ctx_ids, gate
+
+        if seq_len <= w:
+            probs = self._block_window_probs(
+                q, k, q0=0, q1=seq_len, k0=0, max_window=w, scale=scale
+            )
+            matches = (input_ids[:, None, :] == safe_targets[:, :, None]).to(
+                dtype=torch.float32
+            )
+            p_copy = (probs * matches).sum(dim=-1).clamp(0.0, 1.0)
+            return p_copy, gate.squeeze(-1)
+
+        recompute = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad)
+        bq = self._QUERY_BLOCK
+        parts: list[Tensor] = []
+        for q0 in range(0, seq_len, bq):
+            q1 = min(seq_len, q0 + bq)
+            k0 = max(0, q0 - w + 1)
+            q_blk = q[:, q0:q1, :]
+            k_blk = k[:, k0:q1, :]
+            ids_blk = input_ids[:, k0:q1]
+            tgt_blk = safe_targets[:, q0:q1]
+
+            def _chunk_target_prob(
+                qb: Tensor,
+                kb: Tensor,
+                ib: Tensor,
+                tb: Tensor,
+                _q0: int = q0,
+                _q1: int = q1,
+                _k0: int = k0,
+            ) -> Tensor:
+                pr = self._block_window_probs(
+                    qb, kb, q0=_q0, q1=_q1, k0=_k0, max_window=w, scale=scale
+                )
+                mt = (ib[:, None, :] == tb[:, :, None]).to(dtype=torch.float32)
+                return (pr * mt).sum(dim=-1).clamp(0.0, 1.0)
+
+            if recompute:
+                parts.append(
+                    checkpoint(
+                        _chunk_target_prob,
+                        q_blk,
+                        k_blk,
+                        ids_blk,
+                        tgt_blk,
+                        use_reentrant=False,
+                    )
+                )
+            else:
+                parts.append(_chunk_target_prob(q_blk, k_blk, ids_blk, tgt_blk))
+        return torch.cat(parts, dim=1), gate.squeeze(-1)
 
     def mix_logits(
         self, vocab_logits: Tensor, hidden: Tensor, input_ids: Tensor
     ) -> Tensor:
         """Interpolate dense vocabulary distribution with causal context copy distribution."""
-        probs_win, ctx_ids, gate = self._copy_window_probs_and_gate(hidden, input_ids)
+        bsz, seq_len, _ = hidden.shape
+        q, k, gate = self._gate_and_qk(hidden)
+        scale = self.proj_dim**-0.5
+        w = self.max_window
         log_p_vocab = F.log_softmax(vocab_logits.float(), dim=-1)
         copy_vocab = torch.zeros_like(log_p_vocab)
-        copy_vocab.scatter_add_(
-            -1,
-            ctx_ids.clamp(0, self.vocab_size - 1),
-            probs_win,
-        )
+        safe_ids = input_ids.clamp(0, self.vocab_size - 1)
+        bq = seq_len if seq_len <= w else self._QUERY_BLOCK
+        for q0 in range(0, seq_len, bq):
+            q1 = min(seq_len, q0 + bq)
+            k0 = max(0, q0 - w + 1)
+            probs_blk = self._block_window_probs(
+                q[:, q0:q1, :],
+                k[:, k0:q1, :],
+                q0=q0,
+                q1=q1,
+                k0=k0,
+                max_window=w,
+                scale=scale,
+            )
+            ctx_blk = safe_ids[:, None, k0:q1].expand(bsz, q1 - q0, q1 - k0)
+            copy_vocab[:, q0:q1, :].scatter_add_(-1, ctx_blk, probs_blk)
         p_vocab = log_p_vocab.exp()
         mixed = ((1.0 - gate) * p_vocab + gate * copy_vocab).clamp_min(1e-12)
         return mixed.log().to(dtype=vocab_logits.dtype)
+
+    def target_token_nll(
+        self,
+        vocab_token_ce: Tensor,
+        hidden: Tensor,
+        input_ids: Tensor,
+        targets: Tensor,
+    ) -> tuple[Tensor, dict[str, Tensor]]:
+        """Per-target mixed NLL ``[B, S]`` (0 where ``targets == -100``) without host syncs."""
+        valid = targets != -100
+        valid_f = valid.to(dtype=torch.float32)
+        safe_targets = targets.clamp_min(0)
+        p_copy_target, g_raw = self._copy_target_probs_and_gate(
+            hidden, input_ids, safe_targets
+        )
+        g = g_raw.clamp(1e-6, 1.0 - 1e-6)
+        log_vocab_term = (1.0 - g).log() - vocab_token_ce.float()
+        log_copy_term = torch.where(
+            p_copy_target > 1e-12,
+            g.log() + p_copy_target.clamp_min(1e-12).log(),
+            torch.full_like(log_vocab_term, -1e9),
+        )
+        raw_nll = -torch.logaddexp(log_vocab_term, log_copy_term)
+        masked_nll = raw_nll * valid_f
+        denom = valid_f.sum().clamp_min(1.0)
+        mean_gate = ((g * valid_f).sum() / denom).detach()
+        return masked_nll, {"pointer_copy/gate_mean": mean_gate}
 
     def target_nll_sum(
         self,
@@ -399,25 +497,11 @@ class CPLMPointerHead(nn.Module):
         input_ids: Tensor,
         targets: Tensor,
     ) -> tuple[Tensor, dict[str, Tensor]]:
-        """Exact target NLL sum in FP32 without materializing ``[B, S, V]``."""
-        probs_win, ctx_ids, gate = self._copy_window_probs_and_gate(hidden, input_ids)
-        valid = targets != -100
-        safe_targets = targets.clamp_min(0).unsqueeze(-1)  # [B, S, 1]
-        matches = (ctx_ids == safe_targets).to(dtype=torch.float32)
-        p_copy_target = (probs_win * matches).sum(dim=-1).clamp(0.0, 1.0)  # [B, S]
-        g = gate.squeeze(-1).clamp(1e-6, 1.0 - 1e-6)
-        log_vocab_term = (1.0 - g).log() - vocab_token_ce.float()
-        log_copy_term = torch.where(
-            p_copy_target > 1e-12,
-            g.log() + p_copy_target.clamp_min(1e-12).log(),
-            torch.full_like(log_vocab_term, -1e9),
+        """Exact target NLL sum in FP32 without materializing ``[B, S, V]`` or host-syncing."""
+        masked_nll, diag = self.target_token_nll(
+            vocab_token_ce, hidden, input_ids, targets
         )
-        token_nll = -torch.logaddexp(log_vocab_term, log_copy_term)
-        nll_sum = token_nll[valid].sum() if bool(valid.any()) else hidden.new_zeros(())
-        mean_gate = (
-            g[valid].mean().detach() if bool(valid.any()) else hidden.new_zeros(())
-        )
-        return nll_sum, {"pointer_copy/gate_mean": mean_gate}
+        return masked_nll.sum(), diag
 
 
 class LatentJEPAHead(nn.Module):

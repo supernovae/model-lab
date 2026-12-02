@@ -567,11 +567,15 @@ class DenseLM(nn.Module):
                 compute_valve_scales,
             )
 
-            eff_scores = (
-                routing_scores
-                if routing_scores is not None
-                else compute_online_ngram_surprise_u8(input_ids)
-            )
+            if routing_scores is not None:
+                eff_scores = routing_scores
+            elif gradient_routing.mode == "online_ngram":
+                eff_scores = compute_online_ngram_surprise_u8(input_ids)
+            else:
+                raise ValueError(
+                    "gradient_routing.mode='sidecar' requires batch routing_scores; "
+                    "run `klab data score-routing --prepared-root <DIR>` on a TokenBlockDataset"
+                )
             trunk_valve, mem_valve, abstain_struct = compute_valve_scales(
                 eff_scores, gradient_routing
             )

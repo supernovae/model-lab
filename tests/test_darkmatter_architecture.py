@@ -274,30 +274,38 @@ def test_gradient_valve_routing_sidecar_cplm_jepa_and_madv_random(
     assert torch.allclose(x.grad[0], torch.ones_like(x.grad[0]), atol=1e-6)
     assert torch.allclose(x.grad[1], torch.full_like(x.grad[1], 0.05), atol=1e-6)
 
-    # 2. Offline routing sidecar builder & sealed reader + CLI parser registration
+    # 2. Offline routing sidecar builder & sealed sibling reader + CLI parser registration
+    from klab.data.routing_sidecar import routing_sidecar_dir
+
     prep_dir = tmp_path / "prepared"
     prep_dir.mkdir()
     rng = np.random.default_rng(123)
-    # Mix repetitive structural pattern [1, 2, 3, 4] with rare random entities
     pattern = np.tile(np.array([10, 11, 12, 13], dtype=np.uint32), 256)
     rare = rng.integers(50, 290, size=256, dtype=np.uint32)
     tok_stream = np.concatenate([pattern, rare])
-    np.save(prep_dir / "train_tokens.npy", tok_stream)
+    np.save(prep_dir / "train.npy", tok_stream)
 
     sealed = build_routing_sidecar(prep_dir)
     assert sealed["num_tokens"] == len(tok_stream)
-    reader = RoutingScoreSidecarReader(prep_dir)
+    assert [p.name for p in prep_dir.iterdir()] == ["train.npy"]
+    reader = RoutingScoreSidecarReader(prep_dir, expected_num_tokens=len(tok_stream))
     # Rare tail has strictly higher mean surprise score than repetitive prefix
     assert float(reader._scores[1024:].mean()) > float(reader._scores[:1024].mean())
 
-    # Tampering with routing_scores.u8.npy is refused
+    # Wrong expected_num_tokens or tampered routing_scores.u8.npy is refused
+    with pytest.raises(ValueError, match="token count"):
+        RoutingScoreSidecarReader(prep_dir, expected_num_tokens=len(tok_stream) + 1)
+
     tampered_dir = tmp_path / "tampered"
     tampered_dir.mkdir()
-    (tampered_dir / "routing_scores.manifest.json").write_bytes(
-        (prep_dir / "routing_scores.manifest.json").read_bytes()
+    np.save(tampered_dir / "train.npy", tok_stream)
+    tampered_sidecar = routing_sidecar_dir(tampered_dir)
+    tampered_sidecar.mkdir(parents=True)
+    (tampered_sidecar / "routing_scores.manifest.json").write_bytes(
+        (routing_sidecar_dir(prep_dir) / "routing_scores.manifest.json").read_bytes()
     )
     np.save(
-        tampered_dir / "routing_scores.u8.npy",
+        tampered_sidecar / "routing_scores.u8.npy",
         np.zeros_like(tok_stream, dtype=np.uint8),
     )
     with pytest.raises(ValueError, match="digest does not match"):
@@ -309,11 +317,27 @@ def test_gradient_valve_routing_sidecar_cplm_jepa_and_madv_random(
     )
     assert parsed.prepared_root == prep_dir
 
-    # 3. Verify CPLM chunked target_nll_sum == exact full-vocab NLL & JEPA bypasses ker(W_head^T)
-    cfg = RunConfig.model_validate(_darkmatter_d64_dict(tmp_path))
+    # 3. Verify CPLM windowed (> max_window) + chunked vs unchunked evaluate_batches NLL
+    from klab.engines.base import Microbatch
+    from klab.engines.pytorch import evaluate_batches
+    from klab.evaluation.positions import PositionLoss
+
+    raw_cfg = _darkmatter_d64_dict(tmp_path)
+    raw_cfg["model"]["pointer_head"] = {
+        "enabled": True,
+        "proj_dim": 16,
+        "max_window": 16,
+        "max_copy_prob": 0.5,
+    }
+    cfg = RunConfig.model_validate(raw_cfg)
     model = DenseLM(cfg.model, cfg.attention)
+    with torch.no_grad():
+        assert model.pointer_head is not None
+        model.pointer_head.gate_bias.fill_(1.5)  # exercise strong active copy gate
     model.train()
-    ids = torch.randint(2, 290, (2, 24))
+    # S=40 > max_window=16 exercises query-blocked causal windowed copy path + repeats
+    rep_row = torch.tensor([12, 13, 14, 15, 16] * 8, dtype=torch.long)
+    ids = torch.stack([rep_row, rep_row + 5], dim=0)
     tgt = torch.cat([ids[:, 1:], torch.full((2, 1), -100, dtype=torch.long)], dim=1)
 
     full_logits, _ = model.forward_with_aux(ids, valid_target_mask=(tgt != -100))
@@ -336,7 +360,46 @@ def test_gradient_valve_routing_sidecar_cplm_jepa_and_madv_random(
     ).view_as(tgt)
     assert model.pointer_head is not None
     nll_chunked, _ = model.pointer_head.target_nll_sum(vocab_ce, hidden_only, ids, tgt)
-    assert math.isclose(float(nll_full.item()), float(nll_chunked.item()), rel_tol=1e-4)
+    assert math.isclose(float(nll_full.item()), float(nll_chunked.item()), rel_tol=1e-5)
+
+    # Verify evaluate_batches matches training NLL identically with & without output_head_chunk_tokens
+    model.eval()
+    with torch.no_grad():
+        eval_logits, _ = model.forward_with_aux(ids)
+        eval_nll_sum = float(
+            F.nll_loss(
+                eval_logits.float().flatten(0, 1),
+                tgt.flatten(),
+                ignore_index=-100,
+                reduction="sum",
+            ).item()
+        )
+    mb = [Microbatch(inputs=ids.numpy(), targets=tgt.numpy())]
+    cfg_chunked = cfg.model_copy(
+        update={
+            "runtime": cfg.runtime.model_copy(update={"output_head_chunk_tokens": 16})
+        }
+    )
+    cfg_unchunked = cfg.model_copy(
+        update={
+            "runtime": cfg.runtime.model_copy(update={"output_head_chunk_tokens": None})
+        }
+    )
+    pos_acc = PositionLoss(40)
+    res_chunked = evaluate_batches(
+        cfg_chunked, torch.device("cpu"), model, mb, positions=pos_acc
+    )
+    res_unchunked = evaluate_batches(cfg_unchunked, torch.device("cpu"), model, mb)
+    valid_count = int((tgt != -100).sum().item())
+    assert res_chunked.valid_targets == valid_count
+    assert math.isclose(res_chunked.loss_sum, eval_nll_sum, rel_tol=1e-5)
+    assert math.isclose(res_unchunked.loss_sum, eval_nll_sum, rel_tol=1e-5)
+    assert math.isclose(
+        float(pos_acc.sums.sum()),
+        eval_nll_sum,
+        rel_tol=1e-5,
+    )
+    model.train()
 
     # Zero W_head completely (`ker(W_head^T) == R^D`) and confirm JEPA + Pointer still drive trunk grads!
     with torch.no_grad():
@@ -416,3 +479,45 @@ def test_darkmatter_block_torch_compile_fullgraph_and_trainer_e2e(
     run_id = train(e2e_cfg, run_id="darkmatter-e2e-smoke")
     assert run_id == "darkmatter-e2e-smoke"
     assert (e2e_cfg.logging.root_dir / run_id / "manifest.json").is_file()
+
+    # Verify real prepared-root score-routing sidecar works with `mode="sidecar"`
+    # AND keeps the prepared root valid for runs without gradient_routing (#833)
+    prepared_roots = [
+        p
+        for p in e2e_cfg.dataset.cache_dir.iterdir()
+        if p.is_dir() and (p / "manifest.json").is_file()
+    ]
+    assert len(prepared_roots) == 1
+    real_prep_root = prepared_roots[0]
+
+    sidecar_raw = dict(e2e_raw)
+    sidecar_raw["training"] = {
+        **e2e_raw["training"],
+        "gradient_routing": {
+            "enabled": True,
+            "mode": "sidecar",
+            "trunk_min_scale": 0.05,
+            "memory_min_scale": 0.15,
+            "memory_max_scale": 2.0,
+            "abstain_reg_weight": 0.02,
+        },
+    }
+    sidecar_cfg = RunConfig.model_validate(sidecar_raw)
+    with pytest.raises(FileNotFoundError, match="routing sidecar not found"):
+        train(sidecar_cfg, run_id="darkmatter-missing-sidecar")
+
+    sealed_real = build_routing_sidecar(real_prep_root)
+    assert sealed_real["prepared_manifest_sha256"] is not None
+    assert (
+        train(sidecar_cfg, run_id="darkmatter-sidecar-e2e") == "darkmatter-sidecar-e2e"
+    )
+
+    no_rout_raw = dict(e2e_raw)
+    no_rout_raw["training"] = {
+        k: v for k, v in e2e_raw["training"].items() if k != "gradient_routing"
+    }
+    no_rout_cfg = RunConfig.model_validate(no_rout_raw)
+    assert (
+        train(no_rout_cfg, run_id="darkmatter-post-sidecar-plain")
+        == "darkmatter-post-sidecar-plain"
+    )

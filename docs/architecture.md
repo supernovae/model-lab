@@ -253,8 +253,9 @@ Opt-in PyTorch mechanisms for memory compartmentalization and active-FLOP reuse:
   `(B, S, D) -> (B, S, r) -> (B, S, D)` without materializing `(B, S, D, D)`.
 - **Gradient-routed memory compartmentalization (`training.gradient_routing`):**
   scales dense MLP vs sparse PKM/Engram backward gradients per token from a 1-byte
-  `uint8` surprise sidecar built with `klab data score-routing --prepared-root DIR`
-  (or `mode: online_ngram`) and regularizes `g_abstain -> 0` on structural tokens.
+  `uint8` surprise sidecar built in `<DIR>.routing/` with
+  `klab data score-routing --prepared-root DIR` (or `mode: online_ngram`) and
+  regularizes `g_abstain -> 0` on structural tokens.
 - **Readout bottleneck bypasses (`model.pointer_head`, `model.jepa_head`):**
   Context Pointer-Copy (`CPLM`) interpolates vocabulary probabilities with causal
   copy attention over context tokens, and Latent Multi-Step JEPA predicts detached

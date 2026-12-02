@@ -6,9 +6,9 @@ emitting a 1-byte ``uint8`` score ``s_t`` per token position:
 - ``0``   = predictable structural / syntactic / algorithmic continuation
 - ``255`` = high point-wise factual / rare-entity surprise
 
-Stored in ``routing_scores.u8.npy`` alongside a SHA-256-sealed
-``routing_scores.manifest.json`` so existing prepared-data ``manifest.json``
-receipts never rotate.
+Stored in a sibling ``<prepared_root>.routing/`` directory (``routing_scores.u8.npy``
++ SHA-256-sealed ``routing_scores.manifest.json``) so the prepared root's file
+inventory and ``manifest_sha256`` remain completely untouched across ablation rungs.
 """
 
 from __future__ import annotations
@@ -29,6 +29,12 @@ from klab.training.manifest import sha256_file
 ROUTING_SCORES_FILENAME = "routing_scores.u8.npy"
 ROUTING_MANIFEST_FILENAME = "routing_scores.manifest.json"
 ROUTING_FORMAT_VERSION = 1
+
+
+def routing_sidecar_dir(prepared_root: Path) -> Path:
+    """Canonical sibling directory holding routing sidecar artifacts for ``prepared_root``."""
+    resolved = Path(prepared_root).resolve()
+    return resolved.parent / f"{resolved.name}.routing"
 
 
 def compute_ngram_entropy_scores_u8(
@@ -205,31 +211,37 @@ def build_routing_sidecar(
     seq_len: int | None = None,
     max_nats: float = 12.0,
 ) -> dict[str, Any]:
-    """Build and seal ``routing_scores.u8.npy`` inside ``prepared_root``."""
+    """Build and seal ``routing_scores.u8.npy`` in sibling ``<prepared_root>.routing/``."""
     if not 0.0 <= ngram_weight <= 1.0:
         raise ValueError("ngram_weight must be in [0.0, 1.0]")
     root = Path(prepared_root).resolve()
-    train_tokens_path = root / "train_tokens.npy"
-    if not train_tokens_path.is_file():
-        # Support arbitrary direct .npy token file directory as well
-        candidates = sorted(root.glob("*.npy"))
-        train_tokens_path = next(
-            (
-                p
-                for p in candidates
-                if p.name
-                not in {
-                    ROUTING_SCORES_FILENAME,
-                    "loss_weights.u8.npy",
-                    "loss_weights.fp16.npy",
-                }
-            ),
-            train_tokens_path,
-        )
-    if not train_tokens_path.is_file():
-        raise FileNotFoundError(f"prepared token array not found in {root}")
+    if not root.is_dir():
+        raise FileNotFoundError(f"prepared root directory not found: {root}")
 
-    tokens = np.load(train_tokens_path, mmap_mode="r")
+    prepared_manifest_sha256: str | None = None
+    source_tokens_file: str | None = None
+    source_tokens_sha256: str | None = None
+    if (root / "manifest.json").is_file():
+        from klab.data.packing import load_prepared_data
+
+        byte_enabled = (root / "train_byte_addresses.npy").is_file()
+        prepared = load_prepared_data(root, byte_enabled=byte_enabled)
+        prepared_manifest_sha256 = str(prepared.manifest["manifest_sha256"])
+        with prepared.open_train() as train_arr:
+            tokens = np.asarray(train_arr[:])
+    else:
+        for candidate_name in ("train.npy", "train_tokens.npy"):
+            candidate_path = root / candidate_name
+            if candidate_path.is_file():
+                source_tokens_file = candidate_name
+                source_tokens_sha256 = sha256_file(candidate_path)
+                tokens = np.load(candidate_path, mmap_mode="r")
+                break
+        else:
+            raise FileNotFoundError(
+                f"prepared manifest.json or train.npy not found in {root}"
+            )
+
     ngram_u8 = compute_ngram_entropy_scores_u8(tokens)
     ref_sha: str | None = None
     if ref_checkpoint is not None:
@@ -247,8 +259,12 @@ def build_routing_sidecar(
     else:
         scores_u8 = ngram_u8
 
-    out_path = root / ROUTING_SCORES_FILENAME
-    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".routing-", suffix=".npy", dir=root)
+    sidecar_dir = routing_sidecar_dir(root)
+    sidecar_dir.mkdir(parents=True, exist_ok=True)
+    out_path = sidecar_dir / ROUTING_SCORES_FILENAME
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        prefix=".routing-", suffix=".npy", dir=sidecar_dir
+    )
     os.close(tmp_fd)
     tmp_path = Path(tmp_name)
     try:
@@ -262,8 +278,9 @@ def build_routing_sidecar(
     manifest_payload: dict[str, Any] = {
         "format_version": ROUTING_FORMAT_VERSION,
         "created_at": datetime.now(UTC).isoformat(),
-        "source_tokens_file": train_tokens_path.name,
-        "source_tokens_sha256": sha256_file(train_tokens_path),
+        "prepared_manifest_sha256": prepared_manifest_sha256,
+        "source_tokens_file": source_tokens_file,
+        "source_tokens_sha256": source_tokens_sha256,
         "routing_scores_file": ROUTING_SCORES_FILENAME,
         "routing_scores_sha256": scores_sha,
         "num_tokens": int(scores_u8.shape[0]),
@@ -273,21 +290,28 @@ def build_routing_sidecar(
     }
     manifest_sha = canonical_digest(manifest_payload)
     sealed = {**manifest_payload, "sha256": manifest_sha}
-    manifest_file = root / ROUTING_MANIFEST_FILENAME
+    manifest_file = sidecar_dir / ROUTING_MANIFEST_FILENAME
     manifest_file.write_bytes(canonical_json(sealed) + b"\n")
     return sealed
 
 
 class RoutingScoreSidecarReader:
-    """Verified read-only mmap reader for ``routing_scores.u8.npy``."""
+    """Verified read-only mmap reader for sibling ``<prepared_root>.routing/``."""
 
-    def __init__(self, root_dir: Path) -> None:
-        self.root_dir = Path(root_dir)
-        self.scores_path = self.root_dir / ROUTING_SCORES_FILENAME
-        self.manifest_path = self.root_dir / ROUTING_MANIFEST_FILENAME
+    def __init__(
+        self,
+        root_dir: Path,
+        *,
+        expected_num_tokens: int | None = None,
+        expected_manifest_sha256: str | None = None,
+    ) -> None:
+        self.root_dir = Path(root_dir).resolve()
+        self.sidecar_dir = routing_sidecar_dir(self.root_dir)
+        self.scores_path = self.sidecar_dir / ROUTING_SCORES_FILENAME
+        self.manifest_path = self.sidecar_dir / ROUTING_MANIFEST_FILENAME
         if not self.scores_path.is_file() or not self.manifest_path.is_file():
             raise FileNotFoundError(
-                f"routing sidecar not found in {self.root_dir}; run "
+                f"routing sidecar not found in {self.sidecar_dir}; run "
                 f"`klab data score-routing --prepared-root {self.root_dir}`"
             )
         raw = json.loads(
@@ -302,23 +326,47 @@ class RoutingScoreSidecarReader:
         actual_file_sha = sha256_file(self.scores_path)
         if actual_file_sha != raw.get("routing_scores_sha256"):
             raise ValueError("routing_scores.u8.npy digest does not match manifest")
+        scores = np.load(self.scores_path, mmap_mode="r")
+        manifest_tokens = int(raw.get("num_tokens", -1))
+        if int(scores.shape[0]) != manifest_tokens:
+            raise ValueError(
+                "routing_scores.u8.npy length does not match manifest num_tokens"
+            )
+        if expected_num_tokens is not None and manifest_tokens != int(
+            expected_num_tokens
+        ):
+            raise ValueError(
+                f"routing sidecar token count ({manifest_tokens}) does not match "
+                f"prepared training stream ({int(expected_num_tokens)})"
+            )
+        if expected_manifest_sha256 is not None:
+            if raw.get("prepared_manifest_sha256") != expected_manifest_sha256:
+                raise ValueError(
+                    "routing sidecar prepared_manifest_sha256 does not match prepared data"
+                )
+        elif raw.get("source_tokens_file") is not None:
+            src_file = self.root_dir / str(raw["source_tokens_file"])
+            if not src_file.is_file() or sha256_file(src_file) != raw.get(
+                "source_tokens_sha256"
+            ):
+                raise ValueError(
+                    "routing sidecar source token file digest does not match"
+                )
         self.manifest = raw
         self.manifest_sha256 = recorded_sha
-        self._scores = np.load(self.scores_path, mmap_mode="r")
+        self._scores = scores
 
     def block_scores(self, dataset: Any, index: int) -> np.ndarray:
         """Return ``uint8 [seq_len]`` target routing scores aligned with ``dataset`` block ``index``."""
         block = int(dataset.block_indices[index])
         seq_len = int(dataset.seq_len)
         start = block * seq_len
-        sliced = np.asarray(
-            self._scores[start + 1 : start + seq_len + 1], dtype=np.uint8
-        )
-        if sliced.shape[0] < seq_len:
-            padded = np.zeros((seq_len,), dtype=np.uint8)
-            padded[: sliced.shape[0]] = sliced
-            return padded
-        return sliced
+        end = start + seq_len + 1
+        if end > int(self._scores.shape[0]):
+            raise ValueError(
+                f"routing sidecar slice [{start + 1}:{end}] exceeds sidecar length {int(self._scores.shape[0])}"
+            )
+        return np.asarray(self._scores[start + 1 : end], dtype=np.uint8)
 
 
 def _handle_score_routing(args: argparse.Namespace) -> None:
@@ -333,8 +381,9 @@ def _handle_score_routing(args: argparse.Namespace) -> None:
     if args.json:
         print(json.dumps(sealed, indent=2, sort_keys=True))
     else:
+        out_file = routing_sidecar_dir(args.prepared_root) / ROUTING_SCORES_FILENAME
         print(
-            f"Wrote {args.prepared_root / ROUTING_SCORES_FILENAME} "
+            f"Wrote {out_file} "
             f"(tokens={sealed['num_tokens']:,}, mean_u8={sealed['mean_score_u8']:.1f}, "
             f"sha256={sealed['routing_scores_sha256'][:16]})"
         )
@@ -349,7 +398,7 @@ def register_parser(data_commands: argparse._SubParsersAction) -> None:
         "--prepared-root",
         type=Path,
         required=True,
-        help="Prepared data directory containing train_tokens.npy",
+        help="Prepared data directory (sidecar is written to <prepared-root>.routing/)",
     )
     command.add_argument(
         "--reference-checkpoint",

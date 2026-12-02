@@ -590,6 +590,10 @@ def evaluate_batches(
                     else nullcontext()
                 ):
                     if batch.decision_targets is not None:
+                        if model.pointer_head is not None:
+                            raise ValueError(
+                                "model.pointer_head cannot be combined with decision_targets"
+                            )
                         assert batch.decision_option_tokens is not None
                         hidden, _ = model.forward_with_aux(
                             x,
@@ -617,18 +621,52 @@ def evaluate_batches(
                             position_mask=position_mask,
                             role_ids=role_ids,
                         )
-                        head = (
-                            chunked_output_head_cross_entropy
-                            if positions is None
-                            else chunked_output_head_token_losses
-                        )
-                        loss = head(
-                            hidden,
-                            y,
-                            model.output.weight,
-                            config.runtime.output_head_chunk_tokens,
-                            lambda: precision_context(config, device),
-                        )
+                        if (
+                            model.pointer_head is not None
+                            and model._last_pointer_context is not None
+                        ):
+                            from klab.engines.output_head import (
+                                chunked_output_head_pointer_cross_entropy,
+                                chunked_output_head_pointer_token_losses,
+                            )
+
+                            raw_h, ptr_ids = model._last_pointer_context
+                            model._last_pointer_context = None
+                            if positions is None:
+                                loss, _ = chunked_output_head_pointer_cross_entropy(
+                                    hidden,
+                                    y,
+                                    model.output.weight,
+                                    model.pointer_head,
+                                    raw_h,
+                                    ptr_ids,
+                                    config.runtime.output_head_chunk_tokens,
+                                    lambda: precision_context(config, device),
+                                )
+                            else:
+                                loss = chunked_output_head_pointer_token_losses(
+                                    hidden,
+                                    y,
+                                    model.output.weight,
+                                    model.pointer_head,
+                                    raw_h,
+                                    ptr_ids,
+                                    config.runtime.output_head_chunk_tokens,
+                                    lambda: precision_context(config, device),
+                                )
+                        else:
+                            head = (
+                                chunked_output_head_cross_entropy
+                                if positions is None
+                                else chunked_output_head_token_losses
+                            )
+                            loss = head(
+                                hidden,
+                                y,
+                                model.output.weight,
+                                config.runtime.output_head_chunk_tokens,
+                                lambda: precision_context(config, device),
+                            )
                     else:
                         logits = model.forward_with_aux(
                             x,
@@ -638,7 +676,12 @@ def evaluate_batches(
                         )[0]
                         if observer is not None:
                             observer(logits, y)
-                        loss = functional.cross_entropy(
+                        eval_loss_fn = (
+                            functional.nll_loss
+                            if model.pointer_head is not None
+                            else functional.cross_entropy
+                        )
+                        loss = eval_loss_fn(
                             logits.float().flatten(0, 1),
                             y.flatten(),
                             ignore_index=-100,
@@ -1313,17 +1356,26 @@ class PyTorchEngine:
                                 if batch.rho1_min_weight is not None
                                 else 0.15
                             )
-                            if head_chunk is not None:
+                            ptr_ctx = None
+                            if (
+                                model.pointer_head is not None
+                                and model._last_pointer_context is not None
+                            ):
+                                raw_h, ptr_ids = model._last_pointer_context
+                                model._last_pointer_context = None
+                                ptr_ctx = (model.pointer_head, raw_h, ptr_ids)
+                            if head_chunk is not None or ptr_ctx is not None:
                                 ce_sum, rho1_diag = (
                                     chunked_output_head_weighted_cross_entropy(
                                         logits,
                                         y,
                                         model.output.weight,
                                         ref_losses,
-                                        head_chunk,
+                                        head_chunk or 2048,
                                         lambda: precision_context(config, device),
                                         keep_fraction=kf,
                                         min_weight=mw,
+                                        pointer_context=ptr_ctx,
                                     )
                                 )
                             elif config.runtime.compile_output_head_loss:
@@ -1347,6 +1399,7 @@ class PyTorchEngine:
                                     ref_losses,
                                     keep_fraction=kf,
                                     min_weight=mw,
+                                    log_probabilities=model.pointer_head is not None,
                                 )
                             diagnostics = {**diagnostics, **rho1_diag}
                         elif (

@@ -1252,15 +1252,6 @@ def _train_impl(
             )
         routing_reader = None
         if (
-            config.training.gradient_routing is not None
-            and config.training.gradient_routing.enabled
-            and config.training.gradient_routing.mode == "sidecar"
-            and data.root is not None
-        ):
-            from klab.data.routing_sidecar import RoutingScoreSidecarReader
-
-            routing_reader = RoutingScoreSidecarReader(data.root)
-        if (
             config.training.decision_brier_weight > 0
             and data.decision_option_tokens is None
         ):
@@ -1386,6 +1377,28 @@ def _train_impl(
         if not len(validation_dataset):
             raise ValueError(
                 "validation data contains no supervised next-token targets"
+            )
+        if (
+            config.training.gradient_routing is not None
+            and config.training.gradient_routing.enabled
+            and config.training.gradient_routing.mode == "sidecar"
+        ):
+            if data.root is None or not isinstance(dataset, TokenBlockDataset):
+                raise ValueError(
+                    "training.gradient_routing.mode='sidecar' requires a prepared "
+                    "TokenBlockDataset; use mode='online_ngram' for synthetic or paired datasets"
+                )
+            from klab.data.routing_sidecar import RoutingScoreSidecarReader
+
+            expected_manifest_sha = (
+                str(data.manifest["manifest_sha256"])
+                if "manifest_sha256" in data.manifest
+                else None
+            )
+            routing_reader = RoutingScoreSidecarReader(
+                data.root,
+                expected_num_tokens=len(train_ids),
+                expected_manifest_sha256=expected_manifest_sha,
             )
         calibration_identity = calibration_key(
             config, runtime, source_digest=str(current_source["sha256"])

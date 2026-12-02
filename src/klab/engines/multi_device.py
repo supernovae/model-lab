@@ -253,16 +253,25 @@ def execute_replica_microbatches(
                 else 0.70
             )
             mw = batch.rho1_min_weight if batch.rho1_min_weight is not None else 0.15
-            if head_chunk is not None:
+            ptr_ctx = None
+            if (
+                model.pointer_head is not None
+                and model._last_pointer_context is not None
+            ):
+                raw_h, ptr_ids = model._last_pointer_context
+                model._last_pointer_context = None
+                ptr_ctx = (model.pointer_head, raw_h, ptr_ids)
+            if head_chunk is not None or ptr_ctx is not None:
                 ce_sum, rho1_diag = chunked_output_head_weighted_cross_entropy(
                     logits,
                     y,
                     model.output.weight,
                     ref_losses,
-                    head_chunk,
+                    head_chunk or 2048,
                     lambda: precision_context(config, device),
                     keep_fraction=kf,
                     min_weight=mw,
+                    pointer_context=ptr_ctx,
                 )
             elif config.runtime.compile_output_head_loss:
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
@@ -272,7 +281,12 @@ def execute_replica_microbatches(
                 )
             else:
                 ce_sum, rho1_diag = weighted_cross_entropy_from_logits(
-                    logits, y, ref_losses, keep_fraction=kf, min_weight=mw
+                    logits,
+                    y,
+                    ref_losses,
+                    keep_fraction=kf,
+                    min_weight=mw,
+                    log_probabilities=model.pointer_head is not None,
                 )
             diagnostics = {**diagnostics, **rho1_diag}
         elif model.pointer_head is not None and model._last_pointer_context is not None:
