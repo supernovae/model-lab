@@ -490,6 +490,19 @@ the run's previous evaluation, which is where a bend in training stands out.
 With [`evaluation.gradient_bottleneck`](evaluation.md#gradient-bottleneck) set,
 the share of the logit gradient the head loses is drawn here too.
 
+With `evaluation.grmc.enabled: true`, the **Compartmentalization** tab on Run detail
+plots Iso-FLOP Pareto frontiers (explicitly separating dense trunk + fast-weight
+contractions from `O(1)` lookup bandwidth), `delta_fact` vs `delta_algo` and `SSI`
+trajectories, surgical amnesia / shard-swap bars, `working_bus` vs `memory_bus`
+effective rank, `eta_head`, and PKM operator health. When `logging.paper_ledger.enabled: true`
+writes sealed ledgers under `WORK_DIR/experiments/<id>/`, inspect early-stop advisories
+and export publication vector figures from the CLI:
+
+```sh
+klab grmc advise --exp darkmatter-grmc
+klab grmc plots --exp darkmatter-grmc --output /tmp/figures
+```
+
 Automatic refresh defaults to ten seconds and offers two seconds, thirty seconds,
 or paused. **Refresh now** refreshes the telemetry fragment without a full-page
 rerun. Only the selected runs are read. A failed read keeps that selection's

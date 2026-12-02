@@ -60,6 +60,9 @@ from klab.evaluation.panel_data import (
 )
 from klab.evaluation.positions import PositionLoss
 from klab.evaluation.post_train_triage import triage_completed_run
+from klab.grmc.iso_flops import compute_iso_flop_profile
+from klab.grmc.ledger import PaperLedgerWriter
+from klab.grmc.runner import GRMCProbeRunner
 from klab.memory import (
     calibrated_estimate,
     calibration_key,
@@ -1611,11 +1614,38 @@ def _train_impl(
             store.settle_abandoned_runs(skip=run_id)
         except (OSError, sqlite3.Error) as error:
             _LOGGER.warning("could not settle abandoned runs: %s", error)
+        iso_flop_profile = compute_iso_flop_profile(config, inventory=inventory)
+        paper_ledger: PaperLedgerWriter | None = None
+        if (
+            config.logging.paper_ledger is not None
+            and config.logging.paper_ledger.enabled
+        ):
+            paper_ledger = PaperLedgerWriter(
+                config.logging.paper_ledger,
+                run_id=run_id,
+                config=config,
+                runtime_info=runtime,
+                iso_flops=iso_flop_profile,
+            )
+        grmc_runner: GRMCProbeRunner | None = None
+        if config.evaluation.grmc is not None and config.evaluation.grmc.enabled:
+            if not isinstance(engine, PyTorchEngine) or engine.model is None:
+                raise ValueError("evaluation.grmc requires the PyTorch engine")
+            grmc_runner = GRMCProbeRunner(
+                config.evaluation.grmc,
+                vocab_size=config.model.vocab_size,
+                max_seq_len=config.model.max_seq_len,
+                tokenizer=load_tokenizer(run / "tokenizer.json"),
+                device=engine.device,
+            )
+            grmc_runner.attach_slot_observers(engine.model)
+
         store.create_run(
             run_id,
             config.model_dump(mode="json"),
             {
                 "inspection": asdict(inventory),
+                "iso_flops": iso_flop_profile.model_dump(mode="json"),
                 "runtime": runtime.as_dict(),
                 "manifest_sha256": manifest_digest,
                 "memory_estimate": asdict(memory_estimate),
@@ -1796,6 +1826,15 @@ def _train_impl(
             buffered_metrics.clear()
             try:
                 store.log_metrics_batch(run_id, rows)
+                if paper_ledger is not None:
+                    for row_step, row_tokens, row_elapsed, row_metrics in rows:
+                        paper_ledger.append_metrics(
+                            step=row_step,
+                            tokens_seen=row_tokens,
+                            elapsed_seconds=row_elapsed,
+                            metrics=row_metrics,
+                            kind="step",
+                        )
             finally:
                 add_phase_time("reporting", metrics_flushed)
 
@@ -2337,6 +2376,8 @@ def _train_impl(
                 "runtime_final_observation",
                 observed,
             )
+            if paper_ledger is not None:
+                paper_ledger.finalize()
             progress(status)
             runtime_reporter.close(
                 failed=status == "failed",
@@ -2573,6 +2614,14 @@ def _train_impl(
             try:
                 completion_elapsed = elapsed_seconds()
                 store.log_metrics(run_id, step, tokens, completion_elapsed, metrics)
+                if paper_ledger is not None:
+                    paper_ledger.append_metrics(
+                        step=step,
+                        tokens_seen=tokens,
+                        elapsed_seconds=completion_elapsed,
+                        metrics=metrics,
+                        kind="validation",
+                    )
                 store.log_event(
                     run_id,
                     step,
@@ -2889,6 +2938,29 @@ def _train_impl(
                 finally:
                     add_phase_time("reporting", reporting_started)
                 latest_step_metrics = metric_values
+                if grmc_runner is not None:
+                    grmc_runner.notify_step(step)
+                    if grmc_runner.should_run(step) and isinstance(
+                        engine, PyTorchEngine
+                    ):
+                        assert engine.model is not None
+                        probe_snap = grmc_runner.evaluate(
+                            engine.model, step=step, tokens_seen=tokens
+                        )
+                        probe_metrics = probe_snap.to_scalar_metrics()
+                        latest_step_metrics = {**latest_step_metrics, **probe_metrics}
+                        probe_elapsed = elapsed_seconds()
+                        store.log_metrics(
+                            run_id, step, tokens, probe_elapsed, probe_metrics
+                        )
+                        if paper_ledger is not None:
+                            paper_ledger.append_metrics(
+                                step=step,
+                                tokens_seen=tokens,
+                                elapsed_seconds=probe_elapsed,
+                                metrics=probe_metrics,
+                                kind="grmc_probe",
+                            )
                 progress()
                 drain_checkpoint(wait=False)
                 if cancel_path is not None and cancel_path.exists():

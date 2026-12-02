@@ -121,6 +121,12 @@ def build_telemetry_summary(
         summary["pkm_max_top1_slot_share"] = max(pkm_top1_shares)
     if pkm_expand_rms:
         summary["pkm_max_val_expand_rms"] = max(pkm_expand_rms)
+    if "grmc/ssi" in latest_metrics:
+        summary["grmc_ssi"] = _finite_float(latest_metrics.get("grmc/ssi"))
+    if "grmc/erank_working_ratio" in latest_metrics:
+        summary["grmc_erank_working_ratio"] = _finite_float(
+            latest_metrics.get("grmc/erank_working_ratio")
+        )
     return {
         key: (round(val, 6) if val is not None else None)
         for key, val in summary.items()
@@ -357,6 +363,50 @@ def evaluate_training_advisories(
                     ),
                 )
             )
+
+    ssi_val = _finite_float(latest_metrics.get("grmc/ssi"))
+    if (
+        150_000_000 <= completed_tokens <= 300_000_000
+        and ssi_val is not None
+        and ssi_val <= 0.0
+    ):
+        advisories.append(
+            make_advisory(
+                "grmc_ssi_non_positive",
+                severity="warn",
+                metric="grmc/ssi",
+                observed=ssi_val,
+                threshold=0.0,
+                summary=(
+                    f"Selective Specificity Index (SSI={ssi_val:.4f} <= 0) at "
+                    f"{completed_tokens:,} tokens: facts are not localizing in sparse memory."
+                ),
+                recommended_action=(
+                    "Run `klab grmc advise --exp <id>` and inspect sparse-memory learning rate "
+                    "multipliers or gate initialization before continuing past 300M tokens."
+                ),
+            )
+        )
+
+    erank_ratio = _finite_float(latest_metrics.get("grmc/erank_working_ratio"))
+    if step >= 10 and erank_ratio is not None and erank_ratio < 0.20:
+        advisories.append(
+            make_advisory(
+                "grmc_erank_collapse",
+                severity="warn",
+                metric="grmc/erank_working_ratio",
+                observed=erank_ratio,
+                threshold=0.20,
+                summary=(
+                    f"Working-bus effective rank dropped to {erank_ratio:.1%} (< 20% of width D), "
+                    "indicating representation collapse."
+                ),
+                recommended_action=(
+                    "Inspect RMSNorm placement, learning-rate warmup, or residual scaling; "
+                    "consider early stopping this run."
+                ),
+            )
+        )
 
     return advisories
 

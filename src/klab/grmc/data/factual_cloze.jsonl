@@ -1,0 +1,32 @@
+{"category":"constants","item_id":"fact_0000","prompt":"Archive constant codename KM-2951-A in registry SEC-427 has calibrated value","suite":"factual_cloze","target":" 74.9385"}
+{"category":"rare_entities","item_id":"fact_0001","prompt":"Monograph KM-2681-B was cataloged at observatory station SEC-328 under callsign","suite":"factual_cloze","target":" Soln-84"}
+{"category":"protocol_codes","item_id":"fact_0002","prompt":"Wire frame opcode KM-9975-C on channel SEC-962 acknowledges with hex tag","suite":"factual_cloze","target":" 0xCB04"}
+{"category":"archival_citations","item_id":"fact_0003","prompt":"Folio KM-9042-D of ledger SEC-869 records primary checksum","suite":"factual_cloze","target":" ARC-86876"}
+{"category":"constants","item_id":"fact_0004","prompt":"Archive constant codename KM-8226-E in registry SEC-345 has calibrated value","suite":"factual_cloze","target":" 10.2322"}
+{"category":"rare_entities","item_id":"fact_0005","prompt":"Monograph KM-2814-F was cataloged at observatory station SEC-394 under callsign","suite":"factual_cloze","target":" Korr-68"}
+{"category":"protocol_codes","item_id":"fact_0006","prompt":"Wire frame opcode KM-1188-G on channel SEC-934 acknowledges with hex tag","suite":"factual_cloze","target":" 0xF416"}
+{"category":"archival_citations","item_id":"fact_0007","prompt":"Folio KM-9032-H of ledger SEC-795 records primary checksum","suite":"factual_cloze","target":" ARC-51187"}
+{"category":"constants","item_id":"fact_0008","prompt":"Archive constant codename KM-4444-I in registry SEC-506 has calibrated value","suite":"factual_cloze","target":" 42.6696"}
+{"category":"rare_entities","item_id":"fact_0009","prompt":"Monograph KM-6843-J was cataloged at observatory station SEC-924 under callsign","suite":"factual_cloze","target":" Soln-76"}
+{"category":"protocol_codes","item_id":"fact_0010","prompt":"Wire frame opcode KM-2250-K on channel SEC-840 acknowledges with hex tag","suite":"factual_cloze","target":" 0x6724"}
+{"category":"archival_citations","item_id":"fact_0011","prompt":"Folio KM-2469-L of ledger SEC-670 records primary checksum","suite":"factual_cloze","target":" ARC-80525"}
+{"category":"constants","item_id":"fact_0012","prompt":"Archive constant codename KM-5786-M in registry SEC-394 has calibrated value","suite":"factual_cloze","target":" 68.3308"}
+{"category":"rare_entities","item_id":"fact_0013","prompt":"Monograph KM-6062-N was cataloged at observatory station SEC-125 under callsign","suite":"factual_cloze","target":" Drax-57"}
+{"category":"protocol_codes","item_id":"fact_0014","prompt":"Wire frame opcode KM-8554-O on channel SEC-532 acknowledges with hex tag","suite":"factual_cloze","target":" 0x2737"}
+{"category":"archival_citations","item_id":"fact_0015","prompt":"Folio KM-7533-P of ledger SEC-699 records primary checksum","suite":"factual_cloze","target":" ARC-82672"}
+{"category":"constants","item_id":"fact_0016","prompt":"Archive constant codename KM-9166-Q in registry SEC-988 has calibrated value","suite":"factual_cloze","target":" 24.7970"}
+{"category":"rare_entities","item_id":"fact_0017","prompt":"Monograph KM-9296-R was cataloged at observatory station SEC-921 under callsign","suite":"factual_cloze","target":" Vorn-61"}
+{"category":"protocol_codes","item_id":"fact_0018","prompt":"Wire frame opcode KM-9595-S on channel SEC-364 acknowledges with hex tag","suite":"factual_cloze","target":" 0xE82F"}
+{"category":"archival_citations","item_id":"fact_0019","prompt":"Folio KM-7880-T of ledger SEC-677 records primary checksum","suite":"factual_cloze","target":" ARC-72808"}
+{"category":"constants","item_id":"fact_0020","prompt":"Archive constant codename KM-9404-U in registry SEC-630 has calibrated value","suite":"factual_cloze","target":" 13.4678"}
+{"category":"rare_entities","item_id":"fact_0021","prompt":"Monograph KM-3113-V was cataloged at observatory station SEC-937 under callsign","suite":"factual_cloze","target":" Vael-77"}
+{"category":"protocol_codes","item_id":"fact_0022","prompt":"Wire frame opcode KM-2680-W on channel SEC-834 acknowledges with hex tag","suite":"factual_cloze","target":" 0xAF4F"}
+{"category":"archival_citations","item_id":"fact_0023","prompt":"Folio KM-8035-X of ledger SEC-581 records primary checksum","suite":"factual_cloze","target":" ARC-28666"}
+{"category":"constants","item_id":"fact_0024","prompt":"Archive constant codename KM-8898-Y in registry SEC-334 has calibrated value","suite":"factual_cloze","target":" 25.8484"}
+{"category":"rare_entities","item_id":"fact_0025","prompt":"Monograph KM-8690-Z was cataloged at observatory station SEC-831 under callsign","suite":"factual_cloze","target":" Myrr-82"}
+{"category":"protocol_codes","item_id":"fact_0026","prompt":"Wire frame opcode KM-7587-A on channel SEC-785 acknowledges with hex tag","suite":"factual_cloze","target":" 0x5EC0"}
+{"category":"archival_citations","item_id":"fact_0027","prompt":"Folio KM-9980-B of ledger SEC-918 records primary checksum","suite":"factual_cloze","target":" ARC-94785"}
+{"category":"constants","item_id":"fact_0028","prompt":"Archive constant codename KM-9223-C in registry SEC-815 has calibrated value","suite":"factual_cloze","target":" 71.7585"}
+{"category":"rare_entities","item_id":"fact_0029","prompt":"Monograph KM-8095-D was cataloged at observatory station SEC-307 under callsign","suite":"factual_cloze","target":" Myrr-45"}
+{"category":"protocol_codes","item_id":"fact_0030","prompt":"Wire frame opcode KM-1151-E on channel SEC-133 acknowledges with hex tag","suite":"factual_cloze","target":" 0x365C"}
+{"category":"archival_citations","item_id":"fact_0031","prompt":"Folio KM-8507-F of ledger SEC-922 records primary checksum","suite":"factual_cloze","target":" ARC-78536"}

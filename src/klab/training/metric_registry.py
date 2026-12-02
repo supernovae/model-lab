@@ -369,6 +369,145 @@ METRICS.update(
     }
 )
 
+_GRMC = {
+    "loss_algo_full": (
+        "nats/target",
+        "Algorithmic-binding probe cross-entropy under full memory.",
+    ),
+    "loss_algo_zero_engram": (
+        "nats/target",
+        "Algorithmic-binding probe cross-entropy with Engram zeroed.",
+    ),
+    "loss_algo_no_mem": (
+        "nats/target",
+        "Algorithmic-binding probe cross-entropy with both PKM and Engram zeroed.",
+    ),
+    "loss_algo_swapped_engram": (
+        "nats/target",
+        "Algorithmic-binding probe cross-entropy under swapped Engram shard.",
+    ),
+    "loss_fact_full": (
+        "nats/target",
+        "Factual-cloze probe cross-entropy under full memory.",
+    ),
+    "loss_fact_zero_engram": (
+        "nats/target",
+        "Factual-cloze probe cross-entropy with Engram zeroed.",
+    ),
+    "loss_fact_no_mem": (
+        "nats/target",
+        "Factual-cloze probe cross-entropy with both PKM and Engram zeroed.",
+    ),
+    "loss_fact_swapped_engram": (
+        "nats/target",
+        "Factual-cloze probe cross-entropy under swapped Engram shard.",
+    ),
+    "acc_algo_full": (
+        "fraction",
+        "Algorithmic-binding probe top-1 accuracy under full memory.",
+    ),
+    "acc_algo_no_mem": (
+        "fraction",
+        "Algorithmic-binding probe top-1 accuracy with all sparse memory zeroed.",
+    ),
+    "acc_algo_swapped_engram": (
+        "fraction",
+        "Algorithmic-binding probe top-1 accuracy under swapped Engram shard.",
+    ),
+    "acc_fact_full": (
+        "fraction",
+        "Factual-cloze probe top-1 accuracy under full memory.",
+    ),
+    "acc_fact_no_mem": (
+        "fraction",
+        "Factual-cloze probe top-1 accuracy with all sparse memory zeroed.",
+    ),
+    "acc_fact_swapped_engram": (
+        "fraction",
+        "Factual-cloze probe top-1 accuracy under swapped Engram shard.",
+    ),
+    "delta_algo": (
+        "nats/target",
+        "Algorithmic memory reliance: loss_algo_no_mem - loss_algo_full.",
+    ),
+    "delta_fact": (
+        "nats/target",
+        "Factual memory reliance: loss_fact_no_mem - loss_fact_full.",
+    ),
+    "ssi": (
+        "nats/target",
+        "Selective Specificity Index (delta_fact - delta_algo): positive means facts localize in memory while reasoning stays in the trunk.",
+    ),
+    "erank_working": (
+        "dimensions",
+        "Singular-value Shannon entropy effective rank (RankMe) of the dense working_bus subspace.",
+    ),
+    "erank_working_ratio": (
+        "fraction",
+        "Working-bus effective rank divided by hidden width D (< 0.20 warns of rank collapse).",
+    ),
+    "erank_memory": (
+        "dimensions",
+        "Singular-value Shannon entropy effective rank (RankMe) of the sparse memory_bus subspace.",
+    ),
+    "erank_memory_ratio": (
+        "fraction",
+        "Memory-bus effective rank divided by hidden width D.",
+    ),
+    "erank_combined": (
+        "dimensions",
+        "Effective rank of the combined pre-head hidden state.",
+    ),
+    "eta_head": (
+        "ratio",
+        "LM head gradient survival ratio ||W_head^T dL_dlogits||_F / ||dL_dlogits||_F.",
+    ),
+    "eta_random_baseline": (
+        "ratio",
+        "Expected random-direction head survival sqrt(D / V).",
+    ),
+    "eta_gain_over_random": (
+        "ratio",
+        "eta_head divided by sqrt(D / V).",
+    ),
+    "eta_bypass": (
+        "ratio",
+        "Gradient survival ratio through optional MTP/pointer/JEPA bypass projection.",
+    ),
+    "pkm_top1pct_concentration": (
+        "fraction",
+        "Share of rolling PKM lookups absorbed by the hottest 1% of slots.",
+    ),
+    "pkm_dead_slot_fraction": (
+        "fraction",
+        "Fraction of PKM slots untouched over the rolling 5k-step window.",
+    ),
+    "pkm_abstain_rate": (
+        "fraction",
+        "Fraction of PKM memory-gate activations within the abstain band.",
+    ),
+    "fast_weight_norm_ratio": (
+        "ratio",
+        "Fast-weight operator norm ratio ||delta_W(h)||_2 / ||W_trunk(h)||_2.",
+    ),
+    "gsnr_trunk": (
+        "ratio",
+        "Stratified micro-slice Gradient Signal-to-Noise Ratio of the dense trunk.",
+    ),
+    "gsnr_pkm": (
+        "ratio",
+        "Stratified micro-slice Gradient Signal-to-Noise Ratio of PKM operators.",
+    ),
+}
+METRICS.update(
+    {
+        f"grmc/{name}": MetricSpec(
+            f"grmc/{name}", unit, summary, "compartmentalization", "grmc"
+        )
+        for name, (unit, summary) in _GRMC.items()
+    }
+)
+
 
 def metric_spec(name: str) -> MetricSpec | None:
     """Return canonical metadata for an exact persisted metric name."""

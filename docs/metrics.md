@@ -23,6 +23,10 @@
 | `attention/layer_*/estimated_flops` | Attention score-product estimate for selected sparse keys. | Relative implementation estimate, not a device benchmark. |
 | `attention/layer_*/dense_teacher_mass` | Dense-attention probability mass over the sparse layer's selected keys; requires full diagnostics. | Higher means the selected set retains more of the frozen forward's dense attention distribution. |
 | `attention/layer_*/dense_teacher_topk_recall` | Recall of dense score Top-K keys using the sparse selected-key count; requires full diagnostics. | Retrieval-overlap diagnostic, not output equivalence or language-model quality. |
+| `grmc/loss_algo_*`, `grmc/loss_fact_*`, `grmc/delta_algo`, `grmc/delta_fact`, `grmc/ssi` | Opt-in compartmentalization losses and Selective Specificity Index (`delta_fact - delta_algo`) across `full`, `zero_engram`, `zero_all_memory`, and `swapped_engram_shard` modes (`evaluation.grmc.enabled: true`). | Positive `grmc/ssi` indicates associative facts localize in sparse memory while algorithmic variable tracking stays in the dense trunk. |
+| `grmc/erank_working`, `grmc/erank_working_ratio`, `grmc/erank_memory`, `grmc/erank_memory_ratio` | Singular-value Shannon entropy effective rank (`exp(-sum(p_i log p_i))`) on `working_bus` vs `memory_bus` subspaces, and their ratio to width `D`. | `grmc/erank_working_ratio < 0.20` warns of silent representation collapse. |
+| `grmc/eta_head`, `grmc/eta_bypass` | Frobenius gradient survival ratio `\|\|W_head^T dL_dlogits\|\|_F / \|\|dL_dlogits\|\|_F` across the vocabulary projection (and optional MTP/bypass head). | Measures error-signal survival across the `V -> D` output bottleneck without retaining computation graphs. |
+| `grmc/pkm_top1pct_concentration`, `grmc/pkm_dead_slot_fraction`, `grmc/pkm_abstain_rate`, `grmc/fast_weight_norm_ratio`, `grmc/gsnr_trunk`, `grmc/gsnr_pkm` | Rolling PKM Top-1% slot concentration, 5k-step dead-slot fraction, gate abstain share, `\|\|delta_W(h)\|\|_2 / \|\|W_trunk(h)\|\|_2`, and stratified micro-slice GSNR. | Operator health and gradient SNR across dense trunk vs PKM fast-weight parameters. |
 
 ## Runtime, memory, and update measurements
 
