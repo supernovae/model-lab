@@ -3224,11 +3224,13 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     from klab.data.decisions import register_decisions
     from klab.data.engram_sizing import register_parser as register_engram_sizing
     from klab.data.rho1 import register_parser as register_score_rho1
+    from klab.data.routing_sidecar import register_parser as register_score_routing
     from klab.data.rsd import register_distill_rsd
     from klab.policy_synthesis.cli import register_policy_synthesis
 
     register_engram_sizing(data_commands)
     register_score_rho1(data_commands)
+    register_score_routing(data_commands)
     register_distill_rsd(data_commands, runs_dir_default)
     register_policy_synthesis(data_commands)
     register_decisions(data_commands)

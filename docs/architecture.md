@@ -233,8 +233,33 @@ to token embeddings at Layer 0, distinguishing `0=system`, `1=user`,
 `0` during plain `local_text` pretraining). Promoting a base checkpoint trained
 with `role_embeddings: false` into a child stage with `role_embeddings: true`
 via `klab train --promote` initializes `role_embedding.weight` to zeros so
-step-0 outputs remain identical. Models with `role_embeddings: true` export via
-`--format hf_remote_code`.
+step-0 outputs remain identical. models with `role_embeddings: true` export via `--format hf_remote_code`.
+
+## DarkMatter hybrid mechanisms
+
+Opt-in PyTorch mechanisms for memory compartmentalization and active-FLOP reuse:
+
+- **Subspace-partitioned residual bus (`model.subspace_bus`):** splits `hidden_dim`
+  into `d_work` (default 75%) and `d_mem` (default 25%) with Gate-Zero cross-bus
+  mixers (`mem_to_work`, `work_to_mem` initialized to zero) so sparse memory writes
+  do not overwrite procedural attention states early in training.
+- **Shared-KV looped trunk (`model.trunk_loop`):** executes each decoder block
+  `num_loops` times (`R=1` default, `R=3..4` looped); Pass 1 caches full-context
+  K/V states while Passes `2..R` attend over Pass-1's shared KV plus a fresh
+  `local_window_size` sliding window using pass-specific query/norm parameters.
+- **Rank-`r` PKM fast-weight operators (`ffn: ultramem_v2`, `operator_mode: fast_weight`):**
+  synthesizes input-dependent low-rank operator factors `(U, V)` and scalar abstain
+  gate `g_abstain` from retrieved PKM rows, contracting strictly as
+  `(B, S, D) -> (B, S, r) -> (B, S, D)` without materializing `(B, S, D, D)`.
+- **Gradient-routed memory compartmentalization (`training.gradient_routing`):**
+  scales dense MLP vs sparse PKM/Engram backward gradients per token from a 1-byte
+  `uint8` surprise sidecar built in `<DIR>.routing/` with
+  `klab data score-routing --prepared-root DIR` (or `mode: online_ngram`) and
+  regularizes `g_abstain -> 0` on structural tokens.
+- **Readout bottleneck bypasses (`model.pointer_head`, `model.jepa_head`):**
+  Context Pointer-Copy (`CPLM`) interpolates vocabulary probabilities with causal
+  copy attention over context tokens, and Latent Multi-Step JEPA predicts detached
+  RMS-normalized hidden states `t+1..t+K` prior to `output.weight`.
 
 ## Explore a mechanism before training
 

@@ -52,6 +52,74 @@ def chunked_output_head_cross_entropy(
     return total
 
 
+def _chunked_vocab_token_ce(
+    hidden: torch.Tensor,
+    targets: torch.Tensor,
+    weight: torch.Tensor,
+    chunk_tokens: int,
+    precision: Callable[[], Any],
+) -> torch.Tensor:
+    def chunk_token_ce(
+        chunk: torch.Tensor, labels: torch.Tensor, projection: torch.Tensor
+    ) -> torch.Tensor:
+        with precision():
+            logits = functional.linear(chunk, projection)
+        return functional.cross_entropy(
+            logits.float(), labels, ignore_index=-100, reduction="none"
+        )
+
+    flat_hidden = hidden.flatten(0, 1)
+    flat_targets = targets.flatten()
+    recompute = torch.is_grad_enabled() and (
+        flat_hidden.requires_grad or weight.requires_grad
+    )
+    parts: list[torch.Tensor] = []
+    eff_chunk = max(1, int(chunk_tokens))
+    for start in range(0, flat_hidden.shape[0], eff_chunk):
+        chunk = flat_hidden[start : start + eff_chunk]
+        labels = flat_targets[start : start + eff_chunk]
+        if recompute:
+            parts.append(
+                checkpoint(chunk_token_ce, chunk, labels, weight, use_reentrant=False)
+            )
+        else:
+            parts.append(chunk_token_ce(chunk, labels, weight))
+    return torch.cat(parts, dim=0).view_as(targets)
+
+
+def chunked_output_head_pointer_cross_entropy(
+    hidden: torch.Tensor,
+    targets: torch.Tensor,
+    weight: torch.Tensor,
+    pointer_head: Any,
+    raw_hidden: torch.Tensor,
+    input_ids: torch.Tensor,
+    chunk_tokens: int,
+    precision: Callable[[], Any],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Chunked differentiable vocab CE combined with ``CPLMPointerHead`` copy NLL."""
+    vocab_ce = _chunked_vocab_token_ce(hidden, targets, weight, chunk_tokens, precision)
+    return pointer_head.target_nll_sum(vocab_ce, raw_hidden, input_ids, targets)
+
+
+@torch.no_grad()
+def chunked_output_head_pointer_token_losses(
+    hidden: torch.Tensor,
+    targets: torch.Tensor,
+    weight: torch.Tensor,
+    pointer_head: Any,
+    raw_hidden: torch.Tensor,
+    input_ids: torch.Tensor,
+    chunk_tokens: int,
+    precision: Callable[[], Any],
+) -> torch.Tensor:
+    """Evaluation-only per-target mixed vocab + copy NLL ``[batch, positions]``."""
+    vocab_ce = chunked_output_head_token_losses(
+        hidden, targets, weight, chunk_tokens, precision
+    )
+    return pointer_head.target_token_nll(vocab_ce, raw_hidden, input_ids, targets)[0]
+
+
 @torch.no_grad()
 def chunked_output_head_token_losses(
     hidden: torch.Tensor,
@@ -91,11 +159,13 @@ def weighted_cross_entropy_from_logits(
     *,
     keep_fraction: float,
     min_weight: float,
+    log_probabilities: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Rho-1 excess-loss weighted cross-entropy sum from full ``[B, T, V]`` logits."""
     from klab.data.rho1 import compute_rho1_token_weights
 
-    per_tok = functional.cross_entropy(
+    loss_fn = functional.nll_loss if log_probabilities else functional.cross_entropy
+    per_tok = loss_fn(
         logits.float().flatten(0, 1),
         targets.flatten(),
         ignore_index=-100,
@@ -123,14 +193,28 @@ def chunked_output_head_weighted_cross_entropy(
     *,
     keep_fraction: float,
     min_weight: float,
+    pointer_context: tuple[Any, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Chunked Rho-1 weighted cross-entropy that never holds full microbatch logits."""
     from klab.data.rho1 import compute_rho1_token_weights
 
     with torch.no_grad():
-        per_tok_detached = chunked_output_head_token_losses(
-            hidden.detach(), targets, weight.detach(), chunk_tokens, precision
-        )
+        if pointer_context is not None:
+            ptr_head, raw_h, ptr_ids = pointer_context
+            per_tok_detached = chunked_output_head_pointer_token_losses(
+                hidden.detach(),
+                targets,
+                weight.detach(),
+                ptr_head,
+                raw_h.detach(),
+                ptr_ids,
+                chunk_tokens,
+                precision,
+            )
+        else:
+            per_tok_detached = chunked_output_head_token_losses(
+                hidden.detach(), targets, weight.detach(), chunk_tokens, precision
+            )
         norm_weights, diag = compute_rho1_token_weights(
             per_tok_detached,
             ref_losses,
@@ -138,6 +222,19 @@ def chunked_output_head_weighted_cross_entropy(
             keep_fraction=keep_fraction,
             min_weight=min_weight,
         )
+
+    rho1_diag = {
+        f"rho1/{key.removeprefix('rho1_')}": value for key, value in diag.items()
+    }
+    if pointer_context is not None:
+        ptr_head, raw_h, ptr_ids = pointer_context
+        vocab_ce = _chunked_vocab_token_ce(
+            hidden, targets, weight, chunk_tokens, precision
+        )
+        token_nll, ptr_diag = ptr_head.target_token_nll(
+            vocab_ce, raw_h, ptr_ids, targets
+        )
+        return (token_nll * norm_weights).sum(), {**rho1_diag, **ptr_diag}
 
     def chunk_loss(
         chunk: torch.Tensor,

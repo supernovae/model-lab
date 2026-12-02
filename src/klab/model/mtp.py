@@ -34,6 +34,8 @@ def mtp_block_model_config(model: ModelConfig) -> ModelConfig:
             "ffn": "dense",
             "ffn_params": {},
             "layers": (),
+            "trunk_loop": None,
+            "subspace_bus": None,
         }
     )
 

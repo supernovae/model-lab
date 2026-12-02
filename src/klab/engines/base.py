@@ -40,6 +40,7 @@ class Microbatch:
     role_ids: np.ndarray | None = None
     decision_targets: np.ndarray | None = None
     decision_option_tokens: tuple[int, ...] | None = None
+    routing_scores: np.ndarray | None = None
 
 
 @dataclass(frozen=True)

@@ -645,6 +645,16 @@ def _verify_artifacts(
     required = {"tokenizer.json"}
     if resume:
         required.add("data/manifest.json")
+        routing_cfg = (
+            (manifest.get("effective_config") or {}).get("training") or {}
+        ).get("gradient_routing") or {}
+        if routing_cfg.get("enabled") and routing_cfg.get("mode") == "sidecar":
+            required.update(
+                {
+                    "data.routing/routing_scores.manifest.json",
+                    "data.routing/routing_scores.u8.npy",
+                }
+            )
     for record in records:
         name = record["relative_path"]
         if name in names:

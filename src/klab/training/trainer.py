@@ -213,7 +213,12 @@ def _scale_decision_weights(
 
 
 def _copy_artifacts(
-    run: Path, config: RunConfig, data: PreparedData, source_run: Path | None = None
+    run: Path,
+    config: RunConfig,
+    data: PreparedData,
+    source_run: Path | None = None,
+    *,
+    routing_sidecar_src: Path | None = None,
 ) -> tuple[ArtifactIdentity, ...]:
     artifacts: list[ArtifactIdentity] = []
     copied_data = {}
@@ -273,6 +278,15 @@ def _copy_artifacts(
         data.root, run / "data", verified=dict(data.receipt.proofs)
     )
     copied = {f"data/{name}": proof for name, proof in copied_data.items()}
+    if routing_sidecar_src is not None:
+        from klab.data.routing_sidecar import routing_sidecar_dir
+
+        copied_routing = _copy_tree(
+            routing_sidecar_src, routing_sidecar_dir(run / "data")
+        )
+        copied.update(
+            (f"data.routing/{name}", proof) for name, proof in copied_routing.items()
+        )
     schedule = data.portable_schedule
     if schedule is not None:
         copied.update(
@@ -1250,6 +1264,7 @@ def _train_impl(
                 if config.training.rho1_min_weight is not None
                 else float(data.rho1_metadata["min_weight"])
             )
+        routing_reader = None
         if (
             config.training.decision_brier_weight > 0
             and data.decision_option_tokens is None
@@ -1377,6 +1392,55 @@ def _train_impl(
             raise ValueError(
                 "validation data contains no supervised next-token targets"
             )
+        if (
+            config.training.gradient_routing is not None
+            and config.training.gradient_routing.enabled
+            and config.training.gradient_routing.mode == "sidecar"
+        ):
+            if data.root is None or not isinstance(dataset, TokenBlockDataset):
+                raise ValueError(
+                    "training.gradient_routing.mode='sidecar' requires a prepared "
+                    "TokenBlockDataset; use mode='online_ngram' for synthetic or paired datasets"
+                )
+            from klab.data.routing_sidecar import (
+                RoutingScoreSidecarReader,
+                resolve_routing_data_root,
+            )
+
+            expected_manifest_sha = (
+                str(data.manifest["manifest_sha256"])
+                if "manifest_sha256" in data.manifest
+                else None
+            )
+            if continuation == "RESUMED" and not append_data:
+                m_proof = continuation_state.artifact_proofs.get(
+                    "data.routing/routing_scores.manifest.json"
+                )
+                s_proof = continuation_state.artifact_proofs.get(
+                    "data.routing/routing_scores.u8.npy"
+                )
+                routing_reader = RoutingScoreSidecarReader(
+                    data.root,
+                    expected_num_tokens=len(train_ids),
+                    expected_manifest_sha256=expected_manifest_sha,
+                    expected_manifest_file_sha256=(
+                        m_proof.sha256 if m_proof is not None else None
+                    ),
+                    expected_scores_file_sha256=(
+                        s_proof.sha256 if s_proof is not None else None
+                    ),
+                )
+            else:
+                routing_root = resolve_routing_data_root(
+                    data.root,
+                    cache_dir=config.dataset.cache_dir,
+                    expected_manifest_sha256=expected_manifest_sha,
+                )
+                routing_reader = RoutingScoreSidecarReader(
+                    routing_root,
+                    expected_num_tokens=len(train_ids),
+                    expected_manifest_sha256=expected_manifest_sha,
+                )
         calibration_identity = calibration_key(
             config, runtime, source_digest=str(current_source["sha256"])
         )
@@ -1514,7 +1578,15 @@ def _train_impl(
         )
         resources.enter_context(manager.writer_lease())
         with pilot_phase("run_input_materialization"):
-            artifacts = _copy_artifacts(run, config, data, artifact_source)
+            artifacts = _copy_artifacts(
+                run,
+                config,
+                data,
+                artifact_source,
+                routing_sidecar_src=(
+                    routing_reader.sidecar_dir if routing_reader is not None else None
+                ),
+            )
             fixed_panels = load_fixed_panels(
                 config,
                 inputs_root=run,
@@ -2781,6 +2853,12 @@ def _train_impl(
                             if isinstance(dataset, TokenBlockDataset)
                             else None
                         )
+                        route_row = (
+                            routing_reader.block_scores(dataset, index)
+                            if routing_reader is not None
+                            and isinstance(dataset, TokenBlockDataset)
+                            else None
+                        )
                         labels = targets.copy()
                         available = int(np.count_nonzero(labels != -100))
                         allowed = min(remaining - valid_targets, available)
@@ -2791,7 +2869,15 @@ def _train_impl(
                                 dec_row = dec_row.copy()
                                 dec_row[labels == -100] = -1.0
                         records.append(
-                            (inputs, labels, addresses, loss_w, role_row, dec_row)
+                            (
+                                inputs,
+                                labels,
+                                addresses,
+                                loss_w,
+                                role_row,
+                                dec_row,
+                                route_row,
+                            )
                         )
                         committed_cursor = candidate_cursor
                         valid_targets += allowed
@@ -2821,6 +2907,7 @@ def _train_impl(
                                         r[3],
                                         r[4],
                                         _scale_decision_weights(r[5], r[1], scale),
+                                        *(r[6:] if len(r) > 6 else ()),
                                     )
                                     for r in records
                                 ]
@@ -2871,6 +2958,7 @@ def _train_impl(
                                 role_ids=_stack_optional(chunk_records, 4),
                                 decision_targets=_stack_optional(chunk_records, 5),
                                 decision_option_tokens=train_option_tokens,
+                                routing_scores=_stack_optional(chunk_records, 6),
                             )
                         )
                 if (

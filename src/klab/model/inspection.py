@@ -253,8 +253,23 @@ def _add_feed_forward(
             )
             if group is not None:
                 pools[group] = pool_key
-        _add(tensors, f"{ffn_prefix}.mem_gate.weight", (d, d))
-        _add(tensors, f"{ffn_prefix}.val_expand.weight", (d, dv))
+        q_dim = params.num_heads * 2 * params.key_dim
+        if m.trunk_loop is not None and m.trunk_loop.num_loops > 1:
+            _add(
+                tensors,
+                f"{ffn_prefix}.loop_query_offset",
+                (m.trunk_loop.num_loops, q_dim),
+            )
+        if params.operator_mode == "fast_weight":
+            op_inner = params.resolved_operator_inner_dim(d)
+            _add(tensors, f"{ffn_prefix}.op_v_proj.weight", (op_inner, d))
+            _add(tensors, f"{ffn_prefix}.op_u_proj.weight", (d, op_inner))
+        else:
+            _add(tensors, f"{ffn_prefix}.mem_gate.weight", (d, d))
+            _add(tensors, f"{ffn_prefix}.val_expand.weight", (d, dv))
+        if params.uses_abstain_gate:
+            _add(tensors, f"{ffn_prefix}.abstain_proj.weight", (1, q_dim))
+            _add(tensors, f"{ffn_prefix}.abstain_bias", (1,))
     else:
         _add(tensors, f"{ffn_prefix}.router.weight", (m.num_experts, d))
         for expert in range(m.num_experts):
@@ -307,6 +322,28 @@ def named_tensor_inventory(
             layer_attention,
             shared_ultramem_pools,
         )
+        if layer.subspace_bus is not None and layer.subspace_bus.enabled:
+            d_mem = layer.subspace_bus.memory_dim(d)
+            d_work = d - d_mem
+            _add(tensors, f"{prefix}.bus_mixer.norm_work.weight", (d_work,))
+            _add(tensors, f"{prefix}.bus_mixer.norm_mem.weight", (d_mem,))
+            _add(tensors, f"{prefix}.bus_mixer.mem_to_work.weight", (d_work, d_mem))
+            _add(tensors, f"{prefix}.bus_mixer.work_to_mem.weight", (d_mem, d_work))
+            _add(tensors, f"{prefix}.bus_mixer.gate_mem_to_work", (1,))
+            _add(tensors, f"{prefix}.bus_mixer.gate_work_to_mem", (1,))
+            _add(tensors, f"{prefix}.bus_mixer.direct_work_gate", (1,))
+        if layer.trunk_loop is not None and layer.trunk_loop.num_loops > 1:
+            r_loops = int(layer.trunk_loop.num_loops)
+            kv_dim = (layer.num_kv_heads or layer.num_heads) * (d // layer.num_heads)
+            _add(tensors, f"{prefix}.loop_adapter.pass_query_embed", (r_loops, d))
+            _add(tensors, f"{prefix}.loop_adapter.pass_norm_scale", (r_loops, d))
+            _add(tensors, f"{prefix}.loop_adapter.local_k_proj.weight", (kv_dim, d))
+            _add(tensors, f"{prefix}.loop_adapter.local_v_proj.weight", (kv_dim, d))
+            _add(
+                tensors,
+                f"{prefix}.loop_adapter.local_mix_logit",
+                (max(1, r_loops - 1), layer.num_heads),
+            )
 
     _add(tensors, "norm.weight", (d,))
     if m.external_memory:
@@ -401,6 +438,22 @@ def named_tensor_inventory(
         _add_attention(tensors, "mtp.block.attention", mtp_layer, attention)
         _add_feed_forward(tensors, "mtp.block.ffn", mtp_layer, attention)
         _add(tensors, "mtp.norm.weight", (d,))
+    if m.pointer_head is not None and m.pointer_head.enabled:
+        dp = int(m.pointer_head.proj_dim)
+        _add(tensors, "pointer_head.q_norm.weight", (dp,))
+        _add(tensors, "pointer_head.k_norm.weight", (dp,))
+        _add(tensors, "pointer_head.q_proj.weight", (dp, d))
+        _add(tensors, "pointer_head.k_proj.weight", (dp, d))
+        _add(tensors, "pointer_head.gate_proj.weight", (1, d))
+        _add(tensors, "pointer_head.gate_bias", (1,))
+    if m.jepa_head is not None and m.jepa_head.enabled:
+        dj = m.jepa_head.resolved_predictor_dim(d)
+        k_steps = int(m.jepa_head.num_steps)
+        _add(tensors, "jepa_head.input_norm.weight", (d,))
+        _add(tensors, "jepa_head.target_norm.weight", (d,))
+        _add(tensors, "jepa_head.step_embed", (k_steps, d))
+        _add(tensors, "jepa_head.mlp_in.weight", (dj, d))
+        _add(tensors, "jepa_head.mlp_out.weight", (d, dj))
     if weight_dtype != "float32":
         tensors = {
             name: TensorSpec(
@@ -478,13 +531,21 @@ def parameter_inventory(config: RunConfig) -> ParameterInventory:
     )
     embedding = vocab_embedding + role_embedding
     output = _sum_specs(
-        tensors, lambda name, spec: name in {"output.weight", "output_down.weight"}
+        tensors,
+        lambda name, spec: (
+            name in {"output.weight", "output_down.weight"}
+            or (name.startswith("pointer_head.") and not name.endswith("_norm.weight"))
+        ),
     )
-    attention = _sum_specs(tensors, lambda name, spec: ".attention." in name)
+    attention = _sum_specs(
+        tensors,
+        lambda name, spec: ".attention." in name or ".loop_adapter." in name,
+    )
     dense = _sum_specs(
         tensors,
         lambda name, spec: (
             name == "mtp.proj.weight"
+            or (name.startswith("jepa_head.") and not name.endswith("_norm.weight"))
             or (
                 ".ffn." in name
                 and ".experts." not in name
@@ -500,7 +561,16 @@ def parameter_inventory(config: RunConfig) -> ParameterInventory:
     norm = _sum_specs(
         tensors,
         lambda name, spec: (
-            name in {"norm.weight", "mtp.hidden_norm.weight", "mtp.embed_norm.weight"}
+            name
+            in {
+                "norm.weight",
+                "mtp.hidden_norm.weight",
+                "mtp.embed_norm.weight",
+                "pointer_head.q_norm.weight",
+                "pointer_head.k_norm.weight",
+                "jepa_head.input_norm.weight",
+                "jepa_head.target_norm.weight",
+            }
             or ".norm" in name
         ),
     )
@@ -516,8 +586,11 @@ def parameter_inventory(config: RunConfig) -> ParameterInventory:
     adapter = _sum_specs(
         tensors,
         lambda name, spec: (
-            name.startswith(("memory.", "extra_memories."))
-            and not (_memory_table_name(name))
+            (
+                name.startswith(("memory.", "extra_memories."))
+                and not (_memory_table_name(name))
+            )
+            or (".bus_mixer." in name and ".norm" not in name)
         ),
     )
     total = _sum_specs(tensors, stored)

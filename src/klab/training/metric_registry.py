@@ -325,6 +325,13 @@ METRICS = {
             "memory",
             "model",
         ),
+        MetricSpec(
+            "pointer_copy/gate_mean",
+            "fraction",
+            "Mean causal pointer-copy interpolation weight over supervised targets.",
+            "readout",
+            "model",
+        ),
     )
 }
 

@@ -1528,6 +1528,7 @@ class UltraMemV2FFN(nn.Module):
         rank: int = 0,
         world_size: int = 1,
         shared_inputs: bool = False,
+        num_loops: int = 1,
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -1542,6 +1543,17 @@ class UltraMemV2FFN(nn.Module):
         self.value_dim = params.resolved_value_dim(hidden_dim)
         self.total_slots = params.total_slots
         self.shared_pool_group = params.shared_pool_group
+        self.operator_mode = params.operator_mode
+        self.operator_rank = params.operator_rank
+        self.uses_abstain_gate = params.uses_abstain_gate
+        self.num_loops = max(1, int(num_loops))
+        if (
+            self.operator_mode == "fast_weight"
+            and self.value_dim < 2 * self.operator_rank
+        ):
+            raise ValueError(
+                "ultramem_v2 fast_weight mode requires resolved value_dim >= 2 * operator_rank"
+            )
 
         # Dense SwiGLU branch (parameter names match klab.model.ffn.SwiGLU).
         self.gate = nn.Linear(hidden_dim, ffn_dim, bias=False)
@@ -1598,9 +1610,43 @@ class UltraMemV2FFN(nn.Module):
             )
             if scope is not None and self.shared_pool_group is not None:
                 scope[self.shared_pool_group] = self.pool
-        self.mem_gate = nn.Linear(hidden_dim, hidden_dim, bias=False)
-        self.val_expand = nn.Linear(self.value_dim, hidden_dim, bias=False)
-        self.val_expand._klab_zero_init = True  # type: ignore[attr-defined]
+        q_dim = self.num_heads * 2 * self.key_dim
+        if self.num_loops > 1:
+            self.loop_query_offset: nn.Parameter | None = nn.Parameter(
+                torch.zeros(self.num_loops, q_dim)
+            )
+        else:
+            self.loop_query_offset = None
+
+        if self.operator_mode == "fast_weight":
+            self.operator_code_dim = params.resolved_operator_code_dim(hidden_dim)
+            self.operator_inner_dim = params.resolved_operator_inner_dim(hidden_dim)
+            self.mem_gate: nn.Linear | None = None
+            self.val_expand: nn.Linear | None = None
+            self.op_v_proj: nn.Linear | None = nn.Linear(
+                hidden_dim, self.operator_inner_dim, bias=False
+            )
+            self.op_u_proj: nn.Linear | None = nn.Linear(
+                self.operator_inner_dim, hidden_dim, bias=False
+            )
+            self.op_u_proj._klab_zero_init = True  # type: ignore[attr-defined]
+        else:
+            self.operator_code_dim = 0
+            self.operator_inner_dim = 0
+            self.mem_gate = nn.Linear(hidden_dim, hidden_dim, bias=False)
+            self.val_expand = nn.Linear(self.value_dim, hidden_dim, bias=False)
+            self.val_expand._klab_zero_init = True  # type: ignore[attr-defined]
+            self.op_v_proj = None
+            self.op_u_proj = None
+
+        if self.uses_abstain_gate:
+            self.abstain_proj: nn.Linear | None = nn.Linear(q_dim, 1, bias=False)
+            self.abstain_bias: nn.Parameter | None = nn.Parameter(torch.zeros(1))
+        else:
+            self.abstain_proj = None
+            self.abstain_bias = None
+
+        self._zero_pkm_branch = False
         self.register_buffer(
             "_head_subkey_offsets",
             torch.arange(self.num_heads, dtype=torch.long).view(1, self.num_heads, 1)
@@ -1623,7 +1669,14 @@ class UltraMemV2FFN(nn.Module):
         nn.init.normal_(self.tucker_u1, mean=0.0, std=0.02)
         nn.init.normal_(self.tucker_u2, mean=0.0, std=0.02)
         nn.init.normal_(self.tucker_core, mean=0.0, std=0.02)
-        nn.init.zeros_(self.val_expand.weight)
+        if self.val_expand is not None:
+            nn.init.zeros_(self.val_expand.weight)
+        if self.op_u_proj is not None:
+            nn.init.zeros_(self.op_u_proj.weight)
+        if self.abstain_bias is not None:
+            nn.init.zeros_(self.abstain_bias)
+        if self.loop_query_offset is not None:
+            nn.init.zeros_(self.loop_query_offset)
         self.pool.reset_parameters(seed=0)
 
     @torch.no_grad()
@@ -1638,7 +1691,12 @@ class UltraMemV2FFN(nn.Module):
         probs = topk_probs.detach().float().clamp_min(1e-12)
         entropy = -(probs * probs.log()).sum(dim=-1).mean()
         gate_rms = gate_act.detach().float().square().mean().clamp_min(1e-12).sqrt()
-        val_expand_rms = self.val_expand.weight.detach().float().square().mean().sqrt()
+        expand_w = (
+            self.op_u_proj.weight
+            if self.op_u_proj is not None
+            else (self.val_expand.weight if self.val_expand is not None else self.keys1)
+        )
+        val_expand_rms = expand_w.detach().float().square().mean().sqrt()
         self._last_metrics = {
             "active_row_fraction": active_fraction,
             "top1_slot_share": top1_share,
@@ -1653,12 +1711,28 @@ class UltraMemV2FFN(nn.Module):
     def metric_tensors(self) -> dict[str, Tensor]:
         return {} if self._last_metrics is None else dict(self._last_metrics)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def _compute_forward(
+        self,
+        x: Tensor,
+        *,
+        loop_index: int = 0,
+        trunk_valve_scale: Tensor | None = None,
+        mem_valve_scale: Tensor | None = None,
+        abstain_structural_weight: Tensor | None = None,
+        abstain_reg_weight: float = 0.0,
+        valid_target_mask: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor | None]:
+        from klab.model.darkmatter import apply_gradient_valve
+
         bsz, seq_len, hidden = x.shape
         n_tokens = bsz * seq_len
         x_flat = x.reshape(n_tokens, hidden)
 
-        q = self.query_proj(x_flat).view(n_tokens, self.num_heads, 2, self.key_dim)
+        q_raw = self.query_proj(x_flat)
+        if self.loop_query_offset is not None:
+            idx = min(max(0, int(loop_index)), self.num_loops - 1)
+            q_raw = q_raw + self.loop_query_offset[idx].to(dtype=q_raw.dtype)
+        q = q_raw.view(n_tokens, self.num_heads, 2, self.key_dim)
         q1 = self.q1_norm(q[:, :, 0, :])
         q2 = self.q2_norm(q[:, :, 1, :])
 
@@ -1702,13 +1776,87 @@ class UltraMemV2FFN(nn.Module):
             topk_ids, weights, self.pool.values, self.pool._pool_id
         )
         pkm_out = pkm_flat.view(bsz, seq_len, self.value_dim).to(x.dtype)
-        gate_act = functional.silu(self.mem_gate(x))
+
+        g_abstain: Tensor | None = None
+        if self.abstain_proj is not None and self.abstain_bias is not None:
+            g_abstain = torch.sigmoid(
+                self.abstain_proj(q_raw).view(bsz, seq_len, 1)
+                + self.abstain_bias.to(dtype=x.dtype)
+            )
+
+        if self.operator_mode == "fast_weight":
+            assert self.op_v_proj is not None and self.op_u_proj is not None
+            assert g_abstain is not None
+            r = self.operator_rank
+            c_dim = self.operator_code_dim
+            inner = self.operator_inner_dim
+            codes = pkm_out[..., : 2 * inner].view(bsz, seq_len, 2, r, c_dim)
+            u_codes = codes[:, :, 0]
+            v_codes = codes[:, :, 1]
+            # Strict associative contraction: (B, S, D) -> (B, S, r) -> (B, S, D)
+            h_v = self.op_v_proj(x).view(bsz, seq_len, r, c_dim)
+            latent_r = (h_v * v_codes).sum(dim=-1) * (c_dim**-0.5)
+            mod_u = (latent_r.unsqueeze(-1) * u_codes).reshape(bsz, seq_len, inner)
+            mem_delta = g_abstain * self.op_u_proj(mod_u)
+            gate_for_metrics = g_abstain
+        else:
+            assert self.mem_gate is not None and self.val_expand is not None
+            gate_act = functional.silu(self.mem_gate(x))
+            mem_delta = gate_act * self.val_expand(pkm_out)
+            if g_abstain is not None:
+                mem_delta = g_abstain * mem_delta
+            gate_for_metrics = g_abstain if g_abstain is not None else gate_act
+
         _ultramem_record_metrics_op(
-            topk_ids, topk_probs, gate_act, self._metrics_sink, self._metrics_id
+            topk_ids, topk_probs, gate_for_metrics, self._metrics_sink, self._metrics_id
         )
 
         swiglu_out = self.down(functional.silu(self.gate(x)) * self.up(x))
-        return swiglu_out + gate_act * self.val_expand(pkm_out)
+        if self._zero_pkm_branch:
+            mem_delta = torch.zeros_like(swiglu_out)
+
+        swiglu_routed = apply_gradient_valve(swiglu_out, trunk_valve_scale)
+        mem_routed = apply_gradient_valve(mem_delta, mem_valve_scale)
+
+        aux_loss: Tensor | None = None
+        if (
+            g_abstain is not None
+            and abstain_structural_weight is not None
+            and abstain_reg_weight > 0.0
+        ):
+            sq_gate = abstain_structural_weight.float() * g_abstain.float().square()
+            if valid_target_mask is not None:
+                mask3 = valid_target_mask.unsqueeze(-1).float()
+                denom = mask3.sum().clamp_min(1.0)
+                reg = (sq_gate * mask3).sum() / denom
+            else:
+                reg = sq_gate.mean()
+            aux_loss = (reg * float(abstain_reg_weight)).to(dtype=x.dtype)
+
+        return swiglu_routed + mem_routed, aux_loss
+
+    def forward(
+        self,
+        x: Tensor,
+        *,
+        loop_index: int = 0,
+        trunk_valve_scale: Tensor | None = None,
+        mem_valve_scale: Tensor | None = None,
+        abstain_structural_weight: Tensor | None = None,
+        abstain_reg_weight: float = 0.0,
+        valid_target_mask: Tensor | None = None,
+        return_aux: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor | None]:
+        out, aux = self._compute_forward(
+            x,
+            loop_index=loop_index,
+            trunk_valve_scale=trunk_valve_scale,
+            mem_valve_scale=mem_valve_scale,
+            abstain_structural_weight=abstain_structural_weight,
+            abstain_reg_weight=abstain_reg_weight,
+            valid_target_mask=valid_target_mask,
+        )
+        return (out, aux) if return_aux else out
 
 
 def is_sparse_row_adagrad_parameter(parameter: nn.Parameter) -> bool:
