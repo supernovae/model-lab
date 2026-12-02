@@ -79,6 +79,8 @@ make a run work.
 
 | Capability | PyTorch (`cpu` / `cuda` / `rocm` / `xpu`) | PyTorch (`mps`) | MLX (`metal`) | Multi-GPU (`runtime.parallel.mode`) | Guide |
 | --- | --- | --- | --- | --- | --- |
+| Mixed precision (`bf16` / `fp16`) | `cpu`: `bf16` autocast (no `fp16`); `cuda` / `rocm` / `xpu`: `bf16` probe, `fp16` + `GradScaler` | `bf16` autocast (no `fp16`) | No (`fp32` only) | `replicated`, `zero1`, `zero2`, `fsdp` | [Runtime](#choose-where-a-run-executes) |
+| Compiled transformer blocks (`compile_transformer_blocks`) | Opt-in (`cpu` / `cuda` / `rocm` / `xpu`) | Not validated | No | `replicated`, `zero1`, `zero2`, `fsdp` | [Training](training.md) |
 | Dense, sliding-window & GQA attention | Yes (`sdpa` / `flex`, GQA) | Yes (`sdpa`) | Dense & `block_sparse` (equal Q/KV) | `replicated`, `zero1`, `zero2`, `fsdp` | [Architecture](architecture.md#attention) |
 | Latent (`mla`) & sparse (`block_sparse`, `local_selected`) | Yes (`local_selected` GQA) | Yes | `block_sparse` only | `replicated`, `zero1`, `zero2`, `fsdp` | [Sparse attention](sparse-attention.md) |
 | Shared-KV `trunk_loop`, `subspace_bus`, `pointer_head` & `jepa_head` | Yes (`torch.compile` static-shape) | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [Hybrid mechanisms](architecture.md#darkmatter-hybrid-mechanisms) |
@@ -95,7 +97,7 @@ make a run work.
 | `semantic_knn` ordering, Rho-1 (`score-rho1`) & `GradientValve` (`score-routing`) | Yes | Yes | `semantic_knn` only | `replicated`, `zero1`, `zero2`, `fsdp` | [Token store](token-store.md#semantic-cluster-ordering-kind-semantic_knn) |
 | Warmup-Stable-Decay (`wsd`) & branchable cooldowns (`--wsd-decay-tokens`) | Yes | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [WSD](training.md#warmup-stable-decay-wsd--branchable-cooldowns) |
 | Multi-Token Prediction (`mtp_heads: 1`) & `--mtp-draft` speculation | Yes | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [MTP](architecture.md#multi-token-prediction-mtp) |
-| Agentic protocol (`agentic_v1`), `role_embeddings`, RSD (`distill-rsd`) & RLVR (`klab rlvr`) | Yes | SFT / chat / probes | Data / template only | Multi-device SFT; single-device RSD / RLVR | [Post-training](post-training.md#verifiable-reward-grpo-rlvr) |
+| Agentic protocol (`agentic_v1`), `role_embeddings`, RSD (`distill-rsd`) & RLVR (`klab rlvr`) | Yes | SFT / chat / probes | `next_token` SFT & chat (`preference`, `role_embeddings`, RSD & RLVR need PyTorch) | Multi-device SFT; single-device RSD / RLVR | [Post-training](post-training.md#verifiable-reward-grpo-rlvr) |
 | Behavioral probes, GRMC telemetry (`klab grmc`) & checkpoint explorer | Yes | Yes | No | Single-device / rank-0 evaluation | [Probes](probes.md) |
 
 ## Register an interpreter

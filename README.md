@@ -33,7 +33,7 @@ From rapid single-GPU ablations to **60B+ hybrid sparse-memory models** on commo
 | **Sparse & Fast-Weight Memory** | `UltraMemV2` Tucker-core Product-Key Memory; rank-`r` fast-weight operators; `40B+` NVMe/RAM-tiered Engram tables (`O_DIRECT`, hot cache, async H2D prefetch) | [Engram](docs/engram.md) |
 | **Corpus & Token Pipelines** | 10B–300B+ release builder with rights & template-aware dedup; `agentic_v1` BPE; `semantic_knn` ordering; Rho-1 & token-surprise routing sidecars | [Datasets](docs/datasets.md) |
 | **Distributed Training** | ZeRO-1/2, FSDP & sharded PKM pools; Muon+AdamW & sparse row Adagrad; pure `bf16_sr` stochastic-rounded weights; Warmup-Stable-Decay (`WSD`) branching | [Training](docs/training.md) |
-| **Post-Training & Reasoning** | STI-hardened tool SFT (`role_embeddings`); Reverse Speculative Decoding (`distill-rsd`); APO preference tuning; GRPO/RLVR (`klab rlvr`); HF & vLLM export | [Post-training](docs/post-training.md) |
+| **Post-Training & Reasoning** | STI-hardened tool SFT (`role_embeddings`); Reverse Speculative Decoding (`distill-rsd`); DPO preference tuning (`kind: preference`); GRPO/RLVR (`klab rlvr`); HF & vLLM export | [Post-training](docs/post-training.md) |
 | **Research Telemetry & Probes** | Paired `try` & multi-seed `sweep` comparisons; tiered behavioral probes; GRMC compartmentalization (`SSI`, RankMe, `eta_head`, GSNR) & vector paper plots | [Probes](docs/probes.md) |
 | **Inspection & Serving** | 1-block MTP self-speculative decoding; weight & activation explorer; constrained tool chat (`<\|effort_*\|>`); local HTTP API; live web dashboard | [Dashboard](docs/dashboard.md) |
 | **Orchestration** | Hardware preflight & memory planner; live `klab runtime status` advisories; local, SSH, Colab & rented-GPU worker queues | [Workers](docs/workers.md) |
@@ -51,7 +51,7 @@ Runs execute natively on a single laptop, a PCIe multi-GPU workstation, or a dat
 | Device & Tiered-NVMe Engram (`40B+`) | ✓ | Device | Device | ✓ |
 | `bf16_sr`, Muon+AdamW & `torch.compile` | ✓ | `bf16_sr` | — | ✓ |
 | Multi-GPU (`replicated` / `zero1` / `zero2` / `fsdp`) | ✓ | — | — | — |
-| SFT, RSD Distillation, RLVR & Probes | ✓ | SFT / Probes | SFT | ✓ |
+| SFT, RSD Distillation, RLVR & Probes | ✓ | SFT / Probes | `next_token` SFT | ✓ |
 
 Full precision, offload, and sharding compatibility: **[Supported features matrix](docs/runtime.md#supported-features-matrix)** · [Intel Arc XPU](docs/intel-xpu.md) · [MLX on Apple Silicon](docs/macos-mlx.md) · [Container images](docs/containers.md).
 

@@ -44,7 +44,7 @@ For hybrid sparse-memory / fast-weight / gradient-routed runs (`evaluation.grmc.
 klab grmc advise --exp EXPERIMENT_ID
 ```
 
-Kill or pivot early if working-bus effective rank collapses (`erank < 0.20 * D`), PKM dead-slot fraction exceeds `75%` after warmup, attested Selective Specificity Index (`SSI = delta_fact - delta_algo`) trends negative, or loss diverges.
+Act on the structured `warn` / `EARLY_STOP_CANDIDATE` flags emitted by `klab grmc advise` and `klab runtime status TARGET --json` rather than hand-coded guesses: `erank_collapse` / `grmc_erank_collapse` (`grmc/erank_working_ratio < 0.20` relative to `min(D, N_tokens)`), `pkm_slot_collapse` (`ultramem_v2/layer_*/top1_slot_share > 0.85` at `step >= 10`), `ssi_non_positive` / `grmc_ssi_non_positive` (`grmc/ssi <= 0` at 150M–300M tokens when `factual_probe_in_corpus=true` or `--require-ssi`), `throughput_regression` (`> 10%` `tokens/s` drop vs matched-FLOP baseline), or non-finite loss.
 
 ### Gate 2 — Paired-Seed & Matched-FLOP Confirmation (`sweep` & `probe`)
 A single-seed gain is within-run noise. Confirm Gate-1 winners across paired seeds (`seeds: [1, 2, 3]`) and matched active FLOPs/token:
@@ -69,10 +69,12 @@ Once a base passes confirmation, stop churning hyperparameters:
 ## 3. Scientific Hygiene & Honest Records
 
 - **One knob per comparison:** Never bundle a data-mixture change, optimizer schedule change and architecture change into one ablation step, or alter batch, tokenizer, seed, precision, token budget or held-out data silently (`try` refuses mismatched evaluation as `NOT_COMPARABLE`, which is never promoted).
+- **Protocol & path identities:** A changed protocol is a new experiment with a new identity; paths are locations, not identities. Keep preparation, training, evaluation and generation measurements separate.
+- **Protect spent budgets & external data:** Never reset a spent budget, modify an active run, or delete data you did not create.
 - **Report three numbers side-by-side** for hybrid/sparse models in tables, reports and commit messages: **Active Params (FLOP-bearing)**, **Sparse Lookup Params (PKM + Engram)**, and **Active FLOPs / Token**.
 - **Reference-model decontamination:** Any reference checkpoint used for offline token scoring (`klab data score-rho1`, `klab data score-routing`) must be trained strictly on clean pretraining data with matching tokenizer identity—never on evaluation benchmarks.
 - **Keep negative, interrupted and failed results:** Refresh experiment ledgers and plots (`klab grmc plots --exp EXPERIMENT_ID --output DIR`) without deleting failed runs; negative ablations are primary evidence.
-- **Protect probe integrity:** Never edit probe items, prompts or thresholds to make an idea pass (`guard.overfit_suspected` flags probe overfitting). Legitimate probe-suite edits require a `SUITE_VERSION` bump. A passing unit fixture proves wiring, not model quality.
+- **Protect probe & held-out integrity:** Repeated selection on held-out probes turns them into development data—reserve `--config final` for one-shot confirmation after choosing a candidate. Never edit probe items, prompts or thresholds to make an idea pass (`guard.overfit_suspected` flags probe overfitting). Legitimate probe-suite edits require a `SUITE_VERSION` bump. A passing unit fixture proves wiring, not model quality.
 
 ## 4. Hardware, Kernel & Memory Non-Negotiables
 
@@ -89,7 +91,7 @@ Register accelerator interpreters via `klab runtime env` and pass `--runtime ID`
 
 | Backend | Typical Hardware | Key Execution Levers & Guardrails | Guide |
 | --- | --- | --- | --- |
-| `xpu` | Intel Arc Pro B-series / A-series (PCIe + GDDR6) | `compile_transformer_blocks: true`, `attention.implementation: flex` (4K) / `local_selected` (32K+), `parallel.mode: zero2`, `master_weight_dtype: bf16_sr`. Avoid `torch.use_deterministic_algorithms(True)` and unnecessary full-block recompute when activations fit VRAM. Preserve Lab's per-rank `ZE_AFFINITY_MASK`, `TORCHINDUCTOR_COMPILE_THREADS=1`, `CCL_ZE_CACHE_OPEN_IPC_HANDLES=0`, and `UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1`. | [Intel Arc](docs/intel-xpu.md), [Containers](docs/containers.md#intel-xpu) |
+| `xpu` | Intel Arc Pro B-series / A-series (PCIe + GDDR6) | `compile_transformer_blocks: true`, `attention.implementation: flex` (4K) / `local_selected` (32K+), `parallel.mode: zero2`, `master_weight_dtype: bf16_sr`. Avoid `torch.use_deterministic_algorithms(True)` and unnecessary full-block recompute when activations fit VRAM. Preserve Lab's per-rank `ZE_AFFINITY_MASK` and `device_visibility.XPU_WORKER_ENV_DEFAULTS` (`CCL_SYCL_{ALLREDUCE,REDUCE_SCATTER,ALLGATHERV,BROADCAST,ALLTOALL}_TMP_BUF=1`, `UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1`, `TORCHINDUCTOR_COMPILE_THREADS=1`). | [Intel Arc](docs/intel-xpu.md), [Containers](docs/containers.md#intel-xpu) |
 | `rocm` | AMD Instinct (MI300X / MI355X) & Radeon | Provisioned ROCm PyTorch (`runtime.backend: rocm`, mapped via `torch.cuda` HIP APIs). With high-HBM nodes, test `memory_storage: device` vs `tiered_nvme` and tune `parallel.mode` + `attention.implementation` via `klab runtime attention CONFIG --json`. | [Runtime](docs/runtime.md), [Containers](docs/containers.md#rocm) |
 | `cuda` | NVIDIA Workstation (PCIe) & Datacenter (NVLink) | Match `parallel.mode` (`zero1` / `zero2` / replicas) and `checkpoint.background: true` to PCIe vs NVLink bandwidth; verify FP16/BF16 and compiled attention on the target architecture. | [Runtime](docs/runtime.md), [Containers](docs/containers.md#cuda) |
 | `mps` / `metal` | Apple Silicon | `engine: pytorch, backend: mps` (dense, GQA, MoE, Engram) or `engine: mlx, backend: metal` (dense & native block-sparse, FP32). | [MLX on Apple Silicon](docs/macos-mlx.md) |
@@ -97,7 +99,7 @@ Register accelerator interpreters via `klab runtime env` and pass `--runtime ID`
 
 ## 5. Engineering Contracts (No Sprawl)
 
-- **One current path, options not versions:** Each operation has one public command and one schema (including the SQLite store—opening any other version is refused, with no compatibility shims, aliases or in-place migrations). Update all callers in the same PR and state what must be rebuilt. Add new behavior as explicit config fields, never by bumping `schema_version` (which names file format only).
+- **One current path, options not versions:** Each operation has one public command and one schema. Do not add compatibility readers, version adapters, aliases, or a second runner to keep old artifacts working—update the format and every caller in the same pull request, and state what must be rebuilt. This includes the SQLite experiment store: it has one schema, opening any other version is refused, and there are no in-place migrations. Add new behavior as explicit config fields, never by bumping `schema_version` (which names file format only).
 - **Reuse Lab primitives & proven libraries:** Hash JSON with `canonical_digest`, serialize with `canonical_json`, hash files with `sha256_file` (`klab.training.manifest`), and check permissions with `verification_proofs.writable_by_others`. Never import private `_helpers` across modules; promote them first. Wrap established libraries (`litgpt`, `lm-evaluation-harness`, `llm-compressor`) where they fit rather than reinventing machinery.
 - **No silent degradation:** Any cache, sidecar or proof that cannot be verified or written fails loudly with why. If a check rejects a valid local setup, fix the check rather than weakening the test.
 - **Tests earn their place:**
