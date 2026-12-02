@@ -363,3 +363,141 @@ def test_sealed_authorization_cannot_select_another_runtime(
     )
     with pytest.raises(ValueError, match="runtime selection"):
         require_authorization(selected, authorization)
+
+
+def test_validate_runtime_reuses_sealed_bf16_tested_runtime_without_duplicate_probe(
+    tmp_path, monkeypatch
+):
+    _, config = fake_runtime(monkeypatch, training_config(tmp_path), "xpu")
+    config = config.model_copy(
+        update={"runtime": config.runtime.model_copy(update={"precision": "bf16"})}
+    )
+    monkeypatch.setattr(runtime, "_backend_available", lambda _b: True)
+    monkeypatch.setattr(runtime, "_device_count", lambda _b: 1)
+    monkeypatch.setattr(runtime, "torch_device_for", lambda b, idx: f"{b}:{idx}")
+    monkeypatch.setattr(runtime.device_visibility, "confine", lambda *_a: None)
+    monkeypatch.setattr(runtime.device_visibility, "visible_index", lambda _b, idx: idx)
+
+    probe_calls = 0
+    observed_attentions: list[str] = []
+
+    def fake_probe_runtime(**kwargs):
+        nonlocal probe_calls
+        probe_calls += 1
+        observed_attentions.append(kwargs.get("attention", "dense"))
+        feats = runtime._expected_probe_features(
+            engine=kwargs["engine"],
+            backend=kwargs["backend"],
+            optimizer=kwargs["optimizer"],
+            checkpointing=kwargs["checkpointing"],
+            activation_offload=kwargs.get("activation_offload", False),
+            attention=kwargs.get("attention", "dense"),
+        )
+        return {
+            "format_version": 1,
+            "ok": True,
+            "tested_precision": kwargs["precision"],
+            "tested_features": feats,
+            "runtime": runtime.RuntimeInfo(
+                engine=kwargs["engine"],
+                backend=kwargs["backend"],
+                torch_device=None
+                if kwargs["engine"] == "mlx"
+                else f"{kwargs['backend']}:{kwargs['device_index']}",
+                device_index=kwargs["device_index"],
+                device_name="Fake B70",
+                physical_device_id=None,
+                framework_version="2.7.0",
+                runtime_version="1.0",
+                driver_version="26.27",
+                os="linux",
+                system_total_bytes=1024,
+                system_available_bytes=1024,
+                device_total_bytes=1024,
+                device_free_bytes=1024,
+                device_recommended_bytes=1024,
+                measurement_source="fake",
+                measured_at="2026-12-01T00:00:00Z",
+                precision_capabilities=("fp32", "bf16"),
+                tested_precisions=(kwargs["precision"],),
+                tested_features=tuple(feats),
+                validated_at="2026-12-01T00:00:00Z",
+            ).as_dict(),
+        }
+
+    monkeypatch.setattr(runtime, "_probe_runtime", fake_probe_runtime)
+    profile = RuntimeProfile.model_validate(
+        profile_value(backend="xpu", requirements={"bf16": True})
+    )
+    authorization = authorize_profile(profile, config)
+    assert probe_calls == 1
+    assert set(authorization.as_dict()) == {
+        "authorization_version",
+        "kind",
+        "descriptor",
+        "probe",
+    }
+
+    # Subsequent validate_runtime with identical settings reuses sealed tested_probe
+    reused = runtime.validate_runtime(config, authorization=authorization)
+    assert probe_calls == 1
+    assert reused.tested_precisions == ("bf16",)
+
+    # PyTorch block_sparse config keeps main's dense probe behavior (no extra ROCm/CPU kernel probe)
+    bs_cfg = config.model_copy(
+        update={
+            "attention": config.attention.model_copy(
+                update={"kind": "block_sparse", "block_size": 8, "selected_blocks": 1}
+            )
+        }
+    )
+    reused_bs = runtime.validate_runtime(bs_cfg, authorization=authorization)
+    assert probe_calls == 1
+    assert reused_bs.tested_precisions == ("bf16",)
+    assert observed_attentions == ["dense"]
+
+    # Changing checkpointing invalidates reuse and runs a fresh probe
+    ckpt_cfg = config.model_copy(
+        update={
+            "runtime": config.runtime.model_copy(
+                update={
+                    "memory": config.runtime.memory.model_copy(
+                        update={
+                            "activation_checkpointing": config.runtime.memory.activation_checkpointing.model_copy(
+                                update={"enabled": True}
+                            )
+                        }
+                    )
+                }
+            )
+        }
+    )
+    reprobed = runtime.validate_runtime(ckpt_cfg, authorization=authorization)
+    assert probe_calls == 2
+    assert "activation_checkpointing" in reprobed.tested_features
+
+    # MLX attention change (dense -> block_sparse) invalidates sealed tested_probe reuse
+    from klab.engines import mlx_policy
+
+    monkeypatch.setattr(mlx_policy, "validate", lambda _c: None)
+    _, mlx_cfg = fake_runtime(monkeypatch, training_config(tmp_path), "metal")
+    mlx_cfg = mlx_cfg.model_copy(
+        update={"runtime": mlx_cfg.runtime.model_copy(update={"precision": "bf16"})}
+    )
+    mlx_profile = RuntimeProfile.model_validate(
+        profile_value(engine="mlx", backend="metal", requirements={"bf16": True})
+    )
+    mlx_auth = authorize_profile(mlx_profile, mlx_cfg)
+    assert probe_calls == 3
+    runtime.validate_runtime(mlx_cfg, authorization=mlx_auth)
+    assert probe_calls == 3
+    mlx_bs_cfg = mlx_cfg.model_copy(
+        update={
+            "attention": mlx_cfg.attention.model_copy(
+                update={"kind": "block_sparse", "block_size": 8, "selected_blocks": 1}
+            )
+        }
+    )
+    mlx_bs_info = runtime.validate_runtime(mlx_bs_cfg, authorization=mlx_auth)
+    assert probe_calls == 4
+    assert "native_block_sparse_attention" in mlx_bs_info.tested_features

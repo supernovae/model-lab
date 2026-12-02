@@ -234,10 +234,15 @@ def _match(
 class RuntimeAuthorization:
     """In-process sealed value; its JSON rendering is evidence, never authority."""
 
-    __slots__ = ("_evidence_json", "_identity", "_token")
+    __slots__ = ("_evidence_json", "_identity", "_tested_probe", "_token")
 
     def __init__(
-        self, token: object, evidence: dict[str, object], identity: dict[str, str]
+        self,
+        token: object,
+        evidence: dict[str, object],
+        identity: dict[str, str],
+        *,
+        tested_probe: tuple[dict[str, object], dict[str, object]] | None = None,
     ) -> None:
         if token is not _TOKEN:
             raise TypeError(
@@ -248,6 +253,16 @@ class RuntimeAuthorization:
         object.__setattr__(
             self, "_identity", (identity["package_root"], identity["source_sha256"])
         )
+        object.__setattr__(
+            self,
+            "_tested_probe",
+            None
+            if tested_probe is None
+            else (
+                json.dumps(tested_probe[0], sort_keys=True),
+                json.dumps(tested_probe[1], sort_keys=True),
+            ),
+        )
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError("RuntimeAuthorization is frozen")
@@ -255,13 +270,19 @@ class RuntimeAuthorization:
     def as_dict(self) -> dict[str, object]:
         return json.loads(self._evidence_json)
 
+    def tested_probe(self) -> tuple[dict[str, object], dict[str, object]] | None:
+        if self._tested_probe is None:
+            return None
+        req_json, rt_json = self._tested_probe
+        return json.loads(req_json), json.loads(rt_json)
+
 
 def _seal(
     kind: str,
     descriptor: dict[str, object],
     probe: dict[str, object],
     *,
-    tested_runtime: dict[str, object] | None = None,
+    tested_probe: tuple[dict[str, object], dict[str, object]] | None = None,
 ) -> RuntimeAuthorization:
     evidence: dict[str, object] = {
         "authorization_version": 1,
@@ -269,8 +290,6 @@ def _seal(
         "descriptor": descriptor,
         "probe": probe,
     }
-    if tested_runtime is not None:
-        evidence["tested_runtime"] = tested_runtime
     return RuntimeAuthorization(
         _TOKEN,
         evidence,
@@ -278,10 +297,13 @@ def _seal(
             "package_root": str(probe["package_root"]),
             "source_sha256": str(probe["source_sha256"]),
         },
+        tested_probe=tested_probe,
     )
 
 
-def _check_current(probe: dict[str, object], python: Path) -> None:
+def _check_current(
+    probe: dict[str, object], python: Path, *, check_devices: bool = True
+) -> None:
     if Path(sys.executable).resolve() != python.resolve():
         raise ValueError(
             "profile/worker Python differs from running interpreter; execute under selected python"
@@ -306,6 +328,8 @@ def _check_current(probe: dict[str, object], python: Path) -> None:
         raise ValueError(
             "selected interpreter/Torch/device/source identity changed since probe"
         )
+    if not check_devices:
+        return
     # A fresh process without this one's confinement sees the devices as the
     # authorizing probe did.
     devices = _probe(
@@ -344,7 +368,7 @@ def authorize_profile(profile: RuntimeProfile, config: Any) -> RuntimeAuthorizat
             raise ValueError(
                 "runtime profile device name requirement does not match selected device"
             )
-    _check_current(probe, profile.python)
+    _check_current(probe, profile.python, check_devices=False)
     if requirements.bf16 is False and probe.get("bf16_supported") is not False:
         raise ValueError(
             "BF16 unsupported requirement cannot be proven by this runtime"
@@ -357,7 +381,7 @@ def authorize_profile(profile: RuntimeProfile, config: Any) -> RuntimeAuthorizat
             raise ValueError(
                 "BF16 requirement needs a complete RunConfig for disposable optimizer validation"
             )
-        from klab.runtime import validate_runtime
+        from klab.runtime import probe_request_for_config, validate_runtime
 
         bf16_config = config.model_copy(
             update={"runtime": config.runtime.model_copy(update={"precision": "bf16"})}
@@ -371,7 +395,7 @@ def authorize_profile(profile: RuntimeProfile, config: Any) -> RuntimeAuthorizat
             "profile",
             profile.model_dump(mode="json"),
             probe,
-            tested_runtime=tested.as_dict(),
+            tested_probe=(probe_request_for_config(bf16_config), tested.as_dict()),
         )
     return authorization
 
@@ -398,7 +422,7 @@ def authorize_worker(definition: Any, config: Any) -> RuntimeAuthorization:
     _match(
         config, definition.engine, definition.backend, definition.device_index, probe
     )
-    _check_current(probe, definition.python)
+    _check_current(probe, definition.python, check_devices=False)
     return _seal("worker", definition.model_dump(mode="json"), probe)
 
 

@@ -227,11 +227,16 @@ def compile_transformer_blocks(
 
 def cap_allocator(device: torch.device, spill_limits: SpillLimits | None) -> bool:
     """Make the caching allocator refuse growth past the spill guard's limit."""
+    from klab.ultramem_v2 import record_device_memory_fraction
+
     api = getattr(torch, device.type, None)
     cap = getattr(api, "set_per_process_memory_fraction", None)
     if spill_limits is None or device.type not in {"cuda", "xpu"} or cap is None:
         return False
     cap(spill_limits.device_fraction, device)
+    record_device_memory_fraction(
+        device.type, device.index, spill_limits.device_fraction
+    )
     return True
 
 

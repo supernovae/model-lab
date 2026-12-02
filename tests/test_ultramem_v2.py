@@ -1140,3 +1140,151 @@ def test_ultramem_v2_inspect_and_sharded_memory_accounting(tmp_path: Path) -> No
     report = inspection_report(cfg_1)
     assert report["optimizer_state_bytes"] == optimizer_state_bytes(cfg_1)
     assert report["engram_table"] == inv1.memory_table
+
+
+def test_ultramem_v2_shared_pool_streaming_host_fp16_flush_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shared-pool multi-draw streaming host/device accumulators stay sticky, track touched rows, and scale budgets."""
+    from types import SimpleNamespace
+
+    from klab import ultramem_v2 as um_cfg
+    from klab.model import ultramem_v2 as um_mod
+    from klab.model.ultramem_v2 import (
+        UltraMemV2ValuePool,
+        _device_dense_grad_budget_bytes,
+        stochastic_round_bf16_indexed,
+    )
+    from klab.ultramem_v2 import record_device_memory_fraction
+
+    # Chunked stochastic_round_bf16_indexed is 0-ULP bit-identical to unchunked
+    sr_in = torch.randn((100, 32), dtype=torch.float32)
+    sr_ids = torch.arange(1000, 1100, dtype=torch.int64)
+    assert torch.equal(
+        stochastic_round_bf16_indexed(sr_in, sr_ids, 42, 3, 1, chunk_rows=17),
+        stochastic_round_bf16_indexed(sr_in, sr_ids, 42, 3, 1, chunk_rows=1000),
+    )
+
+    pool_stream = UltraMemV2ValuePool(
+        total_slots=256, value_dim=32, sparse_lr_multiplier=5.0
+    )
+    pool_stream.reset_parameters(seed=123)
+    pool_ref = UltraMemV2ValuePool(
+        total_slots=256, value_dim=32, sparse_lr_multiplier=5.0
+    )
+    pool_ref.reset_parameters(seed=123)
+
+    # Simulate 3 layers sharing pool_a across 2 microbatches with overlapping slot IDs
+    # and a high-magnitude draw triggering dynamic scale downshift (max_abs * 64 > 8192).
+    rng = torch.Generator().manual_seed(999)
+    draws: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for draw_idx in range(6):
+        u_ids = torch.randperm(256, generator=rng)[:96] + 1
+        scale = 200.0 if draw_idx == 3 else 0.5
+        grads = torch.randn((96, 32), generator=rng, dtype=torch.float32) * scale
+        draws.append((u_ids, grads))
+
+    # Stream each draw into host FP16 without GPU coalescing
+    for u_ids, grads in draws:
+        pool_stream._pending_grads.append((u_ids.clone(), grads.clone()))
+        pool_stream._flush_pending_to_host_fp16()
+        assert len(pool_stream._pending_grads) == 0
+
+    assert pool_stream._grad_mode == "host"
+    assert pool_stream._host_grad_dirty is True
+    assert pool_stream._host_finite_checked is False
+    assert pool_stream.has_nonfinite_sparse_grad() is False
+    assert pool_stream._host_finite_checked is True
+    assert pool_stream._host_grad_scale < 64.0
+    assert pool_stream._host_grad_touched is not None
+    assert bool(pool_stream._host_grad_touched.any()) is True
+    host_buf_id = id(pool_stream._host_grad_fp16)
+    updated = pool_stream.step_sparse_adagrad(
+        lr=1e-2, update_index=1, seed=42, stream_id=0
+    )
+    assert updated is True
+    assert pool_stream._host_finite_checked is False
+    # Sticky host placement keeps the same CPU buffer across steps and clears touched mask
+    assert pool_stream._grad_mode == "host"
+    assert id(pool_stream._host_grad_fp16) == host_buf_id
+    assert bool(pool_stream._host_grad_touched.any()) is False
+
+    # Reference: exact FP32 sum across all 6 draws, then single Adagrad step
+    exact_sum = torch.zeros((256, 32), dtype=torch.float32)
+    for u_ids, grads in draws:
+        exact_sum.index_add_(0, u_ids - 1, grads)
+    nz_slots = (exact_sum.abs().sum(dim=-1) > 0).nonzero(as_tuple=False).squeeze(-1)
+    pool_ref._pending_grads.append((nz_slots + 1, exact_sum[nz_slots]))
+    pool_ref.step_sparse_adagrad(lr=1e-2, update_index=1, seed=42, stream_id=0)
+
+    assert torch.allclose(
+        pool_stream.row_sum_sq, pool_ref.row_sum_sq, rtol=2e-3, atol=1e-3
+    )
+    assert torch.allclose(
+        pool_stream.values.float(), pool_ref.values.float(), rtol=2e-2, atol=2e-2
+    )
+    assert torch.count_nonzero(pool_stream.values[0]) == 0
+
+    # Zero-valued gradient rows (e.g. Step 1 val_expand == 0) leave row_sum_sq & values untouched
+    snap_vals = pool_stream.values.clone()
+    snap_sq = pool_stream.row_sum_sq.clone()
+    zero_grads = torch.zeros((8, 32), dtype=torch.float32)
+    pool_stream._pending_grads.append((torch.arange(1, 9), zero_grads))
+    pool_stream._flush_pending_to_host_fp16()
+    assert (
+        pool_stream.step_sparse_adagrad(lr=1e-2, update_index=2, seed=42, stream_id=0)
+        is False
+    )
+    assert torch.equal(pool_stream.values, snap_vals)
+    assert torch.equal(pool_stream.row_sum_sq, snap_sq)
+    assert id(pool_stream._host_grad_fp16) == host_buf_id
+
+    # Nonfinite draw clears pending grads cleanly and skips parameter mutation
+    bad_grads = torch.full((4, 32), float("nan"), dtype=torch.float32)
+    pool_stream._pending_grads.append((torch.tensor([1, 2, 3, 4]), bad_grads))
+    pool_stream._flush_pending_to_host_fp16()
+    assert pool_stream.has_nonfinite_sparse_grad() is True
+    assert (
+        pool_stream.step_sparse_adagrad(lr=1e-2, update_index=3, seed=42, stream_id=0)
+        is False
+    )
+    assert torch.equal(pool_stream.values, snap_vals)
+    assert id(pool_stream._host_grad_fp16) == host_buf_id
+
+    # Sticky device-dense accumulator persists _dense_grad_bf16 across steps and clears touched mask
+    pool_dev = UltraMemV2ValuePool(
+        total_slots=1024, value_dim=16, sparse_lr_multiplier=2.0
+    )
+    pool_dev.reset_parameters(seed=77)
+    pool_dev._grad_mode = "device"
+    pool_dev._dense_grad_bf16 = torch.zeros((1024, 16), dtype=torch.bfloat16)
+    pool_dev._dense_grad_touched = torch.zeros((1024,), dtype=torch.bool)
+    dense_buf_id = id(pool_dev._dense_grad_bf16)
+    for step_idx in (1, 2):
+        local_ids = torch.tensor([[1, 5], [5, 19]], dtype=torch.int64)
+        weights = torch.full((2, 2), 0.5, dtype=torch.float32)
+        grad_out = torch.randn((2, 16), generator=rng, dtype=torch.float32)
+        pool_dev.record_sparse_grad(local_ids, weights, grad_out)
+        assert pool_dev._dense_grad_dirty is True
+        assert int(pool_dev._dense_grad_touched.sum().item()) == 3
+        assert (
+            pool_dev.step_sparse_adagrad(
+                lr=1e-2, update_index=step_idx, seed=7, stream_id=0
+            )
+            is True
+        )
+        assert id(pool_dev._dense_grad_bf16) == dense_buf_id
+        assert bool(pool_dev._dense_grad_touched.any()) is False
+        assert int(torch.count_nonzero(pool_dev._dense_grad_bf16).item()) == 0
+
+    # Dynamic device-dense admission budget scales with total_memory and cap_allocator fraction
+    fake_cuda = SimpleNamespace(
+        get_device_properties=lambda _d: SimpleNamespace(total_memory=16 * (1024**3))
+    )
+    monkeypatch.setattr(um_mod.torch, "cuda", fake_cuda, raising=False)
+    monkeypatch.setitem(um_cfg._DEVICE_MEMORY_FRACTIONS, ("cuda", 0), 0.90)
+    budget_16g = _device_dense_grad_budget_bytes(SimpleNamespace(type="cuda", index=0))
+    assert budget_16g == int(16 * (1024**3) * 0.90) - 2 * (1024**3)
+    record_device_memory_fraction("cuda", 0, 0.50)
+    budget_half = _device_dense_grad_budget_bytes(SimpleNamespace(type="cuda", index=0))
+    assert budget_half == int(16 * (1024**3) * 0.50) - 2 * (1024**3)
