@@ -52,6 +52,7 @@ class RunAdviseReport(BaseModel):
     evaluated_tokens: int
     training_active_flops_per_token: int
     matched_baseline_run_id: str | None = None
+    factual_probe_in_corpus: bool = False
     ssi: float | None = None
     erank_working: float | None = None
     erank_working_ratio: float | None = None
@@ -162,6 +163,7 @@ def advise_experiment(
     tps_max_regression: float = DEFAULT_TPS_MAX_REGRESSION,
     iso_flop_tolerance: float = DEFAULT_ISO_FLOP_TOLERANCE,
     baseline_run_id: str | None = None,
+    require_ssi: bool = False,
 ) -> ExperimentAdviseSummary:
     """Evaluate Successive Halving / Early-Stop rules across ``runs``."""
     if not runs:
@@ -201,6 +203,14 @@ def advise_experiment(
         )
         base_tps = tps_by_run.get(base_id) if base_id is not None else None
 
+        eval_cfg = run.manifest.config.get("evaluation")
+        grmc_cfg = (
+            eval_cfg.get("grmc")
+            if isinstance(eval_cfg, dict) and isinstance(eval_cfg.get("grmc"), dict)
+            else {}
+        )
+        factual_attested = bool(grmc_cfg.get("factual_probe_in_corpus"))
+
         if eval_tokens < min_tokens:
             reports.append(
                 RunAdviseReport(
@@ -213,6 +223,7 @@ def advise_experiment(
                         run.manifest.iso_flops.training_active_flops_per_token
                     ),
                     matched_baseline_run_id=base_id,
+                    factual_probe_in_corpus=factual_attested,
                     tokens_per_sec=tps,
                     baseline_tokens_per_sec=base_tps,
                 )
@@ -233,7 +244,12 @@ def advise_experiment(
 
         flags: list[RunAdvisoryFlag] = []
         has_sparse_memory = run.manifest.iso_flops.sparse_lookup_parameters > 0
-        if ssi is not None and has_sparse_memory and ssi <= 0.0:
+        if (
+            ssi is not None
+            and has_sparse_memory
+            and (factual_attested or require_ssi)
+            and ssi <= 0.0
+        ):
             flags.append(
                 RunAdvisoryFlag(
                     code="ssi_non_positive",
@@ -247,17 +263,21 @@ def advise_experiment(
                 )
             )
 
-        min_erank_abs = erank_min_ratio * float(hidden_dim)
-        if erank_work is not None and erank_work < min_erank_abs:
+        if erank_ratio is not None and erank_ratio < erank_min_ratio:
             flags.append(
                 RunAdvisoryFlag(
                     code="erank_collapse",
-                    metric="grmc/erank_working",
-                    observed=erank_work,
-                    threshold=min_erank_abs,
+                    metric="grmc/erank_working_ratio",
+                    observed=erank_ratio,
+                    threshold=erank_min_ratio,
                     reason=(
-                        f"Working-bus effective rank ({erank_work:.2f}) fell below "
-                        f"{erank_min_ratio:.0%} of width D={hidden_dim} ({min_erank_abs:.2f})."
+                        f"Working-bus effective rank ratio ({erank_ratio:.1%}) fell below "
+                        f"{erank_min_ratio:.0%} of max rank min(D={hidden_dim}, N_tokens)"
+                        + (
+                            f" (erank={erank_work:.2f})."
+                            if erank_work is not None
+                            else "."
+                        )
                     ),
                 )
             )
@@ -298,6 +318,7 @@ def advise_experiment(
                     run.manifest.iso_flops.training_active_flops_per_token
                 ),
                 matched_baseline_run_id=base_id,
+                factual_probe_in_corpus=factual_attested,
                 ssi=ssi,
                 erank_working=erank_work,
                 erank_working_ratio=erank_ratio,
@@ -334,6 +355,8 @@ def format_advise_table(summary: ExperimentAdviseSummary) -> str:
         )
         tps_str = f"{r.tokens_per_sec:,.1f}" if r.tokens_per_sec is not None else "n/a"
         flag_codes = ", ".join(f.code for f in r.flags) if r.flags else "-"
+        if flag_codes == "-" and r.ssi is not None and not r.factual_probe_in_corpus:
+            flag_codes = "note:ssi_unattested"
         lines.append(
             f"{r.run_id:<24} {r.verdict:<15} {r.evaluated_tokens:>12,} "
             f"{ssi_str:>9} {er_str:>9} {tps_str:>11}  {flag_codes}"
@@ -391,6 +414,14 @@ def build_advise_argparser(
         help="Maximum allowed throughput regression vs Iso-FLOP baseline (default: 0.10).",
     )
     p.add_argument(
+        "--require-ssi",
+        action="store_true",
+        help=(
+            "Enforce SSI > 0 early-stop screening even if the run manifest did not "
+            "set evaluation.grmc.factual_probe_in_corpus=true."
+        ),
+    )
+    p.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON summary.",
@@ -407,6 +438,7 @@ def run_advise_cli(args: argparse.Namespace) -> int:
         erank_min_ratio=args.erank_min_ratio,
         tps_max_regression=args.tps_max_regression,
         baseline_run_id=args.baseline,
+        require_ssi=bool(getattr(args, "require_ssi", False)),
     )
     if args.json:
         print(json.dumps(summary.model_dump(mode="json"), indent=2, sort_keys=True))

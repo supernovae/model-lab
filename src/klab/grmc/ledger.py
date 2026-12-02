@@ -71,6 +71,7 @@ class PaperRunManifest(BaseModel):
     paper_manifest_version: int = PAPER_MANIFEST_VERSION
     experiment_id: str
     run_id: str
+    parent_run_id: str | None = None
     run_name: str
     ablation_tier: str | None = None
     created_at: str
@@ -238,6 +239,7 @@ class PaperLedgerWriter:
         *,
         run_id: str,
         config: RunConfig,
+        parent_run_id: str | None = None,
         runtime_info: RuntimeInfo | None = None,
         iso_flops: IsoFlopProfile | None = None,
         repo_dir: Path | None = None,
@@ -263,6 +265,7 @@ class PaperLedgerWriter:
         self._manifest = PaperRunManifest(
             experiment_id=ledger_cfg.experiment_id,
             run_id=run_id,
+            parent_run_id=parent_run_id,
             run_name=config.name,
             ablation_tier=ledger_cfg.ablation_tier,
             created_at=datetime.now(UTC).isoformat(),
@@ -389,10 +392,67 @@ class PaperLedgerWriter:
         return self.manifest_sha256
 
 
+def _stitch_resumed_runs(runs: list[LoadedLedgerRun]) -> list[LoadedLedgerRun]:
+    """Join ``parent_run_id`` continuation chains into unified trajectories."""
+    by_id = {r.manifest.run_id: r for r in runs}
+    superseded: set[str] = {
+        r.manifest.parent_run_id
+        for r in runs
+        if r.manifest.parent_run_id is not None and r.manifest.parent_run_id in by_id
+    }
+    stitched: list[LoadedLedgerRun] = []
+    for leaf in runs:
+        if leaf.manifest.run_id in superseded:
+            continue
+        chain: list[LoadedLedgerRun] = [leaf]
+        seen_ids = {leaf.manifest.run_id}
+        parent_id = leaf.manifest.parent_run_id
+        while (
+            parent_id is not None and parent_id in by_id and parent_id not in seen_ids
+        ):
+            parent_run = by_id[parent_id]
+            chain.append(parent_run)
+            seen_ids.add(parent_id)
+            parent_id = parent_run.manifest.parent_run_id
+        if len(chain) == 1:
+            stitched.append(leaf)
+            continue
+        chain.reverse()
+        merged_by_key: dict[tuple[int, str], dict[str, Any]] = {}
+        for idx, seg in enumerate(chain):
+            next_first_step: int | None = None
+            if idx + 1 < len(chain) and chain[idx + 1].events:
+                next_first_step = min(
+                    int(ev.get("step", 0)) for ev in chain[idx + 1].events
+                )
+            for ev in seg.events:
+                ev_step = int(ev.get("step", 0))
+                if next_first_step is not None and ev_step >= next_first_step:
+                    continue
+                ev_kind = str(ev.get("kind", "step"))
+                merged_by_key[(ev_step, ev_kind)] = ev
+        ordered_events = tuple(
+            ev
+            for (_, _), ev in sorted(
+                merged_by_key.items(), key=lambda kv: (kv[0][0], kv[0][1])
+            )
+        )
+        stitched.append(
+            LoadedLedgerRun(
+                run_dir=leaf.run_dir,
+                manifest=leaf.manifest,
+                manifest_sha256=leaf.manifest_sha256,
+                events=ordered_events,
+            )
+        )
+    return stitched
+
+
 def load_experiment_runs(
     experiment_id_or_dir: str | Path,
     *,
     ledger_root: Path | None = None,
+    stitch_resumed: bool = True,
 ) -> list[LoadedLedgerRun]:
     """Load and verify all ``<run_id>/`` ledgers inside an experiment directory."""
     candidate = Path(experiment_id_or_dir)
@@ -431,4 +491,4 @@ def load_experiment_runs(
         )
     if not loaded:
         raise ValueError(f"no sealed run_manifest.json runs found under {exp_dir}")
-    return loaded
+    return _stitch_resumed_runs(loaded) if stitch_resumed else loaded

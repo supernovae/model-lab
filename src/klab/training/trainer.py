@@ -1624,6 +1624,7 @@ def _train_impl(
                 config.logging.paper_ledger,
                 run_id=run_id,
                 config=config,
+                parent_run_id=parent_run_id,
                 runtime_info=runtime,
                 iso_flops=iso_flop_profile,
             )
@@ -1639,6 +1640,14 @@ def _train_impl(
                 device=engine.device,
             )
             grmc_runner.attach_slot_observers(engine.model)
+            grmc_runner.notify_step(initial_step)
+            if continuation == "RESUMED" and source_run is not None:
+                grmc_runner.restore_state(
+                    source_run
+                    / "telemetry"
+                    / f"grmc_slot_tracker_{initial_step:08d}.pt",
+                    engine.model,
+                )
 
         store.create_run(
             run_id,
@@ -1872,6 +1881,10 @@ def _train_impl(
                 grad_clip_norm=config.training.grad_clip_norm,
                 lr_schedule=str(getattr(config.optimizer, "lr_schedule", "cosine")),
                 wsd_decay_steps=getattr(config.optimizer, "wsd_decay_steps", None),
+                grmc_factual_probe_in_corpus=bool(
+                    config.evaluation.grmc is not None
+                    and config.evaluation.grmc.factual_probe_in_corpus
+                ),
             )
             reporter_state = (
                 live["state"]
@@ -2087,6 +2100,15 @@ def _train_impl(
             # One write at a time: the previous checkpoint is the parent of
             # this one's lineage.
             drain_checkpoint()
+            if (
+                grmc_runner is not None
+                and isinstance(engine, PyTorchEngine)
+                and engine.model is not None
+            ):
+                grmc_runner.save_state(
+                    run / "telemetry" / f"grmc_slot_tracker_{step:08d}.pt",
+                    engine.model,
+                )
             if spot_policy is not None:
                 check_spot_capacity(spot_policy, run)
             enter_stage(ExperimentStage.CHECKPOINTED)
@@ -2875,6 +2897,8 @@ def _train_impl(
                     completed_steps=step,
                     completed_targets=tokens,
                 )
+                if grmc_runner is not None:
+                    grmc_runner.notify_step(step + 1)
                 for retries in range(3):
                     update = engine.train_update(microbatches, step + 1, valid_targets)
                     retry_seconds += update.elapsed_seconds

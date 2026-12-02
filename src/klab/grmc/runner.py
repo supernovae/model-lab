@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -75,6 +77,7 @@ class GRMCProbeRunner:
             window_steps=config.dead_slot_window_steps
         )
         self._current_step = 0
+        self._suppress_slot_observer = False
 
         algo_items = (
             load_probe_jsonl(config.algorithmic_probe_path)
@@ -113,13 +116,47 @@ class GRMCProbeRunner:
         )
 
     def attach_slot_observers(self, model: nn.Module) -> None:
-        """Bind zero-VRAM diagnostic slot observers onto PKM value pools."""
+        """Bind async training-only diagnostic slot observers onto PKM value pools."""
         for _, pool in sparse_row_adagrad_pools(model):
             pool._slot_observer = (  # type: ignore[attr-defined]
-                lambda topk_ids, p=pool: self.slot_tracker.record_slot_ids(
-                    p, topk_ids, max(1, self._current_step)
+                lambda topk_ids, p=pool: (
+                    None
+                    if self._suppress_slot_observer
+                    else self.slot_tracker.record_slot_ids(
+                        p, topk_ids, max(1, self._current_step)
+                    )
                 )
             )
+
+    def save_state(self, path: Path, model: nn.Module) -> None:
+        """Persist rolling PKM slot-tracker arrays outside checkpoints for resume."""
+        pools = sparse_row_adagrad_pools(model)
+        payload = {
+            "version": 1,
+            "current_step": int(self._current_step),
+            "pools": self.slot_tracker.export_state(pools),
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        torch.save(payload, tmp)
+        tmp.replace(path)
+
+    def restore_state(self, path: Path, model: nn.Module) -> bool:
+        """Restore rolling PKM slot-tracker arrays from a parent run sidecar."""
+        if not path.is_file():
+            return False
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(payload, dict):
+            return False
+        step_val = payload.get("current_step")
+        if isinstance(step_val, int):
+            self._current_step = step_val
+        pools_state = payload.get("pools")
+        if isinstance(pools_state, dict):
+            self.slot_tracker.restore_state(
+                sparse_row_adagrad_pools(model), pools_state
+            )
+        return True
 
     def notify_step(self, step: int) -> None:
         self._current_step = int(step)
@@ -146,34 +183,39 @@ class GRMCProbeRunner:
                 self.fact_batch[1].to(target_dev),
             )
 
-        comp = evaluate_compartmentalization(
-            model,
-            self.algo_batch,
-            self.fact_batch,
-            include_swapped_engram=self.config.include_swapped_engram,
-            swap_seed=self.config.seed + 98_654,
-        )
-        bus_rank = measure_bus_effective_ranks(
-            model,
-            self.algo_batch[0],
-            max_tokens=self.seq_len,
-        )
-        head_grad = measure_head_gradient_survival(
-            model,
-            self.fact_batch[0],
-            self.fact_batch[1],
-            chunk_tokens=self.seq_len,
-        )
-        mem_health = measure_memory_health(
-            model,
-            self.fact_batch[0],
-            self.fact_batch[1],
-            step=step,
-            slot_tracker=self.slot_tracker,
-            abstain_threshold=self.config.abstain_gate_threshold,
-            sketch_dim=self.config.gsnr_sketch_dim,
-            gsnr_microbatches=self.config.gsnr_microbatches,
-        )
+        self._suppress_slot_observer = True
+        try:
+            comp = evaluate_compartmentalization(
+                model,
+                self.algo_batch,
+                self.fact_batch,
+                include_swapped_engram=self.config.include_swapped_engram,
+                swap_seed=self.config.seed + 98_654,
+            )
+            bus_rank = measure_bus_effective_ranks(
+                model,
+                self.algo_batch[0],
+                max_tokens=max(self.seq_len, int(self.algo_batch[0].numel())),
+            )
+            head_grad = measure_head_gradient_survival(
+                model,
+                self.fact_batch[0],
+                self.fact_batch[1],
+                chunk_tokens=self.seq_len,
+            )
+            mem_health = measure_memory_health(
+                model,
+                self.fact_batch[0],
+                self.fact_batch[1],
+                step=step,
+                slot_tracker=self.slot_tracker,
+                abstain_threshold=self.config.abstain_gate_threshold,
+                sketch_dim=self.config.gsnr_sketch_dim,
+                gsnr_microbatches=self.config.gsnr_microbatches,
+            )
+        finally:
+            self._suppress_slot_observer = False
+
         return GRMCProbeSnapshot(
             step=step,
             tokens_seen=tokens_seen,

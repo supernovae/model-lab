@@ -266,19 +266,24 @@ def measure_bus_effective_ranks(
             )
 
         sampled_tokens = min(int(working_flat.shape[0]), max_tokens)
+        rank_cap = (
+            float(max(1, min(hidden_dim, sampled_tokens)))
+            if sampled_tokens > 0
+            else float(max(1, hidden_dim))
+        )
         er_work = effective_rank(working_flat, max_tokens=max_tokens)
         er_comb = effective_rank(combined_flat, max_tokens=max_tokens)
         er_mem: float | None = None
         er_mem_ratio: float | None = None
         if memory_flat is not None:
             er_mem = effective_rank(memory_flat, max_tokens=max_tokens)
-            er_mem_ratio = er_mem / float(max(1, hidden_dim))
+            er_mem_ratio = er_mem / rank_cap
 
         return BusRankMetrics(
             hidden_dim=hidden_dim,
             sampled_tokens=sampled_tokens,
             erank_working=er_work,
-            erank_working_ratio=er_work / float(max(1, hidden_dim)),
+            erank_working_ratio=er_work / rank_cap,
             erank_memory=er_mem,
             erank_memory_ratio=er_mem_ratio,
             erank_combined=er_comb,

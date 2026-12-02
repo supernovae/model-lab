@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +15,7 @@ import torch
 from torch.nn import functional as F
 
 from klab.cli.main import build_parser
+from klab.config.loading import load_config
 from klab.config.models import RunConfig
 from klab.dashboard.grmc_view import (
     _iso_flops_dict,
@@ -43,6 +46,7 @@ from klab.grmc.probe_data import (
     generate_algorithmic_binding_items,
     generate_factual_cloze_items,
     load_probe_jsonl,
+    write_factual_canary_corpus_jsonl,
 )
 from klab.grmc.rankme import effective_rank, measure_bus_effective_ranks
 from klab.grmc.runner import GRMCProbeRunner
@@ -161,6 +165,26 @@ def test_grmc_opt_in_preserves_legacy_config_sha256_and_probe_datasets(
     assert tuple(inputs.shape) == (2, 64)
     assert tuple(targets.shape) == (2, 64)
     assert bool((targets != -100).any())
+
+    canary_path = tmp_path / "factual_canaries.jsonl"
+    canary_sha = write_factual_canary_corpus_jsonl(canary_path, fact_packaged)
+    assert len(canary_sha) == 64
+    canary_rows = [
+        json.loads(line)
+        for line in canary_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(canary_rows) == 32
+    assert canary_rows[0]["text"].startswith(fact_packaged[0].prompt)
+
+    # Standalone `python -m klab.grmc.advise --help` runs without circular imports (#831)
+    adv_help = subprocess.run(
+        [sys.executable, "-m", "klab.grmc.advise", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--exp" in adv_help.stdout
 
 
 def test_grmc_probes_hooks_rankme_eta_head_and_memory_health_d64(
@@ -299,6 +323,61 @@ def test_grmc_probes_hooks_rankme_eta_head_and_memory_health_d64(
     assert health_dense.gsnr_pkm is None
     rank_dense = measure_bus_effective_ranks(dense_model, x_probe)
     assert rank_dense.erank_memory is None
+
+    # Verify RankMe ratio normalizes by min(D, sampled_tokens) when D > sampled_tokens
+    rank_capped = measure_bus_effective_ranks(
+        dense_model, x_probe[:, :16], max_tokens=16
+    )
+    assert rank_capped.sampled_tokens == 16
+    assert math.isclose(
+        rank_capped.erank_working_ratio,
+        rank_capped.erank_working / 16.0,
+        rel_tol=1e-6,
+    )
+
+    # Verify slot observer ignores eval() + probe forwards, tracks grad-enabled train forwards,
+    # and round-trips sidecar state cleanly (#830)
+    eval_runner = GRMCProbeRunner(probe_cfg, vocab_size=300, max_seq_len=64)
+    eval_runner.attach_slot_observers(model)
+    model.eval()
+    _ = model(x_probe)
+    _ = eval_runner.evaluate(model, step=2, tokens_seen=256)
+    assert (
+        eval_runner.slot_tracker.summarize(
+            [("p0", model.blocks[1].ffn.pool)], current_step=2
+        )[1]
+        == 1.0
+    )
+    model.train()
+    eval_runner.notify_step(3)
+    loss_train = model(x_probe)[0].sum()
+    loss_train.backward()
+    model.zero_grad(set_to_none=True)
+    conc_before, dead_before = eval_runner.slot_tracker.summarize(
+        [("p0", model.blocks[1].ffn.pool)], current_step=3
+    )
+    assert dead_before is not None and dead_before < 1.0
+    sidecar = tmp_path / "slot_tracker.pt"
+    eval_runner.save_state(sidecar, model)
+    fresh_runner = GRMCProbeRunner(probe_cfg, vocab_size=300, max_seq_len=64)
+    assert fresh_runner.restore_state(sidecar, model)
+    conc_after, dead_after = fresh_runner.slot_tracker.summarize(
+        [("p0", model.blocks[1].ffn.pool)], current_step=3
+    )
+    assert conc_after == conc_before and dead_after == dead_before
+
+    # Verify MoE Iso-FLOP accounting matches FlopCounterMode (#829)
+    from torch.utils.flop_counter import FlopCounterMode
+
+    moe_cfg = load_config(Path("configs/smoke_moe_cpu.yaml"))
+    moe_profile = compute_iso_flop_profile(moe_cfg)
+    moe_model = DenseLM(moe_cfg.model, moe_cfg.attention).eval()
+    moe_tokens = torch.zeros((1, moe_cfg.training.seq_len), dtype=torch.long)
+    with torch.no_grad(), FlopCounterMode(display=False) as fc:
+        _ = moe_model(moe_tokens)
+    measured_fwd_per_tok = fc.get_total_flops() / float(moe_cfg.training.seq_len)
+    ratio = moe_profile.forward_active_flops_per_token / measured_fwd_per_tok
+    assert 0.92 <= ratio <= 1.05
 
 
 def test_paper_ledger_advisor_plots_cli_and_dashboard_views(
@@ -462,10 +541,19 @@ def test_paper_ledger_advisor_plots_cli_and_dashboard_views(
         read_paper_manifest(tampered)
     tampered.unlink()
 
-    # Evaluate Successive Halving / Early-Stop Advisor
+    # Evaluate Successive Halving / Early-Stop Advisor (unattested vs corpus-attested SSI)
     loaded = load_experiment_runs(exp_id, ledger_root=ledger_root)
     assert len(loaded) == 3
-    summary = advise_experiment(loaded, baseline_run_id="run-01-dense")
+    summary_unattested = advise_experiment(loaded, baseline_run_id="run-01-dense")
+    by_unattested = {r.run_id: r for r in summary_unattested.runs}
+    assert {f.code for f in by_unattested["run-03-hybrid-bad"].flags} == {
+        "erank_collapse",
+        "throughput_regression",
+    }
+
+    summary = advise_experiment(
+        loaded, baseline_run_id="run-01-dense", require_ssi=True
+    )
     by_run = {r.run_id: r for r in summary.runs}
     assert by_run["run-01-dense"].verdict == "CONTINUE"
     assert by_run["run-02-hybrid-good"].verdict == "CONTINUE"
@@ -476,6 +564,58 @@ def test_paper_ledger_advisor_plots_cli_and_dashboard_views(
         "erank_collapse",
         "throughput_regression",
     }
+
+    # Verify parent_run_id ledger lineage stitching (#830)
+    w_seg1 = PaperLedgerWriter(
+        PaperLedgerConfig(
+            enabled=True,
+            experiment_id=exp_id,
+            ledger_root=ledger_root,
+            ablation_tier="resumed_chain",
+        ),
+        run_id="run-04a-seg1",
+        config=hybrid_cfg,
+    )
+    w_seg1.append_metrics(
+        step=100,
+        tokens_seen=100_000_000,
+        elapsed_seconds=100.0,
+        metrics={"performance/tokens_per_second": 15_500.0, "grmc/ssi": 0.12},
+        kind="grmc_probe",
+    )
+    w_seg1.finalize()
+
+    w_seg2 = PaperLedgerWriter(
+        PaperLedgerConfig(
+            enabled=True,
+            experiment_id=exp_id,
+            ledger_root=ledger_root,
+            ablation_tier="resumed_chain",
+        ),
+        run_id="run-04b-seg2",
+        parent_run_id="run-04a-seg1",
+        config=hybrid_cfg,
+    )
+    w_seg2.append_metrics(
+        step=200,
+        tokens_seen=200_000_000,
+        elapsed_seconds=200.0,
+        metrics={"performance/tokens_per_second": 15_500.0, "grmc/ssi": 0.35},
+        kind="grmc_probe",
+    )
+    w_seg2.finalize()
+
+    stitched = load_experiment_runs(
+        exp_id, ledger_root=ledger_root, stitch_resumed=True
+    )
+    raw_runs = load_experiment_runs(
+        exp_id, ledger_root=ledger_root, stitch_resumed=False
+    )
+    assert len(raw_runs) == 5
+    assert len(stitched) == 4
+    stitched_by_id = {r.manifest.run_id: r for r in stitched}
+    assert "run-04a-seg1" not in stitched_by_id
+    assert [ev["step"] for ev in stitched_by_id["run-04b-seg2"].events] == [100, 200]
 
     # Generate all 4 vector PDF + SVG paper figures and Markdown/LaTeX tables
     out_figs = tmp_path / "paper_figures"
@@ -598,8 +738,11 @@ def test_trainer_end_to_end_grmc_and_paper_ledger(
     assert "grmc/eta_head" in logged_names
     assert "grmc/gsnr_trunk" in logged_names
 
-    # Verify sealed paper ledger & Parquet output from Trainer
+    # Verify sealed paper ledger, Parquet output, and telemetry sidecar from Trainer
     loaded = load_experiment_runs("e2e-trainer", ledger_root=ledger_root)
     assert len(loaded) == 1
     assert loaded[0].manifest.completed_steps == 3
     assert (loaded[0].run_dir / "metrics.parquet").is_file()
+    assert (
+        cfg.logging.root_dir / run_id / "telemetry" / "grmc_slot_tracker_00000003.pt"
+    ).is_file()

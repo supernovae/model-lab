@@ -19,8 +19,8 @@ from klab.config.data import (  # noqa: F401 - public re-exports
     TokenizerSampling,
     TokenizerTrainConfig,
 )
+from klab.config.grmc import GRMCProbeConfig, PaperLedgerConfig
 from klab.config.schema import StrictModel
-from klab.grmc.config import GRMCProbeConfig, PaperLedgerConfig
 
 # Shared run/try bounds reject out-of-range seeds rather than wrapping them.
 RunSeed = Annotated[int, Field(ge=0, le=2**32 - 1)]

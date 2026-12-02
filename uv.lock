@@ -703,7 +703,6 @@ source = { editable = "." }
 dependencies = [
     { name = "datasets" },
     { name = "huggingface-hub" },
-    { name = "matplotlib" },
     { name = "numpy" },
     { name = "plotly" },
     { name = "psutil" },
@@ -729,12 +728,16 @@ mlx = [
 pdf = [
     { name = "pypdf" },
 ]
+plots = [
+    { name = "matplotlib" },
+]
 reference = [
     { name = "transformers" },
 ]
 
 [package.dev-dependencies]
 dev = [
+    { name = "matplotlib" },
     { name = "pytest" },
     { name = "pytest-xdist" },
     { name = "ruff" },
@@ -745,7 +748,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=4,<5" },
     { name = "huggingface-hub", specifier = ">=0.34,<2" },
     { name = "lm-eval", marker = "extra == 'lmeval'", specifier = ">=0.4.9,<0.5" },
-    { name = "matplotlib", specifier = ">=3.10,<4" },
+    { name = "matplotlib", marker = "extra == 'plots'", specifier = ">=3.10,<4" },
     { name = "mlx", marker = "extra == 'mlx'", specifier = "==0.32.4" },
     { name = "numpy", specifier = ">=2,<3" },
     { name = "plotly", specifier = ">=6,<7" },
@@ -761,10 +764,11 @@ requires-dist = [
     { name = "torch", marker = "sys_platform != 'linux' and extra == 'cpu'", specifier = "==2.15.0" },
     { name = "transformers", marker = "extra == 'reference'", specifier = ">=4.45,<5" },
 ]
-provides-extras = ["cpu", "mlx", "reference", "pdf", "lmeval"]
+provides-extras = ["cpu", "mlx", "reference", "pdf", "plots", "lmeval"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "matplotlib", specifier = ">=3.10,<4" },
     { name = "pytest", specifier = ">=8,<10" },
     { name = "pytest-xdist", specifier = ">=3,<4" },
     { name = "ruff", specifier = ">=0.12,<1" },

@@ -48,7 +48,7 @@ jobs:
           python-version: "3.14"
       # `reference` adds transformers, so exported models load through it here;
       # `pdf` adds pypdf for PDF corpus sources.
-      - run: uv sync --locked --extra cpu --extra reference --extra pdf --dev
+      - run: uv sync --locked --extra cpu --extra reference --extra pdf --extra plots --dev
       - name: Full CPU suite (slow included)
         env:
           UV_OFFLINE: "1"

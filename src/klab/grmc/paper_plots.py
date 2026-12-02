@@ -439,11 +439,11 @@ def _plot_gradient_and_rankme(
         color="#CF222E",
         linestyle=":",
         linewidth=1.3,
-        label="20% D collapse threshold",
+        label="20% max-rank collapse threshold",
     )
-    ax_rank.set_title("B. RankMe Effective Rank (% of Width D)")
+    ax_rank.set_title("B. RankMe Effective Rank (% of min(D, N))")
     ax_rank.set_xlabel("Training Tokens (Millions)")
-    ax_rank.set_ylabel("Effective Rank / Width D (%)")
+    ax_rank.set_ylabel("Effective Rank / min(D, N) (%)")
     if ax_rank.get_legend_handles_labels()[0]:
         ax_rank.legend(loc="best", frameon=False)
 
@@ -551,10 +551,15 @@ def generate_paper_artifacts(
     """Render all 4 vector PDF/SVG figures and Markdown/LaTeX summary tables."""
     if not runs:
         raise ValueError("generate_paper_artifacts requires at least one run")
-    import matplotlib
+    try:
+        import matplotlib
 
-    matplotlib.use("Agg", force=True)
-    import matplotlib.pyplot as plt
+        matplotlib.use("Agg", force=True)
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        raise RuntimeError(
+            "klab grmc plots requires matplotlib; install with `uv sync --locked --extra plots`"
+        ) from exc
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)

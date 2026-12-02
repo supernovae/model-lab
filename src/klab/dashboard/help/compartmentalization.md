@@ -8,12 +8,15 @@ multi-hop reasoning stays inside the dense trunk (`working_bus`):
   `delta_fact = loss_fact_no_mem - loss_fact_full` and
   `delta_algo = loss_algo_no_mem - loss_algo_full`. Positive `SSI` indicates
   removing sparse memory hurts factual recall far more than algorithmic variable
-  tracking.
+  tracking. Early-stop screening on `SSI <= 0` activates when
+  `evaluation.grmc.factual_probe_in_corpus: true` (after planting
+  `klab grmc generate-probes --canary-corpus-out` canaries or pointing
+  `factual_probe_path` at facts drawn from the training corpus).
 - **Effective Rank (`grmc/erank_working`, `grmc/erank_memory`):** Singular-value
   Shannon entropy effective rank (`exp(-sum(p_i log p_i))`) measured separately
   on the dense trunk stream (`working_bus`) and sparse memory stream
-  (`memory_bus`). Falling below **20% of width `D`** signals representation
-  collapse.
+  (`memory_bus`). Falling below **20% of `min(D, N_tokens)`** signals
+  representation collapse.
 - **LM Head Gradient Survival (`grmc/eta_head`):**
   `||W_head^T dL_dlogits||_F / ||dL_dlogits||_F`, measuring the fraction of
   token-prediction error norm transmitted across the `V -> D` vocabulary

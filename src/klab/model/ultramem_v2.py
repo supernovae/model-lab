@@ -1647,7 +1647,7 @@ class UltraMemV2FFN(nn.Module):
             "val_expand_rms": val_expand_rms,
         }
         observer = getattr(self.pool, "_slot_observer", None)
-        if callable(observer):
+        if self.training and callable(observer):
             observer(topk_ids)
 
     def metric_tensors(self) -> dict[str, Tensor]:

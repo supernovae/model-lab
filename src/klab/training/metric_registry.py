@@ -444,7 +444,7 @@ _GRMC = {
     ),
     "erank_working_ratio": (
         "fraction",
-        "Working-bus effective rank divided by hidden width D (< 0.20 warns of rank collapse).",
+        "Working-bus effective rank divided by min(D, sampled_tokens) (< 0.20 warns of rank collapse).",
     ),
     "erank_memory": (
         "dimensions",
@@ -452,7 +452,7 @@ _GRMC = {
     ),
     "erank_memory_ratio": (
         "fraction",
-        "Memory-bus effective rank divided by hidden width D.",
+        "Memory-bus effective rank divided by min(D, sampled_tokens).",
     ),
     "erank_combined": (
         "dimensions",

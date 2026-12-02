@@ -110,9 +110,19 @@ def compute_iso_flop_profile(
         if layer_model.ffn == "dense":
             fwd_trunk_flops += 2 * (3 * ld * lf)
         elif layer_model.ffn == "moe":
-            active_e = int(layer_model.ffn_params.get("experts_per_token", 1))
-            shared_e = int(layer_model.ffn_params.get("shared_experts", 0))
-            num_e = int(layer_model.ffn_params.get("num_experts", 1))
+            active_e = int(
+                layer_model.ffn_params.get(
+                    "experts_per_token", layer_model.experts_per_token
+                )
+            )
+            shared_e = int(
+                layer_model.ffn_params.get(
+                    "shared_experts", int(bool(layer_model.shared_expert))
+                )
+            )
+            num_e = int(
+                layer_model.ffn_params.get("num_experts", layer_model.num_experts)
+            )
             fwd_trunk_flops += 2 * (ld * num_e + (active_e + shared_e) * (3 * ld * lf))
         elif layer_model.ffn == "ultramem_v2":
             # Dense SwiGLU trunk inside UltraMemV2FFN

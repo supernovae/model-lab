@@ -146,6 +146,7 @@ def evaluate_training_advisories(
     grad_clip_norm: float,
     lr_schedule: str,
     wsd_decay_steps: int | None,
+    grmc_factual_probe_in_corpus: bool = False,
 ) -> list[dict[str, object]]:
     """Derive actionable health warnings and pivot advisories from live training telemetry."""
     advisories: list[dict[str, object]] = []
@@ -366,7 +367,8 @@ def evaluate_training_advisories(
 
     ssi_val = _finite_float(latest_metrics.get("grmc/ssi"))
     if (
-        150_000_000 <= completed_tokens <= 300_000_000
+        grmc_factual_probe_in_corpus
+        and 150_000_000 <= completed_tokens <= 300_000_000
         and ssi_val is not None
         and ssi_val <= 0.0
     ):
@@ -398,8 +400,8 @@ def evaluate_training_advisories(
                 observed=erank_ratio,
                 threshold=0.20,
                 summary=(
-                    f"Working-bus effective rank dropped to {erank_ratio:.1%} (< 20% of width D), "
-                    "indicating representation collapse."
+                    f"Working-bus effective rank dropped to {erank_ratio:.1%} "
+                    "(< 20% of max rank min(D, N_tokens)), indicating representation collapse."
                 ),
                 recommended_action=(
                     "Inspect RMSNorm placement, learning-rate warmup, or residual scaling; "

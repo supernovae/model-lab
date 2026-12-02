@@ -190,23 +190,62 @@ def write_probe_jsonl(path: Path, items: list[ProbeItem]) -> str:
     return canonical_digest([item.as_dict() for item in items])
 
 
+def write_factual_canary_corpus_jsonl(
+    path: Path, items: list[ProbeItem] | None = None, *, count: int = 32
+) -> str:
+    """Write deterministic training-mixture JSONL documents for factual canaries.
+
+    Planting this small stratum in a pretraining mixture (and setting
+    ``evaluation.grmc.factual_probe_in_corpus: true``) ensures the model has
+    seen the rare entity/constant associations evaluated by ``factual_cloze.jsonl``,
+    making ``delta_fact`` and ``ssi`` measure genuine sparse-memory retention
+    rather than unseen random strings.
+    """
+    resolved_items = (
+        items
+        if items is not None
+        else generate_factual_cloze_items(count=count, seed=2026)
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    docs = [
+        {
+            "id": item.item_id,
+            "category": item.category,
+            "text": f"{item.prompt}{item.target}\n",
+        }
+        for item in resolved_items
+    ]
+    lines = [json.dumps(doc, sort_keys=True, separators=(",", ":")) for doc in docs]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return canonical_digest(docs)
+
+
 def write_default_probe_files(
-    output_dir: Path | None = None, *, count: int = 32
+    output_dir: Path | None = None,
+    *,
+    count: int = 32,
+    canary_corpus_out: Path | None = None,
 ) -> dict[str, str]:
     """Generate or refresh both canonical JSONL micro-probe datasets."""
     target_dir = DATA_DIR if output_dir is None else Path(output_dir)
+    fact_items = generate_factual_cloze_items(count=count, seed=2026)
     algo_sha = write_probe_jsonl(
         target_dir / "algorithmic_binding.jsonl",
         generate_algorithmic_binding_items(count=count, seed=1337),
     )
     fact_sha = write_probe_jsonl(
         target_dir / "factual_cloze.jsonl",
-        generate_factual_cloze_items(count=count, seed=2026),
+        fact_items,
     )
-    return {
+    result = {
         "algorithmic_binding_sha256": algo_sha,
         "factual_cloze_sha256": fact_sha,
     }
+    if canary_corpus_out is not None:
+        result["factual_canary_corpus_sha256"] = write_factual_canary_corpus_jsonl(
+            Path(canary_corpus_out), fact_items
+        )
+    return result
 
 
 def load_probe_jsonl(path: Path) -> list[ProbeItem]:

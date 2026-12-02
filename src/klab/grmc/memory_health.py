@@ -59,12 +59,15 @@ class MemoryHealthMetrics(BaseModel):
 
 
 class PKMSlotHealthTracker:
-    """Bounded per-pool rolling slot access & last-step tracker on CPU.
+    """Bounded per-pool rolling slot access & last-step tracker.
 
-    Maintains two ``int32`` arrays per unique ``UltraMemV2ValuePool``
-    (``[local_valid_rows]`` = ``4 MiB`` per ``1M`` rows on host RAM), updated
-    either via opt-in step callbacks or probe forwards without adding any GPU
-    VRAM pressure or dynamic ``torch.compile`` guards.
+    Maintains one ``int64`` count array and one ``int32`` last-step array per
+    unique ``UltraMemV2ValuePool`` (``local_valid_rows + 1`` elements = ``12 B``
+    per row, ``~11.4 MiB`` per ``1M`` local rows; slot ``0`` absorbs out-of-shard
+    indices with static shapes). Updates execute asynchronously on the input ID
+    tensor's device during training forwards without device-to-host copies, host
+    syncs, or ``torch.unique`` sorts; host readback occurs only at ``summarize()``
+    / checkpoint boundaries.
     """
 
     def __init__(self, *, window_steps: int = 5000) -> None:
@@ -74,47 +77,98 @@ class PKMSlotHealthTracker:
         self._counts: dict[int, Tensor] = {}
         self._last_step: dict[int, Tensor] = {}
         self._last_decay_step: dict[int, int] = {}
+        self._ones_cache: dict[tuple[int, int, torch.device], Tensor] = {}
 
-    def _ensure_pool(self, pool: UltraMemV2ValuePool) -> tuple[Tensor, Tensor]:
+    def _ensure_pool(
+        self, pool: UltraMemV2ValuePool, *, device: torch.device | None = None
+    ) -> tuple[Tensor, Tensor]:
         pid = id(pool)
         n = max(1, int(pool.local_valid_rows))
+        target_dev = device if device is not None else pool.values.device
         counts = self._counts.get(pid)
         last = self._last_step.get(pid)
-        if counts is None or counts.numel() != n:
-            counts = torch.zeros((n,), dtype=torch.int64, device="cpu")
-            last = torch.zeros((n,), dtype=torch.int32, device="cpu")
+        if counts is None or last is None or counts.numel() != n + 1:
+            counts = torch.zeros((n + 1,), dtype=torch.int64, device=target_dev)
+            last = torch.zeros((n + 1,), dtype=torch.int32, device=target_dev)
             self._counts[pid] = counts
             self._last_step[pid] = last
             self._last_decay_step[pid] = 0
-        assert last is not None
+        elif counts.device != target_dev:
+            counts = counts.to(device=target_dev)
+            last = last.to(device=target_dev)
+            self._counts[pid] = counts
+            self._last_step[pid] = last
         return counts, last
 
     @torch.no_grad()
     def record_slot_ids(
         self, pool: UltraMemV2ValuePool, global_or_local_ids: Tensor, step: int
     ) -> None:
-        if pool.local_valid_rows <= 0 or global_or_local_ids.numel() == 0:
+        n = int(pool.local_valid_rows)
+        total_ids = int(global_or_local_ids.numel())
+        if n <= 0 or total_ids == 0:
             return
-        counts, last = self._ensure_pool(pool)
+        dev = global_or_local_ids.device
+        counts, last = self._ensure_pool(pool, device=dev)
+        pid = id(pool)
+        eff_step = max(1, int(step))
         # Decay rolling access counts gently every window_steps so Top-1% reflects
         # the current training regime rather than step-0 initialization noise.
-        prev_decay = self._last_decay_step.get(id(pool), 0)
-        if step - prev_decay >= self.window_steps:
+        prev_decay = self._last_decay_step.get(pid, 0)
+        if eff_step - prev_decay >= self.window_steps:
             counts.div_(2, rounding_mode="floor")
-            self._last_decay_step[id(pool)] = step
+            self._last_decay_step[pid] = eff_step
 
-        flat = (
-            global_or_local_ids.detach().reshape(-1).to(device="cpu", dtype=torch.int64)
-        )
-        # Filter to local shard [shard_start, shard_end)
-        in_shard = (flat >= pool.shard_start) & (flat < pool.shard_end)
-        if not bool(in_shard.any()):
-            return
-        local_slots = flat[in_shard] - pool.shard_start
-        ones = torch.ones_like(local_slots, dtype=torch.int64)
-        counts.index_add_(0, local_slots, ones)
-        unique_slots = torch.unique(local_slots)
-        last.index_fill_(0, unique_slots, max(1, int(step)))
+        flat = global_or_local_ids.detach().reshape(-1).to(dtype=torch.int64)
+        shifted = flat - int(pool.shard_start) + 1
+        in_bounds = (shifted >= 1) & (shifted <= n)
+        bucket = torch.where(in_bounds, shifted, 0)
+
+        cache_key = (pid, total_ids, dev)
+        ones = self._ones_cache.get(cache_key)
+        if ones is None:
+            ones = torch.ones((total_ids,), dtype=torch.int64, device=dev)
+            self._ones_cache[cache_key] = ones
+        counts.scatter_add_(0, bucket, ones)
+        last[bucket] = eff_step
+
+    @torch.no_grad()
+    def export_state(
+        self, pools: list[tuple[str, UltraMemV2ValuePool]]
+    ) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for name, pool in pools:
+            pid = id(pool)
+            counts = self._counts.get(pid)
+            last = self._last_step.get(pid)
+            if counts is not None and last is not None:
+                out[name] = {
+                    "counts": counts.detach().cpu().clone(),
+                    "last_step": last.detach().cpu().clone(),
+                    "last_decay_step": int(self._last_decay_step.get(pid, 0)),
+                }
+        return out
+
+    @torch.no_grad()
+    def restore_state(
+        self,
+        pools: list[tuple[str, UltraMemV2ValuePool]],
+        state: dict[str, dict[str, Any]],
+    ) -> None:
+        for name, pool in pools:
+            entry = state.get(name)
+            if not isinstance(entry, dict):
+                continue
+            counts, last = self._ensure_pool(pool, device=pool.values.device)
+            saved_counts = entry.get("counts")
+            saved_last = entry.get("last_step")
+            if isinstance(saved_counts, Tensor) and saved_counts.shape == counts.shape:
+                counts.copy_(saved_counts.to(device=counts.device, dtype=counts.dtype))
+            if isinstance(saved_last, Tensor) and saved_last.shape == last.shape:
+                last.copy_(saved_last.to(device=last.device, dtype=last.dtype))
+            decay_step = entry.get("last_decay_step")
+            if isinstance(decay_step, int):
+                self._last_decay_step[id(pool)] = decay_step
 
     @torch.no_grad()
     def summarize(
@@ -130,7 +184,9 @@ class PKMSlotHealthTracker:
         for _, pool in pools:
             if pool.local_valid_rows <= 0:
                 continue
-            counts, last = self._ensure_pool(pool)
+            counts_full, last_full = self._ensure_pool(pool)
+            counts = counts_full[1:].cpu()
+            last = last_full[1:].cpu()
             n = int(pool.local_valid_rows)
             total_rows += n
             untouched = (last == 0) | (
@@ -294,7 +350,8 @@ def measure_memory_health(
                         ).reshape(n_tok, m.num_heads, m.top_m * m.top_m)
                         topk_scores, topk_pos = torch.topk(cand_scores, m.top_k, dim=-1)
                         topk_ids = torch.gather(cand_ids, dim=-1, index=topk_pos)
-                        tracker.record_slot_ids(m.pool, topk_ids, step)
+                        if slot_tracker is None:
+                            tracker.record_slot_ids(m.pool, topk_ids, step)
 
                         weights = torch.softmax(topk_scores, dim=-1) * (
                             1.0 / m.num_heads

@@ -30,6 +30,7 @@ def _handle_generate_probes(args: argparse.Namespace) -> None:
     digests = write_default_probe_files(
         output_dir=args.output,
         count=args.count,
+        canary_corpus_out=args.canary_corpus_out,
     )
     if args.json:
         print(json.dumps({"status": "ok", **digests}, indent=2, sort_keys=True))
@@ -78,6 +79,15 @@ def add_commands(subparsers: Any) -> None:
         type=int,
         default=32,
         help="Items per synthetic micro-probe suite (default: 32).",
+    )
+    gen.add_argument(
+        "--canary-corpus-out",
+        type=Path,
+        default=None,
+        help=(
+            "Optional path to write a deterministic training-stratum JSONL "
+            "containing the factual_cloze statements for corpus planting."
+        ),
     )
     gen.add_argument(
         "--json",

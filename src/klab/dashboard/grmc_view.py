@@ -115,6 +115,8 @@ def _render_verdict_banner(
     run_id: str,
     series: dict[str, list[tuple[int, int, float]]],
     hidden_dim: int | None,
+    *,
+    factual_attested: bool = False,
 ) -> None:
     ssi_pt = _latest(series, "grmc/ssi")
     erank_pt = _latest(series, "grmc/erank_working_ratio")
@@ -122,13 +124,13 @@ def _render_verdict_banner(
         return
 
     issues: list[str] = []
-    if ssi_pt is not None and ssi_pt[2] <= 0.0:
+    if factual_attested and ssi_pt is not None and ssi_pt[2] <= 0.0:
         issues.append(
             f"SSI = {ssi_pt[2]:+.4f} nats (<= 0: factual reliance does not yet exceed algorithmic leakage)"
         )
     if erank_pt is not None and erank_pt[2] < 0.20:
         issues.append(
-            f"working_bus effective rank = {erank_pt[2]:.1%} (< 20% of width D={hidden_dim or '?'})"
+            f"working_bus effective rank = {erank_pt[2]:.1%} (< 20% of min(D={hidden_dim or '?'}, N_tokens))"
         )
 
     step = (ssi_pt or erank_pt)[0]  # type: ignore[index]
@@ -148,9 +150,10 @@ def _render_verdict_banner(
         title = "Compartmentalizing cleanly"
         parts = []
         if ssi_pt is not None:
-            parts.append(f"SSI {ssi_pt[2]:+.4f} nats")
+            suffix = "" if factual_attested else " (unattested corpus)"
+            parts.append(f"SSI {ssi_pt[2]:+.4f} nats{suffix}")
         if erank_pt is not None:
-            parts.append(f"working_bus rank {erank_pt[2]:.1%} of D")
+            parts.append(f"working_bus rank {erank_pt[2]:.1%} of min(D, N)")
         detail = " · ".join(parts) + f" at step {step:,} ({ui.compact(tokens)} tokens)."
 
     color = ui.STATUS_COLOR[level]
@@ -527,9 +530,23 @@ def grmc_page(
             else None
         )
 
+        eval_cfg = (
+            record.config.get("evaluation")
+            if record and isinstance(record.config.get("evaluation"), dict)
+            else {}
+        )
+        grmc_cfg = (
+            eval_cfg.get("grmc")
+            if isinstance(eval_cfg, dict) and isinstance(eval_cfg.get("grmc"), dict)
+            else {}
+        )
+        factual_attested = bool(grmc_cfg.get("factual_probe_in_corpus"))
+
         with st.container(border=True):
             st.subheader(run_id)
-            _render_verdict_banner(run_id, series, hidden_dim)
+            _render_verdict_banner(
+                run_id, series, hidden_dim, factual_attested=factual_attested
+            )
             if iso is not None:
                 st.markdown("##### Iso-FLOP & Sparse-Lookup Partition")
                 st.markdown(

@@ -496,9 +496,10 @@ contractions from `O(1)` lookup bandwidth), `delta_fact` vs `delta_algo` and `SS
 trajectories, surgical amnesia / shard-swap bars, `working_bus` vs `memory_bus`
 effective rank, `eta_head`, and PKM operator health. When `logging.paper_ledger.enabled: true`
 writes sealed ledgers under `WORK_DIR/experiments/<id>/`, inspect early-stop advisories
-and export publication vector figures from the CLI:
+and export publication vector figures (`uv sync --locked --extra plots`) from the CLI:
 
 ```sh
+klab grmc generate-probes --canary-corpus-out /tmp/factual_canaries.jsonl
 klab grmc advise --exp darkmatter-grmc
 klab grmc plots --exp darkmatter-grmc --output /tmp/figures
 ```
