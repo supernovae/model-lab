@@ -110,7 +110,12 @@ def eager_uncompiled_blocks(model: nn.Module) -> Iterator[None]:
         blocks.append(mtp.block)
     try:
         for blk in blocks:
-            for attr in ("forward_with_aux", "_attention_subblock", "_ffn_subblock"):
+            for attr in (
+                "forward",
+                "forward_with_aux",
+                "_attention_subblock",
+                "_ffn_subblock",
+            ):
                 fn = getattr(blk, attr, None)
                 orig = getattr(fn, "_torchdynamo_orig_callable", None)
                 if callable(orig):
@@ -120,6 +125,18 @@ def eager_uncompiled_blocks(model: nn.Module) -> Iterator[None]:
     finally:
         for blk, attr, compiled_fn in restorations:
             setattr(blk, attr, compiled_fn)
+
+
+def permute_engram_token_ids(
+    ids: Tensor,
+    *,
+    bound: int,
+    pad_id: int = 0,
+    swap_seed: int = 99991,
+) -> Tensor:
+    """Deterministic zero-copy token ID permutation preserving ``pad_id``."""
+    scrambled = (ids * 1_000_003 + int(swap_seed)) % max(2, int(bound))
+    return torch.where(ids == int(pad_id), ids, scrambled)
 
 
 @contextmanager
@@ -250,10 +267,12 @@ def memory_intervention(
                                 or max(16, int(ids.max().item()) + 1)
                             )
                             pad_id = int(getattr(mod, "padding_token_id", 0))
-                            scrambled = (ids * 1_000_003 + int(swap_seed)) % max(
-                                2, bound
+                            scrambled = permute_engram_token_ids(
+                                ids,
+                                bound=bound,
+                                pad_id=pad_id,
+                                swap_seed=swap_seed,
                             )
-                            scrambled = torch.where(ids == pad_id, ids, scrambled)
                             return (args[0], scrambled, *args[2:])
 
                         handles.append(
@@ -283,9 +302,16 @@ def _forward_logits(model: nn.Module, input_ids: Tensor) -> Tensor:
 
 @torch.no_grad()
 def _score_probe_batch(
-    model: nn.Module, input_ids: Tensor, targets: Tensor
+    model: nn.Module,
+    input_ids: Tensor,
+    targets: Tensor,
+    *,
+    prefetch_bundle: dict[str, Any] | None = None,
 ) -> tuple[float, float]:
-    logits = _forward_logits(model, input_ids)
+    from klab.model.engram_nvme import engram_prefetch_context
+
+    with engram_prefetch_context(prefetch_bundle):
+        logits = _forward_logits(model, input_ids)
     flat_logits = logits.reshape(-1, logits.shape[-1]).float()
     flat_targets = targets.reshape(-1)
     valid = flat_targets != -100
@@ -310,25 +336,46 @@ def evaluate_compartmentalization(
     include_swapped_engram: bool = True,
     swap_seed: int = 99991,
     swap_weights: Mapping[str, Tensor] | None = None,
+    prefetch_bundles: Mapping[str, dict[str, Any]] | None = None,
 ) -> CompartmentalizationMetrics:
     """Evaluate algorithmic vs. factual loss deltas across surgical memory modes."""
     was_training = model.training
     model.eval()
+    algo_bnd = prefetch_bundles.get("algo") if prefetch_bundles else None
+    fact_bnd = prefetch_bundles.get("fact") if prefetch_bundles else None
+    algo_swap_bnd = (
+        prefetch_bundles.get("algo_swap", algo_bnd) if prefetch_bundles else None
+    )
+    fact_swap_bnd = (
+        prefetch_bundles.get("fact_swap", fact_bnd) if prefetch_bundles else None
+    )
     try:
         algo_in, algo_tgt = algo_batch
         fact_in, fact_tgt = fact_batch
 
         with memory_intervention(model, "full"):
-            loss_algo_full, acc_algo_full = _score_probe_batch(model, algo_in, algo_tgt)
-            loss_fact_full, acc_fact_full = _score_probe_batch(model, fact_in, fact_tgt)
+            loss_algo_full, acc_algo_full = _score_probe_batch(
+                model, algo_in, algo_tgt, prefetch_bundle=algo_bnd
+            )
+            loss_fact_full, acc_fact_full = _score_probe_batch(
+                model, fact_in, fact_tgt, prefetch_bundle=fact_bnd
+            )
 
         with memory_intervention(model, "zero_engram"):
-            loss_algo_ze, acc_algo_ze = _score_probe_batch(model, algo_in, algo_tgt)
-            loss_fact_ze, acc_fact_ze = _score_probe_batch(model, fact_in, fact_tgt)
+            loss_algo_ze, acc_algo_ze = _score_probe_batch(
+                model, algo_in, algo_tgt, prefetch_bundle=algo_bnd
+            )
+            loss_fact_ze, acc_fact_ze = _score_probe_batch(
+                model, fact_in, fact_tgt, prefetch_bundle=fact_bnd
+            )
 
         with memory_intervention(model, "zero_all_memory"):
-            loss_algo_nm, acc_algo_nm = _score_probe_batch(model, algo_in, algo_tgt)
-            loss_fact_nm, acc_fact_nm = _score_probe_batch(model, fact_in, fact_tgt)
+            loss_algo_nm, acc_algo_nm = _score_probe_batch(
+                model, algo_in, algo_tgt, prefetch_bundle=algo_bnd
+            )
+            loss_fact_nm, acc_fact_nm = _score_probe_batch(
+                model, fact_in, fact_tgt, prefetch_bundle=fact_bnd
+            )
 
         loss_algo_sw: float | None = None
         acc_algo_sw: float | None = None
@@ -341,8 +388,12 @@ def evaluate_compartmentalization(
                 swap_seed=swap_seed,
                 swap_weights=swap_weights,
             ):
-                loss_algo_sw, acc_algo_sw = _score_probe_batch(model, algo_in, algo_tgt)
-                loss_fact_sw, acc_fact_sw = _score_probe_batch(model, fact_in, fact_tgt)
+                loss_algo_sw, acc_algo_sw = _score_probe_batch(
+                    model, algo_in, algo_tgt, prefetch_bundle=algo_swap_bnd
+                )
+                loss_fact_sw, acc_fact_sw = _score_probe_batch(
+                    model, fact_in, fact_tgt, prefetch_bundle=fact_swap_bnd
+                )
 
         delta_algo = loss_algo_nm - loss_algo_full
         delta_fact = loss_fact_nm - loss_fact_full

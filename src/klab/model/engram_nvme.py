@@ -933,6 +933,7 @@ class TieredNVMeEngramStore:
         self.slot_to_global = np.full(self.max_hot_rows, -1, dtype=np.int64)
         self.slot_dirty = np.zeros(self.max_hot_rows, dtype=np.bool_)
         self.slot_pinned = np.zeros(self.max_hot_rows, dtype=np.bool_)
+        self.slot_referenced = np.zeros(self.max_hot_rows, dtype=np.bool_)
         self.global_to_slot: dict[int, int] = {}
         self._next_free_slot = 0
         self._evict_cursor = 0
@@ -1042,15 +1043,19 @@ class TieredNVMeEngramStore:
             gids_arr = np.asarray(batch_ids, dtype=np.int64)
             weights, sq = self._read_from_nvme_or_init(gids_arr)
             with self._cache_lock:
-                for i, gid in enumerate(batch_ids):
+                pinned_slots: list[int] = []
+                for gid in batch_ids:
                     slot = self._allocate_slot_locked(pin=True)
                     self.slot_to_global[slot] = gid
-                    self.slot_dirty[slot] = False
-                    self.slot_pinned[slot] = True
                     self.global_to_slot[gid] = slot
-                    self.cache_weights[slot].copy_(weights[i])
-                    self.cache_row_sum_sq[slot] = sq[i]
-                    pinned += 1
+                    pinned_slots.append(slot)
+                if pinned_slots:
+                    self.slot_dirty[pinned_slots] = False
+                    self.slot_pinned[pinned_slots] = True
+                    self.slot_referenced[pinned_slots] = True
+                    self.cache_weights[pinned_slots] = weights
+                    self.cache_row_sum_sq[pinned_slots] = sq
+                pinned = len(pinned_slots)
         self.pinned_hot_rows = pinned
         return pinned
 
@@ -1126,11 +1131,14 @@ class TieredNVMeEngramStore:
             slot = self._next_free_slot
             self._next_free_slot += 1
             return slot
-        # Evict one unpinned slot (clock/round-robin); flush to NVMe if dirty.
-        for _ in range(self.max_hot_rows):
+        # Clock (second-chance) eviction over unpinned slots; flush to NVMe if dirty.
+        for _ in range(2 * self.max_hot_rows):
             candidate = self._evict_cursor
             self._evict_cursor = (self._evict_cursor + 1) % self.max_hot_rows
             if not pin and self.slot_pinned[candidate]:
+                continue
+            if not pin and self.slot_referenced[candidate]:
+                self.slot_referenced[candidate] = False
                 continue
             old_gid = int(self.slot_to_global[candidate])
             if old_gid >= 0:
@@ -1172,6 +1180,7 @@ class TieredNVMeEngramStore:
                     miss_gids.append(gid_val)
             if hit_slots:
                 out[hit_positions] = self.cache_weights[hit_slots]
+                self.slot_referenced[hit_slots] = True
             self.hot_cache_hits += len(hit_slots)
             self.hot_cache_misses += len(miss_gids)
 
@@ -1183,16 +1192,22 @@ class TieredNVMeEngramStore:
             unpinned_budget = self.max_hot_rows - self.pinned_hot_rows
             if unpinned_budget > 0:
                 with self._cache_lock:
+                    alloc_slots: list[int] = []
+                    keep_idx: list[int] = []
                     for i, gid_val in enumerate(miss_gids):
                         if gid_val in self.global_to_slot:
                             continue
                         slot = self._allocate_slot_locked(pin=False)
                         self.slot_to_global[slot] = gid_val
-                        self.slot_dirty[slot] = False
-                        self.slot_pinned[slot] = False
                         self.global_to_slot[gid_val] = slot
-                        self.cache_weights[slot].copy_(cold_w[i])
-                        self.cache_row_sum_sq[slot] = cold_sq[i]
+                        alloc_slots.append(slot)
+                        keep_idx.append(i)
+                    if alloc_slots:
+                        self.slot_dirty[alloc_slots] = False
+                        self.slot_pinned[alloc_slots] = False
+                        self.slot_referenced[alloc_slots] = False
+                        self.cache_weights[alloc_slots] = cold_w[keep_idx]
+                        self.cache_row_sum_sq[alloc_slots] = cold_sq[keep_idx]
         return out
 
     def zero_sparse_grad(self) -> None:
@@ -1300,10 +1315,11 @@ class TieredNVMeEngramStore:
             )
 
         with self._cache_lock:
-            for pos, slot in zip(hit_pos, hit_slots, strict=True):
-                self.cache_weights[slot].copy_(new_w_bf16[pos])
-                self.cache_row_sum_sq[slot] = new_sq[pos]
-                self.slot_dirty[slot] = False  # flushed via async writeback below
+            if hit_slots:
+                self.cache_weights[hit_slots] = new_w_bf16[hit_pos]
+                self.cache_row_sum_sq[hit_slots] = new_sq[hit_pos]
+                self.slot_dirty[hit_slots] = False  # flushed via async writeback below
+                self.slot_referenced[hit_slots] = True
 
         # Queue async batched O_DIRECT writeback to NVMe
         wb_gids = gids_np.copy()

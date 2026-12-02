@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from pydantic import BaseModel, ConfigDict
 from torch import Tensor, nn
+from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
 
 from klab.grmc.compartmentalization import _is_pkm_module, eager_uncompiled_blocks
@@ -199,6 +202,24 @@ class PKMSlotHealthTracker:
                 top_vals = torch.topk(counts, k=min(k, n), largest=True).values
                 top1_hits += int(top_vals.sum().item())
                 all_hits += pool_hits
+        if (
+            any(p.world_size > 1 for _, p in pools)
+            and dist.is_available()
+            and dist.is_initialized()
+        ):
+            dev = pools[0][1].values.device
+            stats = torch.tensor(
+                [total_rows, dead_rows, top1_hits, all_hits],
+                dtype=torch.int64,
+                device=dev,
+            )
+            dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+            total_rows, dead_rows, top1_hits, all_hits = (
+                int(stats[0].item()),
+                int(stats[1].item()),
+                int(stats[2].item()),
+                int(stats[3].item()),
+            )
         if total_rows == 0:
             return None, None
         top1_conc = float(top1_hits) / float(all_hits) if all_hits > 0 else 0.0
@@ -222,7 +243,8 @@ def _deterministic_param_sketch(
     per_tensor = max(1, sketch_dim // len(grads))
     cursor = 0
     for name, grad in grads:
-        flat = grad.detach().reshape(-1)
+        local_grad = grad.to_local() if isinstance(grad, DTensor) else grad
+        flat = local_grad.detach().reshape(-1)
         n = int(flat.numel())
         if n == 0:
             continue
@@ -260,6 +282,41 @@ def _compute_gsnr_from_sketches(sketches: list[Tensor], eps: float = 1e-12) -> f
     return float(signal / max(noise, eps))
 
 
+def _gather_distributed_sketch(local_sketch: Tensor, device: torch.device) -> Tensor:
+    if not (
+        dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    ):
+        return local_sketch
+    world = dist.get_world_size()
+    send = local_sketch.to(device=device, dtype=torch.float32).contiguous()
+    recv = torch.empty((world * send.numel(),), dtype=torch.float32, device=device)
+    dist.all_gather_into_tensor(recv, send)
+    return recv.cpu()
+
+
+def gsnr_slice_batches(
+    input_ids: Tensor, targets: Tensor, gsnr_microbatches: int = 4
+) -> list[tuple[Tensor, Tensor]]:
+    """Split ``(input_ids, targets)`` into ``>=2`` deterministic GSNR micro-slices."""
+    flat_in = input_ids.reshape(-1)
+    flat_tgt = targets.reshape(-1)
+    total_tokens = int(flat_in.numel())
+    n_slices = max(2, min(gsnr_microbatches, total_tokens // 4))
+    slice_len = max(2, total_tokens // n_slices)
+    slices: list[tuple[Tensor, Tensor]] = []
+    for idx in range(n_slices):
+        start = idx * slice_len
+        end = min(start + slice_len, total_tokens)
+        if end - start < 2:
+            continue
+        sub_in = flat_in[start:end].unsqueeze(0)
+        sub_tgt = flat_tgt[start:end].unsqueeze(0)
+        if not bool((sub_tgt != -100).any()):
+            sub_tgt = sub_in.clone()
+        slices.append((sub_in, sub_tgt))
+    return slices
+
+
 @torch.compiler.disable
 def measure_memory_health(
     model: nn.Module,
@@ -271,8 +328,11 @@ def measure_memory_health(
     abstain_threshold: float = 0.05,
     sketch_dim: int = 4096,
     gsnr_microbatches: int = 4,
+    prefetch_bundles: Mapping[str, dict[str, Any]] | None = None,
 ) -> MemoryHealthMetrics:
     """Measure PKM slot concentration, dead fraction, abstain rate, norm ratio, and GSNR."""
+    from klab.model.engram_nvme import engram_prefetch_context
+
     was_training = model.training
     pools = sparse_row_adagrad_pools(model)
     pkm_modules: list[tuple[str, nn.Module]] = [
@@ -296,7 +356,10 @@ def measure_memory_health(
                 if isinstance(mod, UltraMemV2FFN):
 
                     def _inspect_ultramem(
-                        m: UltraMemV2FFN, args: tuple[Any, ...], _out: Any
+                        m: UltraMemV2FFN,
+                        args: tuple[Any, ...],
+                        kwargs: dict[str, Any],
+                        _out: Any,
                     ) -> None:
                         if not args or not isinstance(args[0], Tensor):
                             return
@@ -306,7 +369,13 @@ def measure_memory_health(
                         x_flat = x.reshape(n_tok, hidden)
                         q_raw = m.query_proj(x_flat)
                         if m.loop_query_offset is not None:
-                            q_raw = q_raw + m.loop_query_offset[0].to(dtype=q_raw.dtype)
+                            loop_idx = min(
+                                max(0, int(kwargs.get("loop_index", 0))),
+                                m.num_loops - 1,
+                            )
+                            q_raw = q_raw + m.loop_query_offset[loop_idx].to(
+                                dtype=q_raw.dtype
+                            )
                         q = q_raw.view(n_tok, m.num_heads, 2, m.key_dim)
                         q1 = m.q1_norm(q[:, :, 0, :])
                         q2 = m.q2_norm(q[:, :, 1, :])
@@ -369,12 +438,18 @@ def measure_memory_health(
                             torch.zeros_like(topk_ids),
                         )
                         gathered = F.embedding(local_ids, m.pool.values).float()
-                        pkm_out = (
+                        pkm_sum = (
                             (gathered * weights.unsqueeze(-1))
                             .sum(dim=(-3, -2))
                             .view(bsz, seq_len, m.value_dim)
-                            .to(x.dtype)
                         )
+                        if (
+                            m.pool.world_size > 1
+                            and dist.is_available()
+                            and dist.is_initialized()
+                        ):
+                            dist.all_reduce(pkm_sum, op=dist.ReduceOp.SUM)
+                        pkm_out = pkm_sum.to(x.dtype)
                         trunk_out = m.down(F.silu(m.gate(x)) * m.up(x)).float()
                         if m.operator_mode == "fast_weight":
                             assert m.op_v_proj is not None and m.op_u_proj is not None
@@ -421,7 +496,9 @@ def measure_memory_health(
                         fast_norm = float(fast_out.norm(dim=-1).mean().item())
                         operator_ratios.append(fast_norm / max(trunk_norm, 1e-12))
 
-                    handles.append(mod.register_forward_hook(_inspect_ultramem))
+                    handles.append(
+                        mod.register_forward_hook(_inspect_ultramem, with_kwargs=True)
+                    )
                 else:
                     # Generic mock PKM module support: inspect (input, output)
                     def _inspect_generic_pkm(
@@ -455,7 +532,9 @@ def measure_memory_health(
 
                     handles.append(mod.register_forward_hook(_inspect_generic_pkm))
 
-            _ = model(input_ids)
+            fact_bnd = prefetch_bundles.get("fact") if prefetch_bundles else None
+            with engram_prefetch_context(fact_bnd):
+                _ = model(input_ids)
     finally:
         for handle in handles:
             handle.remove()
@@ -489,11 +568,13 @@ def measure_memory_health(
     )
 
     # 2. Micro-slice GSNR estimation (trunk vs PKM) with clean grad cleanup
-    flat_in = input_ids.reshape(-1)
-    flat_tgt = targets.reshape(-1)
-    total_tokens = int(flat_in.numel())
-    n_slices = max(2, min(gsnr_microbatches, total_tokens // 4))
-    slice_len = max(2, total_tokens // n_slices)
+    slices = gsnr_slice_batches(input_ids, targets, gsnr_microbatches)
+    is_dist = (
+        dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    )
+    per_rank_dim = (
+        max(1, sketch_dim // dist.get_world_size()) if is_dist else sketch_dim
+    )
 
     trunk_sketches: list[Tensor] = []
     pkm_sketches: list[Tensor] = []
@@ -503,19 +584,14 @@ def measure_memory_health(
     zero_sparse_row_adagrad(model)
     try:
         with torch.enable_grad(), eager_uncompiled_blocks(model):
-            for idx in range(n_slices):
-                start = idx * slice_len
-                end = min(start + slice_len, total_tokens)
-                if end - start < 2:
-                    continue
-                sub_in = flat_in[start:end].unsqueeze(0)
-                sub_tgt = flat_tgt[start:end].unsqueeze(0)
-                if not bool((sub_tgt != -100).any()):
-                    sub_tgt = sub_in.clone()
-
+            for idx, (sub_in, sub_tgt) in enumerate(slices):
                 model.zero_grad(set_to_none=True)
                 zero_sparse_row_adagrad(model)
-                out = model(sub_in)
+                sub_bnd = (
+                    prefetch_bundles.get(f"sub_{idx}") if prefetch_bundles else None
+                )
+                with engram_prefetch_context(sub_bnd):
+                    out = model(sub_in)
                 logits = out[0] if isinstance(out, tuple) else out
                 loss = F.cross_entropy(
                     logits.reshape(-1, logits.shape[-1]).float(),
@@ -526,9 +602,12 @@ def measure_memory_health(
 
                 trunk_grads: list[tuple[str, Tensor]] = []
                 pkm_grads: list[tuple[str, Tensor]] = []
+                sharded_trunk = False
                 for pname, param in model.named_parameters():
                     if param.grad is None:
                         continue
+                    if isinstance(param.grad, DTensor):
+                        sharded_trunk = True
                     if _is_pkm_param_name(pname, pkm_prefixes):
                         pkm_grads.append((pname, param.grad))
                     else:
@@ -539,12 +618,23 @@ def measure_memory_health(
                     elif pool._dense_grad_bf16 is not None and pool._dense_grad_dirty:
                         pkm_grads.append((pool_name, pool._dense_grad_bf16))
 
-                trunk_sketches.append(
-                    _deterministic_param_sketch(trunk_grads, sketch_dim)
-                )
+                if is_dist and sharded_trunk:
+                    t_local = _deterministic_param_sketch(trunk_grads, per_rank_dim)
+                    trunk_sketches.append(
+                        _gather_distributed_sketch(t_local, input_ids.device)
+                    )
+                else:
+                    trunk_sketches.append(
+                        _deterministic_param_sketch(trunk_grads, sketch_dim)
+                    )
                 if has_pkm:
+                    p_local = _deterministic_param_sketch(
+                        pkm_grads, per_rank_dim if is_dist else sketch_dim
+                    )
                     pkm_sketches.append(
-                        _deterministic_param_sketch(pkm_grads, sketch_dim)
+                        _gather_distributed_sketch(p_local, input_ids.device)
+                        if is_dist
+                        else p_local
                     )
     finally:
         model.zero_grad(set_to_none=True)

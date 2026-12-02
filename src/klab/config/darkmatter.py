@@ -40,6 +40,16 @@ class PointerCopyHeadConfig(StrictModel):
     proj_dim: Annotated[int, Field(default=128, strict=True, ge=16, le=1024)]
     max_window: Annotated[int, Field(default=1024, strict=True, ge=16, le=8192)]
     max_copy_prob: float = Field(default=0.50, gt=0.0, le=1.0, allow_inf_nan=False)
+    query_block_size: Annotated[
+        int,
+        Field(
+            default=512,
+            strict=True,
+            ge=16,
+            le=4096,
+            exclude_if=lambda value: value == 512,
+        ),
+    ]
 
 
 class LatentJEPAHeadConfig(StrictModel):

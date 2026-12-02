@@ -455,6 +455,8 @@ def _lookup_forward_impl(
         all_weights = all_weights_flat.view(world, n_tokens, num_heads, top_k)
     in_shard = (all_ids >= shard_start) & (all_ids < shard_end)
     local_ids = torch.where(in_shard, all_ids - shard_start + 1, zero)
+    if getattr(pool, "_slot_observer", None) is not None:
+        pool._last_all_ids = all_ids.detach()  # type: ignore[attr-defined]
     partial_out = _local_weighted_lookup(local_ids, all_weights, values)
     out_flat = torch.empty(
         n_tokens * value_dim, dtype=torch.float32, device=values.device
@@ -1705,8 +1707,10 @@ class UltraMemV2FFN(nn.Module):
             "val_expand_rms": val_expand_rms,
         }
         observer = getattr(self.pool, "_slot_observer", None)
+        all_ids = getattr(self.pool, "_last_all_ids", None)
+        self.pool._last_all_ids = None  # type: ignore[attr-defined]
         if self.training and callable(observer):
-            observer(topk_ids)
+            observer(all_ids if isinstance(all_ids, Tensor) else topk_ids)
 
     def metric_tensors(self) -> dict[str, Tensor]:
         return {} if self._last_metrics is None else dict(self._last_metrics)

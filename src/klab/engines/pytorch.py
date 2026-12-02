@@ -1700,6 +1700,88 @@ class PyTorchEngine:
         finally:
             _restore_rng(rng, device)
 
+    def evaluate_grmc(
+        self,
+        grmc_runner: Any,
+        *,
+        step: int,
+        tokens_seen: int,
+    ) -> Any:
+        """Execute periodic GRMC micro-probes across single-device or sharded ranks."""
+        from klab.grmc.runner import build_grmc_prefetch_bundles
+
+        config, device, model, _, _ = self._ready()
+        rng = _rng_state(device, config.runtime.backend)
+        try:
+            if self._shard is not None:
+                return self._shard.evaluate_grmc(
+                    grmc_runner, step=step, tokens_seen=tokens_seen
+                )
+            tiered_store = tiered_nvme_store_of(model)
+            prefetch_bundles = (
+                build_grmc_prefetch_bundles(
+                    model,
+                    tiered_store,
+                    grmc_runner.config,
+                    grmc_runner.algo_batch,
+                    grmc_runner.fact_batch,
+                )
+                if tiered_store is not None
+                else None
+            )
+            with precision_context(config, device):
+                return grmc_runner.evaluate(
+                    model,
+                    step=step,
+                    tokens_seen=tokens_seen,
+                    prefetch_bundles=prefetch_bundles,
+                )
+        finally:
+            _restore_rng(rng, device)
+
+    def save_grmc_state(self, path: Any, grmc_runner: Any) -> None:
+        """Persist canonical PKM slot-tracker sidecar across single-device or sharded runs."""
+        import os
+        from pathlib import Path
+
+        _, _, model, _, _ = self._ready()
+        if self._shard is None:
+            grmc_runner.save_state(Path(path), model)
+            return
+        dest = Path(path)
+        payload = {
+            "version": 1,
+            "current_step": int(grmc_runner._current_step),
+            "pools": self._shard.gather_grmc_slot_state(grmc_runner),
+        }
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+        torch.save(payload, tmp)
+        tmp.replace(dest)
+
+    def restore_grmc_state(self, path: Any, grmc_runner: Any) -> bool:
+        """Restore canonical PKM slot-tracker sidecar across single-device or sharded runs."""
+        from pathlib import Path
+
+        _, _, model, _, _ = self._ready()
+        src = Path(path)
+        if self._shard is None:
+            return bool(grmc_runner.restore_state(src, model))
+        if not src.is_file():
+            return False
+        payload = torch.load(src, map_location="cpu", weights_only=True)
+        if not isinstance(payload, dict):
+            return False
+        step_val = payload.get("current_step")
+        if isinstance(step_val, int):
+            grmc_runner._current_step = step_val
+        pools_state = payload.get("pools")
+        if isinstance(pools_state, dict):
+            self._shard.restore_grmc_slot_state(
+                pools_state, int(grmc_runner._current_step), grmc_runner
+            )
+        return True
+
     def export_weights(self) -> WeightSource:
         _, _, model, _, _ = self._ready()
         if self._shard is not None:

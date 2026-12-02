@@ -181,6 +181,8 @@ class TokenNgramMemory(nn.Module):
         self.ngram_orders = ngram_orders or (ngram_size,)
         self.hash_heads = hash_heads
         self.value_dim = value_dim
+        self.vocab_size = vocab_size
+        self.padding_token_id = padding_token_id
         self.port_key = port_key
         self.tiered_nvme = tiered_nvme
         self.sparse_row_adagrad = sparse_row_adagrad
