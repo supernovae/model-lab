@@ -12,11 +12,15 @@ Explicitly separates per-token compute into three disjoint regimes:
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from pydantic import BaseModel, ConfigDict
 
 from klab.config.models import RunConfig
-from klab.model.inspection import ParameterInventory, parameter_inventory
 from klab.ultramem_v2 import UltraMemV2Params
+
+if TYPE_CHECKING:
+    from klab.model.inspection import ParameterInventory
 
 
 class IsoFlopProfile(BaseModel):
@@ -52,6 +56,8 @@ def compute_iso_flop_profile(
     config: RunConfig, *, inventory: ParameterInventory | None = None
 ) -> IsoFlopProfile:
     """Compute theoretical active FLOPs/token vs sparse ``O(1)`` lookups for ``config``."""
+    from klab.model.inspection import parameter_inventory
+
     inv = inventory or parameter_inventory(config)
     m = config.model
     d = int(m.hidden_dim)

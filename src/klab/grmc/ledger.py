@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import median
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict
 
@@ -26,9 +26,11 @@ from klab.canonical import canonical_digest, canonical_json, reject_duplicate_ke
 from klab.config.models import RunConfig
 from klab.grmc.config import PaperLedgerConfig
 from klab.grmc.iso_flops import IsoFlopProfile, compute_iso_flop_profile
-from klab.runtime import RuntimeInfo
 from klab.training.manifest import architecture_sha256, config_sha256
 from klab.workdir import resolve_work_dir
+
+if TYPE_CHECKING:
+    from klab.runtime import RuntimeInfo
 
 PAPER_MANIFEST_VERSION = 1
 
