@@ -3783,6 +3783,9 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     from klab.hosted.cli import add_parser as add_hosted_parser
 
     add_hosted_parser(commands)
+    from klab.grmc.cli import add_commands as add_grmc_commands
+
+    add_grmc_commands(commands)
     _group_command_help(parser, commands)
     return parser
 
@@ -4004,6 +4007,8 @@ def _read_only_command(args: argparse.Namespace) -> bool:
         return args.runtime_command in {"probe", "status"}
     if args.command == "attempt":
         return args.attempt_command == "status"
+    if args.command == "grmc":
+        return args.grmc_command == "advise"
     if args.command == "corpus":
         return args.corpus_command not in {
             "acquire",

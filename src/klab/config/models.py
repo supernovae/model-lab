@@ -19,6 +19,7 @@ from klab.config.data import (  # noqa: F401 - public re-exports
     TokenizerSampling,
     TokenizerTrainConfig,
 )
+from klab.config.grmc import GRMCProbeConfig, PaperLedgerConfig
 from klab.config.schema import StrictModel
 
 # Shared run/try bounds reject out-of-range seeds rather than wrapping them.
@@ -1279,6 +1280,9 @@ class EvaluationConfig(StrictModel):
     panels: tuple[FixedValidationPanel, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )
+    grmc: GRMCProbeConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @property
     def batch_limit(self) -> int:
@@ -1387,6 +1391,9 @@ class LoggingConfig(StrictModel):
     root_dir: Path
     every_steps: int = Field(default=1, gt=0)
     architecture_diagnostics: Literal["scalar", "full"] = "scalar"
+    paper_ledger: PaperLedgerConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class RunConfig(StrictModel):

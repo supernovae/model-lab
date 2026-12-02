@@ -27,6 +27,7 @@ from klab.dashboard import (
     corpus_view,
     engram_view,
     generation,
+    grmc_view,
     inspection,
     lab_pages,
     run_overview,
@@ -1240,6 +1241,11 @@ RUN_TABS: tuple[tuple[str, str, str], ...] = (
     ("training", "Training", "Is the loss falling, and how fast is it training?"),
     ("evaluation", "Evaluation", "Is it improving on data it never trained on?"),
     ("engram", "Engram memory", "Is the n-gram memory being read and filled?"),
+    (
+        "grmc",
+        "Compartmentalization",
+        "Are facts routing to sparse memory while reasoning stays in the dense trunk?",
+    ),
     ("architecture", "Architecture", "Are the expert and memory parts in use?"),
     ("runtime", "Runtime", "Where does the time of an update go?"),
     ("memory", "Device memory", "How close are the devices and the host to full?"),
@@ -1391,6 +1397,9 @@ def render(root: Path, page: str) -> None:
         "evaluation": lambda value: evaluation(value, root),
         "architecture": architecture_diagnostics,
         "engram": lambda value: engram_view.engram_page(
+            value, selected(value)[1], list(value.runs)
+        ),
+        "grmc": lambda value: grmc_view.grmc_page(
             value, selected(value)[1], list(value.runs)
         ),
         "snapshots": lambda value: inspection.snapshot_inspector(

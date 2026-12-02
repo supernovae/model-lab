@@ -36,6 +36,7 @@ _MACHINE_LOCAL_PATH_KEYS = frozenset(
         "corpus_export_path",
         "memory_nvme_dir",
         "memory_hot_cache_sizing_path",
+        "ledger_root",
     }
 )
 _ENGRAM_EXECUTION_ONLY_KEYS = frozenset(

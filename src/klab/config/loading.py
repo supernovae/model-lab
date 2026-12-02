@@ -27,6 +27,9 @@ _PATH_KEYS = {
     "mixture_output_path",
     "parent_checkpoint",
     "teacher_checkpoint",
+    "algorithmic_probe_path",
+    "factual_probe_path",
+    "ledger_root",
 }
 
 
