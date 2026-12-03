@@ -42,6 +42,12 @@ class HeadGradientMetrics(BaseModel):
         return out
 
 
+def _unshard_tensor(tensor: Tensor) -> Tensor:
+    from torch.distributed.tensor import DTensor
+
+    return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
+
+
 def _resolve_output_projections(
     model: nn.Module,
 ) -> tuple[nn.Module, Tensor, Tensor | None]:
@@ -49,10 +55,12 @@ def _resolve_output_projections(
     if isinstance(output_mod, nn.Linear):
         down_mod = getattr(model, "output_down", None)
         down_weight = (
-            down_mod.weight.detach() if isinstance(down_mod, nn.Linear) else None
+            _unshard_tensor(down_mod.weight.detach())
+            if isinstance(down_mod, nn.Linear)
+            else None
         )
         hook_target = down_mod if isinstance(down_mod, nn.Linear) else output_mod
-        return hook_target, output_mod.weight.detach(), down_weight
+        return hook_target, _unshard_tensor(output_mod.weight.detach()), down_weight
     # Fallback: last nn.Linear in model
     last_linear: nn.Linear | None = None
     for module in model.modules():
@@ -60,7 +68,7 @@ def _resolve_output_projections(
             last_linear = module
     if last_linear is None:
         raise ValueError("model exposes no Linear output head for eta_head measurement")
-    return last_linear, last_linear.weight.detach(), None
+    return last_linear, _unshard_tensor(last_linear.weight.detach()), None
 
 
 @torch.no_grad()
@@ -73,8 +81,11 @@ def measure_head_gradient_survival(
     bypass_weight: Tensor | None = None,
     chunk_tokens: int = 512,
     eps: float = 1e-12,
+    prefetch_bundle: dict[str, Any] | None = None,
 ) -> HeadGradientMetrics:
     """Compute ``eta_head`` in ``torch.no_grad()`` without retaining autograd graphs."""
+    from klab.model.engram_nvme import engram_prefetch_context
+
     if chunk_tokens <= 0:
         raise ValueError("chunk_tokens must be positive")
 
@@ -90,7 +101,7 @@ def measure_head_gradient_survival(
         )
     )
     try:
-        with eager_uncompiled_blocks(model):
+        with eager_uncompiled_blocks(model), engram_prefetch_context(prefetch_bundle):
             _ = model(input_ids)
         if not captured_hidden:
             raise RuntimeError("failed to capture pre-head hidden states for eta_head")
@@ -166,6 +177,8 @@ def measure_head_gradient_survival(
         eta_random = math.sqrt(min(1.0, float(hidden_dim) / float(max(1, vocab_size))))
 
         eta_bypass: float | None = None
+        if isinstance(resolved_bypass, Tensor):
+            resolved_bypass = _unshard_tensor(resolved_bypass)
         if isinstance(resolved_bypass, Tensor) and resolved_bypass.ndim == 2:
             # Measure gradient survival ratio through the bypass operator B:
             # ||B^T @ delta_h||_F / ||delta_h||_F on normalized target-prediction errors.

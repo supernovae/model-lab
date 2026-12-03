@@ -427,7 +427,7 @@ def _stitch_resumed_runs(runs: list[LoadedLedgerRun]) -> list[LoadedLedgerRun]:
                 )
             for ev in seg.events:
                 ev_step = int(ev.get("step", 0))
-                if next_first_step is not None and ev_step >= next_first_step:
+                if next_first_step is not None and ev_step > next_first_step:
                     continue
                 ev_kind = str(ev.get("kind", "step"))
                 merged_by_key[(ev_step, ev_kind)] = ev

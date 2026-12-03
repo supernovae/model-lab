@@ -202,11 +202,39 @@ def test_darkmatter_inventory_parity_subspace_bus_and_fast_weight_ablations(
     assert iso.forward_fast_weight_flops_per_token > 0
     assert iso.pkm_lookup_rows_per_token == 3 * 2 * 4  # 3 loops * 2 heads * top_k=4
 
-    # 3. Verify Gate-Zero cross-bus initialization: cross-bus mixing is 0.0 at init
+    # 3. Verify Gate-Zero cross-bus initialization: cross-bus mixing is 0.0 at init,
+    # AND gate parameters receive non-zero opening gradients on step 1 (no 0*0 saddle)
     mixer = model.blocks[0].bus_mixer
     assert mixer is not None
     x_in = torch.randn(2, 16, 64)
     assert torch.equal(mixer(x_in), x_in)
+    y_mix = mixer(x_in)
+    (y_mix[..., : mixer.d_work].sum() - y_mix[..., mixer.d_work :].sum()).backward()
+    assert (
+        mixer.gate_mem_to_work.grad is not None
+        and mixer.gate_mem_to_work.grad.abs().item() > 0.0
+    )
+    assert (
+        mixer.gate_work_to_mem.grad is not None
+        and mixer.gate_work_to_mem.grad.abs().item() > 0.0
+    )
+    model.zero_grad(set_to_none=True)
+
+    # Verify g_abstain starts at exact neutral sigmoid(0.0) = 0.5 (weight=0, bias=0)
+    # so U (op_u_proj, initialized to 0) receives healthy non-zero step-0 gradients
+    pkm0 = model.blocks[1].ffn
+    assert pkm0.abstain_proj is not None and pkm0.abstain_bias is not None
+    assert float(pkm0.abstain_proj.weight.abs().max().item()) == 0.0
+    assert float(pkm0.abstain_bias.abs().max().item()) == 0.0
+    x_pkm = torch.randn(2, 8, 64)
+    out_pkm = pkm0(x_pkm)
+    out_pkm.pow(2).sum().backward()
+    assert (
+        pkm0.op_u_proj is not None
+        and pkm0.op_u_proj.weight.grad is not None
+        and float(pkm0.op_u_proj.weight.grad.abs().max().item()) > 0.0
+    )
+    model.zero_grad(set_to_none=True)
 
     # Activate non-zero fast-weight op_u_proj and Engram output to test memory ablations
     with torch.no_grad():

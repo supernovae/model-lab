@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +15,7 @@ from torch import Tensor, nn
 from klab.grmc.compartmentalization import (
     CompartmentalizationMetrics,
     evaluate_compartmentalization,
+    permute_engram_token_ids,
 )
 from klab.grmc.config import GRMCProbeConfig
 from klab.grmc.grad_bottleneck import (
@@ -22,6 +25,7 @@ from klab.grmc.grad_bottleneck import (
 from klab.grmc.memory_health import (
     MemoryHealthMetrics,
     PKMSlotHealthTracker,
+    gsnr_slice_batches,
     measure_memory_health,
 )
 from klab.grmc.probe_data import (
@@ -55,6 +59,153 @@ class GRMCProbeSnapshot(BaseModel):
         merged.update(self.head_gradient.to_scalar_metrics(prefix=prefix))
         merged.update(self.memory_health.to_scalar_metrics(prefix=prefix))
         return merged
+
+
+@contextmanager
+def _shared_pool_inputs(model: nn.Module) -> Iterator[None]:
+    """Run sharded ``UltraMemV2ValuePool``s in shared-input mode during synchronized probes."""
+    saved: list[tuple[Any, bool]] = []
+    for _, pool in sparse_row_adagrad_pools(model):
+        saved.append((pool, bool(pool.shared_inputs)))
+        pool.shared_inputs = True
+    try:
+        yield
+    finally:
+        for pool, prev in saved:
+            pool.shared_inputs = prev
+
+
+def build_grmc_prefetch_bundles(
+    model: nn.Module,
+    tiered_store: Any,
+    config: GRMCProbeConfig,
+    algo_batch: tuple[Tensor, Tensor],
+    fact_batch: tuple[Tensor, Tensor],
+) -> dict[str, dict[str, Any]]:
+    """Prefetch compact ``tiered_nvme`` Engram bundles for every GRMC probe forward."""
+    from klab.model.engram_nvme import EngramLookaheadPrefetcher
+    from klab.model.memory import TokenNgramMemory
+
+    algo_in_cpu = algo_batch[0].detach().cpu()
+    fact_in_cpu = fact_batch[0].detach().cpu()
+    fact_tgt_cpu = fact_batch[1].detach().cpu()
+
+    bound = int(getattr(getattr(model, "config", None), "vocab_size", 0) or 0)
+    pad_id = 0
+    for mod in model.modules():
+        if isinstance(mod, TokenNgramMemory):
+            if bound <= 0:
+                bound = int(mod.vocab_size or mod.table_size)
+            pad_id = int(mod.padding_token_id)
+            break
+    if bound <= 0:
+        bound = max(
+            16,
+            int(max(algo_in_cpu.max().item(), fact_in_cpu.max().item())) + 1,
+        )
+
+    keys: list[str] = ["algo", "fact"]
+    arrays = [algo_in_cpu.numpy(), fact_in_cpu.numpy()]
+    if config.include_swapped_engram:
+        swap_seed = config.seed + 98_654
+        keys.extend(["algo_swap", "fact_swap"])
+        arrays.append(
+            permute_engram_token_ids(
+                algo_in_cpu, bound=bound, pad_id=pad_id, swap_seed=swap_seed
+            ).numpy()
+        )
+        arrays.append(
+            permute_engram_token_ids(
+                fact_in_cpu, bound=bound, pad_id=pad_id, swap_seed=swap_seed
+            ).numpy()
+        )
+    for idx, (sub_in, _) in enumerate(
+        gsnr_slice_batches(fact_in_cpu, fact_tgt_cpu, config.gsnr_microbatches)
+    ):
+        keys.append(f"sub_{idx}")
+        arrays.append(sub_in.numpy())
+
+    with EngramLookaheadPrefetcher(
+        model,
+        tiered_store,
+        arrays,
+        pin_memory=False,
+        lookahead=False,
+    ) as prefetcher:
+        fetched = [prefetcher.get(i) for i in range(len(arrays))]
+    return dict(zip(keys, fetched, strict=True))
+
+
+def run_grmc_probe_batches(
+    model: nn.Module,
+    config: GRMCProbeConfig,
+    algo_batch: tuple[Tensor, Tensor],
+    fact_batch: tuple[Tensor, Tensor],
+    *,
+    step: int,
+    tokens_seen: int,
+    seq_len: int,
+    slot_tracker: PKMSlotHealthTracker | None = None,
+    prefetch_bundles: Mapping[str, dict[str, Any]] | None = None,
+    device: torch.device | None = None,
+) -> GRMCProbeSnapshot:
+    """Execute all four GRMC micro-probes in lockstep on ``algo_batch`` and ``fact_batch``."""
+    param = next(model.parameters(), None)
+    target_dev = (
+        device
+        if device is not None
+        else (param.device if param is not None else algo_batch[0].device)
+    )
+    if algo_batch[0].device != target_dev:
+        algo_batch = (algo_batch[0].to(target_dev), algo_batch[1].to(target_dev))
+    if fact_batch[0].device != target_dev:
+        fact_batch = (fact_batch[0].to(target_dev), fact_batch[1].to(target_dev))
+
+    with _shared_pool_inputs(model):
+        comp = evaluate_compartmentalization(
+            model,
+            algo_batch,
+            fact_batch,
+            include_swapped_engram=config.include_swapped_engram,
+            swap_seed=config.seed + 98_654,
+            prefetch_bundles=prefetch_bundles,
+        )
+        bus_rank = measure_bus_effective_ranks(
+            model,
+            algo_batch[0],
+            max_tokens=max(seq_len, int(algo_batch[0].numel())),
+            prefetch_bundle=(
+                prefetch_bundles.get("algo") if prefetch_bundles else None
+            ),
+        )
+        head_grad = measure_head_gradient_survival(
+            model,
+            fact_batch[0],
+            fact_batch[1],
+            chunk_tokens=seq_len,
+            prefetch_bundle=(
+                prefetch_bundles.get("fact") if prefetch_bundles else None
+            ),
+        )
+        mem_health = measure_memory_health(
+            model,
+            fact_batch[0],
+            fact_batch[1],
+            step=step,
+            slot_tracker=slot_tracker,
+            abstain_threshold=config.abstain_gate_threshold,
+            sketch_dim=config.gsnr_sketch_dim,
+            gsnr_microbatches=config.gsnr_microbatches,
+            prefetch_bundles=prefetch_bundles,
+        )
+    return GRMCProbeSnapshot(
+        step=step,
+        tokens_seen=tokens_seen,
+        compartmentalization=comp,
+        bus_rank=bus_rank,
+        head_gradient=head_grad,
+        memory_health=mem_health,
+    )
 
 
 class GRMCProbeRunner:
@@ -167,7 +318,12 @@ class GRMCProbeRunner:
         )
 
     def evaluate(
-        self, model: nn.Module, *, step: int, tokens_seen: int
+        self,
+        model: nn.Module,
+        *,
+        step: int,
+        tokens_seen: int,
+        prefetch_bundles: Mapping[str, dict[str, Any]] | None = None,
     ) -> GRMCProbeSnapshot:
         """Execute all four GRMC micro-probes on the fixed static probe batches."""
         self._current_step = int(step)
@@ -185,42 +341,17 @@ class GRMCProbeRunner:
 
         self._suppress_slot_observer = True
         try:
-            comp = evaluate_compartmentalization(
+            return run_grmc_probe_batches(
                 model,
+                self.config,
                 self.algo_batch,
                 self.fact_batch,
-                include_swapped_engram=self.config.include_swapped_engram,
-                swap_seed=self.config.seed + 98_654,
-            )
-            bus_rank = measure_bus_effective_ranks(
-                model,
-                self.algo_batch[0],
-                max_tokens=max(self.seq_len, int(self.algo_batch[0].numel())),
-            )
-            head_grad = measure_head_gradient_survival(
-                model,
-                self.fact_batch[0],
-                self.fact_batch[1],
-                chunk_tokens=self.seq_len,
-            )
-            mem_health = measure_memory_health(
-                model,
-                self.fact_batch[0],
-                self.fact_batch[1],
                 step=step,
+                tokens_seen=tokens_seen,
+                seq_len=self.seq_len,
                 slot_tracker=self.slot_tracker,
-                abstain_threshold=self.config.abstain_gate_threshold,
-                sketch_dim=self.config.gsnr_sketch_dim,
-                gsnr_microbatches=self.config.gsnr_microbatches,
+                prefetch_bundles=prefetch_bundles,
+                device=target_dev,
             )
         finally:
             self._suppress_slot_observer = False
-
-        return GRMCProbeSnapshot(
-            step=step,
-            tokens_seen=tokens_seen,
-            compartmentalization=comp,
-            bus_rank=bus_rank,
-            head_gradient=head_grad,
-            memory_health=mem_health,
-        )

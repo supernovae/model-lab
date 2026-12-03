@@ -166,10 +166,11 @@ class SubspaceBusMixer(nn.Module):
         self.d_work = self.hidden_dim - self.d_mem
         self.norm_work = RMSNorm(self.d_work, rms_norm_eps)
         self.norm_mem = RMSNorm(self.d_mem, rms_norm_eps)
+        # Scalar gates start at exact zero (`tanh(0) = 0`) for Gate-Zero identity
+        # at step 0 while keeping linear weights N(0, 0.02) so gate gradients are
+        # non-zero from step 1 (avoiding a 0 * 0 saddle point).
         self.mem_to_work = nn.Linear(self.d_mem, self.d_work, bias=False)
-        self.mem_to_work._klab_zero_init = True  # type: ignore[attr-defined]
         self.work_to_mem = nn.Linear(self.d_work, self.d_mem, bias=False)
-        self.work_to_mem._klab_zero_init = True  # type: ignore[attr-defined]
         self.gate_mem_to_work = nn.Parameter(torch.zeros(1))
         self.gate_work_to_mem = nn.Parameter(torch.zeros(1))
         self.direct_work_gate = nn.Parameter(torch.zeros(1))
@@ -329,6 +330,7 @@ class CPLMPointerHead(nn.Module):
         self.proj_dim = int(cfg.proj_dim)
         self.max_window = int(cfg.max_window)
         self.max_copy_prob = float(cfg.max_copy_prob)
+        self.query_block_size = int(cfg.query_block_size)
 
         self.q_norm = RMSNorm(self.proj_dim, rms_norm_eps)
         self.k_norm = RMSNorm(self.proj_dim, rms_norm_eps)
@@ -337,8 +339,6 @@ class CPLMPointerHead(nn.Module):
         self.gate_proj = nn.Linear(self.hidden_dim, 1, bias=False)
         self.gate_proj._klab_zero_init = True  # type: ignore[attr-defined]
         self.gate_bias = nn.Parameter(torch.full((1,), -2.5))
-
-    _QUERY_BLOCK: int = 128
 
     def _gate_and_qk(self, hidden: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         q = self.q_norm(self.q_proj(hidden)).float()
@@ -383,7 +383,7 @@ class CPLMPointerHead(nn.Module):
         scale = self.proj_dim**-0.5
         w = self.max_window
         recompute = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad)
-        bq = self._QUERY_BLOCK
+        bq = self.query_block_size
         parts: list[Tensor] = []
         for q0 in range(0, seq_len, bq):
             q1 = min(seq_len, q0 + bq)
@@ -434,7 +434,7 @@ class CPLMPointerHead(nn.Module):
         log_p_vocab = F.log_softmax(vocab_logits.float(), dim=-1)
         copy_vocab = torch.zeros_like(log_p_vocab)
         safe_ids = input_ids.clamp(0, self.vocab_size - 1)
-        bq = self._QUERY_BLOCK
+        bq = self.query_block_size
         for q0 in range(0, seq_len, bq):
             q1 = min(seq_len, q0 + bq)
             k0 = max(0, q0 - w + 1)

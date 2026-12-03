@@ -92,8 +92,11 @@ def measure_bus_effective_ranks(
     *,
     valid_mask: Tensor | None = None,
     max_tokens: int = 512,
+    prefetch_bundle: dict[str, Any] | None = None,
 ) -> BusRankMetrics:
     """Capture ``working_bus`` and ``memory_bus`` subspaces in one static forward."""
+    from klab.model.engram_nvme import engram_prefetch_context
+
     was_training = model.training
     model.eval()
     handles: list[torch.utils.hooks.RemovableHandle] = []
@@ -197,7 +200,8 @@ def measure_bus_effective_ranks(
                     )
                 )
 
-            out = model(input_ids)
+            with engram_prefetch_context(prefetch_bundle):
+                out = model(input_ids)
 
         # Support explicit dual-bus models if exposed directly as attributes
         explicit_working = getattr(model, "last_working_bus", None)

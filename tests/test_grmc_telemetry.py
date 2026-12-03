@@ -746,3 +746,139 @@ def test_trainer_end_to_end_grmc_and_paper_ledger(
     assert (
         cfg.logging.root_dir / run_id / "telemetry" / "grmc_slot_tracker_00000003.pt"
     ).is_file()
+
+
+def test_sharded_zero2_darkmatter_grmc_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2-rank sharded zero2 DarkMatter run executes GRMC probes in lockstep and resumes."""
+    import tempfile
+
+    from test_training import config as training_config
+
+    from klab.config.models import RunConfig
+    from klab.dashboard.queries import snapshot as read_dashboard_snapshot
+    from klab.training.trainer import train
+
+    with tempfile.TemporaryDirectory(prefix="klab-") as short_work_str:
+        short_work = Path(short_work_str)
+        monkeypatch.setenv("KLAB_WORK_DIR", str(short_work))
+        base = training_config(tmp_path)
+        ledger_root = tmp_path / "work" / "experiments_sharded"
+        nvme_dir = tmp_path / "work" / "tiered_engram"
+        raw = base.model_dump(mode="python")
+        raw["model"].update(
+            {
+                "hidden_dim": 32,
+                "num_heads": 4,
+                "num_kv_heads": 2,
+                "num_layers": 2,
+                "ffn_dim": 64,
+                "layers": [
+                    {
+                        "blocks": [1],
+                        "ffn": {
+                            "kind": "ultramem_v2",
+                            "params": {
+                                "num_heads": 2,
+                                "num_subkeys": 8,
+                                "key_dim": 8,
+                                "value_dim": 32,
+                                "top_m": 2,
+                                "top_k": 2,
+                                "tucker_rank": 2,
+                                "operator_mode": "fast_weight",
+                                "operator_rank": 4,
+                                "abstain_gate": True,
+                            },
+                        },
+                    }
+                ],
+                "subspace_bus": {"enabled": True, "memory_fraction": 0.25},
+                "trunk_loop": {"num_loops": 2, "local_window_size": 8},
+                "pointer_head": {
+                    "enabled": True,
+                    "proj_dim": 16,
+                    "max_window": 16,
+                    "query_block_size": 16,
+                },
+                "memory": "ngram",
+                "memory_table_size": 127,
+                "memory_dim": 16,
+                "memory_ngram_size": 3,
+                "memory_ngram_orders": (2, 3),
+                "memory_hash_heads": 1,
+                "memory_table_sizes": (127, 131),
+                "memory_storage": "tiered_nvme",
+                "memory_nvme_dir": nvme_dir,
+                "memory_hot_cache_gib": 0.01,
+                "memory_io_mode": "madvise",
+            }
+        )
+        raw["runtime"].update(
+            {
+                "secondary_device_indices": (0,),
+                "parallel": {"mode": "zero2"},
+            }
+        )
+        raw["training"].update(
+            {
+                "micro_batch_size": 1,
+                "gradient_accumulation": 2,
+                "max_steps": 4,
+                "max_tokens": 1024,
+                "gradient_routing": {"enabled": True, "mode": "online_ngram"},
+            }
+        )
+        raw["evaluation"].update(
+            {
+                "every_steps": 2,
+                "grmc": {
+                    "enabled": True,
+                    "probe_interval": 2,
+                    "seq_len": 16,
+                    "batch_size": 1,
+                    "gsnr_sketch_dim": 64,
+                    "gsnr_microbatches": 2,
+                },
+            }
+        )
+        raw["optimizer"]["warmup_steps"] = 1
+        raw["checkpoint"]["every_steps"] = 2
+        raw["logging"]["paper_ledger"] = {
+            "enabled": True,
+            "experiment_id": "sharded-zero2-e2e",
+            "ledger_root": ledger_root,
+            "ablation_tier": "A4_darkmatter_full",
+        }
+        cfg = RunConfig.model_validate(raw)
+
+        run1 = train(cfg, run_id="sharded-seg1", stop_after_step=2)
+        ckpt_dir = next(
+            (cfg.logging.root_dir / run1 / "checkpoints").glob("step_00000002_*")
+        )
+        slot_pt = (
+            cfg.logging.root_dir / run1 / "telemetry" / "grmc_slot_tracker_00000002.pt"
+        )
+        assert slot_pt.is_file()
+
+        cfg_resumed = cfg.model_copy(
+            update={
+                "model": cfg.model.model_copy(
+                    update={"memory_nvme_dir": tmp_path / "work" / "tiered_engram_r2"}
+                ),
+            }
+        )
+        run2 = train(cfg_resumed, resume=ckpt_dir, run_id="sharded-seg2")
+        dash = read_dashboard_snapshot(cfg.logging.root_dir, (run2,))
+        logged_names = {str(m["name"]) for m in dash.metrics}
+        assert "grmc/ssi" in logged_names
+        assert "grmc/pkm_abstain_rate" in logged_names
+        assert "grmc/gsnr_pkm" in logged_names
+        assert "grmc/eta_bypass" in logged_names
+
+        stitched = load_experiment_runs(
+            "sharded-zero2-e2e", ledger_root=ledger_root, stitch_resumed=True
+        )
+        assert len(stitched) == 1
+        assert stitched[0].manifest.completed_steps == 4

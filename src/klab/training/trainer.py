@@ -1714,11 +1714,11 @@ def _train_impl(
             grmc_runner.attach_slot_observers(engine.model)
             grmc_runner.notify_step(initial_step)
             if continuation == "RESUMED" and source_run is not None:
-                grmc_runner.restore_state(
+                engine.restore_grmc_state(
                     source_run
                     / "telemetry"
                     / f"grmc_slot_tracker_{initial_step:08d}.pt",
-                    engine.model,
+                    grmc_runner,
                 )
 
         store.create_run(
@@ -2177,9 +2177,9 @@ def _train_impl(
                 and isinstance(engine, PyTorchEngine)
                 and engine.model is not None
             ):
-                grmc_runner.save_state(
+                engine.save_grmc_state(
                     run / "telemetry" / f"grmc_slot_tracker_{step:08d}.pt",
-                    engine.model,
+                    grmc_runner,
                 )
             if spot_policy is not None:
                 check_spot_capacity(spot_policy, run)
@@ -3056,8 +3056,8 @@ def _train_impl(
                         engine, PyTorchEngine
                     ):
                         assert engine.model is not None
-                        probe_snap = grmc_runner.evaluate(
-                            engine.model, step=step, tokens_seen=tokens
+                        probe_snap = engine.evaluate_grmc(
+                            grmc_runner, step=step, tokens_seen=tokens
                         )
                         probe_metrics = probe_snap.to_scalar_metrics()
                         latest_step_metrics = {**latest_step_metrics, **probe_metrics}

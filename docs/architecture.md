@@ -258,8 +258,9 @@ Opt-in PyTorch mechanisms for memory compartmentalization and active-FLOP reuse:
   regularizes `g_abstain -> 0` on structural tokens.
 - **Readout bottleneck bypasses (`model.pointer_head`, `model.jepa_head`):**
   Context Pointer-Copy (`CPLM`) interpolates vocabulary probabilities with causal
-  copy attention over context tokens, and Latent Multi-Step JEPA predicts detached
-  RMS-normalized hidden states `t+1..t+K` prior to `output.weight`.
+  copy attention over context tokens tiled in `query_block_size` query blocks, and
+  Latent Multi-Step JEPA predicts detached RMS-normalized hidden states `t+1..t+K`
+  prior to `output.weight`.
 
 ## Explore a mechanism before training
 

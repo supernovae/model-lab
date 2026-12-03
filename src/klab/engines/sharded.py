@@ -429,6 +429,30 @@ class ShardedRank:
                 compiled_output_head_loss=compiled_output_head_loss,
                 sharded=True,
             )
+        self._grmc_slot_tracker: Any = None
+        self._grmc_step = 0
+        self._grmc_suppress_slot = False
+        if (
+            self.rank > 0
+            and config.evaluation.grmc is not None
+            and config.evaluation.grmc.enabled
+        ):
+            from klab.grmc.memory_health import PKMSlotHealthTracker
+
+            tracker = PKMSlotHealthTracker(
+                window_steps=config.evaluation.grmc.dead_slot_window_steps
+            )
+            self._grmc_slot_tracker = tracker
+            for _, pool in sparse_row_adagrad_pools(self.model):
+                pool._slot_observer = (  # type: ignore[attr-defined]
+                    lambda topk_ids, p=pool: (
+                        None
+                        if self._grmc_suppress_slot
+                        else tracker.record_slot_ids(
+                            p, topk_ids, max(1, self._grmc_step)
+                        )
+                    )
+                )
 
     def release(self) -> None:
         """Free parameters a mode keeps gathered between collectives."""
@@ -708,6 +732,7 @@ class ShardedRank:
         prefetch_bundles: list[dict[str, PortPrefetchBundle]] | None = None,
     ) -> dict[str, Any]:
         """Run this rank's microbatches, then clip and apply the update."""
+        self._grmc_step = max(1, int(update_index))
         if self._whole_param_zero:
             return self._update_whole_param_zero(
                 pairs,
@@ -825,6 +850,107 @@ class ShardedRank:
             )
         finally:
             self.release()
+
+    def evaluate_grmc(
+        self,
+        algo_batch: tuple[torch.Tensor, torch.Tensor],
+        fact_batch: tuple[torch.Tensor, torch.Tensor],
+        *,
+        step: int,
+        tokens_seen: int,
+        seq_len: int,
+        slot_tracker: Any = None,
+        prefetch_bundles: dict[str, dict[str, PortPrefetchBundle]] | None = None,
+    ) -> Any:
+        from klab.engines.pytorch import precision_context
+        from klab.grmc.runner import run_grmc_probe_batches
+
+        assert self.config.evaluation.grmc is not None
+        tracker = slot_tracker if slot_tracker is not None else self._grmc_slot_tracker
+        self._grmc_step = max(1, int(step))
+        self._grmc_suppress_slot = True
+        try:
+            with precision_context(self.config, self.device):
+                return run_grmc_probe_batches(
+                    self.model,
+                    self.config.evaluation.grmc,
+                    algo_batch,
+                    fact_batch,
+                    step=step,
+                    tokens_seen=tokens_seen,
+                    seq_len=seq_len,
+                    slot_tracker=tracker,
+                    prefetch_bundles=prefetch_bundles,
+                    device=self.device,
+                )
+        finally:
+            self._grmc_suppress_slot = False
+            self.optimizer.zero_grad(set_to_none=True)
+            zero_sparse_row_adagrad(self.model)
+            self.release()
+            synchronize(self.device)
+
+    def gather_grmc_slot_state(self, slot_tracker: Any = None) -> dict[str, Any]:
+        """Gather per-shard PKM slot-tracker arrays onto Rank 0 in canonical layout."""
+        tracker = slot_tracker if slot_tracker is not None else self._grmc_slot_tracker
+        gathered: dict[str, Any] = {}
+        if tracker is None:
+            return gathered
+        for name, pool in sparse_row_adagrad_pools(self.model):
+            counts_local, last_local = tracker._ensure_pool(pool, device=self.device)
+            padded_c = torch.zeros(
+                pool.rows_per_rank, dtype=torch.int64, device=self.device
+            )
+            padded_l = torch.zeros(
+                pool.rows_per_rank, dtype=torch.int32, device=self.device
+            )
+            valid = min(pool.local_valid_rows, max(0, counts_local.numel() - 1))
+            if valid > 0:
+                padded_c[:valid].copy_(counts_local[1 : 1 + valid])
+                padded_l[:valid].copy_(last_local[1 : 1 + valid])
+            recv_c = torch.empty(
+                self.world_size * pool.rows_per_rank,
+                dtype=torch.int64,
+                device=self.device,
+            )
+            recv_l = torch.empty(
+                self.world_size * pool.rows_per_rank,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            dist.all_gather_into_tensor(recv_c, padded_c)
+            dist.all_gather_into_tensor(recv_l, padded_l)
+            if self.rank == 0:
+                full_c = torch.zeros((1 + pool.total_slots,), dtype=torch.int64)
+                full_l = torch.zeros((1 + pool.total_slots,), dtype=torch.int32)
+                full_c[1:].copy_(recv_c[: pool.total_slots].detach().cpu())
+                full_l[1:].copy_(recv_l[: pool.total_slots].detach().cpu())
+                gathered[name] = {
+                    "counts": full_c,
+                    "last_step": full_l,
+                    "last_decay_step": int(tracker._last_decay_step.get(id(pool), 0)),
+                }
+        return gathered
+
+    def restore_grmc_slot_state(
+        self,
+        shard_state: dict[str, dict[str, Any]],
+        current_step: int,
+        slot_tracker: Any = None,
+    ) -> None:
+        """Restore per-shard PKM slot-tracker arrays on this rank."""
+        self._grmc_step = max(0, int(current_step))
+        tracker = slot_tracker if slot_tracker is not None else self._grmc_slot_tracker
+        if tracker is None:
+            return
+        unpacked: dict[str, dict[str, Any]] = {}
+        for name, entry in shard_state.items():
+            unpacked[name] = {
+                "counts": _unpack_tensor(entry["counts"]),
+                "last_step": _unpack_tensor(entry["last_step"]),
+                "last_decay_step": int(entry.get("last_decay_step", 0)),
+            }
+        tracker.restore_state(sparse_row_adagrad_pools(self.model), unpacked)
 
     def gather_weights(self) -> dict[str, torch.Tensor]:
         """Whole tensors by name, on rank 0 only; every rank must call."""
@@ -1155,6 +1281,26 @@ def _shard_worker_main(
                     else None
                 )
                 worker.evaluate(message[1], prefetch_bundles=eval_bundles)
+            elif command == "grmc_probe":
+                p_algo_in, p_algo_tgt, p_fact_in, p_fact_tgt = message[1]
+                step_i, tokens_i, seq_len_i, packed_keys, packed_list = message[2]
+                probe_bundles: dict[str, dict[str, PortPrefetchBundle]] | None = None
+                if packed_keys is not None and packed_list is not None:
+                    unpacked_list = _unpack_prefetch_bundles(packed_list)
+                    assert unpacked_list is not None
+                    probe_bundles = dict(zip(packed_keys, unpacked_list, strict=True))
+                worker.evaluate_grmc(
+                    (_unpack_tensor(p_algo_in), _unpack_tensor(p_algo_tgt)),
+                    (_unpack_tensor(p_fact_in), _unpack_tensor(p_fact_tgt)),
+                    step=step_i,
+                    tokens_seen=tokens_i,
+                    seq_len=seq_len_i,
+                    prefetch_bundles=probe_bundles,
+                )
+            elif command == "grmc_save":
+                worker.gather_grmc_slot_state()
+            elif command == "grmc_restore":
+                worker.restore_grmc_slot_state(message[1], message[2])
             elif command == "weights":
                 worker.gather_weights()
             elif command == "optimizer":
@@ -1463,6 +1609,130 @@ class ShardGroup:
             [(held, packed_eval_bundles)] * len(self.replicas),
         )
         return result
+
+    def evaluate_grmc(
+        self,
+        grmc_runner: Any,
+        *,
+        step: int,
+        tokens_seen: int,
+    ) -> Any:
+        """Run GRMC telemetry probes across all sharded ranks in lockstep."""
+        from klab.grmc.runner import build_grmc_prefetch_bundles
+
+        assert self.rank is not None
+        grmc_runner.notify_step(step)
+        algo_in_cpu = grmc_runner.algo_batch[0].detach().cpu()
+        algo_tgt_cpu = grmc_runner.algo_batch[1].detach().cpu()
+        fact_in_cpu = grmc_runner.fact_batch[0].detach().cpu()
+        fact_tgt_cpu = grmc_runner.fact_batch[1].detach().cpu()
+
+        tiered_store = tiered_nvme_store_of(self.rank.model)
+        local_bundles: dict[str, dict[str, PortPrefetchBundle]] | None = None
+        packed_keys: list[str] | None = None
+        packed_list: Any = None
+        if tiered_store is not None:
+            local_bundles = build_grmc_prefetch_bundles(
+                self.rank.model,
+                tiered_store,
+                grmc_runner.config,
+                (algo_in_cpu, algo_tgt_cpu),
+                (fact_in_cpu, fact_tgt_cpu),
+            )
+            packed_keys = list(local_bundles.keys())
+            packed_list = _pack_prefetch_bundles(
+                [local_bundles[k] for k in packed_keys]
+            )
+
+        packed_batches = (
+            _pack_tensor(algo_in_cpu),
+            _pack_tensor(algo_tgt_cpu),
+            _pack_tensor(fact_in_cpu),
+            _pack_tensor(fact_tgt_cpu),
+        )
+        meta = (
+            int(step),
+            int(tokens_seen),
+            int(grmc_runner.seq_len),
+            packed_keys,
+            packed_list,
+        )
+        grmc_runner._suppress_slot_observer = True
+        try:
+            snap, _ = self.run(
+                "grmc_probe",
+                lambda: self.rank.evaluate_grmc(
+                    (algo_in_cpu, algo_tgt_cpu),
+                    (fact_in_cpu, fact_tgt_cpu),
+                    step=step,
+                    tokens_seen=tokens_seen,
+                    seq_len=grmc_runner.seq_len,
+                    slot_tracker=grmc_runner.slot_tracker,
+                    prefetch_bundles=local_bundles,
+                ),
+                [(packed_batches, meta)] * len(self.replicas),
+            )
+            return snap
+        finally:
+            grmc_runner._suppress_slot_observer = False
+
+    def gather_grmc_slot_state(self, grmc_runner: Any) -> dict[str, Any]:
+        assert self.rank is not None
+        gathered, _ = self.run(
+            "grmc_save",
+            lambda: self.rank.gather_grmc_slot_state(grmc_runner.slot_tracker),
+        )
+        return gathered
+
+    def restore_grmc_slot_state(
+        self,
+        pools_state: dict[str, Any],
+        current_step: int,
+        grmc_runner: Any,
+    ) -> None:
+        assert self.rank is not None
+        pools = dict(sparse_row_adagrad_pools(self.rank.model))
+        per_rank_payloads: list[dict[str, dict[str, Any]]] = [
+            {} for _ in range(self.world_size)
+        ]
+        for name, pool in pools.items():
+            entry = pools_state.get(name)
+            if not isinstance(entry, dict):
+                continue
+            saved_c = entry.get("counts")
+            saved_l = entry.get("last_step")
+            decay = int(entry.get("last_decay_step", 0))
+            if not isinstance(saved_c, torch.Tensor) or not isinstance(
+                saved_l, torch.Tensor
+            ):
+                continue
+            for r in range(self.world_size):
+                start = r * pool.rows_per_rank
+                end = min(pool.total_slots, start + pool.rows_per_rank)
+                local_rows = max(1, end - start)
+                rc = torch.zeros((1 + local_rows,), dtype=torch.int64)
+                rl = torch.zeros((1 + local_rows,), dtype=torch.int32)
+                if end > start and saved_c.numel() == 1 + pool.total_slots:
+                    rc[1 : 1 + (end - start)].copy_(saved_c[1 + start : 1 + end])
+                    rl[1 : 1 + (end - start)].copy_(saved_l[1 + start : 1 + end])
+                elif r == 0 and saved_c.numel() == 1 + local_rows:
+                    rc.copy_(saved_c)
+                    rl.copy_(saved_l)
+                per_rank_payloads[r][name] = {
+                    "counts": rc if r == 0 else _pack_tensor(rc),
+                    "last_step": rl if r == 0 else _pack_tensor(rl),
+                    "last_decay_step": decay,
+                }
+        self.run(
+            "grmc_restore",
+            lambda: self.rank.restore_grmc_slot_state(
+                per_rank_payloads[0], current_step, grmc_runner.slot_tracker
+            ),
+            [
+                (per_rank_payloads[r], int(current_step))
+                for r in range(1, self.world_size)
+            ],
+        )
 
     def weights(self) -> dict[str, torch.Tensor]:
         assert self.rank is not None
