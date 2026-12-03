@@ -103,10 +103,10 @@ class UltraMemV2Params(BaseModel):
         if (
             self.operator_mode == "fast_weight"
             and self.value_dim is not None
-            and self.value_dim < 2 * self.operator_rank
+            and self.value_dim < 4 * self.operator_rank
         ):
             raise ValueError(
-                "ultramem_v2 fast_weight mode requires value_dim >= 2 * operator_rank"
+                "ultramem_v2 fast_weight mode requires value_dim >= 4 * operator_rank (operator_code_dim >= 2)"
             )
         for field_name in ("sparse_lr_multiplier", "adagrad_eps", "adagrad_init"):
             if not math.isfinite(getattr(self, field_name)):

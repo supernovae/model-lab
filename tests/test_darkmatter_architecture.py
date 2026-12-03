@@ -247,6 +247,20 @@ def test_darkmatter_inventory_parity_subspace_bus_and_fast_weight_ablations(
     )
     model.zero_grad(set_to_none=True)
 
+    # Degenerate c_dim == 1 (value_dim < 4 * operator_rank) is refused so unit-RMS
+    # code normalization never collapses retrieved codes to +/-1 signs
+    bad_explicit = _darkmatter_d64_dict(tmp_path)
+    bad_explicit["model"]["layers"][0]["ffn"]["params"]["value_dim"] = 8  # 8 < 4 * 4
+    with pytest.raises(ValueError, match="operator_code_dim >= 2"):
+        RunConfig.model_validate(bad_explicit)
+    bad_implicit = _darkmatter_d64_dict(tmp_path)
+    bad_implicit["model"]["layers"][0]["ffn"]["params"].pop("value_dim")
+    bad_implicit["model"]["layers"][0]["ffn"]["params"]["value_ratio"] = (
+        8  # 64 // 8 = 8 < 16
+    )
+    with pytest.raises(ValueError, match="operator_code_dim >= 2"):
+        RunConfig.model_validate(bad_implicit)
+
     # Activate non-zero fast-weight op_u_proj and Engram output to test memory ablations
     with torch.no_grad():
         pkm = model.blocks[1].ffn

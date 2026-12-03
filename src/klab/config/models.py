@@ -617,12 +617,21 @@ class ModelConfig(StrictModel):
             from klab.ultramem_v2 import UltraMemV2Params
 
             um_params = UltraMemV2Params.model_validate(layer_model.ffn_params)
+            resolved_dv = um_params.resolved_value_dim(layer_model.hidden_dim)
+            if (
+                um_params.operator_mode == "fast_weight"
+                and resolved_dv < 4 * um_params.operator_rank
+            ):
+                raise ValueError(
+                    "ultramem_v2 fast_weight mode requires resolved value_dim >= 4 * operator_rank "
+                    "(operator_code_dim >= 2)"
+                )
             group = um_params.shared_pool_group
             if group is None:
                 continue
             shape = (
                 um_params.total_slots,
-                um_params.resolved_value_dim(layer_model.hidden_dim),
+                resolved_dv,
             )
             existing = shared_ultramem.get(group)
             if existing is not None and existing != shape:

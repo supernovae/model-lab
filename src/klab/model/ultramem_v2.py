@@ -1535,7 +1535,6 @@ class UltraMemV2FFN(nn.Module):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.ffn_dim = ffn_dim
-        self.rms_norm_eps = float(rms_norm_eps)
         self.params = params
         self.num_heads = params.num_heads
         self.key_dim = params.key_dim
@@ -1552,10 +1551,10 @@ class UltraMemV2FFN(nn.Module):
         self.num_loops = max(1, int(num_loops))
         if (
             self.operator_mode == "fast_weight"
-            and self.value_dim < 2 * self.operator_rank
+            and self.value_dim < 4 * self.operator_rank
         ):
             raise ValueError(
-                "ultramem_v2 fast_weight mode requires resolved value_dim >= 2 * operator_rank"
+                "ultramem_v2 fast_weight mode requires resolved value_dim >= 4 * operator_rank (operator_code_dim >= 2)"
             )
 
         # Dense SwiGLU branch (parameter names match klab.model.ffn.SwiGLU).
@@ -1717,7 +1716,7 @@ class UltraMemV2FFN(nn.Module):
             observer(all_ids if isinstance(all_ids, Tensor) else topk_ids)
 
     def normalize_fast_weight_codes(self, codes: Tensor) -> Tensor:
-        """Unit-RMS normalize retrieved ``(u_codes, v_codes)`` along ``c_dim``.
+        """Unit-RMS normalize retrieved ``(u_codes, v_codes)`` along ``c_dim >= 2``.
 
         Averaging ``num_heads * top_k`` independent ``N(0, 0.02)`` rows shrinks
         ``pkm_out`` RMS to ``0.02 / sqrt(num_heads * top_k)``; parameter-free
@@ -1725,10 +1724,11 @@ class UltraMemV2FFN(nn.Module):
         and opening ``op_u_proj`` / ``g_abstain`` gradients ``O(1)`` while
         ``op_u_proj = 0`` preserves exact Gate-Zero output at step 0.
         """
-        # Compute in fp32 with 1e-12 floor because retrieved code variance starts
-        # around (0.02 / sqrt(H * top_k))^2 ~ 6e-6..1.2e-5, where 1e-6 would damp RMS.
-        inv_rms = torch.rsqrt(codes.float().square().mean(dim=-1, keepdim=True) + 1e-12)
-        return (codes.float() * inv_rms).to(dtype=codes.dtype)
+        # Compute via fused rms_norm in fp32 with 1e-12 floor because retrieved code
+        # variance starts around (0.02 / sqrt(H * top_k))^2 ~ 6e-6..1.2e-5.
+        return functional.rms_norm(codes.float(), (codes.shape[-1],), eps=1e-12).to(
+            dtype=codes.dtype
+        )
 
     def metric_tensors(self) -> dict[str, Tensor]:
         return {} if self._last_metrics is None else dict(self._last_metrics)
