@@ -241,16 +241,18 @@ Opt-in PyTorch mechanisms for memory compartmentalization and active-FLOP reuse:
 
 - **Subspace-partitioned residual bus (`model.subspace_bus`):** splits `hidden_dim`
   into `d_work` (default 75%) and `d_mem` (default 25%) with Gate-Zero cross-bus
-  mixers (`mem_to_work`, `work_to_mem` initialized to zero) so sparse memory writes
-  do not overwrite procedural attention states early in training.
+  mixers (scalar `tanh` gates initialized to zero; `mem_to_work` and `work_to_mem`
+  weights use standard initialization so gates receive opening gradients) so sparse
+  memory writes do not overwrite procedural attention states early in training.
 - **Shared-KV looped trunk (`model.trunk_loop`):** executes each decoder block
   `num_loops` times (`R=1` default, `R=3..4` looped); Pass 1 caches full-context
   K/V states while Passes `2..R` attend over Pass-1's shared KV plus a fresh
   `local_window_size` sliding window using pass-specific query/norm parameters.
 - **Rank-`r` PKM fast-weight operators (`ffn: ultramem_v2`, `operator_mode: fast_weight`):**
-  synthesizes input-dependent low-rank operator factors `(U, V)` and scalar abstain
-  gate `g_abstain` from retrieved PKM rows, contracting strictly as
-  `(B, S, D) -> (B, S, r) -> (B, S, D)` without materializing `(B, S, D, D)`.
+  synthesizes unit-RMS normalized low-rank operator factors `(U, V)` (`value_dim >= 4 * operator_rank`,
+  so `operator_code_dim >= 2`) and scalar abstain gate `g_abstain` from retrieved
+  PKM rows, contracting strictly as `(B, S, D) -> (B, S, r) -> (B, S, D)` without
+  materializing `(B, S, D, D)`.
 - **Gradient-routed memory compartmentalization (`training.gradient_routing`):**
   scales dense MLP vs sparse PKM/Engram backward gradients per token from a 1-byte
   `uint8` surprise sidecar built in `<DIR>.routing/` with

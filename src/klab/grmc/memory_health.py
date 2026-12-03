@@ -478,8 +478,10 @@ def measure_memory_health(
                             r = m.operator_rank
                             c_dim = m.operator_code_dim
                             inner = m.operator_inner_dim
-                            codes = pkm_out[..., : 2 * inner].view(
-                                bsz, seq_len, 2, r, c_dim
+                            codes = m.normalize_fast_weight_codes(
+                                pkm_out[..., : 2 * inner].view(
+                                    bsz, seq_len, 2, r, c_dim
+                                )
                             )
                             u_codes, v_codes = codes[:, :, 0], codes[:, :, 1]
                             h_v = m.op_v_proj(x).view(bsz, seq_len, r, c_dim)

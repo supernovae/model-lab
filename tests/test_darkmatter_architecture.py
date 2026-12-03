@@ -221,20 +221,45 @@ def test_darkmatter_inventory_parity_subspace_bus_and_fast_weight_ablations(
     model.zero_grad(set_to_none=True)
 
     # Verify g_abstain starts at exact neutral sigmoid(0.0) = 0.5 (weight=0, bias=0)
-    # so U (op_u_proj, initialized to 0) receives healthy non-zero step-0 gradients
+    # and retrieved (u_codes, v_codes) are unit-RMS normalized so U (op_u_proj=0)
+    # preserves exact Gate-Zero at step 0 while receiving O(1) opening gradients
     pkm0 = model.blocks[1].ffn
     assert pkm0.abstain_proj is not None and pkm0.abstain_bias is not None
     assert float(pkm0.abstain_proj.weight.abs().max().item()) == 0.0
     assert float(pkm0.abstain_bias.abs().max().item()) == 0.0
-    x_pkm = torch.randn(2, 8, 64)
+    gen = torch.Generator().manual_seed(42)
+    x_pkm = torch.randn(2, 8, 64, generator=gen)
+    raw_codes = torch.randn(2, 8, 2, 4, 4, generator=gen) * 0.0035
+    norm_codes = pkm0.normalize_fast_weight_codes(raw_codes)
+    code_rms = norm_codes.pow(2).mean(dim=-1).sqrt()
+    assert torch.allclose(code_rms, torch.ones_like(code_rms), atol=1e-2)
+    with torch.no_grad():
+        swiglu_only = pkm0.down(
+            torch.nn.functional.silu(pkm0.gate(x_pkm)) * pkm0.up(x_pkm)
+        )
+        assert torch.equal(pkm0(x_pkm), swiglu_only)
     out_pkm = pkm0(x_pkm)
-    out_pkm.pow(2).sum().backward()
+    out_pkm.sum().backward()
     assert (
         pkm0.op_u_proj is not None
         and pkm0.op_u_proj.weight.grad is not None
-        and float(pkm0.op_u_proj.weight.grad.abs().max().item()) > 0.0
+        and float(pkm0.op_u_proj.weight.grad.abs().max().item()) > 0.05
     )
     model.zero_grad(set_to_none=True)
+
+    # Degenerate c_dim == 1 (value_dim < 4 * operator_rank) is refused so unit-RMS
+    # code normalization never collapses retrieved codes to +/-1 signs
+    bad_explicit = _darkmatter_d64_dict(tmp_path)
+    bad_explicit["model"]["layers"][0]["ffn"]["params"]["value_dim"] = 8  # 8 < 4 * 4
+    with pytest.raises(ValueError, match="operator_code_dim >= 2"):
+        RunConfig.model_validate(bad_explicit)
+    bad_implicit = _darkmatter_d64_dict(tmp_path)
+    bad_implicit["model"]["layers"][0]["ffn"]["params"].pop("value_dim")
+    bad_implicit["model"]["layers"][0]["ffn"]["params"]["value_ratio"] = (
+        8  # 64 // 8 = 8 < 16
+    )
+    with pytest.raises(ValueError, match="operator_code_dim >= 2"):
+        RunConfig.model_validate(bad_implicit)
 
     # Activate non-zero fast-weight op_u_proj and Engram output to test memory ablations
     with torch.no_grad():
