@@ -1535,6 +1535,7 @@ class UltraMemV2FFN(nn.Module):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.ffn_dim = ffn_dim
+        self.rms_norm_eps = float(rms_norm_eps)
         self.params = params
         self.num_heads = params.num_heads
         self.key_dim = params.key_dim
@@ -1715,6 +1716,20 @@ class UltraMemV2FFN(nn.Module):
         if self.training and callable(observer):
             observer(all_ids if isinstance(all_ids, Tensor) else topk_ids)
 
+    def normalize_fast_weight_codes(self, codes: Tensor) -> Tensor:
+        """Unit-RMS normalize retrieved ``(u_codes, v_codes)`` along ``c_dim``.
+
+        Averaging ``num_heads * top_k`` independent ``N(0, 0.02)`` rows shrinks
+        ``pkm_out`` RMS to ``0.02 / sqrt(num_heads * top_k)``; parameter-free
+        unit-RMS normalization keeps the bilinear ``v_codes * u_codes`` contraction
+        and opening ``op_u_proj`` / ``g_abstain`` gradients ``O(1)`` while
+        ``op_u_proj = 0`` preserves exact Gate-Zero output at step 0.
+        """
+        # Compute in fp32 with 1e-12 floor because retrieved code variance starts
+        # around (0.02 / sqrt(H * top_k))^2 ~ 6e-6..1.2e-5, where 1e-6 would damp RMS.
+        inv_rms = torch.rsqrt(codes.float().square().mean(dim=-1, keepdim=True) + 1e-12)
+        return (codes.float() * inv_rms).to(dtype=codes.dtype)
+
     def metric_tensors(self) -> dict[str, Tensor]:
         return {} if self._last_metrics is None else dict(self._last_metrics)
 
@@ -1797,7 +1812,9 @@ class UltraMemV2FFN(nn.Module):
             r = self.operator_rank
             c_dim = self.operator_code_dim
             inner = self.operator_inner_dim
-            codes = pkm_out[..., : 2 * inner].view(bsz, seq_len, 2, r, c_dim)
+            codes = self.normalize_fast_weight_codes(
+                pkm_out[..., : 2 * inner].view(bsz, seq_len, 2, r, c_dim)
+            )
             u_codes = codes[:, :, 0]
             v_codes = codes[:, :, 1]
             # Strict associative contraction: (B, S, D) -> (B, S, r) -> (B, S, D)
