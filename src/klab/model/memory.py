@@ -45,20 +45,26 @@ def _diagnostics(
     position_mask: Tensor | None = None,
 ) -> MemoryDiagnostics:
     if position_mask is not None:
-        # Document-scoped occupancy; additive across microbatch boundaries.
-        # Bincount weights exclude padding without dynamic-sized indexing.
+        # Sort within each document, with out-of-range IDs marking padding.
+        # Unlike a histogram, the working shape depends on tokens, not table size.
         weights = position_mask.to(torch.float32)
-        offsets = (
-            torch.arange(addresses.shape[0], device=addresses.device)[:, None]
-            * table_size
-        )
-        counts = torch.bincount(
-            (addresses + offsets).flatten(),
-            weights=weights.flatten(),
-            minlength=addresses.shape[0] * table_size,
-        ).reshape(addresses.shape[0], table_size)
+        if addresses.shape[1]:
+            ordered = (
+                torch.where(position_mask, addresses, table_size).sort(dim=-1).values
+            )
+            valid = ordered < table_size
+            starts = valid & F.pad(
+                ordered[:, 1:] != ordered[:, :-1], (1, 0), value=True
+            )
+            positions = torch.arange(addresses.shape[1], device=addresses.device)
+            last_start = torch.where(starts, positions, 0).cummax(dim=-1).values
+            per_row_unique = starts.sum(dim=-1)
+            per_row_max = torch.where(valid, positions - last_start + 1, 0).amax(dim=-1)
+        else:
+            per_row_unique = addresses.new_zeros(addresses.shape[0], dtype=torch.long)
+            per_row_max = per_row_unique
         lookups = weights.sum()
-        unique = (counts > 0).sum()
+        unique = per_row_unique.sum()
         collisions = lookups - unique
         denominator = lookups.clamp_min(1)
         lengths = weights.sum(-1)
@@ -69,11 +75,9 @@ def _diagnostics(
             collision_count=collisions.detach(),
             bucket_reuse_rate=(collisions / denominator).detach(),
             table_utilization=(
-                ((counts > 0).sum(-1) * lengths).sum() / denominator / table_size
+                (per_row_unique * lengths).sum() / denominator / table_size
             ).detach(),
-            maximum_address_fraction=(
-                counts.max(-1).values.sum() / denominator
-            ).detach(),
+            maximum_address_fraction=(per_row_max.sum() / denominator).detach(),
             gate_mean=((gate.squeeze(-1) * weights).sum() / denominator).detach(),
             value_norm=((values.norm(dim=-1) * weights).sum() / denominator).detach(),
             hidden_norm=((hidden.norm(dim=-1) * weights).sum() / denominator).detach(),
