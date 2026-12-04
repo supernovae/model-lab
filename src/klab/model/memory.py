@@ -52,11 +52,23 @@ def _diagnostics(
             torch.arange(addresses.shape[0], device=addresses.device)[:, None]
             * table_size
         )
-        counts = torch.bincount(
-            (addresses + offsets).flatten(),
-            weights=weights.flatten(),
-            minlength=addresses.shape[0] * table_size,
-        ).reshape(addresses.shape[0], table_size)
+        if (
+            addresses.device.type == "cuda"
+            and torch.are_deterministic_algorithms_enabled()
+        ):
+            # Weighted GPU bincount uses a nondeterministic reduction. This
+            # boolean mask needs integer counts only. Discard the padding bin.
+            bins = addresses.shape[0] * table_size
+            indices = torch.where(position_mask, addresses + offsets, bins)
+            counts = torch.bincount(indices.flatten(), minlength=bins + 1)[
+                :bins
+            ].reshape(addresses.shape[0], table_size)
+        else:
+            counts = torch.bincount(
+                (addresses + offsets).flatten(),
+                weights=weights.flatten(),
+                minlength=addresses.shape[0] * table_size,
+            ).reshape(addresses.shape[0], table_size)
         lookups = weights.sum()
         unique = (counts > 0).sum()
         collisions = lookups - unique
