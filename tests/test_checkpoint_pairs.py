@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from test_training import config
+
+from klab.cli.main import main
+from klab.evaluation.answers import read_answers
+from klab.evaluation.checkpoint_pairs import compare_answers
+from klab.evaluation.inference import load_run, write_inference_result
+from klab.lab_records import is_sealed
+from klab.training.trainer import train
+
+
+@pytest.fixture(scope="module")
+def evidence(tmp_path_factory):
+    root = tmp_path_factory.mktemp("answer-pairs")
+    orig = config(root)
+    cfg = orig.model_copy(
+        update={
+            "training": orig.training.model_copy(update={"max_steps": 1}),
+            "optimizer": orig.optimizer.model_copy(update={"warmup_steps": 0}),
+        }
+    )
+    for name in ("a", "b"):
+        train(cfg, run_id=name)
+    panel = root / "panel.json"
+    panel.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "name": "paired",
+                "capability_panel": True,
+                "max_new_tokens": 4,
+                "items": [
+                    {
+                        "id": "i1",
+                        "category": "knowledge.recall",
+                        "prompt": "Answer 1",
+                        "kind": "integer",
+                        "accepted": ["1"],
+                    },
+                    {
+                        "id": "i2",
+                        "category": "knowledge.recall",
+                        "prompt": "Answer 2",
+                        "kind": "integer",
+                        "accepted": ["2"],
+                    },
+                ],
+            }
+        )
+    )
+    _, digest = read_answers(panel)
+    refs = {}
+    for run_name, second in (("a", "9"), ("b", "2")):
+        loaded = load_run(run_name, cfg.logging.root_dir)
+        result = {
+            "source": "standalone_answers",
+            "identity": loaded.identity,
+            "answers": {
+                "sha256": digest,
+                "split": "development",
+                "protocol": "greedy_first_line_v1",
+                "max_new_tokens": 4,
+                "evaluation_mode": "weights_only_answer",
+                "lexical_engram": "not_configured",
+                "items": [
+                    {
+                        "id": f"i{n}",
+                        "category": "knowledge.recall",
+                        "kind": "integer",
+                        "accepted": [str(n)],
+                        "response": x,
+                        "finish_reason": "stop",
+                        "normalized_answer": x,
+                        "correct": str(n) == x,
+                    }
+                    for n, x in enumerate(("1", second), start=1)
+                ],
+            },
+        }
+        path = write_inference_result(loaded.run, "answers", result)
+        refs[run_name] = {
+            "run_id": run_name,
+            "checkpoint": Path(loaded.identity["checkpoint_relative_path"]).name,
+            "checkpoint_sha256": loaded.identity["checkpoint_sha256"],
+            "result_sha256": path.stem.removeprefix("answers-"),
+            "seed": cfg.seed,
+        }
+    declaration = {
+        "schema_version": 1,
+        "panel_sha256": digest,
+        "baseline": {
+            "name": "baseline",
+            "lexical_engram": "not_configured",
+            "receipts": [refs["a"]],
+        },
+        "candidate": {
+            "name": "candidate",
+            "lexical_engram": "not_configured",
+            "receipts": [refs["b"]],
+        },
+        "minimum_delta": 0.1,
+    }
+    return declaration, panel, cfg.logging.root_dir
+
+
+def test_answer_pairs_cli(evidence, tmp_path, monkeypatch, capsys):
+    declaration, panel, runs = evidence
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps(declaration))
+    out = tmp_path / "out.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "klab",
+            "answer-pairs",
+            str(spec),
+            "--panel",
+            str(panel),
+            "--runs-dir",
+            str(runs),
+            "--output",
+            str(out),
+        ],
+    )
+    capsys.readouterr()
+    main()
+    body = json.loads(out.read_text())
+    assert json.loads(capsys.readouterr().out) == body
+    assert is_sealed(body)
+    assert [row["correct"] for row in body["rows"]] == [1, 2]
+    assert body["rows"][1]["engram_telemetry"]["available"] is False
+    assert body["summary"]["overall"]["candidate_minus_baseline"] == 0.5
+    assert body["summary"]["overall"]["item_bootstrap_95"] == [0.0, 1.0]
+    assert not body["summary"]["overall"]["lower_bound_meets_threshold"]
+
+
+@pytest.mark.parametrize("field", ["checkpoint", "panel", "mode", "receipt", "claim"])
+def test_answer_pairs_rejects_mismatches(evidence, tmp_path, field):
+    given, panel, runs = evidence
+    declaration = json.loads(json.dumps(given))
+    spec = tmp_path / "spec.json"
+    candidate = declaration["candidate"]["receipts"][0]
+    if field == "checkpoint":
+        candidate["checkpoint_sha256"] = "0" * 64
+    elif field == "panel":
+        # A separate valid panel with different bytes does not bind the claims.
+        changed = tmp_path / "panel.json"
+        changed.write_bytes(panel.read_bytes() + b"\n")
+        panel = changed
+    elif field == "receipt":
+        # A real result digest copied from the other arm cannot be substituted.
+        candidate["result_sha256"] = declaration["baseline"]["receipts"][0][
+            "result_sha256"
+        ]
+        orig = runs / "a" / "evaluations" / f"answers-{candidate['result_sha256']}.json"
+        (runs / "b" / "evaluations" / orig.name).write_bytes(orig.read_bytes())
+    else:
+        directory = runs / "b" / "evaluations"
+        orig = directory / f"answers-{candidate['result_sha256']}.json"
+        result = json.loads(orig.read_text())
+        if field == "mode":
+            result["answers"]["evaluation_mode"] = "tool_assisted_answer"
+        else:
+            result["answers"]["items"][0]["correct"] = False
+        path = write_inference_result(runs / "b", "answers", result)
+        candidate["result_sha256"] = path.stem.removeprefix("answers-")
+    spec.write_text(json.dumps(declaration))
+    with pytest.raises(
+        ValueError,
+        match="digest differs|pinned development|panel, protocol|does not bind|credit differs",
+    ):
+        compare_answers(spec, panel, runs)
+
+
+def test_engram_observer_separates_repeat_collision_and_cache():
+    from types import SimpleNamespace
+
+    import torch
+
+    from klab.model.engram_observation import EngramObservation
+
+    memory = SimpleNamespace(
+        port_key="memory", table_sizes=(11,), ngram_orders=(2,), hash_heads=1
+    )
+    observer = EngramObservation()
+    key_now = torch.tensor([[3, 3, 4, 8]])
+    key_before = torch.tensor([[1, 1, 2, 0]])
+    address = torch.tensor([[5, 5, 5, 9]])
+    gate = torch.full((1, 4, 2), 0.25)
+    observer.record(
+        memory,
+        [key_now, key_before],
+        [address],
+        gate,
+        torch.tensor([[True, True, True, False]]),
+    )
+    report = observer.report("enabled")
+    assert report["lookup_calls"] == 1
+    assert report["gate_mean"] == 0.25
+    stream = report["streams"][0]
+    assert stream["lookup_positions"] == 3
+    assert stream["distinct_keys_per_call_sum"] == 2
+    assert stream["repeated_keys_per_call_sum"] == 1
+    assert stream["address_collision_excess_per_call_sum"] == 1
+    assert stream["occupied_rows_per_call_sum"] == 1
+    assert report["tiered_cache"]["available"] is False
+
+
+def test_engram_observer_counts_actual_full_and_incremental_calls():
+    import torch
+
+    from klab.model.engram_observation import EngramObservation, observe_engram
+    from klab.model.memory import TokenNgramMemory
+
+    memory = TokenNgramMemory(32, 31, 2, 4, table_sizes=(31,), vocab_size=64)
+    tokens = torch.tensor([[1, 2, 2, 2]])
+    hidden = torch.randn(1, 4, 32)
+    reference = memory(hidden, tokens)
+    observer = EngramObservation()
+    with observe_engram(observer):
+        assert torch.equal(reference, memory(hidden, tokens))
+        appended, _ = memory.forward_last(hidden[:, -1:], tokens)
+        assert torch.allclose(reference[:, -1:], appended)
+    report = observer.report("enabled")
+    assert report["lookup_calls"] == 2
+    assert report["streams"][0]["lookup_positions"] == 5
+    observer = EngramObservation()
+    with observe_engram(observer):
+        pass
+    report = observer.report("bypassed")
+    assert report["lookup_calls"] == 0
+    assert report["gate_mean"] is None

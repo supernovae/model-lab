@@ -102,8 +102,34 @@ def _accuracy(correct: int, items: int) -> dict:
 
 
 def score_answers(
-    loaded: InferenceRun, panel: AnswerPanel, digest: str, *, engram_off: bool = False
+    loaded: InferenceRun,
+    panel: AnswerPanel,
+    digest: str,
+    *,
+    engram_off: bool = False,
+    engram_telemetry: bool = False,
 ) -> dict:
+    if engram_telemetry:
+        if not panel.capability_panel:
+            raise ValueError("Engram telemetry requires a capability answer panel")
+        from klab.model.engram_nvme import tiered_nvme_store_of
+        from klab.model.engram_observation import EngramObservation, observe_engram
+        from klab.model.transformer import DenseLM
+
+        if isinstance(loaded.model, DenseLM) and loaded.config.model.memory == "ngram":
+            observer = EngramObservation(tiered_nvme_store_of(loaded.model))
+            with observe_engram(observer):
+                report = score_answers(loaded, panel, digest, engram_off=engram_off)
+            report["answers"]["engram_telemetry"] = observer.report(
+                report["answers"]["lexical_engram"]
+            )
+        else:
+            report = score_answers(loaded, panel, digest, engram_off=engram_off)
+            report["answers"]["engram_telemetry"] = {
+                "available": False,
+                "reason": "checkpoint has no PyTorch lexical Engram observer",
+            }
+        return report
     if engram_off:
         from klab.model.transformer import DenseLM
 
