@@ -149,7 +149,14 @@ Value tables are stored in `bf16` and partitioned evenly across devices
 memory parallelism under `zero1`, `zero2`, and `fsdp`, communicating only
 compact `[B, T, value_dim]` activations and updating active rows locally with
 sparse row-wise Adagrad (`row_sum_sq` in FP32 + deterministic `bf16` stochastic
-rounding, 0 dense gradient or Adam/Muon moment bytes). Each block logs
+rounding, 0 dense gradient or Adam/Muon moment bytes). When gradients
+accumulate in host FP16 on CUDA/ROCm or XPU, two bounded pinned staging buffers
+let the CPU gather the next chunk while the device processes the current chunk.
+Each transfer carries FP16 gradients and int64 row indices; the device widens
+gradients to FP32 for Adagrad. Staging requests up to 64 MiB of pinned
+memory per active pool per rank; the allocator may round requests up and
+cache released blocks. The update falls back to synchronous copies if
+pinning is unavailable. Each block logs
 `ultramem_v2/layer_N/{active_row_fraction,top1_slot_share,key_entropy,gate_rms}`.
 
 ## Multi-token prediction (MTP)
