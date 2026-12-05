@@ -1917,3 +1917,498 @@ def test_ordinary_fetch_reads_records_by_position(tmp_path, monkeypatch):
         assert (tmp_path / "positional" / name).read_bytes() == (
             baseline / name
         ).read_bytes()
+
+
+def test_capability_intervals_plan_train_replay_and_resume(tmp_path, monkeypatch):
+
+    import sys
+
+    from lab_fixtures import write_smoke_inputs
+
+    from klab.canonical import canonical_digest
+    from klab.cli.main import main
+    from klab.config.loading import load_tokenizer_config
+    from klab.config.models import RunConfig
+    from klab.corpus import capability_sampler
+    from klab.data.tokenizer import load_tokenizer
+    from klab.training.checkpoints import CheckpointManager
+    from klab.training.trainer import train
+
+    decl, inventory, release = _fixture(tmp_path, monkeypatch, actual_content=True)
+    release_docs = release / "documents.jsonl"
+    documents = [json.loads(line) for line in release_docs.read_bytes().splitlines()]
+    families = [json.loads(line) for line in inventory.read_bytes().splitlines()]
+    for i, (doc, family) in enumerate(zip(documents, families, strict=True)):
+        doc["text"] = (f"Record {i}: instructions and evidence. " * 64).strip()
+        doc["content_sha256"] = hashlib.sha256(doc["text"].encode()).hexdigest()
+        family["content_sha256"] = doc["content_sha256"]
+    for path, table in ((release_docs, documents), (inventory, families)):
+        path.write_bytes(b"".join(canonical_json(row) + b"\n" for row in table))
+    validation = release / "lm/validation.jsonl"
+    validation.write_text(json.dumps({"text": "A held line. " * 30}) + "\n")
+
+    boot_dir = tmp_path / "boot"
+    boot_dir.mkdir()
+    boot = load_config(write_smoke_inputs(boot_dir, max_steps=2))
+    fit = load_tokenizer_config(boot_dir / "tokenizer.yaml")
+    tokenizer = load_tokenizer(boot.tokenizer.path)
+    tokenizer_sha = sha256_file(boot.tokenizer.path)
+    fit = SimpleNamespace(
+        output_dir=fit.output_dir,
+        vocab_size=fit.vocab_size,
+        dataset=fit.dataset.model_copy(
+            update={
+                "corpus_export_path": tmp_path / "rights-fixture",
+                "license": "local research fixture",
+                "corpus_release_path": release,
+                "validation_path": validation,
+                "validation_max_documents": 1,
+                "validation_max_tokens": 512,
+            }
+        ),
+    )
+    monkeypatch.setattr(mixture, "_tokenizer", lambda *_: (tokenizer, tokenizer_sha))
+    monkeypatch.setattr(mixture, "load_tokenizer_config", lambda *_: fit)
+    raw_mixture = yaml.safe_load(decl.read_bytes())
+    raw_mixture["tokenizer_config"] = str(boot_dir / "tokenizer.yaml")
+    raw_mixture["target_quotas"] = {
+        name: count * 4 for name, count in raw_mixture["target_quotas"].items()
+    }
+    decl.write_text(yaml.safe_dump(raw_mixture))
+
+    boot_id = train(boot, run_id="parent")
+    boot_checkpoint = next(
+        (boot.logging.root_dir / boot_id / "checkpoints").glob("step_00000002_*")
+    )
+
+    def run_command(**kwargs):
+        mode = kwargs["interval_command"]
+        command = [
+            "klab",
+            "--work-dir",
+            str(tmp_path),
+            "corpus",
+            "capability-interval",
+            mode,
+        ]
+        if mode == "plan":
+            command += [str(kwargs["declaration"]), "--output", str(kwargs["output"])]
+            if kwargs.get("replay") is not None:
+                command += ["--replay", str(kwargs["replay"])]
+        else:
+            command += [
+                str(kwargs["plan_dir"]),
+                "--checkpoint",
+                str(kwargs["checkpoint"]),
+            ]
+        monkeypatch.setattr(sys, "argv", command)
+        main()
+
+    def generation(run_id, step):
+        return next(
+            (tmp_path / "runs" / run_id / "checkpoints").glob(f"step_{step:08d}_*")
+        )
+
+    def training_config(plan, *, ordinary_declaration=None):
+        output = plan if ordinary_declaration is not None else plan / "mixture"
+        receipt = json.loads((output / "receipt.json").read_bytes())
+        raw = boot.model_dump(mode="json")
+        raw["dataset"].update(
+            source="local_token_mixture",
+            revision=receipt["release_id"],
+            license=fit.dataset.license,
+            train_path=str(output / "train.tokens.ids"),
+            train_max_documents=receipt["records"],
+            train_max_tokens=sum(receipt["actual_target_tokens"].values()),
+            validation_path=str(validation),
+            validation_max_documents=fit.dataset.validation_max_documents,
+            validation_max_tokens=fit.dataset.validation_max_tokens,
+            mixture_declaration_path=str(ordinary_declaration or plan / "mixture.json"),
+            mixture_output_path=str(output),
+        )
+        raw["training"].update(max_steps=2, max_tokens=64, micro_batch_size=1)
+        raw["checkpoint"]["every_steps"] = 1
+        raw["logging"]["root_dir"] = str(tmp_path / "runs")
+        return RunConfig.model_validate(raw)
+
+    base = tmp_path / "base"
+    with verification_settings(**verification_options(tmp_path)):
+        mixture.materialize_mixture(decl, base)
+
+        spec = tmp_path / "controller.json"
+        first = tmp_path / "first"
+        case = {
+            "schema_version": 1,
+            "mode": "static",
+            "mixture_declaration": str(decl),
+            "mixture_output": str(base),
+            "checkpoint": str(boot_checkpoint),
+            "checkpoint_sha256": json.loads(
+                (boot_checkpoint / "manifest.json").read_bytes()
+            )["sha256"],
+            "seed": 43,
+            "updates": 2,
+            "sequence_length": 32,
+            "micro_batch_size": 1,
+            "gradient_accumulation": 1,
+            "replay_targets": {"general": 8, "explanatory": 8, "incident": 8},
+            "exploration_targets": 40,
+            "exploration_chunk": 4,
+            "static_weights": {"general": 5, "explanatory": 3, "incident": 2},
+        }
+
+        def write_spec():
+            spec.write_bytes(canonical_json(case))
+
+        write_spec()
+        run_command(
+            interval_command="plan", declaration=spec, output=first, replay=None
+        )
+        authority = "waive: tiny deterministic controller fixture"
+        baseline = training_config(base, ordinary_declaration=decl)
+        train(
+            baseline,
+            promote=boot_checkpoint,
+            run_id="plain-parent",
+            preflight=authority,
+        )
+        plain = generation("plain-parent", 2)
+        refusal_spec = {
+            **case,
+            "checkpoint": str(plain),
+            "checkpoint_sha256": json.loads((plain / "manifest.json").read_bytes())[
+                "sha256"
+            ],
+        }
+        spec.write_bytes(canonical_json(refusal_spec))
+        with pytest.raises(ValueError, match="already trained on this Corpus release"):
+            capability_sampler.plan_interval(spec, tmp_path / "same-base")
+        alternative_declaration = tmp_path / "alternate-base.yaml"
+        alternative_declaration.write_text(
+            yaml.safe_dump(
+                {
+                    **raw_mixture,
+                    "seed": raw_mixture["seed"] + 1,
+                }
+            )
+        )
+        alternative_base = tmp_path / "alternative-base"
+        mixture.materialize_mixture(alternative_declaration, alternative_base)
+        spec.write_bytes(
+            canonical_json(
+                {
+                    **refusal_spec,
+                    "mixture_declaration": str(alternative_declaration),
+                    "mixture_output": str(alternative_base),
+                }
+            )
+        )
+        with pytest.raises(ValueError, match="already trained on this Corpus release"):
+            capability_sampler.plan_interval(spec, tmp_path / "equivalent-release")
+        write_spec()
+        first_config = training_config(first)
+        train(
+            first_config, promote=boot_checkpoint, run_id="first", preflight=authority
+        )
+        first_ckpt = generation("first", 2)
+        first_result = capability_sampler.record_consumption(first, first_ckpt)
+        assert first_result["actual_supervised_targets"] == 64
+        case["checkpoint"] = str(first_ckpt)
+        case["checkpoint_sha256"] = json.loads(
+            (first_ckpt / "manifest.json").read_bytes()
+        )["sha256"]
+
+        write_spec()
+        with pytest.raises(ValueError, match="requires pinned prior consumption"):
+            capability_sampler.plan_interval(spec, tmp_path / "missing-prior")
+        first_consumption = first / "consumption.json"
+        case["prior_consumption"] = {
+            "path": str(first_consumption),
+            "sha256": sha256_file(first_consumption),
+        }
+        write_spec()
+        # Same seed/quotas would have selected the same physical prefix without
+        # prior exclusion. Check real materialized records, not controller counters.
+        next_static = tmp_path / "next-static"
+        capability_sampler.plan_interval(spec, next_static)
+
+        def positions(plan):
+            rows = (plan / "mixture" / "train.records.jsonl").read_text().splitlines()
+            return {
+                (r["content_sha256"], i)
+                for r in map(json.loads, rows)
+                for i in range(
+                    r["content_token_start"],
+                    r["content_token_end"] + 1 - r.get("synthetic_boundary_eos", False),
+                )
+            }
+
+        assert len(positions(first)) == len(positions(next_static)) == 61
+        assert not positions(first) & positions(next_static)
+        assert {doc for doc, _ in positions(first)} & {
+            doc for doc, _ in positions(next_static)
+        }, "fixture must exercise partial-document continuation"
+
+        saved_budget = case["replay_targets"].copy()
+        case["replay_targets"]["general"] = 1920
+        # A whole update budget compatible with the exact changed floor.
+        case["updates"], case["exploration_targets"] = 62, 48
+        write_spec()
+        with pytest.raises(
+            ValueError, match="1920 required, 1893 fresh targets available"
+        ):
+            capability_sampler.plan_interval(spec, tmp_path / "exhausted")
+        case["replay_targets"] = saved_budget
+        case["updates"], case["exploration_targets"] = 2, 40
+        write_spec()
+
+        with pytest.raises(ValueError, match="overlap immutable inputs"):
+            capability_sampler.plan_interval(spec, first / "nested")
+        alias = tmp_path / "output-alias"
+        alias.symlink_to(tmp_path / "nowhere", target_is_directory=True)
+        with pytest.raises(ValueError, match="symlinks"):
+            capability_sampler.plan_interval(spec, alias)
+
+        prior_digest = case["prior_consumption"]["sha256"]
+        case["prior_consumption"]["sha256"] = "0" * 64
+        write_spec()
+        with pytest.raises(ValueError, match="digest differs"):
+            capability_sampler.plan_interval(spec, tmp_path / "bad-prior")
+        case["prior_consumption"]["sha256"] = prior_digest
+        original = (first / "consumed-prefixes.jsonl").read_bytes()
+        (first / "consumed-prefixes.jsonl").write_bytes(original + b" ")
+        write_spec()
+        with pytest.raises(ValueError):
+            capability_sampler.plan_interval(spec, tmp_path / "bad-ranges")
+        (first / "consumed-prefixes.jsonl").write_bytes(original)
+
+        proof = tmp_path / "development.json"
+        answers = {
+            "source": "standalone_answers",
+            "identity": {
+                "checkpoint_sha256": case["checkpoint_sha256"],
+                "tokenizer_sha256": tokenizer_sha,
+            },
+            "answers": {
+                "sha256": "e" * 64,
+                "split": "development",
+                "evaluation_mode": "weights_only_answer",
+                "capabilities": {
+                    s: {"items": 5, "accuracy": v}
+                    for s, v in zip(
+                        sorted(case["replay_targets"]), (0.0, 1.0, 1.0), strict=True
+                    )
+                },
+            },
+        }
+        proof.write_bytes(canonical_json(answers))
+        case.update(
+            mode="development_gap",
+            capability_for_stratum={s: s for s in case["replay_targets"]},
+            evidence={
+                "development": {"path": str(proof), "sha256": sha256_file(proof)}
+            },
+        )
+        write_spec()
+        second = tmp_path / "second"
+        decision = capability_sampler.plan_interval(spec, second)
+        assert {row["stratum"] for row in decision["choices"]} == {"explanatory"}
+        with pytest.raises(ValueError, match="digest differs"):
+            proof.write_bytes(canonical_json({**answers, "source": "tampered"}))
+            capability_sampler.plan_interval(
+                spec, tmp_path / "invalid", replay=second / "decision.json"
+            )
+        answers["answers"]["split"] = "final"
+        proof.write_bytes(canonical_json(answers))
+        case["evidence"]["development"]["sha256"] = sha256_file(proof)
+        write_spec()
+        with pytest.raises(ValueError, match="only native weights-only development"):
+            capability_sampler.plan_interval(spec, tmp_path / "final")
+        answers["answers"]["split"] = "development"
+        proof.write_bytes(canonical_json(answers))
+        case["evidence"]["development"]["sha256"] = sha256_file(proof)
+        write_spec()
+
+        replay = tmp_path / "replayed"
+        run_command(
+            interval_command="plan",
+            declaration=spec,
+            output=replay,
+            replay=second / "decision.json",
+        )
+        assert (second / "decision.json").read_bytes() == (
+            replay / "decision.json"
+        ).read_bytes()
+        second_cfg, replay_cfg = map(training_config, (second, replay))
+        train(second_cfg, promote=first_ckpt, run_id="second", preflight=authority)
+        train(
+            replay_cfg,
+            promote=first_ckpt,
+            run_id="stopped",
+            preflight=authority,
+            stop_after_step=1,
+        )
+        train(
+            replay_cfg,
+            resume=generation("stopped", 1),
+            run_id="resumed",
+            preflight=authority,
+        )
+        run_command(
+            interval_command="consumed",
+            plan_dir=replay,
+            checkpoint=generation("resumed", 2),
+        )
+        uninterrupted = capability_sampler.record_consumption(
+            second, generation("second", 2)
+        )
+        resumed = json.loads((replay / "consumption.json").read_bytes())
+        assert not positions(second) & positions(first)
+        assert positions(second) == positions(replay)
+        assert (
+            uninterrupted["prior_consumption_sha256"]
+            == first_result["consumption_sha256"]
+        )
+        assert uninterrupted["cumulative_supervised_targets"] == 128
+        assert (
+            sum(uninterrupted["cumulative_unique_targets_by_stratum"].values()) == 122
+        )
+        assert uninterrupted["cumulative_synthetic_boundary_targets"] == 6
+        assert uninterrupted["actual_repeated_targets"] == 0
+        assert uninterrupted["cumulative_repeated_targets"] == 0
+        third_spec = tmp_path / "third-controller.json"
+        third = tmp_path / "third"
+        second_consumption = second / "consumption.json"
+        third_spec.write_bytes(
+            canonical_json(
+                {
+                    **case,
+                    "mode": "static",
+                    "evidence": {},
+                    "capability_for_stratum": {},
+                    "checkpoint": str(generation("second", 2)),
+                    "checkpoint_sha256": uninterrupted["checkpoint_sha256"],
+                    "prior_consumption": {
+                        "path": str(second_consumption),
+                        "sha256": sha256_file(second_consumption),
+                    },
+                }
+            )
+        )
+        capability_sampler.plan_interval(third_spec, third)
+        assert not positions(third) & (positions(first) | positions(second))
+        for field in (
+            "actual_supervised_targets",
+            "actual_updates",
+            "actual_targets_by_stratum",
+            "consumed_prefixes_sha256",
+            "cumulative_repeated_targets",
+            "cumulative_supervised_targets",
+        ):
+            assert resumed[field] == uninterrupted[field]
+        for run_id in ("second", "resumed"):
+            manager = CheckpointManager(tmp_path / "runs" / run_id)
+            snapshot = manager.load(generation(run_id, 2))
+            if run_id == "second":
+                expected = snapshot.model
+            else:
+                import torch
+
+                assert all(
+                    torch.equal(value, snapshot.model[key])
+                    for key, value in expected.items()
+                )
+        case["seed"] += 1
+        write_spec()
+        with pytest.raises(ValueError, match="exact controller replay refused"):
+            capability_sampler.plan_interval(
+                spec, tmp_path / "seed-changed", replay=second / "decision.json"
+            )
+
+        case["seed"] -= 1
+        case.update(mode="static", capability_for_stratum={}, evidence={})
+        write_spec()
+        static_output = tmp_path / "static-matched"
+        capability_sampler.plan_interval(spec, static_output)
+        case.update(mode="random")
+        write_spec()
+        random_output = tmp_path / "random"
+        random_result = capability_sampler.plan_interval(spec, random_output)
+        assert random_result["supervised_targets"] == decision["supervised_targets"]
+        assert random_result["optimizer_updates"] == decision["optimizer_updates"]
+        assert random_result["choices"][0]["probabilities"] == dict.fromkeys(
+            case["replay_targets"], "1/3"
+        )
+        capability_sampler.plan_interval(
+            spec, tmp_path / "random-replay", replay=random_output / "decision.json"
+        )
+
+        evidence = {}
+        pins = {}
+        for index, stratum in enumerate(sorted(case["replay_targets"])):
+            path = tmp_path / f"gradient-{stratum}.json"
+            report = {
+                "source": "heldout_panel_gradient_alignment",
+                "status": "complete",
+                "evidence_complete": True,
+                "identity": answers["identity"],
+                "cosine": 1 if index == 0 else -1,
+                "panels": {},
+            }
+            for scope, name in (
+                ("left", stratum),
+                ("right", "anchored-capability-dev"),
+            ):
+                protocol = {
+                    "name": name,
+                    "purpose": "development",
+                    "split": "validation",
+                }
+                report["panels"][scope] = {
+                    "protocol": protocol,
+                    "protocol_sha256": canonical_digest(protocol),
+                    "valid_targets": 32,
+                }
+            path.write_bytes(canonical_json(report))
+            evidence[stratum] = {"path": str(path), "sha256": sha256_file(path)}
+            pins[stratum] = report["panels"]["left"]["protocol_sha256"]
+        case.update(mode="gradient", evidence=evidence, gradient_panel_for_stratum=pins)
+        write_spec()
+        gradient_output = tmp_path / "gradient"
+        gradient = capability_sampler.plan_interval(spec, gradient_output)
+        assert {row["stratum"] for row in gradient["choices"]} == {"explanatory"}
+        assert gradient["supervised_targets"] == decision["supervised_targets"]
+        assert gradient["optimizer_updates"] == decision["optimizer_updates"]
+        for label, output in (
+            ("static-matched", static_output),
+            ("random-matched", random_output),
+            ("gradient-matched", gradient_output),
+        ):
+            train(
+                training_config(output),
+                promote=first_ckpt,
+                run_id=label,
+                preflight=authority,
+            )
+            committed = capability_sampler.record_consumption(
+                output, generation(label, 2)
+            )
+            assert committed["actual_updates"] == uninterrupted["actual_updates"] == 2
+            assert (
+                committed["actual_supervised_targets"]
+                == uninterrupted["actual_supervised_targets"]
+                == 64
+            )
+            assert sum(committed["actual_targets_by_source"].values()) == 64
+
+        path = Path(evidence["general"]["path"])
+        report = json.loads(path.read_bytes())
+        report["panels"]["right"]["protocol"]["purpose"] = "final"
+        report["panels"]["right"]["protocol_sha256"] = canonical_digest(
+            report["panels"]["right"]["protocol"]
+        )
+        path.write_bytes(canonical_json(report))
+        evidence["general"]["sha256"] = sha256_file(path)
+        write_spec()
+        with pytest.raises(ValueError, match="only scoped development gradient"):
+            capability_sampler.plan_interval(spec, tmp_path / "final-gradient")

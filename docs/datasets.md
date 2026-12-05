@@ -430,6 +430,9 @@ true` they record retained line spans, removed spans with reasons and document
 structure, and drop metadata-only front matter from language-model views while
 keeping it in the release.
 
+Replayable checkpoint-scoped sampling is documented in
+[Capability-directed Corpus intervals](capability-sampling.md).
+
 ## Hugging Face credentials
 
 Lab uses your Hugging Face login for dataset streams, snapshots, corpus
