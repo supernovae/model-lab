@@ -1288,3 +1288,125 @@ def test_ultramem_v2_shared_pool_streaming_host_fp16_flush_parity(
     record_device_memory_fraction("cuda", 0, 0.50)
     budget_half = _device_dense_grad_budget_bytes(SimpleNamespace(type="cuda", index=0))
     assert budget_half == int(16 * (1024**3) * 0.50) - 2 * (1024**3)
+
+
+def test_host_sparse_pinned_staging_reuses_only_finished_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the staging and Adagrad path without needing an accelerator."""
+    from types import SimpleNamespace
+
+    from klab.model import ultramem_v2 as um
+    from klab.model.ultramem_v2 import UltraMemV2ValuePool
+
+    timeline: list[str] = []
+    pending_copies: list[tuple[torch.Tensor, torch.Tensor]] = []
+    copy_types: list[torch.dtype] = []
+    allocated: list[tuple[torch.Size, torch.dtype]] = []
+    empty = torch.empty
+    to = torch.Tensor.to
+
+    def emulate_pinned_empty(*args, **kwargs):
+        pinned = kwargs.pop("pin_memory", False)
+        out = empty(*args, **kwargs)
+        if pinned:
+            allocated.append((out.shape, out.dtype))
+        return out
+
+    def emulate_nonblocking_to(value, *args, **kwargs):
+        if kwargs.get("non_blocking"):
+            # CPU computation needs a snapshot now, but maintain the live DMA
+            # source and check that it stays identical until the event wait.
+            snap = value.clone()
+            pending_copies.append((value, snap))
+            copy_types.append(value.dtype)
+            timeline.append("copy")
+            return snap
+        return to(value, *args, **kwargs)
+
+    class Event:
+        def __init__(self):
+            self.copies: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+        def record(self, stream):
+            assert stream is backend
+            assert not self.copies
+            assert len(pending_copies) == 2
+            self.copies[:], pending_copies[:] = pending_copies, []
+            timeline.append("record")
+
+        def synchronize(self):
+            assert all(torch.equal(src, want) for src, want in self.copies)
+            self.copies.clear()
+            timeline.append("wait")
+
+    backend = SimpleNamespace(Event=Event, current_stream=lambda dev: backend)
+    monkeypatch.setattr(torch, "empty", emulate_pinned_empty)
+    monkeypatch.setattr(torch.Tensor, "to", emulate_nonblocking_to)
+
+    staged = UltraMemV2ValuePool(17, 4)
+    ref = UltraMemV2ValuePool(17, 4)
+    staged.reset_parameters(seed=17)
+    ref.reset_parameters(seed=17)
+    staged._host_step_staging = um._PinnedHostSparseStaging(
+        torch.device("cpu"), 3, 4, backend
+    )
+    ref._host_step_staging = False
+
+    def set_host_grad(pool, grad):
+        pool._host_grad_fp16 = grad.clone()
+        pool._host_grad_touched = torch.ones(grad.shape[0], dtype=torch.bool)
+        pool._host_grad_dirty = True
+        pool._host_finite_checked = True
+
+    dense = torch.arange(1, 69, dtype=torch.float16).reshape(17, 4)
+    dense[3:6] = 0  # skip one chunk entirely
+    dense[8] = 0  # compact a partial chunk
+    for update in (1, 2):
+        grad = dense * update
+        for pool in (staged, ref):
+            set_host_grad(pool, grad)
+            assert pool.step_sparse_adagrad(0.001, update, 11, 7)
+            assert torch.count_nonzero(pool._host_grad_fp16) == 0
+            assert pool._host_grad_touched is not None
+            assert not bool(pool._host_grad_touched.any())
+        assert torch.equal(staged.values, ref.values)
+        assert torch.equal(staged.row_sum_sq, ref.row_sum_sq)
+        assert not bool(staged.values[0].any())
+
+    # Five eligible chunks each run; the first two submit before host waits.
+    assert timeline[:6] == ["copy", "copy", "record"] * 2
+    assert timeline.count("wait") == 8
+    assert copy_types == [torch.int64, torch.float16] * 10
+    assert (
+        allocated
+        == [
+            (torch.Size([3]), torch.int64),
+            (torch.Size([3, 4]), torch.float16),
+        ]
+        * 2
+    )
+    staged._release_sparse_grad_buffers()
+    assert timeline.count("wait") == 10
+    assert staged._host_step_staging is None
+
+
+def test_host_sparse_staging_falls_back_if_pinning_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from klab.model.ultramem_v2 import _host_sparse_staging
+
+    empty = torch.empty
+    attempted = []
+
+    def reject_pin(*args, **kwargs):
+        if kwargs.get("pin_memory"):
+            attempted.append(True)
+            raise RuntimeError("test pinning unavailable")
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", reject_pin)
+    assert _host_sparse_staging(torch.device("cpu"), 64, 32) is None
+    assert not attempted
+    assert _host_sparse_staging(torch.device("xpu"), 64, 32) is None
+    assert attempted == [True]

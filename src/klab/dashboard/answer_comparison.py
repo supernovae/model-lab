@@ -31,18 +31,24 @@ def answer_comparison_page(root: Path, sources: list[tuple[Path, Path]]) -> None
     summary = report["summary"]
     labels = [name.removeprefix("capability:") for name in summary]
     values = [row["candidate_minus_baseline"] for row in summary.values()]
+    intervals = [row["item_bootstrap_95"] for row in summary.values()]
     errors = [
-        (
-            max(0.0, row["item_bootstrap_95"][1] - value),
-            max(0.0, value - row["item_bootstrap_95"][0]),
-        )
-        for value, row in zip(values, summary.values(), strict=True)
+        (None, None)
+        if interval is None
+        else (max(0.0, interval[1] - value), max(0.0, value - interval[0]))
+        for value, interval in zip(values, intervals, strict=True)
     ]
     figure = go.Figure(
         go.Scatter(
             x=values,
             y=labels,
             mode="markers",
+            customdata=[
+                [row["items"], row["threshold_unavailable_reason"] or "available"]
+                for row in summary.values()
+            ],
+            hovertemplate="%{y}: %{x:.3f}<br>Items: %{customdata[0]}<br>"
+            "Threshold decision: %{customdata[1]}<extra></extra>",
             error_x={
                 "type": "data",
                 "array": [high for high, _ in errors],
