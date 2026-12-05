@@ -324,6 +324,7 @@ def _project(
             declaration_root=declaration_root,
             panel=panel,
             panel_digest=panel_digest,
+            lexical_engram=arm.lexical_engram,
         ),
         "evaluation_runtime": runtime,
         "engram_telemetry": obs.get(

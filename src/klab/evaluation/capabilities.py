@@ -17,3 +17,12 @@ CAPABILITIES = {
 CAPABILITY_IDS = frozenset(
     f"{family}.{skill}" for family, skills in CAPABILITIES.items() for skill in skills
 )
+
+
+def is_weights_only_answer(observation: dict) -> bool:
+    """Accept legacy greedy receipts only if they omit mode and tool evidence."""
+    if "tool_execution" in observation:
+        return False
+    if "evaluation_mode" not in observation:
+        return observation.get("protocol") == "greedy_first_line_v1"
+    return observation["evaluation_mode"] == "weights_only_answer"

@@ -148,7 +148,7 @@ def _tool(value: dict, ref: ModeReceipt):
     return "tool_call_ast_no_execution", metrics
 
 
-def _lookup_answer(value, ref, declaration_root, panel, digest):
+def _lookup_answer(value, ref, declaration_root, panel, digest, lexical_engram):
     from klab.evaluation.answer_tool import lookup_receipt, read_local_lookup
     from klab.evaluation.answers import _normalize
 
@@ -160,7 +160,12 @@ def _lookup_answer(value, ref, declaration_root, panel, digest):
         raise ValueError("tool-assisted answer panel or split mismatch")
     lookup, lookup_digest = read_local_lookup(declaration_root / ref.lookup_path)
     expected = lookup_receipt(lookup, lookup_digest, [item.id for item in panel.items])
-    observation = value.get("answers", {})
+    observation = value.get("answers")
+    if (
+        not isinstance(observation, dict)
+        or observation.get("lexical_engram") != lexical_engram
+    ):
+        raise ValueError("tool-assisted answer Engram condition differs from the arm")
     if (
         lookup_digest != ref.lookup_sha256
         or observation.get("tool_execution") != expected
@@ -211,6 +216,7 @@ def attached_observations(
     declaration_root: Path,
     panel,
     panel_digest: str,
+    lexical_engram: str,
 ) -> list[dict]:
     rows = []
     for ref in refs:
@@ -225,7 +231,7 @@ def attached_observations(
             )
         if ref.kind == "tool_assisted_answer":
             mode, metrics = _lookup_answer(
-                value, ref, declaration_root, panel, panel_digest
+                value, ref, declaration_root, panel, panel_digest, lexical_engram
             )
         else:
             if value.get("suite_sha256") != ref.suite_sha256:

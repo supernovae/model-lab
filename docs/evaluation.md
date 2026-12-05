@@ -550,13 +550,18 @@ integer table with `schema_version: 1`,
 record IDs, and a `records` map from record IDs to integer values. Requests
 must exactly cover the panel. Missing records produce a typed missing result.
 The evaluator executes a deterministic lookup and supplies its result as data
-in the prompt. It does not execute arbitrary programs, call a network
-service, or ask the model to choose a tool.
+in the prompt without adding a separate answer cue. It does not execute
+arbitrary programs, call a network service, or ask the model to choose a tool.
 
 Attach the result under `observations` with
 `kind: "tool_assisted_answer"`, its `result_sha256`, the answer panel digest
 as `suite_sha256`, the `split`, a declaration-relative `lookup_path`, and
 `lookup_sha256` from the saved tool-execution receipt. The comparison
-recomputes the local lookup outputs using the pinned file and verifies answer
-credit under the tool-assisted mode. These metrics are reported separately
-and never substitute for either weights-only arm.
+requires the same lexical Engram condition as the arm. It recomputes the local
+lookup outputs using the pinned file and verifies answer credit under the
+tool-assisted mode. These metrics are reported separately and never
+substitute for either weights-only arm.
+
+Tool-assisted receipts are excluded from weights-only capability curves and
+from adaptive Corpus study inputs. Older greedy answer receipts with no mode
+or tool-execution field remain eligible.

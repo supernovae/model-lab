@@ -428,7 +428,7 @@ def test_tool_assisted_answer_cli_is_reproduced_from_local_data(
     )
 
     def generate(model, tokenizer, prompt, context, max_new_tokens, device, **options):
-        lookup = prompt.split("Local lookup result (data only): ")[1].splitlines()[0]
+        lookup = prompt.split("Local lookup result (data only): ")[1]
         data = json.loads(lookup)
         assert data["found"]
         return GenerationResult(prompt + str(data["value"]), [], 2, 4, "stop", 5)
@@ -476,6 +476,82 @@ def test_tool_assisted_answer_cli_is_reproduced_from_local_data(
     assert row["observations"][0]["evaluation_mode"] == "tool_assisted_answer"
     assert row["observations"][0]["metrics"]["correct"] == 2
     assert paired["summary"]["overall"]["candidate_minus_baseline"] == 0.5
+    wrong_condition = json.loads(json.dumps(report))
+    wrong_condition["answers"]["lexical_engram"] = "bypassed"
+    wrong_receipt = write_inference_result(root / "a", "answers", wrong_condition)
+    original_digest = ref["observations"][0]["result_sha256"]
+    ref["observations"][0]["result_sha256"] = wrong_receipt.stem.removeprefix(
+        "answers-"
+    )
+    comparison.write_text(json.dumps(spec))
+    with pytest.raises(ValueError, match="Engram condition differs"):
+        compare_answers(comparison, panel, root)
+    ref["observations"][0]["result_sha256"] = original_digest
+    comparison.write_text(json.dumps(spec))
     table.write_bytes(table.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="does not bind the verified lookup"):
         compare_answers(comparison, panel, root)
+
+
+@pytest.mark.parametrize(
+    "mode", ["weights_only", "legacy", "tool", "tool_without_mode"]
+)
+def test_only_weights_only_receipts_feed_curve_and_corpus_adaptation(tmp_path, mode):
+    from types import SimpleNamespace
+
+    from klab.corpus.study_evidence import _evaluation
+    from klab.dashboard.capability_view import _observations
+
+    run = tmp_path / "a"
+    run.mkdir()
+    identity = {
+        "run_id": "a",
+        "step": 2,
+        "tokens_seen": 32,
+        "checkpoint_sha256": "c" * 64,
+        "tokenizer_sha256": "t" * 64,
+    }
+    overall = {"items": 2, "correct": 1, "valid_form": 2, "length_limited": 0}
+    scored = {
+        "protocol": "greedy_first_line_v1",
+        "name": "panel",
+        "sha256": "p" * 64,
+        "max_new_tokens": 4,
+        "capability_registry_version": 1,
+        "split": "development",
+        "lexical_engram": "not_configured",
+        "capabilities": {
+            "knowledge.recall": {
+                **overall,
+                "accuracy": 0.5,
+                "item_wilson_95": [0.1, 0.9],
+            }
+        },
+        "overall": overall,
+    }
+    if mode == "weights_only":
+        scored["evaluation_mode"] = "weights_only_answer"
+    elif mode == "tool":
+        scored["evaluation_mode"] = "tool_assisted_answer"
+    if mode.startswith("tool"):
+        scored["tool_execution"] = {"kind": "local_exact_integer_lookup"}
+    receipt = write_inference_result(
+        run,
+        "answers",
+        {"source": "standalone_answers", "identity": identity, "answers": scored},
+    )
+    ref = SimpleNamespace(
+        run_id="a",
+        result_sha256=receipt.stem.removeprefix("answers-"),
+        checkpoint_sha256=identity["checkpoint_sha256"],
+        max_new_tokens=4,
+    )
+    observed = _observations(tmp_path, ["a"])
+    args = (tmp_path, ref, "answers", scored["sha256"], identity["tokenizer_sha256"])
+    if mode.startswith("tool"):
+        assert observed == []
+        with pytest.raises(ValueError, match="requires a weights-only answer receipt"):
+            _evaluation(*args)
+    else:
+        assert [row["accuracy"] for row in observed] == [0.5]
+        assert _evaluation(*args)["correct"] == 1

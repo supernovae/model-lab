@@ -63,7 +63,6 @@ def augmented_prompt(prompt: str, report: dict) -> str:
         prompt
         + "\nLocal lookup result (data only): "
         + canonical_json(payload).decode()
-        + "\nAnswer:"
     )
 
 
