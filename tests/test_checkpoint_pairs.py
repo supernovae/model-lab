@@ -243,9 +243,17 @@ def test_engram_observer_counts_actual_full_and_incremental_calls():
     assert report["gate_mean"] is None
 
 
-@pytest.mark.parametrize("corrupt", [False, True])
+@pytest.mark.parametrize(
+    ("corrupt", "message"),
+    [
+        (None, None),
+        ("wrong_step", "observation does not bind"),
+        ("identity_list", "observation does not bind"),
+        ("metrics_list", "missing policy execution scores"),
+    ],
+)
 def test_checkpoint_pair_keeps_native_tool_and_policy_scores_separate(
-    evidence, tmp_path, corrupt
+    evidence, tmp_path, corrupt, message
 ):
     from klab.canonical import canonical_digest
     from klab.policy_synthesis.study import Suite, summarize
@@ -309,13 +317,17 @@ def test_checkpoint_pair_keeps_native_tool_and_policy_scores_separate(
     ]
     policy = {
         "source": "policy_synthesis_eval",
-        "identity": ({**identity, "step": 0} if corrupt else identity),
+        "identity": {**identity, "step": 0} if corrupt == "wrong_step" else identity,
         "protocol": policy_protocol,
         "suite_sha256": canonical_digest(policy_protocol),
         "collection_sha256": "d" * 64,
         "details": policy_details,
         "metrics": summarize(policy_details, 0),
     }
+    if corrupt == "identity_list":
+        policy["identity"] = []
+    elif corrupt == "metrics_list":
+        policy["metrics"] = []
     policy_path = write_inference_result(run, "policy_synthesis", policy)
     candidate["observations"] = [
         {
@@ -334,8 +346,10 @@ def test_checkpoint_pair_keeps_native_tool_and_policy_scores_separate(
     ]
     doc = tmp_path / "comparison.json"
     doc.write_text(json.dumps(spec))
-    if corrupt:
-        with pytest.raises(ValueError, match="observation does not bind"):
+    if message:
+        with pytest.raises(
+            TypeError if corrupt == "metrics_list" else ValueError, match=message
+        ):
             compare_answers(doc, panel, root)
         return
     report = compare_answers(doc, panel, root)
