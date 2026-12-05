@@ -18,9 +18,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import median
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from klab.canonical import canonical_digest, canonical_json, reject_duplicate_keys
 from klab.config.models import RunConfig
@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from klab.runtime import RuntimeInfo
 
 PAPER_MANIFEST_VERSION = 1
+PaperContinuationKind = Literal["FRESH", "RESUMED", "PROMOTED"]
 
 
 class StackIdentity(BaseModel):
@@ -72,6 +73,10 @@ class PaperRunManifest(BaseModel):
     experiment_id: str
     run_id: str
     parent_run_id: str | None = None
+    # None is used only for pre-anchor ledgers and older API callers.
+    continuation_kind: PaperContinuationKind | None = None
+    resume_from_step: int | None = Field(default=None, ge=0)
+    resume_from_tokens: int | None = Field(default=None, ge=0)
     run_name: str
     ablation_tier: str | None = None
     created_at: str
@@ -86,6 +91,23 @@ class PaperRunManifest(BaseModel):
     sustained_tokens_per_sec: float | None = None
     completed_steps: int = 0
     completed_tokens: int = 0
+
+    @model_validator(mode="after")
+    def verify_resume_anchor(self) -> PaperRunManifest:
+        if self.continuation_kind == "RESUMED":
+            if (
+                self.parent_run_id is None
+                or self.resume_from_step is None
+                or self.resume_from_tokens is None
+            ):
+                raise ValueError(
+                    "a resumed paper run requires its parent and checkpoint coordinates"
+                )
+        elif self.resume_from_step is not None or self.resume_from_tokens is not None:
+            raise ValueError(
+                "resume coordinates are only valid for a resumed paper run"
+            )
+        return self
 
 
 @dataclass(frozen=True)
@@ -240,6 +262,9 @@ class PaperLedgerWriter:
         run_id: str,
         config: RunConfig,
         parent_run_id: str | None = None,
+        continuation_kind: PaperContinuationKind | None = None,
+        resume_from_step: int | None = None,
+        resume_from_tokens: int | None = None,
         runtime_info: RuntimeInfo | None = None,
         iso_flops: IsoFlopProfile | None = None,
         repo_dir: Path | None = None,
@@ -259,13 +284,16 @@ class PaperLedgerWriter:
         self.iso_flops = iso_flops or compute_iso_flop_profile(config)
         self._tps_samples: list[float] = []
         self._rows: list[dict[str, Any]] = []
-        self._last_step = 0
-        self._last_tokens = 0
+        self._last_step = resume_from_step or 0
+        self._last_tokens = resume_from_tokens or 0
 
         self._manifest = PaperRunManifest(
             experiment_id=ledger_cfg.experiment_id,
             run_id=run_id,
             parent_run_id=parent_run_id,
+            continuation_kind=continuation_kind,
+            resume_from_step=resume_from_step,
+            resume_from_tokens=resume_from_tokens,
             run_name=config.name,
             ablation_tier=ledger_cfg.ablation_tier,
             created_at=datetime.now(UTC).isoformat(),
@@ -276,6 +304,8 @@ class PaperLedgerWriter:
             config=cfg_dump,
             stack=detect_stack_identity(config, runtime_info),
             iso_flops=self.iso_flops,
+            completed_steps=self._last_step,
+            completed_tokens=self._last_tokens,
         )
         self.manifest_sha256 = _write_sealed_manifest(
             self.manifest_path, self._manifest
@@ -395,10 +425,18 @@ class PaperLedgerWriter:
 def _stitch_resumed_runs(runs: list[LoadedLedgerRun]) -> list[LoadedLedgerRun]:
     """Join ``parent_run_id`` continuation chains into unified trajectories."""
     by_id = {r.manifest.run_id: r for r in runs}
-    superseded: set[str] = {
-        r.manifest.parent_run_id
-        for r in runs
-        if r.manifest.parent_run_id is not None and r.manifest.parent_run_id in by_id
+
+    def resume_parent(run: LoadedLedgerRun) -> str | None:
+        # A promoter inherits weights but intentionally resets the optimizer and
+        # counters. It remains a comparison arm, not a continuation segment.
+        if run.manifest.continuation_kind in {"FRESH", "PROMOTED"}:
+            return None
+        return run.manifest.parent_run_id
+
+    superseded = {
+        parent
+        for run in runs
+        if (parent := resume_parent(run)) is not None and parent in by_id
     }
     stitched: list[LoadedLedgerRun] = []
     for leaf in runs:
@@ -406,28 +444,37 @@ def _stitch_resumed_runs(runs: list[LoadedLedgerRun]) -> list[LoadedLedgerRun]:
             continue
         chain: list[LoadedLedgerRun] = [leaf]
         seen_ids = {leaf.manifest.run_id}
-        parent_id = leaf.manifest.parent_run_id
+        parent_id = resume_parent(leaf)
         while (
             parent_id is not None and parent_id in by_id and parent_id not in seen_ids
         ):
             parent_run = by_id[parent_id]
             chain.append(parent_run)
             seen_ids.add(parent_id)
-            parent_id = parent_run.manifest.parent_run_id
+            parent_id = resume_parent(parent_run)
         if len(chain) == 1:
             stitched.append(leaf)
             continue
         chain.reverse()
         merged_by_key: dict[tuple[int, str], dict[str, Any]] = {}
         for idx, seg in enumerate(chain):
-            next_first_step: int | None = None
-            if idx + 1 < len(chain) and chain[idx + 1].events:
-                next_first_step = min(
-                    int(ev.get("step", 0)) for ev in chain[idx + 1].events
-                )
+            max_parent_step: int | None = None
+            max_parent_tokens: int | None = None
+            if idx + 1 < len(chain):
+                child = chain[idx + 1]
+                max_parent_step = child.manifest.resume_from_step
+                max_parent_tokens = child.manifest.resume_from_tokens
+                if max_parent_step is None and child.events:
+                    # Legacy manifests lacked an exact checkpoint boundary.
+                    max_parent_step = min(int(ev.get("step", 0)) for ev in child.events)
             for ev in seg.events:
                 ev_step = int(ev.get("step", 0))
-                if next_first_step is not None and ev_step > next_first_step:
+                if max_parent_step is not None and ev_step > max_parent_step:
+                    continue
+                if (
+                    max_parent_tokens is not None
+                    and int(ev.get("tokens_seen", 0)) > max_parent_tokens
+                ):
                     continue
                 ev_kind = str(ev.get("kind", "step"))
                 merged_by_key[(ev_step, ev_kind)] = ev
