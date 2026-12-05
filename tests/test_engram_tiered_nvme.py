@@ -412,8 +412,9 @@ def test_tiered_nvme_oversubscribed_admission_writes_only_final_owner(
         store.close()
 
 
+@pytest.mark.parametrize("memory_lr", [0.0, 5.0])
 def test_single_device_tiered_nvme_training_persists_sparse_updates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_lr: float
 ) -> None:
     config = _make_engram_config(
         tmp_path,
@@ -423,21 +424,36 @@ def test_single_device_tiered_nvme_training_persists_sparse_updates(
         memory_storage="tiered_nvme",
         memory_io_mode="madvise",
     )
+    raw = config.model_dump(mode="json")
+    raw["optimizer"]["memory_table_lr_multiplier"] = memory_lr
+    config = RunConfig.model_validate(raw)
     original = TieredNVMeEngramStore.step_sparse_adagrad
+    original_record = TieredNVMeEngramStore.record_sparse_grad
     updates: list[int] = []
+    grad_calls: list[int] = []
 
     def observe(store, lr, update_index, seed):
         rows = original(store, lr, update_index, seed)
         updates.append(rows)
         return rows
 
+    def observe_grad(store, global_ids_cpu, grad_cpu):
+        grad_calls.append(global_ids_cpu.numel())
+        return original_record(store, global_ids_cpu, grad_cpu)
+
     monkeypatch.setattr(TieredNVMeEngramStore, "step_sparse_adagrad", observe)
+    monkeypatch.setattr(TieredNVMeEngramStore, "record_sparse_grad", observe_grad)
     run_id = train(config)
-    assert len(updates) == 2 and min(updates) > 0
+    assert len(updates) == 2
     run = config.logging.root_dir / run_id
     ckpt = next((run / "checkpoints").glob("step_00000002_*"))
     verified = TieredNVMeEngramStore.verify_checkpoint(ckpt / "engram_nvme_snapshot")
-    assert verified["touched_rows"] > 0
+    if memory_lr:
+        assert min(updates) > 0 and sum(grad_calls) > 0
+        assert verified["touched_rows"] > 0
+    else:
+        assert updates == [0, 0] and not grad_calls
+        assert verified["touched_rows"] == 0
 
 
 @pytest.mark.parametrize("storage_dtype", ["bf16", "fp8_e4m3_rowscale"])
