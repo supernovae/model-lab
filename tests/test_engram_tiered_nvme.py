@@ -364,6 +364,98 @@ def test_aligned_direct_file_and_tiered_nvme_store(
         store.close()
 
 
+def test_tiered_nvme_oversubscribed_admission_writes_only_final_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    width, hot = 32, 8
+    store = TieredNVMeEngramStore(
+        nvme_dir=tmp_path / "oversubscribed",
+        stream_table_sizes=(257,),
+        memory_dim=width,
+        storage_dtype="bf16",
+        hot_cache_gib=(hot * (width * 3 + 4) + 40) / (1024**3),
+        io_mode="madvise",
+        init_seed=1337,
+    )
+    try:
+        assert store.max_hot_rows == hot
+        original_setitem = torch.Tensor.__setitem__
+
+        def unique_cache_scatter(tensor, index, value):
+            # Make the undefined duplicate-index race a deterministic regression.
+            if isinstance(index, list) and (
+                tensor is store.cache_weights or tensor is store.cache_row_sum_sq
+            ):
+                assert len(set(index)) == len(index), "duplicate cache scatter"
+            return original_setitem(tensor, index, value)
+
+        monkeypatch.setattr(torch.Tensor, "__setitem__", unique_cache_scatter)
+        # Force multiple rotations over the hot slots in a single cold batch.
+        ids = np.arange(65, dtype=np.int64)
+        before = store.fetch_unique_rows(ids)
+        retained = np.asarray(sorted(store.global_to_slot), dtype=np.int64)
+        assert len(retained) == hot
+        assert torch.equal(store.fetch_unique_rows(retained), before[retained])
+        expected, before_sq = store._read_from_nvme_or_init(retained)
+        assert torch.equal(store.fetch_unique_rows(retained), expected)
+
+        grads = torch.full((hot, width), 0.25)
+        store.record_sparse_grad(torch.from_numpy(retained), grads)
+        assert store.step_sparse_adagrad(lr=0.02, update_index=1, seed=1337) == hot
+        live = store.fetch_unique_rows(retained)
+        assert not torch.equal(live, expected)
+        store.flush()
+        cold, row_sum_sq = store._read_from_nvme_or_init(retained)
+        assert torch.equal(live, cold)
+        assert torch.equal(row_sum_sq, before_sq + 0.25**2)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("memory_lr", [0.0, 5.0])
+def test_single_device_tiered_nvme_training_persists_sparse_updates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_lr: float
+) -> None:
+    config = _make_engram_config(
+        tmp_path,
+        baseline_yaml=write_smoke_inputs(tmp_path),
+        max_steps=2,
+        checkpoint_every=2,
+        memory_storage="tiered_nvme",
+        memory_io_mode="madvise",
+    )
+    raw = config.model_dump(mode="json")
+    raw["optimizer"]["memory_table_lr_multiplier"] = memory_lr
+    config = RunConfig.model_validate(raw)
+    original = TieredNVMeEngramStore.step_sparse_adagrad
+    original_record = TieredNVMeEngramStore.record_sparse_grad
+    updates: list[int] = []
+    grad_calls: list[int] = []
+
+    def observe(store, lr, update_index, seed):
+        rows = original(store, lr, update_index, seed)
+        updates.append(rows)
+        return rows
+
+    def observe_grad(store, global_ids_cpu, grad_cpu):
+        grad_calls.append(global_ids_cpu.numel())
+        return original_record(store, global_ids_cpu, grad_cpu)
+
+    monkeypatch.setattr(TieredNVMeEngramStore, "step_sparse_adagrad", observe)
+    monkeypatch.setattr(TieredNVMeEngramStore, "record_sparse_grad", observe_grad)
+    run_id = train(config)
+    assert len(updates) == 2
+    run = config.logging.root_dir / run_id
+    ckpt = next((run / "checkpoints").glob("step_00000002_*"))
+    verified = TieredNVMeEngramStore.verify_checkpoint(ckpt / "engram_nvme_snapshot")
+    if memory_lr:
+        assert min(updates) > 0 and sum(grad_calls) > 0
+        assert verified["touched_rows"] > 0
+    else:
+        assert updates == [0, 0] and not grad_calls
+        assert verified["touched_rows"] == 0
+
+
 @pytest.mark.parametrize("storage_dtype", ["bf16", "fp8_e4m3_rowscale"])
 def test_tiered_nvme_training_lookahead_and_exact_resume(
     tmp_path: Path, storage_dtype: str
