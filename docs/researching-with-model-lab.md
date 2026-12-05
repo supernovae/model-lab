@@ -99,3 +99,9 @@ failed and interrupted runs. State exactly what the result supports and what
 remains uncertain. Keep study-specific recipes and results in your project
 or [Kybern Workshop](https://github.com/supernovae/kybern-workshop), with the
 generic workflow here.
+
+## Turn the evidence into a publication draft
+
+Use [`klab paper model` or `klab paper research`](paper-reports.md) to export
+the architecture, methods, scoped ledger observations, and vector figures.
+Keep your experimental interpretation and any missing evidence visible.

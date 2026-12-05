@@ -40,9 +40,12 @@ def _handle_generate_probes(args: argparse.Namespace) -> None:
 
 
 def add_commands(subparsers: Any) -> None:
-    """Register ``klab grmc`` subcommands on the main CLI parser."""
+    """Register GRMC and shared paper ledger commands on the main CLI parser."""
     from klab.grmc.advise import build_advise_argparser
     from klab.grmc.paper_plots import build_plots_argparser
+    from klab.grmc.report import add_commands as add_paper_commands
+
+    add_paper_commands(subparsers)
 
     grmc = subparsers.add_parser(
         "grmc",
