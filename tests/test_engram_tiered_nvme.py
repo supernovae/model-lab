@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,8 +13,10 @@ import torch
 from lab_fixtures import write_smoke_inputs
 
 from klab.address_hash import engram_table_sizes
+from klab.canonical import canonical_digest
 from klab.config.loading import load_config
 from klab.config.models import RunConfig
+from klab.dashboard.queries import metric_series
 from klab.data.engram_sizing import EngramSetup, analyze, write_result
 from klab.evaluation.inference import load_run
 from klab.memory import estimate_memory, validate_offload_headroom
@@ -412,6 +415,99 @@ def test_tiered_nvme_oversubscribed_admission_writes_only_final_owner(
         store.close()
 
 
+def test_tiered_nvme_cache_counts_only_installed_evictions_and_completed_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    width = 8
+    options = {
+        "stream_table_sizes": (17,),
+        "memory_dim": width,
+        "hot_cache_gib": (2 * (width * 2 + 4 + 32) + 3) / (1024**3),
+        "io_mode": "madvise",
+    }
+    body = {
+        "setup": {"configured_sizes": [17]},
+        "sites": [{"orders": [{"configured": {"heads": [{"hot_rows": [0]}]}}]}],
+    }
+    sizing = tmp_path / "sizing.json"
+    sizing.write_text(json.dumps({**body, "sha256": canonical_digest(body)}))
+    store = TieredNVMeEngramStore(tmp_path / "counts", sizing_path=sizing, **options)
+    unblock_write = threading.Event()
+    inside_write = threading.Event()
+    try:
+        assert store.max_hot_rows == 2
+        assert store.cache_activity_snapshot()["pinned_hot_rows"] == 1
+        store.fetch_unique_rows(np.arange(1, 7, dtype=np.int64))
+        assert set(store.global_to_slot) == {0, 6}
+        first = store.cache_activity_snapshot()
+        assert first["hot_cache_evictions"] == first["writeback_rows"] == 0
+        assert first["hot_cache_misses"] == 6
+        store.fetch_unique_rows(np.array([0, 7, 8, 9], dtype=np.int64))
+        second = store.cache_activity_snapshot()
+        assert second["hot_cache_evictions"] == 1
+        assert second["hot_cache_hits"] == 1
+        assert second["hot_cache_dirty_evictions"] == second["writeback_rows"] == 0
+
+        # Simulate an unflushed resident to exercise synchronous eviction.
+        with store._cache_lock:
+            store.slot_dirty[store.global_to_slot[9]] = True
+        store.fetch_unique_rows(np.array([10, 11], dtype=np.int64))
+        third = store.cache_activity_snapshot()
+        assert set(store.global_to_slot) == {0, 11}
+        assert third["hot_cache_evictions"] == 2
+        assert third["hot_cache_dirty_evictions"] == 1
+        assert third["dirty_cache_writeback_rows"] == third["writeback_rows"] == 1
+
+        with store._cache_lock:
+            store.slot_dirty[store.global_to_slot[0]] = True
+        store.flush()
+        store.flush()
+        fourth = store.cache_activity_snapshot()
+        assert fourth["hot_cache_evictions"] == 2
+        assert fourth["hot_cache_dirty_evictions"] == 1
+        assert fourth["dirty_cache_writeback_rows"] == fourth["writeback_rows"] == 2
+
+        write_accumulator = store.adagrad_file.write_rows
+
+        def hold_accumulator_write(offsets, values):
+            inside_write.set()
+            if not unblock_write.wait(timeout=5):
+                raise RuntimeError("test did not release accumulator write")
+            return write_accumulator(offsets, values)
+
+        monkeypatch.setattr(store.adagrad_file, "write_rows", hold_accumulator_write)
+        store.record_sparse_grad(torch.tensor([0, 12, 12]), torch.ones(3, width))
+        assert store.step_sparse_adagrad(lr=0.02, update_index=1, seed=3) == 2
+        assert inside_write.wait(timeout=5)
+        assert store.cache_activity_snapshot()["writeback_rows"] == 2
+        unblock_write.set()
+        store.flush()
+        final = store.cache_activity_snapshot()
+        assert final["optimizer_writeback_rows"] == 2
+        assert final["dirty_cache_writeback_rows"] == 2
+        assert final["writeback_rows"] == 4
+        assert store.telemetry()["engram_nvme/writeback_rows"] == 4
+
+        snap = tmp_path / "snapshot"
+        store.snapshot_checkpoint(snap)
+        assert store.cache_activity_snapshot() == final
+        fresh = TieredNVMeEngramStore(
+            tmp_path / "read-only", lr_multiplier=0, **options
+        )
+        try:
+            fresh.restore_checkpoint(snap, restore_optimizer=False)
+            assert fresh.cache_activity_snapshot()["writeback_rows"] == 0
+            fresh.fetch_unique_rows(np.array([0, 9, 12], dtype=np.int64))
+            fresh.flush()
+            assert fresh.cache_activity_snapshot()["writeback_rows"] == 0
+            assert fresh.touched_row_count() == 3
+        finally:
+            fresh.close()
+    finally:
+        unblock_write.set()
+        store.close()
+
+
 @pytest.mark.parametrize("memory_lr", [0.0, 5.0])
 def test_single_device_tiered_nvme_training_persists_sparse_updates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_lr: float
@@ -434,6 +530,9 @@ def test_single_device_tiered_nvme_training_persists_sparse_updates(
 
     def observe(store, lr, update_index, seed):
         rows = original(store, lr, update_index, seed)
+        # The production metric is a nonblocking snapshot; drain the worker
+        # here to make the exact expected logged values deterministic.
+        store.flush()
         updates.append(rows)
         return rows
 
@@ -448,6 +547,10 @@ def test_single_device_tiered_nvme_training_persists_sparse_updates(
     run = config.logging.root_dir / run_id
     ckpt = next((run / "checkpoints").glob("step_00000002_*"))
     verified = TieredNVMeEngramStore.verify_checkpoint(ckpt / "engram_nvme_snapshot")
+    metrics = metric_series(
+        config.logging.root_dir, (run_id,), ("engram_nvme/writeback_rows",)
+    )
+    assert [row["value"] for row in metrics] == [updates[0], sum(updates)]
     if memory_lr:
         assert min(updates) > 0 and sum(grad_calls) > 0
         assert verified["touched_rows"] > 0

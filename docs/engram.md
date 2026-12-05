@@ -160,6 +160,27 @@ bytes, the exact NVMe footprint (`engram_nvme_bytes`), and the strictly bounded
 host hot-cache + bitmap footprint (`host_engram_cache_bytes`), checking NVMe
 disk headroom and host RAM before training starts.
 
+Tiered runs log cumulative, store-lifetime counters under `engram_nvme/`:
+
+- `hot_cache_evictions` counts resident rows actually displaced. A new row
+  superseded before its cache copy in an oversized fetch is a miss, not an
+  eviction. `hot_cache_dirty_evictions` is the dirty subset.
+- The current optimizer writes through asynchronously. Production does not
+  mark cache slots dirty, so `hot_cache_dirty_evictions` and
+  `dirty_cache_writeback_rows` stay zero today; these counters cover the
+  defensive dirty eviction and flush paths.
+- `writeback_rows` sums `dirty_cache_writeback_rows` and
+  `optimizer_writeback_rows` (including optimizer updates to uncached rows).
+  In current runs only the latter contributes. A row counts once per
+  completed write of both its weight and Adagrad accumulator. Sampling
+  does not wait for queued writes: use a multi-step window rather than
+  interpreting a flat per-step sample as no writes. The metric does not
+  guarantee power-loss durability.
+- Snapshot creation and restore do not count as row writebacks. A read-only
+  lookup may evict a clean resident but does not write a row back. Counters
+  start at zero when a new store opens; they are not checkpointed. These are
+  logical row counts, not physical SSD writes, and do not measure latency.
+
 ### Add memory to a trained dense model
 
 ```sh

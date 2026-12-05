@@ -967,6 +967,13 @@ class TieredNVMeEngramStore:
         self.hot_cache_hits = 0
         self.hot_cache_misses = 0
         self.pinned_hot_rows = 0
+        self._hot_cache_evictions = 0
+        self._hot_cache_dirty_evictions = 0
+        self._dirty_cache_writeback_rows = 0
+        # Async completion must not acquire either cache or queue lock: a
+        # reader may be holding both while awaiting completion.
+        self._writeback_counter_lock = threading.Lock()
+        self._optimizer_writeback_rows = 0
 
         if sizing_path is not None:
             self.populate_hot_cache_from_sizing(sizing_path)
@@ -1058,7 +1065,7 @@ class TieredNVMeEngramStore:
                     self.cache_weights[pinned_slots] = weights
                     self.cache_row_sum_sq[pinned_slots] = sq
                 pinned = len(pinned_slots)
-        self.pinned_hot_rows = pinned
+                self.pinned_hot_rows = pinned
         return pinned
 
     def _wait_writebacks(self) -> None:
@@ -1127,8 +1134,13 @@ class TieredNVMeEngramStore:
         )
         self.adagrad_file.write_rows(a_offsets, sq_bytes)
         self._mark_initialized(gids)
+        # Both callers hold the cache lock. Only completed paired row writes
+        # count; checkpoint hydration writes directly and is not writeback.
+        self._dirty_cache_writeback_rows += len(gids)
 
-    def _allocate_slot_locked(self, *, pin: bool = False) -> int:
+    def _allocate_slot_locked(
+        self, *, pin: bool = False, pending_admissions: Mapping[int, int] | None = None
+    ) -> int:
         if self._next_free_slot < self.max_hot_rows:
             slot = self._next_free_slot
             self._next_free_slot += 1
@@ -1144,7 +1156,8 @@ class TieredNVMeEngramStore:
                 continue
             old_gid = int(self.slot_to_global[candidate])
             if old_gid >= 0:
-                if self.slot_dirty[candidate]:
+                dirty = bool(self.slot_dirty[candidate])
+                if dirty:
                     self._flush_slots_sync(
                         np.asarray([old_gid], dtype=np.int64),
                         self.cache_weights[candidate : candidate + 1].clone(),
@@ -1154,6 +1167,11 @@ class TieredNVMeEngramStore:
                     )
                     self.slot_dirty[candidate] = False
                 self.global_to_slot.pop(old_gid, None)
+                # A streamed miss can temporarily claim a slot without ever
+                # being copied into the cache. Only evict prior residents.
+                if pending_admissions is None or candidate not in pending_admissions:
+                    self._hot_cache_evictions += 1
+                    self._hot_cache_dirty_evictions += int(dirty)
             return candidate
         raise RuntimeError("Zipfian Hot Cache has no evictable slots")
 
@@ -1200,7 +1218,9 @@ class TieredNVMeEngramStore:
                     for i, gid_val in enumerate(miss_gids):
                         if gid_val in self.global_to_slot:
                             continue
-                        slot = self._allocate_slot_locked(pin=False)
+                        slot = self._allocate_slot_locked(
+                            pending_admissions=last_miss_by_slot
+                        )
                         self.slot_to_global[slot] = gid_val
                         self.global_to_slot[gid_val] = slot
                         last_miss_by_slot[slot] = i
@@ -1338,6 +1358,8 @@ class TieredNVMeEngramStore:
         def _writeback() -> None:
             self.weights_file.write_rows(wb_gids * self.row_bytes, wb_w)
             self.adagrad_file.write_rows(wb_gids * 4, wb_sq)
+            with self._writeback_counter_lock:
+                self._optimizer_writeback_rows += len(wb_gids)
 
         with self._writeback_lock:
             self._mark_initialized(wb_gids)
@@ -1550,18 +1572,33 @@ class TieredNVMeEngramStore:
                 self.slot_dirty[valid_slots] = False
         self._pending_grads.clear()
 
+    def cache_activity_snapshot(self) -> dict[str, int]:
+        """Process-lifetime logical row counts, without waiting for I/O."""
+        with self._cache_lock, self._writeback_counter_lock:
+            return {
+                "hot_cache_hits": self.hot_cache_hits,
+                "hot_cache_misses": self.hot_cache_misses,
+                "pinned_hot_rows": self.pinned_hot_rows,
+                "hot_cache_evictions": self._hot_cache_evictions,
+                "hot_cache_dirty_evictions": self._hot_cache_dirty_evictions,
+                "dirty_cache_writeback_rows": self._dirty_cache_writeback_rows,
+                "optimizer_writeback_rows": self._optimizer_writeback_rows,
+                "writeback_rows": self._dirty_cache_writeback_rows
+                + self._optimizer_writeback_rows,
+            }
+
     def telemetry(self) -> dict[str, float]:
-        total_lookups = self.hot_cache_hits + self.hot_cache_misses
+        activity = self.cache_activity_snapshot()
+        hits = activity["hot_cache_hits"]
+        total_lookups = hits + activity["hot_cache_misses"]
         return {
-            "engram_nvme/hot_cache_hit_rate": (
-                float(self.hot_cache_hits) / float(total_lookups)
-                if total_lookups
-                else 0.0
-            ),
+            **{f"engram_nvme/{key}": float(value) for key, value in activity.items()},
+            "engram_nvme/hot_cache_hit_rate": hits / total_lookups
+            if total_lookups
+            else 0.0,
             "engram_nvme/direct_io_active": float(self.weights_file.direct_io_active),
             "engram_nvme/read_bytes": float(self.weights_file.read_bytes),
             "engram_nvme/write_bytes": float(self.weights_file.write_bytes),
-            "engram_nvme/pinned_hot_rows": float(self.pinned_hot_rows),
         }
 
     def close(self) -> None:
