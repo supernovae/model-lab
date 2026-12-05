@@ -15,7 +15,7 @@ from klab.address_hash import (
     engram_multipliers,
     validate_engram_table_sizes,
 )
-from klab.model.engram_observation import active_engram_observer
+from klab.model.engram_observation import EngramObservation, active_engram_observer
 from klab.model.norm import RMSNorm
 
 if TYPE_CHECKING:
@@ -379,7 +379,10 @@ class TokenNgramMemory(nn.Module):
         ]
 
     def _tiered_lookup(
-        self, hidden: Tensor, addresses: list[Tensor]
+        self,
+        hidden: Tensor,
+        addresses: list[Tensor],
+        lookup_timer: EngramObservation | None = None,
     ) -> tuple[Tensor, list[Tensor]]:
         from klab.model.engram_nvme import (
             _TieredLookupAutograd,
@@ -423,9 +426,14 @@ class TokenNgramMemory(nn.Module):
             unique_gids_cpu, inverse = torch.unique(
                 stacked.reshape(-1), sorted=True, return_inverse=True
             )
+            started = (
+                lookup_timer.begin_cpu_lookup() if lookup_timer is not None else None
+            )
             unique_cpu = self._tiered_store.fetch_unique_rows(
                 unique_gids_cpu, pin_memory=(device.type in {"cuda", "xpu"})
             )
+            if lookup_timer is not None:
+                lookup_timer.end_cpu_lookup(started)
             unique_dev = unique_cpu.to(device, non_blocking=True)
             inv_dev = inverse.reshape(
                 len(addresses), hidden.shape[0], hidden.shape[1]
@@ -469,24 +477,37 @@ class TokenNgramMemory(nn.Module):
         position_mask: Tensor | None = None,
         observation_shifts: list[Tensor] | None = None,
     ) -> tuple[Tensor, Tensor | None]:
+        observer = (
+            active_engram_observer.get() if observation_shifts is not None else None
+        )
+        lookup_timer = (
+            observer
+            if observer is not None
+            and observer.measure_lookup_latency
+            and hidden.device.type == "cpu"
+            else None
+        )
         if self.tiered_nvme:
-            concatenated, retrieved = self._tiered_lookup(hidden, addresses)
+            concatenated, retrieved = self._tiered_lookup(
+                hidden, addresses, lookup_timer
+            )
         else:
             tables = (self.table, *self.extra_tables)
+            started = (
+                lookup_timer.begin_cpu_lookup() if lookup_timer is not None else None
+            )
             retrieved = [
                 table(address) for table, address in zip(tables, addresses, strict=True)
             ]
+            if lookup_timer is not None:
+                lookup_timer.end_cpu_lookup(started)
             concatenated = torch.cat(retrieved, dim=-1)
             if concatenated.dtype != hidden.dtype:
                 concatenated = concatenated.to(hidden.dtype)
         values = self.output(concatenated)
         gate = torch.sigmoid(self.gate(hidden, self.key(concatenated)))
-        if observation_shifts is not None:
-            observer = active_engram_observer.get()
-            if observer is not None:
-                observer.record(
-                    self, observation_shifts, addresses, gate, position_mask
-                )
+        if observer is not None:
+            observer.record(self, observation_shifts, addresses, gate, position_mask)
         stream_diagnostics = tuple(
             _diagnostics(address, gate, value, hidden, size, position_mask)
             for address, value, size in zip(

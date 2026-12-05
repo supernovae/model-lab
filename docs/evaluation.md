@@ -560,6 +560,17 @@ remain the weights-file counters. Lookups from a frozen evaluation may
 evict clean rows but do not train or write them back. A measured zero is
 distinct from an unavailable counter on a backend without a tiered store.
 
+Add `--engram-lookup-latency` to a CPU capability answer evaluation with a
+named checkpoint to collect bounded host timings along with the counters.
+The report summarizes every fourth eligible lookup, starting at the first,
+up to 256 samples. It times synchronous tiered cache/backing-store fetches
+or device-resident CPU table lookups, excluding address construction, tensor
+copies, projection, and gate diagnostics. Timings include observer overhead
+and run conditions: they are diagnostic wall-clock samples, not a
+production throughput or physical NVMe latency benchmark. No timers run
+unless requested. Accelerator timings and evaluations with no synchronous
+lookups report an explicit unavailable reason.
+
 #### Separately score a local tool-assisted answer condition
 
 For a bounded positive control, add `--answer-local-lookup lookup.json` to

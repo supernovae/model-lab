@@ -5,16 +5,66 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
+from time import perf_counter_ns
 
 
 class EngramObservation:
-    def __init__(self, store=None):
+    _LOOKUP_SAMPLE_STRIDE = 4
+    _LOOKUP_SAMPLE_LIMIT = 256
+
+    def __init__(self, store=None, *, measure_lookup_latency=False, backend="cpu"):
         self.streams = {}
         self.calls = 0
         self.gate_sum = 0.0
         self.gate_elements = 0
         self.store = store
         self.before = self._cache_counters()
+        self.measure_lookup_latency = measure_lookup_latency
+        self.backend = backend
+        self._eligible_lookups = 0
+        self._lookup_samples_ns: list[int] = []
+
+    def begin_cpu_lookup(self) -> int | None:
+        self._eligible_lookups += 1
+        if (
+            len(self._lookup_samples_ns) < self._LOOKUP_SAMPLE_LIMIT
+            and (self._eligible_lookups - 1) % self._LOOKUP_SAMPLE_STRIDE == 0
+        ):
+            return perf_counter_ns()
+        return None
+
+    def end_cpu_lookup(self, started: int | None) -> None:
+        if started is not None:
+            self._lookup_samples_ns.append(perf_counter_ns() - started)
+
+    def _lookup_latency(self):
+        if not self.measure_lookup_latency:
+            return {"available": False, "reason": "lookup timing was not requested"}
+        if self.backend != "cpu":
+            return {
+                "available": False,
+                "reason": "lookup latency is supported on CPU only",
+            }
+        if not self._lookup_samples_ns:
+            return {
+                "available": False,
+                "reason": "no synchronous Engram lookups observed",
+            }
+        samples = sorted(self._lookup_samples_ns)
+        return {
+            "available": True,
+            "backend": self.backend,
+            "scope": "tiered host cache/backing-store fetch"
+            if self.store is not None
+            else "device-resident CPU table lookup",
+            "clock": "host monotonic perf_counter_ns",
+            "sample_count": len(samples),
+            "eligible_lookup_calls": self._eligible_lookups,
+            "sample_stride": self._LOOKUP_SAMPLE_STRIDE,
+            "sample_limit": self._LOOKUP_SAMPLE_LIMIT,
+            "p50_ns": samples[(len(samples) * 50 + 99) // 100 - 1],
+            "p95_ns": samples[(len(samples) * 95 + 99) // 100 - 1],
+        }
 
     def _cache_counters(self):
         if self.store is None:
@@ -125,10 +175,7 @@ class EngramObservation:
                 if cache["available"]
                 else {"available": False, "reason": "no tiered NVMe cache"}
             ),
-            "lookup_latency": {
-                "available": False,
-                "reason": "observer synchronizes device counters",
-            },
+            "lookup_latency": self._lookup_latency(),
             "physical_footprint": {
                 "available": False,
                 "reason": "configured rows are not measured resident bytes",

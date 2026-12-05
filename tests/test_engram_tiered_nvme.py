@@ -840,8 +840,11 @@ def test_40b_tiered_nvme_inspect_memory_and_preflight(tmp_path: Path) -> None:
 
 
 def test_tiered_answer_observation_counts_checkpoint_scoped_activity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
+    import sys
+
+    from klab.cli.main import main
     from klab.evaluation.answers import read_answers, score_answers
 
     monkeypatch.setenv("KLAB_WORK_DIR", str(tmp_path / "work"))
@@ -905,5 +908,38 @@ def test_tiered_answer_observation_counts_checkpoint_scoped_activity(
         assert bypass["lookup_calls"] == 0
         assert bypass["evictions"] == {"available": True, "rows": 0, "dirty_rows": 0}
         assert bypass["tiered_cache"]["cache_misses"] == 0
+        assert not telemetry["lookup_latency"]["available"]
+        assert not bypass["lookup_latency"]["available"]
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "klab",
+                "eval",
+                run_id,
+                "--runs-dir",
+                str(config.logging.root_dir),
+                "--checkpoint",
+                checkpoint.name,
+                "--answers",
+                str(panel_path),
+                "--engram-lookup-latency",
+            ],
+        )
+        capsys.readouterr()
+        main()
+        cli = json.loads(capsys.readouterr().out)
+        expected = json.loads(Path(cli["output"]).read_text())
+        timing = expected["answers"].pop("engram_telemetry")["lookup_latency"]
+        assert timing["available"] and timing["backend"] == "cpu"
+        assert timing["scope"] == "tiered host cache/backing-store fetch"
+        assert 0 < timing["sample_count"] <= timing["eligible_lookup_calls"]
+        assert 0 < timing["p50_ns"] <= timing["p95_ns"]
+        assert expected["answers"] == plain["answers"]
+        assert (
+            expected["identity"]["checkpoint_sha256"]
+            == plain["identity"]["checkpoint_sha256"]
+        )
     finally:
         store.close()

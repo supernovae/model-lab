@@ -339,6 +339,52 @@ def test_engram_observer_counts_actual_full_and_incremental_calls():
     assert report["gate_mean"] is None
 
 
+def test_cpu_lookup_timing_respects_enable_and_bounded_sampling(monkeypatch):
+    import itertools
+
+    import torch
+
+    from klab.model import engram_observation
+    from klab.model.engram_observation import EngramObservation, observe_engram
+    from klab.model.memory import TokenNgramMemory
+
+    ticks = itertools.count(start=0, step=42)
+    clock_calls = []
+
+    def clock():
+        clock_calls.append(True)
+        return next(ticks)
+
+    monkeypatch.setattr(engram_observation, "perf_counter_ns", clock)
+    memory = TokenNgramMemory(32, 31, 2, 4, table_sizes=(31,), vocab_size=64)
+    tokens = torch.tensor([[1, 2, 2, 2]])
+    hidden = torch.randn(1, 4, 32)
+    disabled = EngramObservation()
+    reference = memory(hidden, tokens)
+    with observe_engram(disabled):
+        assert torch.equal(reference, memory(hidden, tokens))
+    assert not clock_calls
+    assert not disabled.report("enabled")["lookup_latency"]["available"]
+
+    timing = EngramObservation(measure_lookup_latency=True)
+    monkeypatch.setattr(timing, "_LOOKUP_SAMPLE_LIMIT", 2)
+    with observe_engram(timing):
+        for _ in range(11):
+            assert torch.equal(reference, memory(hidden, tokens))
+    report = timing.report("enabled")["lookup_latency"]
+    assert report["scope"] == "device-resident CPU table lookup"
+    assert report["eligible_lookup_calls"] == 11
+    assert report["sample_count"] == 2
+    assert report["p50_ns"] == report["p95_ns"] == 42
+    assert len(clock_calls) == 4
+
+    unsupported = EngramObservation(measure_lookup_latency=True, backend="cuda")
+    assert unsupported.report("enabled")["lookup_latency"] == {
+        "available": False,
+        "reason": "lookup latency is supported on CPU only",
+    }
+
+
 @pytest.mark.parametrize(
     ("corrupt", "message"),
     [

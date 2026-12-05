@@ -125,11 +125,12 @@ def score_answers(
     *,
     engram_off: bool = False,
     engram_telemetry: bool = False,
+    engram_lookup_latency: bool = False,
     local_lookup: tuple[LocalLookup, str] | None = None,
 ) -> dict:
     if local_lookup is not None and not panel.capability_panel:
         raise ValueError("local lookup requires a capability answer panel")
-    if engram_telemetry:
+    if engram_telemetry or engram_lookup_latency:
         if not panel.capability_panel:
             raise ValueError("Engram telemetry requires a capability answer panel")
         from klab.model.engram_nvme import tiered_nvme_store_of
@@ -137,7 +138,11 @@ def score_answers(
         from klab.model.transformer import DenseLM
 
         if isinstance(loaded.model, DenseLM) and loaded.config.model.memory == "ngram":
-            observer = EngramObservation(tiered_nvme_store_of(loaded.model))
+            observer = EngramObservation(
+                tiered_nvme_store_of(loaded.model),
+                measure_lookup_latency=engram_lookup_latency,
+                backend=str(loaded.device).split(":", 1)[0],
+            )
             with observe_engram(observer):
                 report = score_answers(
                     loaded,
