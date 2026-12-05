@@ -1,0 +1,129 @@
+"""Opt-in lexical Engram inference counters, scoped to one evaluator."""
+
+from __future__ import annotations
+
+from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+
+class EngramObservation:
+    def __init__(self, store=None):
+        self.streams = {}
+        self.calls = 0
+        self.gate_sum = 0.0
+        self.gate_elements = 0
+        self.store = store
+        self.before = self._cache_counters()
+
+    def _cache_counters(self):
+        if self.store is None:
+            return None
+        return {
+            "cache_hits": self.store.hot_cache_hits,
+            "cache_misses": self.store.hot_cache_misses,
+            "read_bytes": self.store.weights_file.read_bytes,
+            "write_bytes": self.store.weights_file.write_bytes,
+        }
+
+    def record(self, memory, shifts, addresses, gate, mask):
+        self.calls += 1
+
+        def flatten(x):
+            return (x.flatten() if mask is None else x[mask]).detach().cpu().tolist()
+
+        tokens = [flatten(x) for x in shifts]
+        for stream, (address, size) in enumerate(
+            zip(addresses, memory.table_sizes, strict=True)
+        ):
+            order = memory.ngram_orders[stream // memory.hash_heads]
+            keys = list(zip(*tokens[:order], strict=True))
+            buckets = flatten(address)
+            if len(keys) != len(buckets):
+                raise ValueError("Engram key and address counters are misaligned")
+            unique_keys = len(set(keys))
+            unique_addresses = len(set(buckets))
+            counters = self.streams.setdefault(
+                (memory.port_key, stream, order, size), Counter()
+            )
+            counters.update(
+                {
+                    "lookup_positions": len(keys),
+                    "distinct_keys_per_call_sum": unique_keys,
+                    "occupied_rows_per_call_sum": unique_addresses,
+                    "repeated_keys_per_call_sum": len(keys) - unique_keys,
+                    "address_collision_excess_per_call_sum": unique_keys
+                    - unique_addresses,
+                }
+            )
+            counters["peak_occupied_rows_in_call"] = max(
+                counters["peak_occupied_rows_in_call"], unique_addresses
+            )
+        gated = gate if mask is None else gate[mask]
+        self.gate_sum += float(gated.detach().float().sum().cpu())
+        self.gate_elements += gated.numel()
+
+    def report(self, condition):
+        after = self._cache_counters()
+        cache = (
+            {
+                "available": True,
+                **{key: amount - self.before[key] for key, amount in after.items()},
+                "configured_hot_rows": self.store.max_hot_rows,
+                "resident_rows_at_end": len(self.store.global_to_slot),
+            }
+            if after is not None
+            else {"available": False, "reason": "no tiered NVMe cache"}
+        )
+        return {
+            "available": True,
+            "condition": condition,
+            "scope": "observed lexical Engram calls; sums are per-call, not global distinct counts",
+            "lookup_calls": self.calls,
+            "gate_mean": self.gate_sum / self.gate_elements
+            if self.gate_elements
+            else None,
+            "streams": [
+                {
+                    "port": port,
+                    "stream": stream,
+                    "ngram_order": order,
+                    "configured_rows": size,
+                    "peak_address_coverage": counts["peak_occupied_rows_in_call"]
+                    / size,
+                    **counts,
+                }
+                for (port, stream, order, size), counts in sorted(self.streams.items())
+            ],
+            "tiered_cache": cache,
+            "updates": {
+                "available": False,
+                "reason": "inference does not train Engram rows",
+            },
+            "evictions": {
+                "available": False,
+                "reason": "store does not expose an eviction counter",
+            },
+            "lookup_latency": {
+                "available": False,
+                "reason": "observer synchronizes device counters",
+            },
+            "physical_footprint": {
+                "available": False,
+                "reason": "configured rows are not measured resident bytes",
+            },
+        }
+
+
+active_engram_observer: ContextVar[EngramObservation | None] = ContextVar(
+    "active_engram_observer", default=None
+)
+
+
+@contextmanager
+def observe_engram(observer):
+    token = active_engram_observer.set(observer)
+    try:
+        yield
+    finally:
+        active_engram_observer.reset(token)

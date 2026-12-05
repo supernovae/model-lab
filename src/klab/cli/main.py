@@ -62,6 +62,19 @@ from klab.workspace_preflight import (
 # command handlers that use them, so every other command starts quickly.
 
 
+def _answer_pairs(args: argparse.Namespace) -> None:
+    from klab.evaluation.checkpoint_pairs import compare_answers
+    from klab.lab_records import write_json_atomic
+
+    try:
+        result = compare_answers(args.declaration, args.panel, args.runs_dir)
+        if args.output is not None:
+            write_json_atomic(args.output, result, exclusive=True)
+    except (OSError, ValueError, TypeError) as error:
+        raise SystemExit(f"klab: {error}") from None
+    print(json.dumps(result, indent=2, sort_keys=True))
+
+
 def _dashboard(args: argparse.Namespace) -> None:
     configured_stores(Path(args.runs_dir), args.run_store)
     app_path = Path(__file__).resolve().parents[1] / "dashboard" / "app.py"
@@ -1158,6 +1171,14 @@ def _train(args: argparse.Namespace) -> None:
 def _eval(args: argparse.Namespace) -> None:
     from klab.evaluation.inference import load_run, write_inference_result
 
+    if args.engram_telemetry and (
+        args.answers is None
+        or not args.checkpoint
+        or Path(args.checkpoint).name in {"latest.json", "best.json"}
+    ):
+        raise ValueError(
+            "--engram-telemetry requires --answers and a named --checkpoint"
+        )
     if args.engram_off and (
         args.answers is None
         or not args.checkpoint
@@ -1299,7 +1320,13 @@ def _eval(args: argparse.Namespace) -> None:
             hash_training_state=False,
             hash_run_data=False,
         )
-        result = score_answers(loaded, panel, digest, engram_off=args.engram_off)
+        result = score_answers(
+            loaded,
+            panel,
+            digest,
+            engram_off=args.engram_off,
+            engram_telemetry=args.engram_telemetry,
+        )
         path = write_inference_result(loaded.run, "answers", result)
         print(json.dumps({**result, "output": str(path)}, indent=2))
         return
@@ -3442,6 +3469,14 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     architecture_derive.add_argument("--name", help="Run name for the new config")
     architecture_derive.add_argument("--json", action="store_true")
     architecture_derive.set_defaults(handler=_architecture_derive)
+    answer_pairs = commands.add_parser(
+        "answer-pairs", help="Verify and compare pinned capability answer receipts"
+    )
+    answer_pairs.add_argument("declaration", type=Path)
+    answer_pairs.add_argument("--panel", type=Path, required=True)
+    answer_pairs.add_argument("--runs-dir", type=Path, default=Path(runs_dir_default))
+    answer_pairs.add_argument("--output", type=Path)
+    answer_pairs.set_defaults(handler=_answer_pairs)
     evaluation = commands.add_parser("eval")
     evaluation.add_argument("run_id")
     evaluation.add_argument(
@@ -3454,6 +3489,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         "--engram-off",
         action="store_true",
         help="Bypass lexical Engram during a named PyTorch capability answer evaluation",
+    )
+    evaluation.add_argument(
+        "--engram-telemetry",
+        action="store_true",
+        help="Collect scoped lexical Engram counters during capability answer evaluation",
     )
     evaluation_kind = evaluation.add_mutually_exclusive_group()
     evaluation_kind.add_argument(

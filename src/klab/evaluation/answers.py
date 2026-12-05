@@ -101,9 +101,46 @@ def _accuracy(correct: int, items: int) -> dict:
     }
 
 
+def summarize_answer_rows(rows):
+    return {
+        "items": len(rows),
+        "correct": sum(row["correct"] for row in rows),
+        "valid_form": sum(row["normalized_answer"] is not None for row in rows),
+        "length_limited": sum(row["finish_reason"] == "length" for row in rows),
+        "completion_tokens": sum(row["completion_tokens"] for row in rows),
+        "forward_input_positions": sum(row["forward_input_positions"] for row in rows),
+    }
+
+
 def score_answers(
-    loaded: InferenceRun, panel: AnswerPanel, digest: str, *, engram_off: bool = False
+    loaded: InferenceRun,
+    panel: AnswerPanel,
+    digest: str,
+    *,
+    engram_off: bool = False,
+    engram_telemetry: bool = False,
 ) -> dict:
+    if engram_telemetry:
+        if not panel.capability_panel:
+            raise ValueError("Engram telemetry requires a capability answer panel")
+        from klab.model.engram_nvme import tiered_nvme_store_of
+        from klab.model.engram_observation import EngramObservation, observe_engram
+        from klab.model.transformer import DenseLM
+
+        if isinstance(loaded.model, DenseLM) and loaded.config.model.memory == "ngram":
+            observer = EngramObservation(tiered_nvme_store_of(loaded.model))
+            with observe_engram(observer):
+                report = score_answers(loaded, panel, digest, engram_off=engram_off)
+            report["answers"]["engram_telemetry"] = observer.report(
+                report["answers"]["lexical_engram"]
+            )
+        else:
+            report = score_answers(loaded, panel, digest, engram_off=engram_off)
+            report["answers"]["engram_telemetry"] = {
+                "available": False,
+                "reason": "checkpoint has no PyTorch lexical Engram observer",
+            }
+        return report
     if engram_off:
         from klab.model.transformer import DenseLM
 
@@ -169,18 +206,6 @@ def _score_answers(
         categories[item.category].append(row)
         kinds[item.kind].append(row)
 
-    def summarize(rows):
-        return {
-            "items": len(rows),
-            "correct": sum(row["correct"] for row in rows),
-            "valid_form": sum(row["normalized_answer"] is not None for row in rows),
-            "length_limited": sum(row["finish_reason"] == "length" for row in rows),
-            "completion_tokens": sum(row["completion_tokens"] for row in rows),
-            "forward_input_positions": sum(
-                row["forward_input_positions"] for row in rows
-            ),
-        }
-
     capability_report = {}
     if panel.capability_panel:
         capability_report = {
@@ -190,7 +215,7 @@ def _score_answers(
             "lexical_engram": engram_condition,
             "capabilities": {
                 key: {
-                    **summarize(rows),
+                    **summarize_answer_rows(rows),
                     **_accuracy(sum(row["correct"] for row in rows), len(rows)),
                 }
                 for key, rows in sorted(categories.items())
@@ -205,9 +230,11 @@ def _score_answers(
             "sha256": digest,
             "protocol": "greedy_first_line_v1",
             "max_new_tokens": panel.max_new_tokens,
-            "overall": summarize(results),
-            "categories": {key: summarize(rows) for key, rows in categories.items()},
-            "kinds": {key: summarize(rows) for key, rows in kinds.items()},
+            "overall": summarize_answer_rows(results),
+            "categories": {
+                key: summarize_answer_rows(rows) for key, rows in categories.items()
+            },
+            "kinds": {key: summarize_answer_rows(rows) for key, rows in kinds.items()},
             "items": results,
             **capability_report,
         },
