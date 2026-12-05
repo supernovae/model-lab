@@ -19,6 +19,7 @@ from klab.evaluation.inference import load_run
 from klab.memory import estimate_memory, validate_offload_headroom
 from klab.model.engram_nvme import (
     AlignedDirectFile,
+    SparseDeviceEngramTable,
     TieredNVMeEngramStore,
     sparse_device_engram_tables,
     tiered_nvme_store_of,
@@ -165,6 +166,29 @@ def test_engram_tiered_nvme_config_validation(tmp_path: Path) -> None:
         RunConfig.model_validate(raw)
 
 
+def test_device_sparse_lookup_updates_only_touched_rows() -> None:
+    table = SparseDeviceEngramTable(41, 16, lr_multiplier=5.0, weight_decay=0.0)
+    addresses = torch.tensor([2, 3, 3, 7], dtype=torch.long)
+    projection = torch.nn.Parameter(torch.ones(16))
+    initial_weight = table.weight.detach().clone()
+    initial_accumulator = table.row_sum_sq.clone()
+
+    retrieved = table(addresses)
+    with torch.no_grad():
+        assert torch.equal(retrieved.detach(), table(addresses))
+    (retrieved.float() * projection).sum().backward()
+
+    assert projection.grad is not None
+    assert table.weight.grad is None
+    assert table.step_sparse_adagrad(0.02, update_index=1, seed=42, stream_id=0)
+    expected = [2, 3, 7]
+    changed = (table.weight != initial_weight).any(dim=-1).nonzero().flatten()
+    assert changed.tolist() == expected
+    assert (
+        table.row_sum_sq != initial_accumulator
+    ).nonzero().flatten().tolist() == expected
+
+
 def test_device_sparse_row_adagrad_training_and_exact_resume(tmp_path: Path) -> None:
     baseline_yaml = write_smoke_inputs(tmp_path)
 
@@ -186,13 +210,22 @@ def test_device_sparse_row_adagrad_training_and_exact_resume(tmp_path: Path) -> 
     # Verify step-2 checkpoint contains sparse_adagrad state and 0 dense Adam/Muon state for tables.
     manager = CheckpointManager(full_dir)
     loaded = manager.load(step2_ckpt)
+    initial = manager.load(next((full_dir / "checkpoints").glob("step_00000000_*")))
     sparse_state = loaded.optimizer.get("sparse_adagrad", {})
     assert any(name.endswith("table.weight") for name in sparse_state)
     for name, entry in sparse_state.items():
         if "table" in name:
             assert entry["step"] == 2
             assert entry["row_sum_sq"].dtype == torch.float32
-            assert float(entry["row_sum_sq"].max()) > 0.0
+            initial_acc = initial.optimizer["sparse_adagrad"][name]["row_sum_sq"]
+            updated = entry["row_sum_sq"] > initial_acc
+            assert bool(updated.any())
+            assert not torch.equal(
+                loaded.model[name][updated], initial.model[name][updated]
+            )
+            assert torch.equal(
+                loaded.model[name][~updated], initial.model[name][~updated]
+            )
 
     # Resume from step-2 checkpoint to step 4 — must be bit-identical to uninterrupted run.
     resumed_cfg = _make_engram_config(

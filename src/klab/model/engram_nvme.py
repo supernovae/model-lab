@@ -613,9 +613,11 @@ class SparseDeviceEngramTable(nn.Module):
     def forward(self, addresses: Tensor) -> Tensor:
         out = _device_engram_lookup_op(addresses, self.weight, self._table_id)
         if torch.is_grad_enabled() and self.sparse_trainable and not out.requires_grad:
-            # _device_engram_lookup_op's weight has requires_grad=False, so bind
-            # autograd through an explicit custom Function when training.
-            return _DeviceSparseGradBridge.apply(out, addresses, self)
+            # Schedule the bridge backward through the gathered activation.
+            # The table itself stays outside dense autograd and optimizer state.
+            return _DeviceSparseGradBridge.apply(
+                out.detach().requires_grad_(True), addresses, self
+            )
         return out
 
     def zero_sparse_grad(self) -> None:

@@ -160,7 +160,17 @@ def execute_replica_microbatches(
     losses_finite = torch.ones((), device=device, dtype=torch.bool)
     recomputed = 0.0
     executed_microbatches = 0
-    trainable_inputs = None if replica.sharded else list(replica.trainable_params)
+    from klab.model.engram_nvme import sparse_device_engram_tables
+
+    device_engram_backward = config.uses_sparse_engram and any(
+        table.sparse_trainable and table.lr_multiplier > 0.0
+        for _, table in sparse_device_engram_tables(model)
+    )
+    trainable_inputs = (
+        None
+        if replica.sharded or device_engram_backward
+        else list(replica.trainable_params)
+    )
     head_chunk = config.runtime.output_head_chunk_tokens
     work = [
         (batch, chunk_valid, True)
