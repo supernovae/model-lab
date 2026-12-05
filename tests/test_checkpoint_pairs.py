@@ -107,6 +107,7 @@ def evidence(tmp_path_factory):
             "receipts": [refs["b"]],
         },
         "minimum_delta": 0.1,
+        "require_matched_dense_baseline": True,
     }
     return declaration, panel, cfg.logging.root_dir
 
@@ -137,6 +138,11 @@ def test_answer_pairs_cli(evidence, tmp_path, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == body
     assert is_sealed(body)
     assert [row["correct"] for row in body["rows"]] == [1, 2]
+    assert "not an iso-FLOP claim" in body["comparison_design"]
+    cost = body["rows"][1]["compute_energy_teacher_cost"]
+    assert cost["compute_estimate"]["training_active_flops_per_target"] > 0
+    assert cost["training_timing"]["optimizer_update_seconds"]["value"] > 0
+    assert cost["energy_joules"]["value"] is None
     assert body["rows"][1]["engram_telemetry"]["available"] is False
     assert body["summary"]["overall"]["candidate_minus_baseline"] == 0.5
     assert body["summary"]["frequency_stratum:rare"]["candidate_minus_baseline"] == 1.0
@@ -370,3 +376,31 @@ def test_dashboard_renders_same_verified_projection(evidence, tmp_path):
     assert not app.error
     assert len(app.dataframe) == 2
     assert list(app.dataframe[1].value["correct"]) == [1, 2]
+
+
+def test_dense_control_identity_requires_a_dense_arm_and_same_input_exposure():
+    from klab.evaluation.checkpoint_pairs import _require_dense_match
+
+    base = {
+        "dense_architecture": True,
+        "supervised_targets": 128,
+        "validation_sha256": "v",
+        "observed_exposure": {
+            "protocol_sha256": "c",
+            "committed_supervised_targets": 128,
+        },
+    }
+    _require_dense_match(base, base)
+    with pytest.raises(ValueError, match="pure dense"):
+        _require_dense_match({**base, "dense_architecture": False}, base)
+    with pytest.raises(ValueError, match="verified exposure"):
+        _require_dense_match(
+            base,
+            {
+                **base,
+                "observed_exposure": {
+                    **base["observed_exposure"],
+                    "protocol_sha256": "unmatched exposure",
+                },
+            },
+        )

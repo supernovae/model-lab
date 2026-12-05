@@ -65,6 +65,7 @@ class AnswerComparison(StrictModel):
     baseline: AnswerArm
     candidate: AnswerArm
     minimum_delta: Annotated[float, Field(ge=-1, le=1, allow_inf_nan=False)]
+    require_matched_dense_baseline: bool = False
 
     @model_validator(mode="after")
     def matched_arms(self):
@@ -122,6 +123,79 @@ def _bound_corpus(run, artifacts, config):
         "release_sha256": export["release_id"],
         "artifact_sha256": artifacts[path],
     }
+
+
+def _dense_baseline(config) -> bool:
+    model = config.model
+    return (
+        model.memory == "none"
+        and model.trunk_loop is None
+        and model.pointer_head is None
+        and model.jepa_head is None
+        and model.mtp_heads == 0
+        and all(l.ffn == "dense" and a.kind == "dense" for l, a in config.layer_specs)
+    )
+
+
+def _costs(checkpoint, config):
+    exposed = checkpoint.get("exposure") or {}
+    timing = exposed.get("timing") or {}
+    trained = {}
+    for key in ("optimizer_update_seconds", "training_loop_elapsed_seconds"):
+        value = timing.get(key)
+        trained[key] = (
+            {"value": value, "basis": "checkpoint exposure receipt"}
+            if type(value) in (int, float) and math.isfinite(value) and value >= 0
+            else {"value": None, "reason": "not measured for this checkpoint"}
+        )
+    estimated = {"available": False, "reason": "unable to derive native model profile"}
+    from klab.grmc.iso_flops import compute_iso_flop_profile
+
+    try:
+        profile = compute_iso_flop_profile(config)
+    except TypeError, ValueError, NotImplementedError:
+        pass
+    else:
+        estimated = {
+            "available": True,
+            "basis": "native shape estimate, not measured device FLOPs",
+            "active_parameters": profile.active_parameters_per_token,
+            "sparse_lookup_parameters": profile.sparse_lookup_parameters,
+            "training_active_flops_per_target": profile.training_active_flops_per_token,
+            "training_active_petaflops": profile.cumulative_active_petaflops(
+                checkpoint["tokens_seen"]
+            ),
+        }
+    return {
+        "training_timing": trained,
+        "compute_estimate": estimated,
+        "energy_joules": {
+            "value": None,
+            "reason": "no verified energy measurement bound to this checkpoint",
+        },
+        "teacher_cost": {
+            "value": None,
+            "reason": "no attributable teacher receipt for this checkpoint",
+        },
+    }
+
+
+def _require_dense_match(left, right):
+    if not left["dense_architecture"]:
+        raise ValueError(
+            "declared matched dense baseline is not a pure dense architecture"
+        )
+    x, y = left["observed_exposure"] or {}, right["observed_exposure"] or {}
+    if (
+        not x.get("protocol_sha256")
+        or x["protocol_sha256"] != y.get("protocol_sha256")
+        or left["validation_sha256"] is None
+        or y.get("committed_supervised_targets") != right["supervised_targets"]
+        or x.get("committed_supervised_targets") != left["supervised_targets"]
+    ):
+        raise ValueError(
+            "matched dense baseline requires identical verified exposure protocol and target budget"
+        )
 
 
 def _project(
@@ -246,10 +320,8 @@ def _project(
                 "reason": "answer receipt did not collect Engram telemetry",
             },
         ),
-        "compute_energy_teacher_cost": {
-            "available": False,
-            "reason": "not attributed to this standalone answer receipt",
-        },
+        "dense_architecture": _dense_baseline(config),
+        "compute_energy_teacher_cost": _costs(checkpoint, config),
         "correct": sum(hits),
         "items": len(hits),
     }, hits
@@ -297,6 +369,8 @@ def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dic
         ):
             if left[key] != right[key]:
                 raise ValueError(f"paired receipts differ in {key}")
+        if spec.require_matched_dense_baseline:
+            _require_dense_match(left, right)
         if left["result_sha256"] == right["result_sha256"]:
             raise ValueError("paired arms cannot repeat the same receipt")
         delta = np.asarray(b) - np.asarray(a)
@@ -340,6 +414,11 @@ def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dic
             "verification_scope": "checkpoint weights and pinned receipts, not original evaluation replay",
             "uncertainty_scope": "paired item bootstrap conditional on these checkpoints; not seed uncertainty",
             "rows": rows,
+            "comparison_design": (
+                "dense baseline matched on verified input exposure, seed and targets; not an iso-FLOP claim"
+                if spec.require_matched_dense_baseline
+                else "declared paired arms"
+            ),
             "pair_deltas_by_seed": by_seed,
             "summary": summaries,
         }

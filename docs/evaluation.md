@@ -527,3 +527,16 @@ while the tool-use adapter denotes AST/schema scoring with no calls executed.
 Historical tool-use results without a suite digest cannot be joined; create
 a fresh native score receipt. Neither adapter executes tools while reading
 a comparison.
+
+Set `require_matched_dense_baseline: true` when the baseline must actually
+be dense. It refuses a lexical/sparse memory baseline and requires identical
+checkpoint-bound training exposure protocol, target count, paired seed and
+validation identity. This is a data-and-budget match, not a claim that dense
+and sparse measured FLOPs were equal.
+
+Rows distinguish observed optimizer and training-loop timing from native
+shape-based FLOP estimates. Estimates are not treated as hardware
+measurements or used to match arms. The tiered observer identifies allocated
+cache tensor bytes and logical backing-file bytes where supported, not
+process resident or physical disk allocation. Energy and teacher cost stay
+unavailable without an attributable measurement.
