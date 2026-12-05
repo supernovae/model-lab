@@ -19,11 +19,19 @@ class EngramObservation:
     def _cache_counters(self):
         if self.store is None:
             return None
+        activity = self.store.cache_activity_snapshot()
         return {
-            "cache_hits": self.store.hot_cache_hits,
-            "cache_misses": self.store.hot_cache_misses,
+            "cache_hits": activity["hot_cache_hits"],
+            "cache_misses": activity["hot_cache_misses"],
+            "evicted_rows": activity["hot_cache_evictions"],
+            "dirty_evicted_rows": activity["hot_cache_dirty_evictions"],
+            "writeback_rows": activity["writeback_rows"],
+            "dirty_cache_writeback_rows": activity["dirty_cache_writeback_rows"],
+            "optimizer_writeback_rows": activity["optimizer_writeback_rows"],
             "read_bytes": self.store.weights_file.read_bytes,
             "write_bytes": self.store.weights_file.write_bytes,
+            "adagrad_read_bytes": self.store.adagrad_file.read_bytes,
+            "adagrad_write_bytes": self.store.adagrad_file.write_bytes,
         }
 
     def record(self, memory, shifts, addresses, gate, mask):
@@ -108,10 +116,15 @@ class EngramObservation:
                 "available": False,
                 "reason": "inference does not train Engram rows",
             },
-            "evictions": {
-                "available": False,
-                "reason": "store does not expose an eviction counter",
-            },
+            "evictions": (
+                {
+                    "available": True,
+                    "rows": cache["evicted_rows"],
+                    "dirty_rows": cache["dirty_evicted_rows"],
+                }
+                if cache["available"]
+                else {"available": False, "reason": "no tiered NVMe cache"}
+            ),
             "lookup_latency": {
                 "available": False,
                 "reason": "observer synchronizes device counters",

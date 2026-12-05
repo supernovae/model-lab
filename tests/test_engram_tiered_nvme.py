@@ -837,3 +837,73 @@ def test_40b_tiered_nvme_inspect_memory_and_preflight(tmp_path: Path) -> None:
     assert tensors["memory.table.weight"].dtype == "float8_e4m3fn"
     assert tensors["memory.table.weight"].sparse_row_adagrad is True
     assert not sparse_device_engram_tables(torch.nn.Linear(2, 2))
+
+
+def test_tiered_answer_observation_counts_checkpoint_scoped_activity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from klab.evaluation.answers import read_answers, score_answers
+
+    monkeypatch.setenv("KLAB_WORK_DIR", str(tmp_path / "work"))
+    config = _make_engram_config(
+        tmp_path,
+        baseline_yaml=write_smoke_inputs(tmp_path),
+        max_steps=2,
+        checkpoint_every=1,
+        memory_storage="tiered_nvme",
+        memory_io_mode="madvise",
+        memory_hot_cache_gib=1e-9,
+    )
+    run_id = train(config)
+    run = config.logging.root_dir / run_id
+    checkpoint = next((run / "checkpoints").glob("step_00000001_*"))
+    loaded = load_run(run_id, config.logging.root_dir, str(checkpoint), "cpu")
+    store = tiered_nvme_store_of(loaded.model)
+    assert store is not None and store.max_hot_rows == 1
+    try:
+        panel_path = tmp_path / "panel.json"
+        panel_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "name": "tiered telemetry",
+                    "capability_panel": True,
+                    "max_new_tokens": 2,
+                    "items": [
+                        {
+                            "id": "lookup",
+                            "category": "knowledge.recall",
+                            "prompt": "Name the eighth day and third month.",
+                            "kind": "integer",
+                            "accepted": ["8"],
+                        }
+                    ],
+                }
+            )
+        )
+        panel, digest = read_answers(panel_path)
+        plain = score_answers(loaded, panel, digest)
+        before = store.cache_activity_snapshot()
+        assert before["hot_cache_evictions"] > 0
+        assert store.weights_file.write_bytes > 0  # checkpoint hydration happened
+        instrumented = score_answers(loaded, panel, digest, engram_telemetry=True)
+        after = store.cache_activity_snapshot()
+        telemetry = instrumented["answers"].pop("engram_telemetry")
+        assert instrumented == plain
+        assert telemetry["evictions"]["rows"] > 0
+        assert (
+            telemetry["evictions"]["rows"]
+            == after["hot_cache_evictions"] - before["hot_cache_evictions"]
+        )
+        assert telemetry["evictions"]["dirty_rows"] == 0
+        assert telemetry["tiered_cache"]["writeback_rows"] == 0
+        assert telemetry["tiered_cache"]["write_bytes"] == 0
+        assert telemetry["tiered_cache"]["adagrad_write_bytes"] == 0
+        bypass = score_answers(
+            loaded, panel, digest, engram_off=True, engram_telemetry=True
+        )["answers"]["engram_telemetry"]
+        assert bypass["lookup_calls"] == 0
+        assert bypass["evictions"] == {"available": True, "rows": 0, "dirty_rows": 0}
+        assert bypass["tiered_cache"]["cache_misses"] == 0
+    finally:
+        store.close()

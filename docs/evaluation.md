@@ -552,6 +552,14 @@ cache tensor bytes and logical backing-file bytes where supported, not
 process resident or physical disk allocation. Energy and teacher cost stay
 unavailable without an attributable measurement.
 
+Scoped tiered-cache counters are differences between the start and end of
+each evaluation, after checkpoint hydration. They report resident evictions,
+dirty evictions, logical row writebacks, and backing-file bytes counted by
+the weights and Adagrad files separately; `read_bytes` and `write_bytes`
+remain the weights-file counters. Lookups from a frozen evaluation may
+evict clean rows but do not train or write them back. A measured zero is
+distinct from an unavailable counter on a backend without a tiered store.
+
 #### Separately score a local tool-assisted answer condition
 
 For a bounded positive control, add `--answer-local-lookup lookup.json` to
