@@ -737,6 +737,110 @@ def _device_dense_grad_budget_bytes(dev: torch.device) -> int:
     return max(0, cap_bytes - headroom_bytes)
 
 
+_HOST_SPARSE_STEP_CHUNK_ROWS = 32_768
+# Total for both pinned gradient and index buffers, per active value pool.
+_HOST_SPARSE_PIN_BUDGET_BYTES = 64 * 1024**2
+
+
+def _gather_host_sparse_chunk(
+    host: Tensor, slot_ids: Tensor, *, out: Tensor | None = None
+) -> tuple[Tensor, Tensor] | None:
+    grad = torch.index_select(host, 0, slot_ids, out=out)
+    host.index_fill_(0, slot_ids, 0.0)
+    nonzero = grad.abs().sum(dim=-1) > 0
+    if not bool(nonzero.any()):
+        return None
+    if not bool(nonzero.all()):
+        return slot_ids[nonzero], grad[nonzero]
+    return slot_ids, grad
+
+
+class _PinnedHostSparseStaging:
+    """Keep host gathers ahead of accelerator work without reusing live DMA input."""
+
+    def __init__(self, device: torch.device, rows: int, width: int, backend: Any):
+        self.device = device
+        self.rows = rows
+        self.backend = backend
+        self.slots = [
+            (
+                torch.empty(rows, dtype=torch.int64, device="cpu", pin_memory=True),
+                torch.empty(
+                    (rows, width), dtype=torch.float16, device="cpu", pin_memory=True
+                ),
+                backend.Event(),
+            )
+            for _ in range(2)
+        ]
+        self.inflight = [False, False]
+        self.next_slot = 0
+
+    def _wait(self, slot: int) -> None:
+        if self.inflight[slot]:
+            self.slots[slot][2].synchronize()
+            self.inflight[slot] = False
+
+    def close(self) -> None:
+        for slot in range(len(self.slots)):
+            self._wait(slot)
+
+    def transfer(self, host: Tensor, slot_ids: Tensor) -> tuple[Tensor, Tensor] | None:
+        slot = self.next_slot
+        self._wait(slot)
+        ids, grads, event = self.slots[slot]
+        g_stage = grads[: slot_ids.numel()]
+        result = _gather_host_sparse_chunk(host, slot_ids, out=g_stage)
+        if result is None:
+            return None
+        select, values = result
+        size = select.numel()
+        ids[:size].copy_(select)
+        if values is not g_stage:
+            # Partial zero rows require compaction; the all-nonzero path
+            # gathers directly into pinned storage without a pageable copy.
+            grads[:size].copy_(values)
+        # Use the consumer's stream. While this transfer and the subsequent
+        # update run, CPU can gather the next chunk into the other slot.
+        stream = self.backend.current_stream(self.device)
+        try:
+            idx_dev = ids[:size].to(device=self.device, non_blocking=True)
+            grad_dev = grads[:size].to(device=self.device, non_blocking=True)
+            event.record(stream)
+        except BaseException:
+            # Even if queuing the second copy or recording its fence fails,
+            # do not let the caller overwrite/free a still-live pinned source.
+            stream.synchronize()
+            raise
+        self.inflight[slot] = True
+        self.next_slot = 1 - slot
+        return idx_dev, grad_dev
+
+
+def _host_sparse_staging(
+    device: torch.device, rows: int, width: int
+) -> _PinnedHostSparseStaging | None:
+    if device.type not in {"cuda", "xpu"}:
+        return None
+    backend = getattr(torch, device.type)
+    if not all(hasattr(backend, feature) for feature in ("Event", "current_stream")):
+        return None
+    # Half precision rows (2 bytes/value) and int64 indices (8 bytes/row),
+    # each double buffered. Bound pinned usage independently of table size.
+    capacity = min(
+        rows,
+        _HOST_SPARSE_STEP_CHUNK_ROWS,
+        _HOST_SPARSE_PIN_BUDGET_BYTES // (2 * (2 * width + 8)),
+    )
+    if capacity < 1:
+        return None
+    try:
+        return _PinnedHostSparseStaging(device, capacity, width, backend)
+    except NotImplementedError, RuntimeError:
+        # Some builds/platforms cannot pin memory, or the pinned budget is
+        # exhausted. Retain the synchronous host path in those environments.
+        return None
+
+
 class UltraMemV2ValuePool(nn.Module):
     """Sharded BF16 PKM value table with local FP32 sparse row-wise Adagrad.
 
@@ -806,11 +910,15 @@ class UltraMemV2ValuePool(nn.Module):
         self._host_grad_scale: float = 64.0
         self._host_grad_dirty: bool = False
         self._host_finite_checked: bool = False
+        self._host_step_staging: _PinnedHostSparseStaging | Literal[False] | None = None
         self._dense_grad_draws: int = 0
         self._saw_nonfinite_grad: bool = False
         self._pool_id = _register_pool(self)
 
     def _release_sparse_grad_buffers(self) -> None:
+        if self._host_step_staging:
+            self._host_step_staging.close()
+        self._host_step_staging = None
         self._pending_grads.clear()
         self._grad_mode = "unset"
         self._dense_grad_bf16 = None
@@ -1339,21 +1447,31 @@ class UltraMemV2ValuePool(nn.Module):
             inv_scale = 1.0 / self._host_grad_scale
             dev = self.values.device
             any_updated = False
-            chunk_rows = 32_768
+            if n_touched and self._host_step_staging is None:
+                self._host_step_staging = (
+                    _host_sparse_staging(dev, self.local_valid_rows, self.value_dim)
+                    or False
+                )
+            staging = self._host_step_staging
+            chunk_rows = staging.rows if staging else _HOST_SPARSE_STEP_CHUNK_ROWS
             for start in range(0, n_touched, chunk_rows):
                 end = min(start + chunk_rows, n_touched)
                 slot_cpu = touched_slots[start:end]
-                g_cpu = host_buf.index_select(0, slot_cpu)
-                host_buf.index_fill_(0, slot_cpu, 0.0)
-                nz_cpu = g_cpu.abs().sum(dim=-1) > 0
-                if not bool(nz_cpu.any()):
-                    continue
-                if not bool(nz_cpu.all()):
-                    slot_cpu = slot_cpu[nz_cpu]
-                    g_cpu = g_cpu[nz_cpu]
-                slot_ids = slot_cpu.to(device=dev, dtype=torch.int64)
+                if staging:
+                    staged = staging.transfer(host_buf, slot_cpu)
+                    if staged is None:
+                        continue
+                    slot_ids, grad_fp16 = staged
+                    grad_rows = grad_fp16.float()
+                else:
+                    gathered = _gather_host_sparse_chunk(host_buf, slot_cpu)
+                    if gathered is None:
+                        continue
+                    slot_cpu, g_cpu = gathered
+                    slot_ids = slot_cpu.to(device=dev, dtype=torch.int64)
+                    grad_rows = g_cpu.to(device=dev, dtype=torch.float32)
                 active_ids = slot_ids + 1
-                grad_rows = g_cpu.to(device=dev, dtype=torch.float32).mul_(inv_scale)
+                grad_rows.mul_(inv_scale)
                 row_mean_sq = grad_rows.pow(2).mean(dim=-1)
                 self.row_sum_sq.index_add_(0, slot_ids, row_mean_sq)
                 denom = (
