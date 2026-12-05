@@ -510,3 +510,27 @@ per-call counts, not unique n-grams across the panel. Device observations
 synchronize the evaluator and must not be used as a latency benchmark.
 Unavailable cache, update, eviction, footprint and latency measurements are
 labeled explicitly rather than recorded as zeros.
+
+To display this same projection as a chart, launch the dashboard with
+`--answer-comparison declared-pair.json panel.json` and open **Capability
+comparison**. Select the pinned declaration, then press **Verify and compare**
+to hash the checkpoint artifacts. Use the same verified export for agent
+inspection; no second scoring pipeline is involved.
+
+Optional item annotations `frequency_stratum` (`unseen`, `rare`, `common`)
+and `probe_family` (`recall`, `novel_association`, `compositional_transfer`,
+`override`) add rows and paired intervals for the pinned panel's declared
+strata. These labels are the panel author's declarations, not a fresh count of
+training occurrences. An omitted annotation does not imply a stratum.
+
+A receipt reference can additionally list `observations`. Each entry pins
+`kind` (`policy_synthesis` or `tool_use`), `result_sha256`, `suite_sha256`,
+and `split`. Simulator-policy entries also require `collection_sha256`.
+These saved results must bind the same verified run and checkpoint. The
+export carries their native metrics alongside the weights-only answer row;
+it does not average incomparable protocols or report tool syntax as tool
+execution. The policy adapter denotes actual offline simulator execution,
+while the tool-use adapter denotes AST/schema scoring with no calls executed.
+Historical tool-use results without a suite digest cannot be joined; create
+a fresh native score receipt. Neither adapter executes tools while reading
+a comparison.

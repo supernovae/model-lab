@@ -95,6 +95,9 @@ def arguments() -> argparse.Namespace:
     )
     parser.add_argument("--lab-dir")
     parser.add_argument("--study", action="append", type=Path, default=[])
+    parser.add_argument(
+        "--answer-comparison", action="append", nargs=2, default=[], type=Path
+    )
     args, _ = parser.parse_known_args()
     return args
 
@@ -1501,6 +1504,17 @@ def main() -> None:
             url_path="corpus",
         ),
     ]
+    if args.answer_comparison:
+        from klab.dashboard.answer_comparison import answer_comparison_page
+
+        lab.append(
+            st.Page(
+                lambda: answer_comparison_page(root, args.answer_comparison),
+                title="Capability comparison",
+                icon=":material/compare_arrows:",
+                url_path="capability-comparison",
+            )
+        )
     pages.update({p.url_path: p for p in lab})
 
     def run_page() -> None:

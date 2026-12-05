@@ -42,6 +42,11 @@ class AnswerItem(StrictModel):
     category: Label
     prompt: Annotated[str, StringConstraints(min_length=1, max_length=8192)]
     kind: AnswerKind
+    frequency_stratum: Literal["unseen", "rare", "common"] | None = None
+    probe_family: (
+        Literal["recall", "novel_association", "compositional_transfer", "override"]
+        | None
+    ) = None
     accepted: Annotated[list[Answer], Field(min_length=1, max_length=16)]
 
     @model_validator(mode="after")

@@ -109,6 +109,10 @@ def _dashboard(args: argparse.Namespace) -> None:
     command.extend(["--lab-dir", str(lab_dir)])
     for study in args.study:
         command.extend(["--study", str(study.absolute())])
+    for declaration, panel in args.answer_comparison:
+        command.extend(
+            ["--answer-comparison", str(declaration.absolute()), str(panel.absolute())]
+        )
     # Replace the launcher so container stop signals and exit status reach the
     # actual server, including when it is PID 1.
     # Nothing may depend on Python cleanup or buffered output after this exec.
@@ -3814,6 +3818,15 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         default=[],
         metavar="DECLARATION",
         help="Local Corpus study declaration available in the dashboard (repeatable)",
+    )
+    dashboard.add_argument(
+        "--answer-comparison",
+        action="append",
+        nargs=2,
+        default=[],
+        type=Path,
+        metavar=("DECLARATION", "PANEL"),
+        help="Pinned capability answer comparison shown in the dashboard (repeatable)",
     )
     dashboard.set_defaults(handler=_dashboard)
     from klab.corpus.cli import add_commands as add_corpus_commands
