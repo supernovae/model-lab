@@ -25,11 +25,15 @@ used document can contribute its remaining suffix; a cutoff still
 ends in the EOS required by the native packer. That inserted EOS counts
 toward the fixed training budget, not as an original corpus position, so
 the replaced source token is eligible again in the next interval.
-The history is scoped to this contiguous controller chain. Start from a
-clean parent not trained on the release. A checkpoint from a plain native
-mixture that includes this release is refused, even if its mixture option
-set or seed differs. The controller cannot infer training data not recorded
-in a bootstrap checkpoint's native lineage. No deliberate
+The history is scoped to this contiguous controller chain. The bootstrap
+guard checks the immediate parent run's own verified mixture lineage: a
+plain native mixture that includes this release is refused even if its
+options or seed differ. The guard does not walk earlier weights-only
+promotion ancestors or infer training data outside that lineage. To claim
+the model had not seen these targets before entering the controller chain,
+independently verify that the bootstrap checkpoint's full training ancestry
+is clean with respect to this release. Without that evidence, report
+freshness only within the controller chain. No deliberate
 repetition is supported. If the fixed floor or a requested exploration
 chunk cannot fit the fresh supply, planning fails with the shortfall.
 The optional `--replay` reconstructs an existing decision and its training
