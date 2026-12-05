@@ -132,9 +132,11 @@ host RAM limits (for example `MemoryMax=84G`, `MemorySwapMax=0`, and 4x
 - **`memory_io_mode`:** `o_direct` (default, 4 KiB-aligned `posix_memalign`
   `pread`/`pwrite` bypassing the Linux page cache, with automatic
   `POSIX_FADV_DONTNEED` eviction on filesystems such as `tmpfs` that refuse
-  `O_DIRECT`), or `madvise` (explicit `POSIX_FADV_DONTNEED` eviction after every
-  block read/write). Both keep host page-cache growth bounded so `spill_guard`
-  never trips.
+  `O_DIRECT`), or `madvise` (reads through a read-only file mapping and
+  drops mapped process pages with `MADV_DONTNEED` where supported).
+  `madvise` does not evict those pages from the Linux file cache; the kernel
+  may retain or reclaim them. Account for this separately from the bounded
+  Engram hot-cache allocation when planning host memory headroom.
 - **`memory_hot_cache_gib`:** strict host RAM budget (default `16.0` GiB) for the
   single Rank-0 **Zipfian Hot Cache** shared across all ranks (secondary ranks
   allocate zero hot-cache RAM). Point `memory_hot_cache_sizing_path` at a sealed

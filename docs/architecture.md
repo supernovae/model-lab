@@ -55,7 +55,7 @@ large configured context costs nothing until a sequence that long runs.
 
 | Kind | What it does |
 | --- | --- |
-| `dense` | Full causal attention. `attention.implementation: sdpa` uses the backend's fused kernel; `flex` uses compiled flex attention (PyTorch XPU measured about twice as fast as SDPA at head dimension 64). `flex` cannot be recomputed inside a block checkpoint (pytorch/pytorch#166926), so full-block recomputation is refused; leave `runtime.memory.activation_checkpointing.enabled: false` or select `strategy: ffn_only` to recompute only the feed-forward sub-block. |
+| `dense` | Full causal attention. `attention.implementation: sdpa` uses the backend's fused kernel; `flex` uses compiled FlexAttention for grad-enabled accelerator training with lengths divisible by 128 (eager FlexAttention on CPU). Accelerator evaluation, inference, and unaligned lengths use SDPA; KV-cached decoding uses the masked SDPA path. `flex` cannot be recomputed inside a block checkpoint (pytorch/pytorch#166926), so full-block recomputation is refused; leave `runtime.memory.activation_checkpointing.enabled: false` or select `strategy: ffn_only` to recompute only the feed-forward sub-block. |
 | `sliding_window` | Each position sees the last `window_size` positions. Work and memory grow with `T × window_size`. |
 | `block_sparse` | Keys are grouped into blocks; each query scores block summaries and attends to the selected blocks. |
 | `local_selected` | Long-context attention: a local window plus earlier blocks selected per head. See [sparse attention](sparse-attention.md). |
