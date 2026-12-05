@@ -4,6 +4,7 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 from test_training import config
 
@@ -243,6 +244,29 @@ def test_answer_pairs_rejects_mixed_architecture_across_real_seeds(evidence, tmp
         ValueError, match="architecture differs across seeds within arm: candidate"
     ):
         compare_answers(doc, panel, runs)
+
+
+@pytest.mark.parametrize("effect", [-1.0, 1.0])
+def test_constant_item_deltas_keep_observed_effect_but_do_not_decide(effect):
+    from klab.evaluation.checkpoint_pairs import _summarize_paired_delta
+
+    summary = _summarize_paired_delta(np.full(4, effect), 0.1)
+    assert summary["items"] == 4
+    assert summary["candidate_minus_baseline"] == effect
+    assert summary["item_bootstrap_95"] == [effect, effect]
+    assert summary["lower_bound_meets_threshold"] is None
+    assert "degenerate" in summary["threshold_unavailable_reason"]
+
+
+def test_heterogeneous_item_deltas_can_decide():
+    from klab.evaluation.checkpoint_pairs import _summarize_paired_delta
+
+    delta = np.tile([0.5, 1.0], 32)
+    for minimum, decision in ((0.4, True), (0.9, False)):
+        summary = _summarize_paired_delta(delta, minimum)
+        assert summary["candidate_minus_baseline"] == 0.75
+        assert summary["lower_bound_meets_threshold"] is decision
+        assert summary["threshold_unavailable_reason"] is None
 
 
 def test_engram_observer_separates_repeat_collision_and_cache():

@@ -492,8 +492,11 @@ bindings and lineage, per-seed deltas, and overall and per-capability paired
 item bootstrap intervals. Each arm must have the same verified architecture
 across seeds. The threshold compares with the interval's lower bound; slices
 with fewer than two items show the count and observed delta but have no
-interval or threshold decision. The interval is conditional on the chosen
-items and checkpoints; it does not measure pretraining-seed variation.
+interval or threshold decision. If all per-item deltas are identical, the
+empirical interval is a point and the automatic threshold decision is
+unavailable. This describes the selected panel; it does not imply certainty
+about future items. The interval is conditional on the chosen items and
+checkpoints; it does not measure pretraining-seed variation.
 Saved aggregates, when present, must agree with the re-scored items. This
 does not authenticate or replay the original generation. A saved export is a sealed,
 machine-readable document; the projection can also be called by other Lab

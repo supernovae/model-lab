@@ -293,6 +293,29 @@ def _interval(delta: np.ndarray) -> list[float]:
     return np.quantile(draws, [0.025, 0.975]).tolist()
 
 
+def _summarize_paired_delta(delta: np.ndarray, minimum: float) -> dict:
+    observed = float(delta.mean())
+    if not math.isfinite(observed):
+        raise ValueError("nonfinite paired summary")
+    interval = _interval(delta) if len(delta) >= 2 else None
+    if interval is None:
+        unavailable = "fewer than two items"
+    elif np.all(delta == delta[0]):
+        unavailable = "identical per-item deltas give a degenerate item bootstrap"
+    else:
+        unavailable = None
+    return {
+        "items": len(delta),
+        "candidate_minus_baseline": observed,
+        "item_bootstrap_95": interval,
+        "minimum_delta": minimum,
+        "lower_bound_meets_threshold": None
+        if unavailable is not None
+        else interval[0] >= minimum,
+        "threshold_unavailable_reason": unavailable,
+    }
+
+
 def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dict:
     """Verify checkpoint bytes and native score receipts; never execute a model."""
     runs_root = runs_root.resolve()
@@ -345,23 +368,10 @@ def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dic
         indices["capability:" + category] = np.asarray(
             [i for i, x in enumerate(panel.items) if x.category == category]
         )
-    summaries = {}
-    for name, ind in indices.items():
-        delta = mean[ind]
-        interval = _interval(delta) if len(ind) >= 2 else None
-        minimum = spec.minimum_delta
-        observed = float(delta.mean())
-        if not math.isfinite(observed):
-            raise ValueError("nonfinite paired summary")
-        summaries[name] = {
-            "items": len(ind),
-            "candidate_minus_baseline": observed,
-            "item_bootstrap_95": interval,
-            "minimum_delta": minimum,
-            "lower_bound_meets_threshold": None
-            if interval is None
-            else interval[0] >= minimum,
-        }
+    summaries = {
+        name: _summarize_paired_delta(mean[ind], spec.minimum_delta)
+        for name, ind in indices.items()
+    }
     return seal(
         {
             "format": "klab-checkpoint-answer-pairs-v1",
