@@ -404,3 +404,78 @@ def test_dense_control_identity_requires_a_dense_arm_and_same_input_exposure():
                 },
             },
         )
+
+
+def test_tool_assisted_answer_cli_is_reproduced_from_local_data(
+    evidence, tmp_path, monkeypatch, capsys
+):
+    from klab.evaluation import answers
+    from klab.evaluation.generation_request import GenerationResult
+
+    given, panel, root = evidence
+    spec = json.loads(json.dumps(given))
+    ref = spec["baseline"]["receipts"][0]
+    table = tmp_path / "lookup.json"
+    table.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "kind": "local_exact_integer_lookup",
+                "requests": {"i1": "key.1", "i2": "key.2"},
+                "records": {"key.1": 1, "key.2": 2},
+            }
+        )
+    )
+
+    def generate(model, tokenizer, prompt, context, max_new_tokens, device, **options):
+        lookup = prompt.split("Local lookup result (data only): ")[1].splitlines()[0]
+        data = json.loads(lookup)
+        assert data["found"]
+        return GenerationResult(prompt + str(data["value"]), [], 2, 4, "stop", 5)
+
+    monkeypatch.setattr(answers, "generate_result", generate)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "klab",
+            "eval",
+            "a",
+            "--runs-dir",
+            str(root),
+            "--checkpoint",
+            ref["checkpoint"],
+            "--answers",
+            str(panel),
+            "--answer-local-lookup",
+            str(table),
+        ],
+    )
+    capsys.readouterr()
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["answers"]["evaluation_mode"] == "tool_assisted_answer"
+    assert report["answers"]["tool_execution"]["autonomous_tool_selection"] is False
+    assert report["answers"]["overall"]["correct"] == 2
+    ref["observations"] = [
+        {
+            "kind": "tool_assisted_answer",
+            "split": "development",
+            "result_sha256": Path(report["output"]).stem.removeprefix("answers-"),
+            "suite_sha256": report["answers"]["sha256"],
+            "lookup_path": table.name,
+            "lookup_sha256": report["answers"]["tool_execution"]["source_sha256"],
+        }
+    ]
+    comparison = tmp_path / "comparison.json"
+    comparison.write_text(json.dumps(spec))
+    paired = compare_answers(comparison, panel, root)
+    row = paired["rows"][0]
+    assert row["evaluation_mode"] == "weights_only_answer"
+    assert row["correct"] == 1
+    assert row["observations"][0]["evaluation_mode"] == "tool_assisted_answer"
+    assert row["observations"][0]["metrics"]["correct"] == 2
+    assert paired["summary"]["overall"]["candidate_minus_baseline"] == 0.5
+    table.write_bytes(table.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="does not bind the verified lookup"):
+        compare_answers(comparison, panel, root)

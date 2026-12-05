@@ -1183,6 +1183,14 @@ def _eval(args: argparse.Namespace) -> None:
         raise ValueError(
             "--engram-telemetry requires --answers and a named --checkpoint"
         )
+    if args.answer_local_lookup is not None and (
+        args.answers is None
+        or not args.checkpoint
+        or Path(args.checkpoint).name in {"latest.json", "best.json"}
+    ):
+        raise ValueError(
+            "--answer-local-lookup requires --answers and a named --checkpoint"
+        )
     if args.engram_off and (
         args.answers is None
         or not args.checkpoint
@@ -1310,6 +1318,7 @@ def _eval(args: argparse.Namespace) -> None:
         print(json.dumps({**result, "output": str(path)}, indent=2))
         return
     if args.answers is not None:
+        from klab.evaluation.answer_tool import read_local_lookup
         from klab.evaluation.answers import read_answers, score_answers
 
         panel, digest = read_answers(args.answers)
@@ -1330,6 +1339,11 @@ def _eval(args: argparse.Namespace) -> None:
             digest,
             engram_off=args.engram_off,
             engram_telemetry=args.engram_telemetry,
+            local_lookup=(
+                read_local_lookup(args.answer_local_lookup)
+                if args.answer_local_lookup is not None
+                else None
+            ),
         )
         path = write_inference_result(loaded.run, "answers", result)
         print(json.dumps({**result, "output": str(path)}, indent=2))
@@ -3498,6 +3512,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         "--engram-telemetry",
         action="store_true",
         help="Collect scoped lexical Engram counters during capability answer evaluation",
+    )
+    evaluation.add_argument(
+        "--answer-local-lookup",
+        type=Path,
+        help="Provide observed results from a bounded local integer lookup; report separately from weights-only",
     )
     evaluation_kind = evaluation.add_mutually_exclusive_group()
     evaluation_kind.add_argument(

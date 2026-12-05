@@ -199,7 +199,13 @@ def _require_dense_match(left, right):
 
 
 def _project(
-    runs_root: Path, ref: AnswerReceipt, arm: AnswerArm, panel, panel_digest, verified
+    runs_root: Path,
+    ref: AnswerReceipt,
+    arm: AnswerArm,
+    panel,
+    panel_digest,
+    verified,
+    declaration_root: Path,
 ):
     run = runs_root / ref.run_id
     ck = run / "checkpoints" / ref.checkpoint
@@ -311,7 +317,14 @@ def _project(
         "supervised_targets": checkpoint["tokens_seen"],
         "observed_exposure": checkpoint.get("exposure"),
         "corpus": _bound_corpus(run, artifacts, config),
-        "observations": attached_observations(run, ref.observations, expected_identity),
+        "observations": attached_observations(
+            run,
+            ref.observations,
+            expected_identity,
+            declaration_root=declaration_root,
+            panel=panel,
+            panel_digest=panel_digest,
+        ),
         "evaluation_runtime": runtime,
         "engram_telemetry": obs.get(
             "engram_telemetry",
@@ -356,10 +369,22 @@ def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dic
     candidate = {x.seed: x for x in spec.candidate.receipts}
     for seed in sorted(baseline):
         left, a = _project(
-            runs_root, baseline[seed], spec.baseline, panel, digest, verified
+            runs_root,
+            baseline[seed],
+            spec.baseline,
+            panel,
+            digest,
+            verified,
+            declaration.parent,
         )
         right, b = _project(
-            runs_root, candidate[seed], spec.candidate, panel, digest, verified
+            runs_root,
+            candidate[seed],
+            spec.candidate,
+            panel,
+            digest,
+            verified,
+            declaration.parent,
         )
         for key in (
             "seed",

@@ -18,10 +18,12 @@ Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 
 
 class ModeReceipt(StrictModel):
-    kind: Literal["policy_synthesis", "tool_use"]
+    kind: Literal["policy_synthesis", "tool_use", "tool_assisted_answer"]
     result_sha256: Digest
     suite_sha256: Digest
     collection_sha256: Digest | None = None
+    lookup_path: str | None = None
+    lookup_sha256: Digest | None = None
     split: Literal["development", "final"]
 
     @model_validator(mode="after")
@@ -30,6 +32,24 @@ class ModeReceipt(StrictModel):
             raise ValueError(
                 "only policy synthesis requires a pinned simulator collection"
             )
+        if self.kind == "tool_assisted_answer":
+            if self.lookup_sha256 is None or self.lookup_path is None:
+                raise ValueError(
+                    "tool-assisted answers need a pinned local lookup file"
+                )
+            name = Path(self.lookup_path)
+            if (
+                not self.lookup_path
+                or name.is_absolute()
+                or ".." in name.parts
+                or str(name) in {"", "."}
+                or len(self.lookup_path) > 1024
+            ):
+                raise ValueError(
+                    "local lookup path must be relative to the comparison declaration"
+                )
+        elif self.lookup_path is not None or self.lookup_sha256 is not None:
+            raise ValueError("lookup bindings are only for tool-assisted answers")
         return self
 
 
@@ -128,12 +148,74 @@ def _tool(value: dict, ref: ModeReceipt):
     return "tool_call_ast_no_execution", metrics
 
 
+def _lookup_answer(value, ref, declaration_root, panel, digest):
+    from klab.evaluation.answer_tool import lookup_receipt, read_local_lookup
+    from klab.evaluation.answers import _normalize
+
+    if (
+        ref.split != panel.split
+        or ref.suite_sha256 != digest
+        or value.get("source") != "standalone_answers"
+    ):
+        raise ValueError("tool-assisted answer panel or split mismatch")
+    lookup, lookup_digest = read_local_lookup(declaration_root / ref.lookup_path)
+    expected = lookup_receipt(lookup, lookup_digest, [item.id for item in panel.items])
+    observation = value.get("answers", {})
+    if (
+        lookup_digest != ref.lookup_sha256
+        or observation.get("tool_execution") != expected
+        or observation.get("sha256") != digest
+        or observation.get("evaluation_mode") != "tool_assisted_answer"
+        or observation.get("split") != panel.split
+        or observation.get("protocol") != "greedy_first_line_v1"
+        or observation.get("max_new_tokens") != panel.max_new_tokens
+    ):
+        raise ValueError(
+            "tool-assisted answer does not bind the verified lookup execution"
+        )
+    rows = observation.get("items")
+    if not isinstance(rows, list) or len(rows) != len(panel.items):
+        raise ValueError("tool-assisted answer item inventory mismatch")
+    hits = 0
+    for declared, row in zip(panel.items, rows, strict=True):
+        if (
+            row.get("id"),
+            row.get("category"),
+            row.get("kind"),
+            row.get("accepted"),
+        ) != (declared.id, declared.category, declared.kind, declared.accepted):
+            raise ValueError("tool-assisted answer key mismatch")
+        text, finish = row.get("response"), row.get("finish_reason")
+        if not isinstance(text, str) or not isinstance(finish, str):
+            raise TypeError("invalid tool-assisted answer response")
+        answer = _normalize(declared.kind, text) if finish == "stop" else None
+        correct = answer is not None and answer in {
+            _normalize(declared.kind, a) for a in declared.accepted
+        }
+        if row.get("correct") is not correct or row.get("normalized_answer") != answer:
+            raise ValueError("tool-assisted answer credit differs from pinned key")
+        hits += int(correct)
+    return "tool_assisted_answer", {
+        "items": len(rows),
+        "correct": hits,
+        "accuracy": hits / len(rows),
+        "lookup_found": sum(row["found"] for row in expected["requests"]),
+    }
+
+
 def attached_observations(
-    run: Path, refs: list[ModeReceipt], identity: dict
+    run: Path,
+    refs: list[ModeReceipt],
+    identity: dict,
+    *,
+    declaration_root: Path,
+    panel,
+    panel_digest: str,
 ) -> list[dict]:
     rows = []
     for ref in refs:
-        file = run / "evaluations" / f"{ref.kind}-{ref.result_sha256}.json"
+        prefix = "answers" if ref.kind == "tool_assisted_answer" else ref.kind
+        file = run / "evaluations" / f"{prefix}-{ref.result_sha256}.json"
         value = _read(file, ref.result_sha256)
         if not isinstance(value, dict) or any(
             value.get("identity", {}).get(k) != v for k, v in identity.items()
@@ -141,11 +223,18 @@ def attached_observations(
             raise ValueError(
                 "observation does not bind the verified run and checkpoint"
             )
-        if value.get("suite_sha256") != ref.suite_sha256:
-            raise ValueError("observation suite digest mismatch")
-        mode, metrics = (
-            _policy(value, ref) if ref.kind == "policy_synthesis" else _tool(value, ref)
-        )
+        if ref.kind == "tool_assisted_answer":
+            mode, metrics = _lookup_answer(
+                value, ref, declaration_root, panel, panel_digest
+            )
+        else:
+            if value.get("suite_sha256") != ref.suite_sha256:
+                raise ValueError("observation suite digest mismatch")
+            mode, metrics = (
+                _policy(value, ref)
+                if ref.kind == "policy_synthesis"
+                else _tool(value, ref)
+            )
         rows.append(
             {
                 **ref.model_dump(mode="json"),

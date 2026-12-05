@@ -12,6 +12,7 @@ from typing import Annotated, Literal
 from pydantic import Field, StringConstraints, model_validator
 
 from klab.config.models import StrictModel
+from klab.evaluation.answer_tool import LocalLookup, augmented_prompt, lookup_receipt
 from klab.evaluation.capabilities import CAPABILITY_IDS, CAPABILITY_REGISTRY_VERSION
 from klab.evaluation.generation_request import generate_result
 from klab.evaluation.inference import InferenceRun
@@ -113,7 +114,10 @@ def score_answers(
     *,
     engram_off: bool = False,
     engram_telemetry: bool = False,
+    local_lookup: tuple[LocalLookup, str] | None = None,
 ) -> dict:
+    if local_lookup is not None and not panel.capability_panel:
+        raise ValueError("local lookup requires a capability answer panel")
     if engram_telemetry:
         if not panel.capability_panel:
             raise ValueError("Engram telemetry requires a capability answer panel")
@@ -124,12 +128,20 @@ def score_answers(
         if isinstance(loaded.model, DenseLM) and loaded.config.model.memory == "ngram":
             observer = EngramObservation(tiered_nvme_store_of(loaded.model))
             with observe_engram(observer):
-                report = score_answers(loaded, panel, digest, engram_off=engram_off)
+                report = score_answers(
+                    loaded,
+                    panel,
+                    digest,
+                    engram_off=engram_off,
+                    local_lookup=local_lookup,
+                )
             report["answers"]["engram_telemetry"] = observer.report(
                 report["answers"]["lexical_engram"]
             )
         else:
-            report = score_answers(loaded, panel, digest, engram_off=engram_off)
+            report = score_answers(
+                loaded, panel, digest, engram_off=engram_off, local_lookup=local_lookup
+            )
             report["answers"]["engram_telemetry"] = {
                 "available": False,
                 "reason": "checkpoint has no PyTorch lexical Engram observer",
@@ -148,25 +160,53 @@ def score_answers(
         original = loaded.model.bypass_engram
         loaded.model.bypass_engram = True
         try:
-            return _score_answers(loaded, panel, digest, engram_condition="bypassed")
+            return _score_answers(
+                loaded,
+                panel,
+                digest,
+                engram_condition="bypassed",
+                local_lookup=local_lookup,
+            )
         finally:
             loaded.model.bypass_engram = original
     condition = "enabled" if loaded.config.model.memory == "ngram" else "not_configured"
-    return _score_answers(loaded, panel, digest, engram_condition=condition)
+    return _score_answers(
+        loaded, panel, digest, engram_condition=condition, local_lookup=local_lookup
+    )
 
 
 def _score_answers(
-    loaded: InferenceRun, panel: AnswerPanel, digest: str, *, engram_condition: str
+    loaded: InferenceRun,
+    panel: AnswerPanel,
+    digest: str,
+    *,
+    engram_condition: str,
+    local_lookup: tuple[LocalLookup, str] | None = None,
 ) -> dict:
+    tool_receipt = (
+        lookup_receipt(*local_lookup, [item.id for item in panel.items])
+        if local_lookup is not None
+        else None
+    )
+    by_id = (
+        {row["item_id"]: row for row in tool_receipt["requests"]}
+        if tool_receipt
+        else {}
+    )
     results = []
     categories = defaultdict(list)
     kinds = defaultdict(list)
     for item in panel.items:
+        prompt = (
+            augmented_prompt(item.prompt, by_id[item.id])
+            if tool_receipt is not None
+            else item.prompt
+        )
         try:
             response = generate_result(
                 loaded.model,
                 loaded.tokenizer,
-                item.prompt,
+                prompt,
                 loaded.config.model.max_seq_len,
                 panel.max_new_tokens,
                 loaded.device,
@@ -174,11 +214,16 @@ def _score_answers(
                 stop_sequences=("\n",),
                 strict_context=True,
                 engine=loaded.engine,
-                accounting_label=f"answers:{loaded.identity['checkpoint_sha256']}:{digest}:{item.id}",
+                accounting_label=f"answers:{loaded.identity['checkpoint_sha256']}:{digest}:{item.id}"
+                + (
+                    ":" + tool_receipt["execution_sha256"]
+                    if tool_receipt is not None
+                    else ""
+                ),
             )
         except ValueError as error:
             raise ValueError(f"answer item {item.id}: {error}") from error
-        text = response.text[len(item.prompt) :]
+        text = response.text[len(prompt) :]
         answer = (
             _normalize(item.kind, text) if response.finish_reason == "stop" else None
         )
@@ -217,7 +262,10 @@ def _score_answers(
         capability_report = {
             "capability_registry_version": CAPABILITY_REGISTRY_VERSION,
             "split": panel.split,
-            "evaluation_mode": "weights_only_answer",
+            "evaluation_mode": "tool_assisted_answer"
+            if tool_receipt
+            else "weights_only_answer",
+            **({"tool_execution": tool_receipt} if tool_receipt else {}),
             "lexical_engram": engram_condition,
             "capabilities": {
                 key: {
