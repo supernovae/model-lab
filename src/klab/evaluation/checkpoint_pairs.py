@@ -300,6 +300,7 @@ def _project(
     panel,
     panel_digest,
     verified,
+    declaration_root: Path,
     input_inventory,
 ):
     run = runs_root / ref.run_id
@@ -422,7 +423,15 @@ def _project(
         "observed_exposure": checkpoint.get("exposure"),
         "matched_exposure": matched_exposure,
         "corpus": _bound_corpus(run, artifacts, config),
-        "observations": attached_observations(run, ref.observations, expected_identity),
+        "observations": attached_observations(
+            run,
+            ref.observations,
+            expected_identity,
+            declaration_root=declaration_root,
+            panel=panel,
+            panel_digest=panel_digest,
+            lexical_engram=arm.lexical_engram,
+        ),
         "evaluation_runtime": runtime,
         "engram_telemetry": obs.get(
             "engram_telemetry",
@@ -498,6 +507,7 @@ def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dic
             panel,
             digest,
             verified,
+            declaration.parent,
             input_inventory,
         )
         right, b = _project(
@@ -507,6 +517,7 @@ def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dic
             panel,
             digest,
             verified,
+            declaration.parent,
             input_inventory,
         )
         for row in (left, right):

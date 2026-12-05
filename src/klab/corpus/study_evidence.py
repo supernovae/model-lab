@@ -12,6 +12,7 @@ from pydantic import Field, StringConstraints, field_validator, model_validator
 
 from klab.config.models import StrictModel
 from klab.corpus.project import safe_name
+from klab.evaluation.capabilities import is_weights_only_answer
 from klab.lab_records import DIGEST_FIELD, read_lab_record
 from klab.safe_io import symlinked
 from klab.verification_proofs import SMALL_METADATA_LIMIT
@@ -176,6 +177,8 @@ def _evaluation(runs_dir, reference, kind, panel, tokenizer):
         raise ValueError(
             "evaluation does not match the pinned run, checkpoint, tokenizer and panel"
         )
+    if kind == "answers" and not is_weights_only_answer(evaluation):
+        raise ValueError("adaptive study requires a weights-only answer receipt")
     overall = evaluation["overall"]
     if kind == "answers":
         metrics = {

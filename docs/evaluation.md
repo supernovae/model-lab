@@ -551,3 +551,28 @@ measurements or used to match arms. The tiered observer identifies allocated
 cache tensor bytes and logical backing-file bytes where supported, not
 process resident or physical disk allocation. Energy and teacher cost stay
 unavailable without an attributable measurement.
+
+#### Separately score a local tool-assisted answer condition
+
+For a bounded positive control, add `--answer-local-lookup lookup.json` to
+the capability answer command at an explicit generation. The input is a local
+integer table with `schema_version: 1`,
+`kind: "local_exact_integer_lookup"`, a `requests` map from panel item IDs to
+record IDs, and a `records` map from record IDs to integer values. Requests
+must exactly cover the panel. Missing records produce a typed missing result.
+The evaluator executes a deterministic lookup and supplies its result as data
+in the prompt without adding a separate answer cue. It does not execute
+arbitrary programs, call a network service, or ask the model to choose a tool.
+
+Attach the result under `observations` with
+`kind: "tool_assisted_answer"`, its `result_sha256`, the answer panel digest
+as `suite_sha256`, the `split`, a declaration-relative `lookup_path`, and
+`lookup_sha256` from the saved tool-execution receipt. The comparison
+requires the same lexical Engram condition as the arm. It recomputes the local
+lookup outputs using the pinned file and verifies answer credit under the
+tool-assisted mode. These metrics are reported separately and never
+substitute for either weights-only arm.
+
+Tool-assisted receipts are excluded from weights-only capability curves and
+from adaptive Corpus study inputs. Older greedy answer receipts with no mode
+or tool-execution field remain eligible.

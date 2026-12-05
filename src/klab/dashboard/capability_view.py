@@ -9,7 +9,10 @@ from pathlib import Path
 import plotly.express as px
 import streamlit as st
 
-from klab.evaluation.capabilities import CAPABILITY_REGISTRY_VERSION
+from klab.evaluation.capabilities import (
+    CAPABILITY_REGISTRY_VERSION,
+    is_weights_only_answer,
+)
 
 
 def _observations(root: Path, run_ids: list[str]) -> list[dict]:
@@ -35,6 +38,7 @@ def _observations(root: Path, run_ids: list[str]) -> list[dict]:
                     or panel.get("capability_registry_version")
                     != CAPABILITY_REGISTRY_VERSION
                     or panel.get("split") != "development"
+                    or not is_weights_only_answer(panel)
                 ):
                     continue
                 artifact_rows = [
@@ -68,7 +72,9 @@ def render_capabilities(root: Path, run_ids: list[str]) -> None:
     st.subheader("Checkpoint capabilities")
     rows = _observations(root, run_ids)
     if not rows:
-        st.info("No development capability observations for the selected runs.")
+        st.info(
+            "No weights-only development capability observations for the selected runs."
+        )
         return
     panels = {row["panel digest"]: row["panel"] for row in rows}
     chosen = st.selectbox(
