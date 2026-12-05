@@ -11,9 +11,10 @@ from typing import Annotated, Literal
 import numpy as np
 from pydantic import Field, StringConstraints, model_validator
 
-from klab.canonical import reject_duplicate_keys
+from klab.canonical import canonical_digest, reject_duplicate_keys
 from klab.config.models import StrictModel
 from klab.evaluation.answers import _normalize, read_answers
+from klab.evaluation.evidence import _validated_artifacts
 from klab.evaluation.inference import _verified_checkpoint
 from klab.evaluation.observation_modes import ModeReceipt, attached_observations
 from klab.lab_records import seal
@@ -129,6 +130,7 @@ def _dense_baseline(config) -> bool:
     model = config.model
     return (
         model.memory == "none"
+        and model.subspace_bus is None
         and model.trunk_loop is None
         and model.pointer_head is None
         and model.jepa_head is None
@@ -180,26 +182,87 @@ def _costs(checkpoint, config):
     }
 
 
+def _matched_exposure(run, config, artifacts, checkpoint):
+    """Bind the common input protocol, not architecture-specific packing metadata."""
+    exposure = checkpoint.get("exposure") or {}
+    protocol = exposure.get("protocol")
+    identities = protocol.get("identities") if isinstance(protocol, dict) else None
+    prepared_sha = artifacts.get("data/manifest.json")
+    validation_sha = artifacts.get("data/validation.npy")
+    if (
+        not isinstance(identities, dict)
+        or prepared_sha is None
+        or validation_sha is None
+    ):
+        raise ValueError("missing verified exposure protocol or validation data")
+    prepared = _json(_read(run / "data/manifest.json", prepared_sha))
+    train_sha = artifacts.get("data/train.npy")
+    reference_schedule = None
+    if train_sha is None and "train_reference" in prepared:
+        train = prepared.get("train")
+        train_sha = train.get("sha256") if isinstance(train, dict) else None
+        reference_schedule = {
+            name: artifacts.get(f"data/{name}")
+            for name in ("train.records.jsonl", "train.schedule.bin")
+        }
+        if not all(reference_schedule.values()):
+            raise ValueError("missing verified exposure reference schedule")
+    supervision = artifacts.get("data/train_supervision.npy")
+    val_supervision = artifacts.get("data/validation_supervision.npy")
+    if (
+        not train_sha
+        or (supervision is None) != (val_supervision is None)
+        or exposure.get("protocol_sha256") != canonical_digest(protocol)
+        or identities
+        != {
+            "prepared_manifest_sha256": prepared_sha,
+            "train_tokens_sha256": train_sha,
+            "tokenizer_sha256": artifacts.get("tokenizer.json"),
+            "supervision_sha256": supervision,
+            "supervision": "all_tokens" if supervision is None else "masked",
+        }
+        or exposure.get("committed_supervised_targets") != checkpoint["tokens_seen"]
+        or not isinstance(exposure.get("cursor"), dict)
+        or not isinstance(exposure.get("supply"), dict)
+    ):
+        raise ValueError(
+            "checkpoint does not bind the verified exposure protocol and target budget"
+        )
+    common = {k: v for k, v in identities.items() if k != "prepared_manifest_sha256"}
+    return {
+        "protocol": {**protocol, "identities": common},
+        "update_batch_size": config.training.micro_batch_size
+        * config.training.gradient_accumulation,
+        "cursor": exposure["cursor"],
+        "supply": exposure["supply"],
+        "reference_schedule": reference_schedule,
+        "validation_sha256": validation_sha,
+        "validation_supervision_sha256": val_supervision,
+    }
+
+
 def _require_dense_match(left, right):
     if not left["dense_architecture"]:
         raise ValueError(
             "declared matched dense baseline is not a pure dense architecture"
         )
-    x, y = left["observed_exposure"] or {}, right["observed_exposure"] or {}
     if (
-        not x.get("protocol_sha256")
-        or x["protocol_sha256"] != y.get("protocol_sha256")
-        or left["validation_sha256"] is None
-        or y.get("committed_supervised_targets") != right["supervised_targets"]
-        or x.get("committed_supervised_targets") != left["supervised_targets"]
+        not left["matched_exposure"]
+        or left["matched_exposure"] != right["matched_exposure"]
     ):
         raise ValueError(
-            "matched dense baseline requires identical verified exposure protocol and target budget"
+            "matched dense baseline requires identical verified exposure protocol and validation bytes"
         )
 
 
 def _project(
-    runs_root: Path, ref: AnswerReceipt, arm: AnswerArm, panel, panel_digest, verified
+    runs_root: Path,
+    ref: AnswerReceipt,
+    arm: AnswerArm,
+    panel,
+    panel_digest,
+    verified,
+    input_inventory,
 ):
     run = runs_root / ref.run_id
     ck = run / "checkpoints" / ref.checkpoint
@@ -235,6 +298,13 @@ def _project(
         or hashlib.sha256(_read(run / "tokenizer.json")).hexdigest() != tokenizer
     ):
         raise ValueError("tokenizer differs from run manifest")
+    matched_exposure = None
+    if input_inventory is not None:
+        if ref.run_id not in input_inventory:
+            input_inventory[ref.run_id], _ = _validated_artifacts(run, manifest)
+        matched_exposure = _matched_exposure(
+            run, config, input_inventory[ref.run_id], checkpoint
+        )
     expected_identity = {
         "run_id": ref.run_id,
         "checkpoint_sha256": ref.checkpoint_sha256,
@@ -310,6 +380,7 @@ def _project(
         "parent_checkpoint_sha256": checkpoint.get("parent_checkpoint_sha256"),
         "supervised_targets": checkpoint["tokens_seen"],
         "observed_exposure": checkpoint.get("exposure"),
+        "matched_exposure": matched_exposure,
         "corpus": _bound_corpus(run, artifacts, config),
         "observations": attached_observations(run, ref.observations, expected_identity),
         "evaluation_runtime": runtime,
@@ -352,14 +423,27 @@ def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dic
     ):
         raise ValueError("expected the pinned development capability panel")
     rows, deltas, by_seed, verified = [], [], [], {}
+    input_inventory = {} if spec.require_matched_dense_baseline else None
     baseline = {x.seed: x for x in spec.baseline.receipts}
     candidate = {x.seed: x for x in spec.candidate.receipts}
     for seed in sorted(baseline):
         left, a = _project(
-            runs_root, baseline[seed], spec.baseline, panel, digest, verified
+            runs_root,
+            baseline[seed],
+            spec.baseline,
+            panel,
+            digest,
+            verified,
+            input_inventory,
         )
         right, b = _project(
-            runs_root, candidate[seed], spec.candidate, panel, digest, verified
+            runs_root,
+            candidate[seed],
+            spec.candidate,
+            panel,
+            digest,
+            verified,
+            input_inventory,
         )
         for key in (
             "seed",

@@ -529,10 +529,14 @@ a fresh native score receipt. Neither adapter executes tools while reading
 a comparison.
 
 Set `require_matched_dense_baseline: true` when the baseline must actually
-be dense. It refuses a lexical/sparse memory baseline and requires identical
-checkpoint-bound training exposure protocol, target count, paired seed and
-validation identity. This is a data-and-budget match, not a claim that dense
-and sparse measured FLOPs were equal.
+be dense. It refuses lexical/sparse memory, SubspaceBus, and non-dense block
+mixers in the baseline. Lab verifies each run's input artifacts and its own
+checkpoint-bound prepared manifest, then matches the shared input identities
+across arms: token stream, target mask, tokenizer, batching and ordering,
+committed targets, and validation bytes (including any mask). Different
+architecture metadata in otherwise matching prepared manifests is allowed.
+This is a data-and-budget match, not a claim that dense and sparse measured
+FLOPs were equal.
 
 Rows distinguish observed optimizer and training-loop timing from native
 shape-based FLOP estimates. Estimates are not treated as hardware
