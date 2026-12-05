@@ -25,7 +25,7 @@ only read records. A run ID names weights; a try or probe ID names a result. Use
 | --- | --- |
 | [Build a model from your own text](build.md) | Corpus to tokenizer to model in five commands; keeping a model in its own repository |
 | [Lab mode](lab-mode.md) | `try`, `sweep` and `report`: changes against a baseline |
-| [Researching with Model Lab](researching-with-model-lab.md) | Turn a question into a matched experiment, checkpoint tests and a decision |
+| [Researching with Model Lab](researching-with-model-lab.md) | Find relevant prior evidence, then design a matched experiment and checkpoint tests |
 | [Model and Research Reports](paper-reports.md) | Export a technical report from YAML and verified ledger declarations |
 | [Configs](configs.md) | Validating, composing and deriving configs |
 | [First real model](first-model.md) | A 17M decoder on FineWeb-Edu with paired seeds |

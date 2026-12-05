@@ -20,6 +20,25 @@ The primary score is executable success on unseen cases, not loss averaged
 over all Python text. Decide what gain would justify another run and what
 regression would make you stop or change the intervention.
 
+### Check what is already known
+
+Start from the symptom, not a broad search for a better architecture. The
+[Workshop research knowledge base](https://github.com/supernovae/kybern-workshop/blob/main/README.md)
+connects recurring symptoms to published results, local experiments, and
+cheap checks. For a worked example, see
+[conditional memory and factual recall](https://github.com/supernovae/kybern-workshop/blob/804b89c9630b4c7153f588ab2abf5255bdb75d99/docs/research/conditional-memory.md).
+The pinned note is readable independently of the Workshop documentation
+release; the Workshop README links to the living index.
+
+For example, better validation loss and moving Engram rows don't establish
+that a model can read the value for a specific cue. Start by ranking the
+correct value against a matched foil on the saved checkpoint, with the same
+options correct under opposite cues. If that doesn't work, qualify the read
+path with known values and a swap control before repeating the training.
+Keep the note ID, relevant source, and what would change your next action
+in your experiment record. A paper result from a different model or training
+stage is a hypothesis for your run, not its verdict.
+
 ## 2. Make the comparison fair and cheap to repeat
 
 - **Data change:** Pin the source revision, rights, tokenizer and split
