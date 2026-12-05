@@ -15,6 +15,7 @@ from klab.address_hash import (
     engram_multipliers,
     validate_engram_table_sizes,
 )
+from klab.model.engram_observation import active_engram_observer
 from klab.model.norm import RMSNorm
 
 if TYPE_CHECKING:
@@ -466,6 +467,7 @@ class TokenNgramMemory(nn.Module):
         addresses: list[Tensor],
         history: Tensor | None = None,
         position_mask: Tensor | None = None,
+        observation_shifts: list[Tensor] | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         if self.tiered_nvme:
             concatenated, retrieved = self._tiered_lookup(hidden, addresses)
@@ -479,6 +481,12 @@ class TokenNgramMemory(nn.Module):
                 concatenated = concatenated.to(hidden.dtype)
         values = self.output(concatenated)
         gate = torch.sigmoid(self.gate(hidden, self.key(concatenated)))
+        if observation_shifts is not None:
+            observer = active_engram_observer.get()
+            if observer is not None:
+                observer.record(
+                    self, observation_shifts, addresses, gate, position_mask
+                )
         stream_diagnostics = tuple(
             _diagnostics(address, gate, value, hidden, size, position_mask)
             for address, value, size in zip(
@@ -562,6 +570,11 @@ class TokenNgramMemory(nn.Module):
             hidden,
             self._all_addresses(input_ids),
             position_mask=position_mask,
+            observation_shifts=(
+                self._shifted_inputs(input_ids, max(self.ngram_orders))
+                if active_engram_observer.get() is not None
+                else None
+            ),
         )[0]
 
     def forward_last(
@@ -586,7 +599,20 @@ class TokenNgramMemory(nn.Module):
         addresses = [
             address[:, -hidden.shape[1] :] for address in self._all_addresses(suffix)
         ]
-        return self._apply_addresses(hidden, addresses, convolution_history)
+        observation_shifts = (
+            [
+                shift[:, -hidden.shape[1] :]
+                for shift in self._shifted_inputs(suffix, required)
+            ]
+            if active_engram_observer.get() is not None
+            else None
+        )
+        return self._apply_addresses(
+            hidden,
+            addresses,
+            convolution_history,
+            observation_shifts=observation_shifts,
+        )
 
 
 def build_token_memory(

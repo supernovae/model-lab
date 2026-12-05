@@ -435,3 +435,144 @@ can have the lower loss and still fail to use distant context (Gao et al.
 2025, "How to Train Long-Context Language Models (Effectively)", report the
 same of perplexity). Two arms that differ by a fraction of a percent in loss
 and by chance against perfect in a retrieval cell are separated by the cell.
+
+### Pair checkpoint-bound capability answers
+
+Score the same development capability answer panel at each named generation.
+For a within-checkpoint Engram comparison, collect both conditions on that
+generation:
+
+```sh
+klab eval RUN --checkpoint GENERATION --answers panel.json --engram-telemetry
+klab eval RUN --checkpoint GENERATION --answers panel.json --engram-off --engram-telemetry
+klab answer-pairs declared-pair.json --panel panel.json --runs-dir RUNS --output paired.json
+```
+
+The comparison declaration names each arm and pins its answer result file
+digest (the hash in the saved `answers-*.json` name), exact checkpoint digest
+and generation, run ID, training seed, panel SHA-256, and a minimum candidate
+minus baseline accuracy delta. Example with placeholder digests:
+
+```json
+{
+  "schema_version": 1,
+  "panel_sha256": "<64-character SHA-256>",
+  "minimum_delta": 0.02,
+  "baseline": {
+    "name": "engram_off",
+    "lexical_engram": "bypassed",
+    "receipts": [{
+      "run_id": "run-1", "checkpoint": "step_00000080_gen_000004",
+      "checkpoint_sha256": "<64-character SHA-256>",
+      "result_sha256": "<64-character SHA-256>", "seed": 42
+    }]
+  },
+  "candidate": {
+    "name": "engram_on",
+    "lexical_engram": "enabled",
+    "receipts": [{
+      "run_id": "run-1", "checkpoint": "step_00000080_gen_000004",
+      "checkpoint_sha256": "<64-character SHA-256>",
+      "result_sha256": "<64-character SHA-256>", "seed": 42
+    }]
+  }
+}
+```
+
+Use `not_configured` for an arm without lexical n-gram memory. A pair must
+have the same training seed, tokenizer, supervised target count and evaluation
+runtime. Every receipt must bind the supplied panel and the verified
+checkpoint generation. The reader re-derives each item's credit from its saved
+response, finish reason and pinned answer key. It does not load the model,
+replay generation, or claim independent evidence of split separation.
+Tool-assisted scores are not silently accepted as weights-only answer scores.
+
+The output exposes named rows with checkpoint identities, available Corpus
+bindings and lineage, per-seed deltas, and overall and per-capability paired
+item bootstrap intervals. Each arm must have the same verified architecture
+across seeds. The threshold compares with the interval's lower bound; slices
+with fewer than two items show the count and observed delta but have no
+interval or threshold decision. If all per-item deltas are identical, the
+empirical interval is a point and the automatic threshold decision is
+unavailable. This describes the selected panel; it does not imply certainty
+about future items. The interval is conditional on the chosen items and
+checkpoints; it does not measure pretraining-seed variation.
+Saved aggregates, when present, must agree with the re-scored items. This
+does not authenticate or replay the original generation. A saved export is a sealed,
+machine-readable document; the projection can also be called by other Lab
+surfaces. No external services or sampling jobs are run by the comparison.
+
+Opt-in telemetry counts actual lexical Engram calls in each condition. An
+address collision is a distinct **effective** n-gram key mapped to an already
+occupied address within the same stream and call. A repeated effective key is
+not a collision, and neither is a tiered cache hit. Aggregates are sums of
+per-call counts, not unique n-grams across the panel. Device observations
+synchronize the evaluator and must not be used as a latency benchmark.
+Unavailable cache, update, eviction, footprint and latency measurements are
+labeled explicitly rather than recorded as zeros.
+
+To display this same projection as a chart, launch the dashboard with
+`--answer-comparison declared-pair.json panel.json` and open **Capability
+comparison**. Select the pinned declaration, then press **Verify and compare**
+to hash the checkpoint artifacts. Use the same verified export for agent
+inspection; no second scoring pipeline is involved.
+
+Optional item annotations `frequency_stratum` (`unseen`, `rare`, `common`)
+and `probe_family` (`recall`, `novel_association`, `compositional_transfer`,
+`override`) add rows and paired intervals for the pinned panel's declared
+strata. These labels are the panel author's declarations, not a fresh count of
+training occurrences. An omitted annotation does not imply a stratum.
+
+A receipt reference can additionally list `observations`. Each entry pins
+`kind` (`policy_synthesis` or `tool_use`), `result_sha256`, `suite_sha256`,
+and `split`. Simulator-policy entries also require `collection_sha256`.
+These saved results must bind the same verified run and checkpoint. The
+export carries their native metrics alongside the weights-only answer row;
+it does not average incomparable protocols or report tool syntax as tool
+execution. The policy adapter denotes actual offline simulator execution,
+while the tool-use adapter denotes AST/schema scoring with no calls executed.
+Historical tool-use results without a suite digest cannot be joined; create
+a fresh native score receipt. Neither adapter executes tools while reading
+a comparison.
+
+Set `require_matched_dense_baseline: true` when the baseline must actually
+be dense. It refuses lexical/sparse memory, SubspaceBus, and non-dense block
+mixers in the baseline. Lab verifies each run's input artifacts and its own
+checkpoint-bound prepared manifest, then matches the shared input identities
+across arms: token stream, target mask, tokenizer, batching and ordering,
+committed targets, and validation bytes (including any mask). Different
+architecture metadata in otherwise matching prepared manifests is allowed.
+This is a data-and-budget match, not a claim that dense and sparse measured
+FLOPs were equal.
+
+Rows distinguish observed optimizer and training-loop timing from native
+shape-based FLOP estimates. Estimates are not treated as hardware
+measurements or used to match arms. The tiered observer identifies allocated
+cache tensor bytes and logical backing-file bytes where supported, not
+process resident or physical disk allocation. Energy and teacher cost stay
+unavailable without an attributable measurement.
+
+#### Separately score a local tool-assisted answer condition
+
+For a bounded positive control, add `--answer-local-lookup lookup.json` to
+the capability answer command at an explicit generation. The input is a local
+integer table with `schema_version: 1`,
+`kind: "local_exact_integer_lookup"`, a `requests` map from panel item IDs to
+record IDs, and a `records` map from record IDs to integer values. Requests
+must exactly cover the panel. Missing records produce a typed missing result.
+The evaluator executes a deterministic lookup and supplies its result as data
+in the prompt without adding a separate answer cue. It does not execute
+arbitrary programs, call a network service, or ask the model to choose a tool.
+
+Attach the result under `observations` with
+`kind: "tool_assisted_answer"`, its `result_sha256`, the answer panel digest
+as `suite_sha256`, the `split`, a declaration-relative `lookup_path`, and
+`lookup_sha256` from the saved tool-execution receipt. The comparison
+requires the same lexical Engram condition as the arm. It recomputes the local
+lookup outputs using the pinned file and verifies answer credit under the
+tool-assisted mode. These metrics are reported separately and never
+substitute for either weights-only arm.
+
+Tool-assisted receipts are excluded from weights-only capability curves and
+from adaptive Corpus study inputs. Older greedy answer receipts with no mode
+or tool-execution field remain eligible.
