@@ -882,3 +882,8 @@ def test_sharded_zero2_darkmatter_grmc_and_resume(
         )
         assert len(stitched) == 1
         assert stitched[0].manifest.completed_steps == 4
+        manifest = stitched[0].manifest
+        assert manifest.continuation_kind == "RESUMED"
+        assert manifest.parent_run_id == "sharded-seg1"
+        assert manifest.resume_from_step == 2
+        assert manifest.resume_from_tokens == 64
