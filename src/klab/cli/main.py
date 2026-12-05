@@ -62,6 +62,19 @@ from klab.workspace_preflight import (
 # command handlers that use them, so every other command starts quickly.
 
 
+def _answer_pairs(args: argparse.Namespace) -> None:
+    from klab.evaluation.checkpoint_pairs import compare_answers
+    from klab.lab_records import write_json_atomic
+
+    try:
+        result = compare_answers(args.declaration, args.panel, args.runs_dir)
+        if args.output is not None:
+            write_json_atomic(args.output, result, exclusive=True)
+    except (OSError, ValueError, TypeError) as error:
+        raise SystemExit(f"klab: {error}") from None
+    print(json.dumps(result, indent=2, sort_keys=True))
+
+
 def _dashboard(args: argparse.Namespace) -> None:
     configured_stores(Path(args.runs_dir), args.run_store)
     app_path = Path(__file__).resolve().parents[1] / "dashboard" / "app.py"
@@ -96,6 +109,10 @@ def _dashboard(args: argparse.Namespace) -> None:
     command.extend(["--lab-dir", str(lab_dir)])
     for study in args.study:
         command.extend(["--study", str(study.absolute())])
+    for declaration, panel in args.answer_comparison:
+        command.extend(
+            ["--answer-comparison", str(declaration.absolute()), str(panel.absolute())]
+        )
     # Replace the launcher so container stop signals and exit status reach the
     # actual server, including when it is PID 1.
     # Nothing may depend on Python cleanup or buffered output after this exec.
@@ -1158,6 +1175,22 @@ def _train(args: argparse.Namespace) -> None:
 def _eval(args: argparse.Namespace) -> None:
     from klab.evaluation.inference import load_run, write_inference_result
 
+    if args.engram_telemetry and (
+        args.answers is None
+        or not args.checkpoint
+        or Path(args.checkpoint).name in {"latest.json", "best.json"}
+    ):
+        raise ValueError(
+            "--engram-telemetry requires --answers and a named --checkpoint"
+        )
+    if args.answer_local_lookup is not None and (
+        args.answers is None
+        or not args.checkpoint
+        or Path(args.checkpoint).name in {"latest.json", "best.json"}
+    ):
+        raise ValueError(
+            "--answer-local-lookup requires --answers and a named --checkpoint"
+        )
     if args.engram_off and (
         args.answers is None
         or not args.checkpoint
@@ -1285,6 +1318,7 @@ def _eval(args: argparse.Namespace) -> None:
         print(json.dumps({**result, "output": str(path)}, indent=2))
         return
     if args.answers is not None:
+        from klab.evaluation.answer_tool import read_local_lookup
         from klab.evaluation.answers import read_answers, score_answers
 
         panel, digest = read_answers(args.answers)
@@ -1299,7 +1333,18 @@ def _eval(args: argparse.Namespace) -> None:
             hash_training_state=False,
             hash_run_data=False,
         )
-        result = score_answers(loaded, panel, digest, engram_off=args.engram_off)
+        result = score_answers(
+            loaded,
+            panel,
+            digest,
+            engram_off=args.engram_off,
+            engram_telemetry=args.engram_telemetry,
+            local_lookup=(
+                read_local_lookup(args.answer_local_lookup)
+                if args.answer_local_lookup is not None
+                else None
+            ),
+        )
         path = write_inference_result(loaded.run, "answers", result)
         print(json.dumps({**result, "output": str(path)}, indent=2))
         return
@@ -3442,6 +3487,14 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     architecture_derive.add_argument("--name", help="Run name for the new config")
     architecture_derive.add_argument("--json", action="store_true")
     architecture_derive.set_defaults(handler=_architecture_derive)
+    answer_pairs = commands.add_parser(
+        "answer-pairs", help="Verify and compare pinned capability answer receipts"
+    )
+    answer_pairs.add_argument("declaration", type=Path)
+    answer_pairs.add_argument("--panel", type=Path, required=True)
+    answer_pairs.add_argument("--runs-dir", type=Path, default=Path(runs_dir_default))
+    answer_pairs.add_argument("--output", type=Path)
+    answer_pairs.set_defaults(handler=_answer_pairs)
     evaluation = commands.add_parser("eval")
     evaluation.add_argument("run_id")
     evaluation.add_argument(
@@ -3454,6 +3507,16 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         "--engram-off",
         action="store_true",
         help="Bypass lexical Engram during a named PyTorch capability answer evaluation",
+    )
+    evaluation.add_argument(
+        "--engram-telemetry",
+        action="store_true",
+        help="Collect scoped lexical Engram counters during capability answer evaluation",
+    )
+    evaluation.add_argument(
+        "--answer-local-lookup",
+        type=Path,
+        help="Provide observed results from a bounded local integer lookup; report separately from weights-only",
     )
     evaluation_kind = evaluation.add_mutually_exclusive_group()
     evaluation_kind.add_argument(
@@ -3774,6 +3837,15 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         default=[],
         metavar="DECLARATION",
         help="Local Corpus study declaration available in the dashboard (repeatable)",
+    )
+    dashboard.add_argument(
+        "--answer-comparison",
+        action="append",
+        nargs=2,
+        default=[],
+        type=Path,
+        metavar=("DECLARATION", "PANEL"),
+        help="Pinned capability answer comparison shown in the dashboard (repeatable)",
     )
     dashboard.set_defaults(handler=_dashboard)
     from klab.corpus.cli import add_commands as add_corpus_commands
