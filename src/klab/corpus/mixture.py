@@ -180,6 +180,15 @@ class SequenceOrder(BaseModel):
         return self
 
 
+class CapabilityIntervalSource(BaseModel):
+    """Opt-in resampling from an already authenticated Corpus mixture."""
+
+    model_config = ConfigDict(extra="forbid")
+    declaration: Path
+    output: Path
+    receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class MixtureDeclaration(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -227,6 +236,9 @@ class MixtureDeclaration(BaseModel):
         default="contiguous", exclude_if=lambda value: value == "contiguous"
     )
     sequence_order: SequenceOrder | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    capability_interval: CapabilityIntervalSource | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -651,6 +663,63 @@ def _finish_mixture_rename(output, completion):
                 _clean_mixture_assembly(assembly)
 
 
+def _verify_interval_source(spec: MixtureDeclaration) -> None:
+    """Authenticate the exact base and retain its release/admission constraints."""
+    link = spec.capability_interval
+    if link is None:
+        return
+    base = MixtureDeclaration.model_validate(
+        yaml.safe_load(link.declaration.read_bytes())
+    )
+    if (
+        base.capability_interval is not None
+        or base.sequence_order is not None
+        or base.packing != "contiguous"
+        or base.additional_releases
+        or base.strata
+    ):
+        raise ValueError(
+            "capability interval requires a contiguous, non-derived base mixture"
+        )
+    plain = spec.model_dump(
+        mode="json",
+        exclude={
+            "capability_interval",
+            "target_quotas",
+            "seed",
+            "max_exposures",
+            "strata",
+        },
+    )
+    original = base.model_dump(
+        mode="json",
+        exclude={
+            "capability_interval",
+            "target_quotas",
+            "seed",
+            "max_exposures",
+            "strata",
+        },
+    )
+    if (
+        plain != original
+        or spec.max_exposures != 1
+        or spec.strata
+        or set(spec.target_quotas) != set(base.target_quotas)
+    ):
+        raise ValueError(
+            "capability interval may change only quotas, seed and tighten the exposure bound"
+        )
+    receipt = verify_mixture(link.declaration, link.output)
+    if canonical_digest(receipt) != link.receipt_sha256 or any(
+        quota > receipt["available_unique_positions"][stratum]
+        for stratum, quota in spec.target_quotas.items()
+    ):
+        raise ValueError(
+            "capability interval differs from its verified base receipt or supply"
+        )
+
+
 def _materialize_mixture(
     declaration: Path, output: Path, *, reuse_tokens: bool = True
 ) -> dict:
@@ -727,14 +796,18 @@ def _materialize_mixture(
             minimum_train_bytes(specs) is not None
             or train_row_selection(specs) is not None
         )
+    _verify_interval_source(spec)
     requested = report.get("requested_mixture")
     total_quota = sum(spec.target_quotas.values())
     if (
         not isinstance(requested, dict)
         or set(requested) != set(spec.target_quotas)
-        or any(
-            abs(float(requested[stratum]) - quota / total_quota) > 1e-8
-            for stratum, quota in spec.target_quotas.items()
+        or (
+            spec.capability_interval is None
+            and any(
+                abs(float(requested[stratum]) - quota / total_quota) > 1e-8
+                for stratum, quota in spec.target_quotas.items()
+            )
         )
     ):
         raise ValueError(
@@ -1955,6 +2028,7 @@ def _verify_mixture(
         raise ValueError("mixture token export digest mismatch")
     raw = declaration.read_bytes()
     spec = MixtureDeclaration.model_validate(yaml.safe_load(raw))
+    _verify_interval_source(spec)
     # Routine verification authenticates the exact output generation below.
     # Cold verification and schedule replay still check the original bytes.
     if audit or current_settings().verification_mode == "cold":

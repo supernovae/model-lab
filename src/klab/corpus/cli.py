@@ -246,6 +246,15 @@ def _run(args: argparse.Namespace) -> None:
         )
         print(json.dumps(result, sort_keys=True))
         return
+    if command == "capability-interval":
+        from klab.corpus.capability_sampler import plan_interval, record_consumption
+
+        if args.interval_command == "plan":
+            result = plan_interval(args.declaration, args.output, replay=args.replay)
+        else:
+            result = record_consumption(args.plan_dir, args.checkpoint)
+        print(json.dumps(result, sort_keys=True))
+        return
     if command == "mixture-lineage":
         from klab.corpus.recorded_mixture import recorded_mixture_lineage
 
@@ -1264,6 +1273,22 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         help="Restrict generated answers to this completion budget",
     )
     study.set_defaults(handler=_handle)
+    interval = sub.add_parser(
+        "capability-interval",
+        help="Plan and audit exact checkpoint-scoped Corpus intervals",
+    )
+    commands = interval.add_subparsers(dest="interval_command", required=True)
+    plan = commands.add_parser("plan", help="Materialize a bounded sampling decision")
+    plan.add_argument("declaration", type=Path)
+    plan.add_argument("--output", type=Path, required=True)
+    plan.add_argument("--replay", type=Path)
+    plan.set_defaults(handler=_handle)
+    consumed = commands.add_parser(
+        "consumed", help="Prove an interval's committed target counts"
+    )
+    consumed.add_argument("plan_dir", type=Path)
+    consumed.add_argument("--checkpoint", type=Path, required=True)
+    consumed.set_defaults(handler=_handle)
     lineage = sub.add_parser(
         "mixture-lineage", help="Read the mixture lineage pinned by a saved run"
     )
