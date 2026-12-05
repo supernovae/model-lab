@@ -160,6 +160,21 @@ bytes, the exact NVMe footprint (`engram_nvme_bytes`), and the strictly bounded
 host hot-cache + bitmap footprint (`host_engram_cache_bytes`), checking NVMe
 disk headroom and host RAM before training starts.
 
+Tiered runs log cumulative, store-lifetime counters under `engram_nvme/`:
+
+- `hot_cache_evictions` counts resident rows actually displaced. A new row
+  superseded before its cache copy in an oversized fetch is a miss, not an
+  eviction. `hot_cache_dirty_evictions` is the dirty subset.
+- `writeback_rows` sums `dirty_cache_writeback_rows` (eviction and flush) and
+  `optimizer_writeback_rows` (including updates to uncached rows). A row
+  counts once per completed write of both its weight and Adagrad accumulator.
+  A queued optimizer write might not appear until a later sample. The metric
+  neither waits for outstanding writes nor guarantees power-loss durability.
+- Snapshot creation and restore do not count as row writebacks. A read-only
+  lookup may evict a clean resident but does not write a row back. Counters
+  start at zero when a new store opens; they are not checkpointed. These are
+  logical row counts, not physical SSD writes, and do not measure latency.
+
 ### Add memory to a trained dense model
 
 ```sh
