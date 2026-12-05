@@ -980,6 +980,12 @@ class PyTorchEngine:
         recomputed = 0.0
         executed_microbatches = 0
         pilot_progress = current_pilot_progress()
+        # Device Engram records gradients through activation leaves, not
+        # model parameters. Restricting backward to parameters prunes that path.
+        device_engram_backward = config.uses_sparse_engram and any(
+            table.sparse_trainable and table.lr_multiplier > 0.0
+            for _, table in sparse_device_engram_tables(model)
+        )
         active_pairs = [
             (batch, chunk_valid)
             for batch, chunk_valid in zip(microbatches, chunk_counts, strict=True)
@@ -1016,9 +1022,15 @@ class PyTorchEngine:
             and self.offload is None
         ):
             devices_used = min(len(active_pairs), 1 + len(self._replicas))
-            trainable_inputs = [
-                parameter for parameter in model.parameters() if parameter.requires_grad
-            ]
+            trainable_inputs = (
+                None
+                if device_engram_backward
+                else [
+                    parameter
+                    for parameter in model.parameters()
+                    if parameter.requires_grad
+                ]
+            )
 
             def _run_primary_slice(
                 primary_pairs: list[tuple[Microbatch, int]],
@@ -1488,11 +1500,15 @@ class PyTorchEngine:
                         backward_loss = self.scaler.scale(backward_loss)
                     torch.autograd.backward(
                         backward_loss,
-                        inputs=[
-                            parameter
-                            for parameter in model.parameters()
-                            if parameter.requires_grad
-                        ],
+                        inputs=(
+                            None
+                            if device_engram_backward
+                            else [
+                                parameter
+                                for parameter in model.parameters()
+                                if parameter.requires_grad
+                            ]
+                        ),
                     )
                     monitor.sample("backward")
                     if pilot_progress is not None:
