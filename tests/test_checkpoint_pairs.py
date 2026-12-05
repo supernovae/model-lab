@@ -49,6 +49,8 @@ def evidence(tmp_path_factory):
                         "prompt": "Answer 2",
                         "kind": "integer",
                         "accepted": ["2"],
+                        "frequency_stratum": "rare",
+                        "probe_family": "novel_association",
                     },
                 ],
             }
@@ -137,6 +139,8 @@ def test_answer_pairs_cli(evidence, tmp_path, monkeypatch, capsys):
     assert [row["correct"] for row in body["rows"]] == [1, 2]
     assert body["rows"][1]["engram_telemetry"]["available"] is False
     assert body["summary"]["overall"]["candidate_minus_baseline"] == 0.5
+    assert body["summary"]["frequency_stratum:rare"]["candidate_minus_baseline"] == 1.0
+    assert body["summary"]["probe_family:novel_association"]["items"] == 1
     assert body["summary"]["overall"]["item_bootstrap_95"] == [0.0, 1.0]
     assert not body["summary"]["overall"]["lower_bound_meets_threshold"]
 
@@ -237,3 +241,132 @@ def test_engram_observer_counts_actual_full_and_incremental_calls():
     report = observer.report("bypassed")
     assert report["lookup_calls"] == 0
     assert report["gate_mean"] is None
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_checkpoint_pair_keeps_native_tool_and_policy_scores_separate(
+    evidence, tmp_path, corrupt
+):
+    from klab.canonical import canonical_digest
+    from klab.policy_synthesis.study import Suite, summarize
+    from klab.tools.eval import evaluate_tool_outputs, tool_suite_protocol
+
+    given, panel, root = evidence
+    spec = json.loads(json.dumps(given))
+    candidate = spec["candidate"]["receipts"][0]
+    run = root / "b"
+    answer = json.loads(
+        (run / "evaluations" / f"answers-{candidate['result_sha256']}.json").read_text()
+    )
+    identity = answer["identity"]
+    protocol, cases = tool_suite_protocol(
+        seed=42, max_cases=2, max_new_tokens=8, constrained=False
+    )
+    tool = {
+        "source": "tool_use_eval",
+        "identity": identity,
+        "protocol": protocol,
+        "suite_sha256": canonical_digest(protocol),
+        **evaluate_tool_outputs(cases, ["", ""]),
+    }
+    tool_path = write_inference_result(run, "tool_use", tool)
+    policy_config = Suite.model_validate(
+        {
+            "tasks": [
+                {
+                    "id": "compile",
+                    "family": "build_test",
+                    "size": 4,
+                    "step_limit": 12,
+                    "development": [11],
+                    "heldout": [29],
+                }
+            ],
+            "seeds": [43],
+            "revisions": 0,
+            "max_new_tokens": 9,
+        }
+    )
+    policy_protocol = {**policy_config.model_dump(mode="json"), "phase": "development"}
+    policy_details = [
+        {
+            "task": "compile",
+            "family": "build_test",
+            "seed": 43,
+            "selected": 0,
+            "attempts": [
+                {
+                    "input_tokens": 4,
+                    "output_tokens": 7,
+                    "wall_seconds": 0.1,
+                    "error": None,
+                    "error_code": None,
+                    "development": [{"success": True, "steps": 7}],
+                    "heldout": [{"success": True, "steps": 8}],
+                }
+            ],
+        }
+    ]
+    policy = {
+        "source": "policy_synthesis_eval",
+        "identity": ({**identity, "step": 0} if corrupt else identity),
+        "protocol": policy_protocol,
+        "suite_sha256": canonical_digest(policy_protocol),
+        "collection_sha256": "d" * 64,
+        "details": policy_details,
+        "metrics": summarize(policy_details, 0),
+    }
+    policy_path = write_inference_result(run, "policy_synthesis", policy)
+    candidate["observations"] = [
+        {
+            "kind": "tool_use",
+            "split": "development",
+            "suite_sha256": tool["suite_sha256"],
+            "result_sha256": tool_path.stem.removeprefix("tool_use-"),
+        },
+        {
+            "kind": "policy_synthesis",
+            "split": "development",
+            "suite_sha256": policy["suite_sha256"],
+            "collection_sha256": policy["collection_sha256"],
+            "result_sha256": policy_path.stem.removeprefix("policy_synthesis-"),
+        },
+    ]
+    doc = tmp_path / "comparison.json"
+    doc.write_text(json.dumps(spec))
+    if corrupt:
+        with pytest.raises(ValueError, match="observation does not bind"):
+            compare_answers(doc, panel, root)
+        return
+    report = compare_answers(doc, panel, root)
+    assert report["summary"]["overall"]["candidate_minus_baseline"] == 0.5
+    tool_row, policy_row = report["rows"][1]["observations"]
+    assert tool_row["evaluation_mode"] == "tool_call_ast_no_execution"
+    assert tool_row["metrics"]["tool/exact_ast_match"] == 0.0
+    assert policy_row["evaluation_mode"] == "simulator_policy_execution"
+    assert policy_row["metrics"]["completion_rate"] == 1.0
+
+
+def test_dashboard_renders_same_verified_projection(evidence, tmp_path):
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+
+    data, panel, root = evidence
+    doc = tmp_path / "dashboard-pair.json"
+    doc.write_text(json.dumps(data))
+
+    def render(root, doc, panel):
+        from pathlib import Path
+
+        from klab.dashboard.answer_comparison import answer_comparison_page
+
+        answer_comparison_page(Path(root), [(Path(doc), Path(panel))])
+
+    app = AppTest.from_function(render, args=(str(root), str(doc), str(panel))).run()
+    assert not app.exception
+    assert not app.dataframe
+    app.button[0].click().run()
+    assert not app.exception
+    assert not app.error
+    assert len(app.dataframe) == 2
+    assert list(app.dataframe[1].value["correct"]) == [1, 2]

@@ -15,6 +15,7 @@ from klab.canonical import reject_duplicate_keys
 from klab.config.models import StrictModel
 from klab.evaluation.answers import _normalize, read_answers
 from klab.evaluation.inference import _verified_checkpoint
+from klab.evaluation.observation_modes import ModeReceipt, attached_observations
 from klab.lab_records import seal
 from klab.safe_io import symlinked
 
@@ -33,6 +34,17 @@ class AnswerReceipt(StrictModel):
     checkpoint_sha256: Digest
     result_sha256: Digest
     seed: Annotated[int, Field(strict=True)]
+    observations: Annotated[list[ModeReceipt], Field(max_length=8)] = Field(
+        default_factory=list
+    )
+
+    @model_validator(mode="after")
+    def unique_observation_sets(self):
+        if len({(r.kind, r.suite_sha256) for r in self.observations}) != len(
+            self.observations
+        ):
+            raise ValueError("repeated mode and suite in one receipt")
+        return self
 
 
 class AnswerArm(StrictModel):
@@ -225,6 +237,7 @@ def _project(
         "supervised_targets": checkpoint["tokens_seen"],
         "observed_exposure": checkpoint.get("exposure"),
         "corpus": _bound_corpus(run, artifacts, config),
+        "observations": attached_observations(run, ref.observations, expected_identity),
         "evaluation_runtime": runtime,
         "engram_telemetry": obs.get(
             "engram_telemetry",
@@ -296,6 +309,14 @@ def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dic
         indices["capability:" + category] = np.asarray(
             [i for i, x in enumerate(panel.items) if x.category == category]
         )
+    for attr in ("frequency_stratum", "probe_family"):
+        groups = sorted(
+            {getattr(x, attr) for x in panel.items if getattr(x, attr) is not None}
+        )
+        for group in groups:
+            indices[attr + ":" + group] = np.asarray(
+                [i for i, x in enumerate(panel.items) if getattr(x, attr) == group]
+            )
     summaries = {}
     for name, ind in indices.items():
         delta = mean[ind]

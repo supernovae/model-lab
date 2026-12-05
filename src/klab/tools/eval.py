@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
+from klab.canonical import canonical_digest
 from klab.data.tool_use_injection import ToolUseCase, tool_use_injection_cases
 from klab.tools.constrained import ToolCallLogitsProcessor
 from klab.tools.parser import parse_assistant_output, validate_tool_call_schema
@@ -122,6 +124,30 @@ def evaluate_tool_outputs(
     }
 
 
+def tool_suite_protocol(
+    *, seed: int, max_cases: int, max_new_tokens: int, constrained: bool
+):
+    if (
+        type(seed) is not int
+        or type(max_cases) is not int
+        or not 1 <= max_cases <= 1024
+        or type(max_new_tokens) is not int
+        or max_new_tokens < 1
+        or type(constrained) is not bool
+    ):
+        raise ValueError("invalid tool-call evaluation parameters")
+    cases = tool_use_injection_cases(seed=seed, split="validation", limit=max_cases)
+    return {
+        "kind": "tool_call_ast_no_execution_v1",
+        "seed": seed,
+        "max_cases": max_cases,
+        "max_new_tokens": max_new_tokens,
+        "constrained": constrained,
+        "split": "validation",
+        "case_set_sha256": canonical_digest([asdict(case) for case in cases]),
+    }, cases
+
+
 def evaluate_tool_use_run(
     loaded: LoadedRun,
     *,
@@ -134,7 +160,13 @@ def evaluate_tool_use_run(
     from klab.chat_template import BUILTIN
     from klab.evaluation.generation import generate
 
-    cases = tool_use_injection_cases(seed=seed, split="validation", limit=max_cases)
+    actual_constraint = constrained and loaded.engine is None
+    protocol, cases = tool_suite_protocol(
+        seed=seed,
+        max_cases=max_cases,
+        max_new_tokens=max_new_tokens,
+        constrained=actual_constraint,
+    )
     template = BUILTIN["agentic_v1"]
     stop_token_ids = template.stop_token_ids(loaded.tokenizer)
     outputs: list[str] = []
@@ -165,6 +197,8 @@ def evaluate_tool_use_run(
     scored = evaluate_tool_outputs(cases, outputs)
     return {
         "source": "tool_use_eval",
+        "protocol": protocol,
+        "suite_sha256": canonical_digest(protocol),
         "identity": loaded.identity,
         "seed": seed,
         "constrained": constrained and loaded.engine is None,
