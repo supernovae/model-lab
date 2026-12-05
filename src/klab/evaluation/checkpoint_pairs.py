@@ -11,9 +11,14 @@ from typing import Annotated, Literal
 import numpy as np
 from pydantic import Field, StringConstraints, model_validator
 
-from klab.canonical import reject_duplicate_keys
+from klab.canonical import canonical_digest, reject_duplicate_keys
 from klab.config.models import StrictModel
-from klab.evaluation.answers import _normalize, read_answers
+from klab.evaluation.answers import (
+    _accuracy,
+    _normalize,
+    read_answers,
+    summarize_answer_rows,
+)
 from klab.evaluation.inference import _verified_checkpoint
 from klab.lab_records import seal
 from klab.safe_io import symlinked
@@ -112,6 +117,39 @@ def _bound_corpus(run, artifacts, config):
     }
 
 
+def _verify_summaries(observation, items):
+    fields = {"overall", "categories", "kinds", "capabilities"} & observation.keys()
+    if not fields:
+        return
+    groups = {
+        "categories": {item["category"] for item in items},
+        "kinds": {item["kind"] for item in items},
+        "capabilities": {item["category"] for item in items},
+    }
+    if any(
+        type(row.get(key)) is not int or row[key] < 0
+        for row in items
+        for key in ("completion_tokens", "forward_input_positions")
+    ):
+        raise ValueError("answer receipt summary lacks supporting item counters")
+    for field in fields:
+        if field == "overall":
+            expected = summarize_answer_rows(items)
+        else:
+            expected = {}
+            group_key = "kind" if field == "kinds" else "category"
+            for name in groups[field]:
+                rows = [row for row in items if row[group_key] == name]
+                summary = summarize_answer_rows(rows)
+                if field == "capabilities":
+                    summary.update(_accuracy(summary["correct"], summary["items"]))
+                expected[name] = summary
+        if canonical_digest(observation[field]) != canonical_digest(expected):
+            raise ValueError(
+                f"answer receipt summary differs from verified items: {field}"
+            )
+
+
 def _project(
     runs_root: Path, ref: AnswerReceipt, arm: AnswerArm, panel, panel_digest, verified
 ):
@@ -206,11 +244,13 @@ def _project(
                 "answer receipt credit differs from response and pinned key"
             )
         hits.append(int(correct))
+    _verify_summaries(obs, items)
     runtime = identity.get("evaluation_runtime", identity.get("runtime"))
     if not isinstance(runtime, dict):
         raise TypeError("answer receipt lacks evaluation runtime")
     return {
         "arm": arm.name,
+        "architecture_sha256": manifest["architecture_sha256"],
         "seed": ref.seed,
         **expected_identity,
         "result_sha256": ref.result_sha256,
@@ -267,6 +307,7 @@ def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dic
     ):
         raise ValueError("expected the pinned development capability panel")
     rows, deltas, by_seed, verified = [], [], [], {}
+    architectures = {}
     baseline = {x.seed: x for x in spec.baseline.receipts}
     candidate = {x.seed: x for x in spec.candidate.receipts}
     for seed in sorted(baseline):
@@ -276,6 +317,14 @@ def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dic
         right, b = _project(
             runs_root, candidate[seed], spec.candidate, panel, digest, verified
         )
+        for row in (left, right):
+            digest_for_arm = architectures.setdefault(
+                row["arm"], row["architecture_sha256"]
+            )
+            if digest_for_arm != row["architecture_sha256"]:
+                raise ValueError(
+                    f"architecture differs across seeds within arm: {row['arm']}"
+                )
         for key in (
             "seed",
             "tokenizer_sha256",
@@ -299,7 +348,7 @@ def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dic
     summaries = {}
     for name, ind in indices.items():
         delta = mean[ind]
-        interval = _interval(delta)
+        interval = _interval(delta) if len(ind) >= 2 else None
         minimum = spec.minimum_delta
         observed = float(delta.mean())
         if not math.isfinite(observed):
@@ -309,7 +358,9 @@ def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dic
             "candidate_minus_baseline": observed,
             "item_bootstrap_95": interval,
             "minimum_delta": minimum,
-            "lower_bound_meets_threshold": interval[0] >= minimum,
+            "lower_bound_meets_threshold": None
+            if interval is None
+            else interval[0] >= minimum,
         }
     return seal(
         {

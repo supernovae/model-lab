@@ -8,7 +8,7 @@ import pytest
 from test_training import config
 
 from klab.cli.main import main
-from klab.evaluation.answers import read_answers
+from klab.evaluation.answers import _accuracy, read_answers, summarize_answer_rows
 from klab.evaluation.checkpoint_pairs import compare_answers
 from klab.evaluation.inference import load_run, write_inference_result
 from klab.lab_records import is_sealed
@@ -45,7 +45,7 @@ def evidence(tmp_path_factory):
                     },
                     {
                         "id": "i2",
-                        "category": "knowledge.recall",
+                        "category": "reasoning.deduction",
                         "prompt": "Answer 2",
                         "kind": "integer",
                         "accepted": ["2"],
@@ -54,7 +54,7 @@ def evidence(tmp_path_factory):
             }
         )
     )
-    _, digest = read_answers(panel)
+    panel_spec, digest = read_answers(panel)
     refs = {}
     for run_name, second in (("a", "9"), ("b", "2")):
         loaded = load_run(run_name, cfg.logging.root_dir)
@@ -71,18 +71,31 @@ def evidence(tmp_path_factory):
                 "items": [
                     {
                         "id": f"i{n}",
-                        "category": "knowledge.recall",
+                        "category": panel_spec.items[n - 1].category,
                         "kind": "integer",
                         "accepted": [str(n)],
                         "response": x,
                         "finish_reason": "stop",
                         "normalized_answer": x,
                         "correct": str(n) == x,
+                        "completion_tokens": 1,
+                        "forward_input_positions": 4,
                     }
                     for n, x in enumerate(("1", second), start=1)
                 ],
             },
         }
+        items = result["answers"]["items"]
+        result["answers"].update(
+            overall=summarize_answer_rows(items),
+            capabilities={
+                row["category"]: {
+                    **summarize_answer_rows([row]),
+                    **_accuracy(row["correct"], 1),
+                }
+                for row in items
+            },
+        )
         path = write_inference_result(loaded.run, "answers", result)
         refs[run_name] = {
             "run_id": run_name,
@@ -139,9 +152,21 @@ def test_answer_pairs_cli(evidence, tmp_path, monkeypatch, capsys):
     assert body["summary"]["overall"]["candidate_minus_baseline"] == 0.5
     assert body["summary"]["overall"]["item_bootstrap_95"] == [0.0, 1.0]
     assert not body["summary"]["overall"]["lower_bound_meets_threshold"]
+    assert all(len(row["architecture_sha256"]) == 64 for row in body["rows"])
+    singleton = next(
+        row
+        for name, row in body["summary"].items()
+        if name.startswith("capability:") and row["candidate_minus_baseline"] == 1.0
+    )
+    assert singleton["items"] == 1
+    assert singleton["item_bootstrap_95"] is None
+    assert singleton["lower_bound_meets_threshold"] is None
 
 
-@pytest.mark.parametrize("field", ["checkpoint", "panel", "mode", "receipt", "claim"])
+@pytest.mark.parametrize(
+    "field",
+    ["checkpoint", "panel", "mode", "receipt", "claim", "overall", "capabilities"],
+)
 def test_answer_pairs_rejects_mismatches(evidence, tmp_path, field):
     given, panel, runs = evidence
     declaration = json.loads(json.dumps(given))
@@ -167,6 +192,10 @@ def test_answer_pairs_rejects_mismatches(evidence, tmp_path, field):
         result = json.loads(orig.read_text())
         if field == "mode":
             result["answers"]["evaluation_mode"] = "tool_assisted_answer"
+        elif field == "overall":
+            result["answers"]["overall"]["correct"] = 48
+        elif field == "capabilities":
+            result["answers"]["capabilities"]["knowledge.recall"]["correct"] = 48
         else:
             result["answers"]["items"][0]["correct"] = False
         path = write_inference_result(runs / "b", "answers", result)
@@ -174,9 +203,46 @@ def test_answer_pairs_rejects_mismatches(evidence, tmp_path, field):
     spec.write_text(json.dumps(declaration))
     with pytest.raises(
         ValueError,
-        match="digest differs|pinned development|panel, protocol|does not bind|credit differs",
+        match="digest differs|pinned development|panel, protocol|does not bind|credit differs|summary differs",
     ):
         compare_answers(spec, panel, runs)
+
+
+def test_answer_pairs_rejects_mixed_architecture_across_real_seeds(evidence, tmp_path):
+    from klab.config.models import RunConfig
+
+    given, panel, runs = evidence
+    spec = json.loads(json.dumps(given))
+    for arm, template_name in (("baseline", "a"), ("candidate", "b")):
+        original = runs / template_name
+        raw = json.loads((original / "resolved_config.yaml").read_text())
+        raw["seed"] += 1
+        if arm == "candidate":
+            raw["model"]["ffn_dim"] *= 2
+        cfg = RunConfig.model_validate(raw)
+        run_id = f"{template_name}-second-seed"
+        train(cfg, run_id=run_id)
+        loaded = load_run(run_id, runs)
+        initial = spec[arm]["receipts"][0]
+        template = original / "evaluations" / f"answers-{initial['result_sha256']}.json"
+        result = json.loads(template.read_text())
+        result["identity"] = loaded.identity
+        receipt = write_inference_result(loaded.run, "answers", result)
+        spec[arm]["receipts"].append(
+            {
+                "run_id": run_id,
+                "checkpoint": Path(loaded.identity["checkpoint_relative_path"]).name,
+                "checkpoint_sha256": loaded.identity["checkpoint_sha256"],
+                "result_sha256": receipt.stem.removeprefix("answers-"),
+                "seed": cfg.seed,
+            }
+        )
+    doc = tmp_path / "mixed-architectures.json"
+    doc.write_text(json.dumps(spec))
+    with pytest.raises(
+        ValueError, match="architecture differs across seeds within arm: candidate"
+    ):
+        compare_answers(doc, panel, runs)
 
 
 def test_engram_observer_separates_repeat_collision_and_cache():
