@@ -121,6 +121,7 @@ def evidence(tmp_path_factory):
             "receipts": [refs["b"]],
         },
         "minimum_delta": 0.1,
+        "require_matched_dense_baseline": True,
     }
     return declaration, panel, cfg.logging.root_dir
 
@@ -151,6 +152,11 @@ def test_answer_pairs_cli(evidence, tmp_path, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == body
     assert is_sealed(body)
     assert [row["correct"] for row in body["rows"]] == [1, 2]
+    assert "not an iso-FLOP claim" in body["comparison_design"]
+    cost = body["rows"][1]["compute_energy_teacher_cost"]
+    assert cost["compute_estimate"]["training_active_flops_per_target"] > 0
+    assert cost["training_timing"]["optimizer_update_seconds"]["value"] > 0
+    assert cost["energy_joules"]["value"] is None
     assert body["rows"][1]["engram_telemetry"]["available"] is False
     assert body["summary"]["overall"]["candidate_minus_baseline"] == 0.5
     assert body["summary"]["frequency_stratum:rare"]["candidate_minus_baseline"] == 1.0
@@ -481,3 +487,80 @@ def test_dashboard_renders_same_verified_projection(evidence, tmp_path):
     assert scatter["error_x"]["array"][singleton] is None
     assert scatter["error_x"]["arrayminus"][singleton] is None
     assert scatter["customdata"][singleton] == [1, "fewer than two items"]
+
+
+@pytest.mark.parametrize("variant", ["matched", "schedule", "validation"])
+def test_dense_control_with_real_ngram_checkpoint(evidence, tmp_path, variant):
+    from klab.config.models import RunConfig
+
+    declaration, panel, runs = evidence
+    spec = json.loads(json.dumps(declaration))
+    original = runs / "a"
+    raw = json.loads((original / "resolved_config.yaml").read_text())
+    raw["model"].update(
+        memory="ngram", memory_table_size=257, memory_ngram_size=3, memory_dim=16
+    )
+    if variant == "schedule":
+        # Same 32 committed targets but a different block schedule.
+        raw["training"].update(seq_len=8, micro_batch_size=4)
+    if variant == "validation":
+        raw["dataset"]["validation_max_tokens"] = 1024
+    cfg = RunConfig.model_validate(raw)
+    name = f"ngram-{variant}"
+    train(cfg, run_id=name)
+    loaded = load_run(name, runs)
+    candidate = spec["candidate"]
+    previous = candidate["receipts"][0]
+    template = runs / "b" / "evaluations" / f"answers-{previous['result_sha256']}.json"
+    result = json.loads(template.read_text())
+    result["identity"] = loaded.identity
+    result["answers"]["lexical_engram"] = "enabled"
+    path = write_inference_result(loaded.run, "answers", result)
+    candidate["lexical_engram"] = "enabled"
+    previous.update(
+        run_id=name,
+        checkpoint=Path(loaded.identity["checkpoint_relative_path"]).name,
+        checkpoint_sha256=loaded.identity["checkpoint_sha256"],
+        result_sha256=path.stem.removeprefix("answers-"),
+    )
+    doc = tmp_path / "comparison.json"
+    doc.write_text(json.dumps(spec))
+    if variant != "matched":
+        with pytest.raises(
+            ValueError, match="verified exposure protocol and validation bytes"
+        ):
+            compare_answers(doc, panel, runs)
+        return
+    report = compare_answers(doc, panel, runs)
+    baseline, engram = report["rows"]
+    assert baseline["dense_architecture"]
+    assert not engram["dense_architecture"]
+    assert baseline["training_sha256"] == engram["training_sha256"]
+    assert baseline["validation_sha256"] == engram["validation_sha256"]
+    assert (
+        baseline["observed_exposure"]["protocol_sha256"]
+        != engram["observed_exposure"]["protocol_sha256"]
+    )
+    assert baseline["matched_exposure"] == engram["matched_exposure"]
+
+    # A same-size mutation must not be accepted from saved digests alone.
+    validation = loaded.run / "data" / "validation.npy"
+    contents = validation.read_bytes()
+    validation.write_bytes(contents[:-1] + bytes([contents[-1] ^ 1]))
+    with pytest.raises(ValueError, match="validation.npy"):
+        compare_answers(doc, panel, runs)
+
+
+def test_dense_control_rejects_other_mixers(tmp_path):
+    from klab.config.darkmatter import SubspaceBusConfig
+    from klab.evaluation.checkpoint_pairs import _dense_baseline
+
+    cfg = config(tmp_path)
+    assert _dense_baseline(cfg)
+    model = cfg.model.model_copy(
+        update={"subspace_bus": SubspaceBusConfig(enabled=True)}
+    )
+    assert not _dense_baseline(cfg.model_copy(update={"model": model}))
+    for kind in ("sliding_window", "mla", "gated_deltanet"):
+        attention = cfg.attention.model_copy(update={"kind": kind})
+        assert not _dense_baseline(cfg.model_copy(update={"attention": attention}))

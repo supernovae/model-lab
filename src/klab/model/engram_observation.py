@@ -71,6 +71,14 @@ class EngramObservation:
                 **{key: amount - self.before[key] for key, amount in after.items()},
                 "configured_hot_rows": self.store.max_hot_rows,
                 "resident_rows_at_end": len(self.store.global_to_slot),
+                "allocated_cache_tensor_bytes": sum(
+                    t.numel() * t.element_size()
+                    for t in (self.store.cache_weights, self.store.cache_row_sum_sq)
+                ),
+                "logical_backing_file_bytes": (
+                    self.store.weights_file.aligned_size
+                    + self.store.adagrad_file.aligned_size
+                ),
             }
             if after is not None
             else {"available": False, "reason": "no tiered NVMe cache"}

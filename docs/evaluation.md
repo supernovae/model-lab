@@ -534,3 +534,20 @@ while the tool-use adapter denotes AST/schema scoring with no calls executed.
 Historical tool-use results without a suite digest cannot be joined; create
 a fresh native score receipt. Neither adapter executes tools while reading
 a comparison.
+
+Set `require_matched_dense_baseline: true` when the baseline must actually
+be dense. It refuses lexical/sparse memory, SubspaceBus, and non-dense block
+mixers in the baseline. Lab verifies each run's input artifacts and its own
+checkpoint-bound prepared manifest, then matches the shared input identities
+across arms: token stream, target mask, tokenizer, batching and ordering,
+committed targets, and validation bytes (including any mask). Different
+architecture metadata in otherwise matching prepared manifests is allowed.
+This is a data-and-budget match, not a claim that dense and sparse measured
+FLOPs were equal.
+
+Rows distinguish observed optimizer and training-loop timing from native
+shape-based FLOP estimates. Estimates are not treated as hardware
+measurements or used to match arms. The tiered observer identifies allocated
+cache tensor bytes and logical backing-file bytes where supported, not
+process resident or physical disk allocation. Energy and teacher cost stay
+unavailable without an attributable measurement.
