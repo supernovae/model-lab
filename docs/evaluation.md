@@ -589,8 +589,9 @@ as `suite_sha256`, the `split`, a declaration-relative `lookup_path`, and
 `lookup_sha256` from the saved tool-execution receipt. The comparison
 requires the same lexical Engram condition as the arm. It recomputes the local
 lookup outputs using the pinned file and verifies answer credit under the
-tool-assisted mode. These metrics are reported separately and never
-substitute for either weights-only arm.
+tool-assisted mode. These metrics and any scoped Engram observations are
+reported separately and never substitute for either weights-only arm.
+Older receipts without an Engram observation stay explicitly unavailable.
 
 Tool-assisted receipts are excluded from weights-only capability curves and
 from adaptive Corpus study inputs. Older greedy answer receipts with no mode

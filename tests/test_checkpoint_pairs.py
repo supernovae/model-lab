@@ -681,7 +681,22 @@ def test_tool_assisted_answer_cli_is_reproduced_from_local_data(
     assert row["correct"] == 1
     assert row["observations"][0]["evaluation_mode"] == "tool_assisted_answer"
     assert row["observations"][0]["metrics"]["correct"] == 2
+    assert row["observations"][0]["engram_telemetry"]["available"] is False
     assert paired["summary"]["overall"]["candidate_minus_baseline"] == 0.5
+    wrong_telemetry = json.loads(json.dumps(report))
+    wrong_telemetry["answers"]["engram_telemetry"] = {
+        "available": True,
+        "condition": "bypassed",
+    }
+    wrong_receipt = write_inference_result(root / "a", "answers", wrong_telemetry)
+    original_digest = ref["observations"][0]["result_sha256"]
+    ref["observations"][0]["result_sha256"] = wrong_receipt.stem.removeprefix(
+        "answers-"
+    )
+    comparison.write_text(json.dumps(spec))
+    with pytest.raises(ValueError, match="Engram telemetry condition differs"):
+        compare_answers(comparison, panel, root)
+    ref["observations"][0]["result_sha256"] = original_digest
     wrong_condition = json.loads(json.dumps(report))
     wrong_condition["answers"]["lexical_engram"] = "bypassed"
     wrong_receipt = write_inference_result(root / "a", "answers", wrong_condition)

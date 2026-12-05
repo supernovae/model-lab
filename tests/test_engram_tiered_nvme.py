@@ -846,6 +846,7 @@ def test_tiered_answer_observation_counts_checkpoint_scoped_activity(
 
     from klab.cli.main import main
     from klab.evaluation.answers import read_answers, score_answers
+    from klab.evaluation.inference import write_inference_result
 
     monkeypatch.setenv("KLAB_WORK_DIR", str(tmp_path / "work"))
     config = _make_engram_config(
@@ -856,6 +857,9 @@ def test_tiered_answer_observation_counts_checkpoint_scoped_activity(
         memory_storage="tiered_nvme",
         memory_io_mode="madvise",
         memory_hot_cache_gib=1e-9,
+    )
+    config = config.model_copy(
+        update={"model": config.model.model_copy(update={"max_seq_len": 128})}
     )
     run_id = train(config)
     run = config.logging.root_dir / run_id
@@ -941,5 +945,112 @@ def test_tiered_answer_observation_counts_checkpoint_scoped_activity(
             expected["identity"]["checkpoint_sha256"]
             == plain["identity"]["checkpoint_sha256"]
         )
+        eval_argv = list(sys.argv)
+        tool_file = tmp_path / "lookup.json"
+        tool_file.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "kind": "local_exact_integer_lookup",
+                    "requests": {"lookup": "day"},
+                    "records": {"day": 8},
+                }
+            )
+        )
+        monkeypatch.setattr(
+            sys, "argv", [*eval_argv, "--answer-local-lookup", str(tool_file)]
+        )
+        main()
+        assisted = json.loads(capsys.readouterr().out)
+        assert assisted["answers"]["evaluation_mode"] == "tool_assisted_answer"
+        assisted_telemetry = assisted["answers"]["engram_telemetry"]
+        assert assisted_telemetry["lookup_latency"]["available"]
+
+        bypass_only = score_answers(loaded, panel, digest, engram_off=True)
+        bypass_result = write_inference_result(run, "answers", bypass_only)
+        receipt_common = {
+            "run_id": run_id,
+            "seed": config.seed,
+            "checkpoint": checkpoint.name,
+            "checkpoint_sha256": loaded.identity["checkpoint_sha256"],
+        }
+        declaration = tmp_path / "comparison.json"
+        declaration.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "panel_sha256": digest,
+                    "minimum_delta": 0.0,
+                    "baseline": {
+                        "name": "bypassed",
+                        "lexical_engram": "bypassed",
+                        "receipts": [
+                            {
+                                **receipt_common,
+                                "result_sha256": bypass_result.stem.removeprefix(
+                                    "answers-"
+                                ),
+                            }
+                        ],
+                    },
+                    "candidate": {
+                        "name": "enabled",
+                        "lexical_engram": "enabled",
+                        "receipts": [
+                            {
+                                **receipt_common,
+                                "result_sha256": Path(cli["output"]).stem.removeprefix(
+                                    "answers-"
+                                ),
+                                "observations": [
+                                    {
+                                        "kind": "tool_assisted_answer",
+                                        "result_sha256": Path(
+                                            assisted["output"]
+                                        ).stem.removeprefix("answers-"),
+                                        "suite_sha256": digest,
+                                        "split": "development",
+                                        "lookup_path": tool_file.name,
+                                        "lookup_sha256": assisted["answers"][
+                                            "tool_execution"
+                                        ]["source_sha256"],
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                }
+            )
+        )
+        output = tmp_path / "pairs.json"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "klab",
+                "answer-pairs",
+                str(declaration),
+                "--panel",
+                str(panel_path),
+                "--runs-dir",
+                str(config.logging.root_dir),
+                "--output",
+                str(output),
+            ],
+        )
+        main()
+        paired = json.loads(capsys.readouterr().out)
+        assert paired == json.loads(output.read_text())
+        baseline, candidate = paired["rows"]
+        assert not baseline["engram_telemetry"]["available"]
+        assert baseline["phase_lineage"]["continuation_kind"] == "FRESH"
+        assert not baseline["phase_lineage"]["staging"]["available"]
+        assert candidate["engram_telemetry"] == cli["answers"]["engram_telemetry"]
+        tool = candidate["observations"][0]
+        assert tool["evaluation_mode"] == "tool_assisted_answer"
+        assert tool["engram_telemetry"] == assisted_telemetry
+        assert tool["engram_telemetry"]["evictions"]["rows"] > 0
+        assert tool["engram_telemetry"]["tiered_cache"]["writeback_rows"] == 0
+        assert paired["summary"]["overall"]["lower_bound_meets_threshold"] is None
     finally:
         store.close()

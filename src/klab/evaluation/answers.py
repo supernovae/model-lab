@@ -118,6 +118,21 @@ def summarize_answer_rows(rows):
     }
 
 
+def receipt_engram_telemetry(answers: dict, condition: str) -> dict:
+    """Project saved observer evidence without attributing another condition's work."""
+    if "engram_telemetry" not in answers:
+        return {
+            "available": False,
+            "reason": "answer receipt did not collect Engram telemetry",
+        }
+    telemetry = answers["engram_telemetry"]
+    if not isinstance(telemetry, dict) or type(telemetry.get("available")) is not bool:
+        raise ValueError("invalid Engram telemetry receipt")
+    if telemetry["available"] and telemetry.get("condition") != condition:
+        raise ValueError("Engram telemetry condition differs from the answer receipt")
+    return telemetry
+
+
 def score_answers(
     loaded: InferenceRun,
     panel: AnswerPanel,

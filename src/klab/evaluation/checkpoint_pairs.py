@@ -17,6 +17,7 @@ from klab.evaluation.answers import (
     _accuracy,
     _normalize,
     read_answers,
+    receipt_engram_telemetry,
     summarize_answer_rows,
 )
 from klab.evaluation.evidence import _validated_artifacts
@@ -555,13 +556,7 @@ def _project(
             lexical_engram=arm.lexical_engram,
         ),
         "evaluation_runtime": runtime,
-        "engram_telemetry": obs.get(
-            "engram_telemetry",
-            {
-                "available": False,
-                "reason": "answer receipt did not collect Engram telemetry",
-            },
-        ),
+        "engram_telemetry": receipt_engram_telemetry(obs, arm.lexical_engram),
         "dense_architecture": _dense_baseline(config),
         "compute_energy_teacher_cost": _costs(checkpoint, config),
         "correct": sum(hits),
