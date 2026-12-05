@@ -489,9 +489,16 @@ Tool-assisted scores are not silently accepted as weights-only answer scores.
 
 The output exposes named rows with checkpoint identities, available Corpus
 bindings and lineage, per-seed deltas, and overall and per-capability paired
-item bootstrap intervals. The threshold compares with the interval's lower
-bound. The interval is conditional on the chosen items and checkpoints; it
-does not measure pretraining-seed variation. A saved export is a sealed,
+item bootstrap intervals. Each arm must have the same verified architecture
+across seeds. The threshold compares with the interval's lower bound; slices
+with fewer than two items show the count and observed delta but have no
+interval or threshold decision. If all per-item deltas are identical, the
+empirical interval is a point and the automatic threshold decision is
+unavailable. This describes the selected panel; it does not imply certainty
+about future items. The interval is conditional on the chosen items and
+checkpoints; it does not measure pretraining-seed variation.
+Saved aggregates, when present, must agree with the re-scored items. This
+does not authenticate or replay the original generation. A saved export is a sealed,
 machine-readable document; the projection can also be called by other Lab
 surfaces. No external services or sampling jobs are run by the comparison.
 
@@ -529,10 +536,14 @@ a fresh native score receipt. Neither adapter executes tools while reading
 a comparison.
 
 Set `require_matched_dense_baseline: true` when the baseline must actually
-be dense. It refuses a lexical/sparse memory baseline and requires identical
-checkpoint-bound training exposure protocol, target count, paired seed and
-validation identity. This is a data-and-budget match, not a claim that dense
-and sparse measured FLOPs were equal.
+be dense. It refuses lexical/sparse memory, SubspaceBus, and non-dense block
+mixers in the baseline. Lab verifies each run's input artifacts and its own
+checkpoint-bound prepared manifest, then matches the shared input identities
+across arms: token stream, target mask, tokenizer, batching and ordering,
+committed targets, and validation bytes (including any mask). Different
+architecture metadata in otherwise matching prepared manifests is allowed.
+This is a data-and-budget match, not a claim that dense and sparse measured
+FLOPs were equal.
 
 Rows distinguish observed optimizer and training-loop timing from native
 shape-based FLOP estimates. Estimates are not treated as hardware

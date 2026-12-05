@@ -1697,6 +1697,9 @@ def _train_impl(
                 run_id=run_id,
                 config=config,
                 parent_run_id=parent_run_id,
+                continuation_kind=continuation,
+                resume_from_step=step if continuation == "RESUMED" else None,
+                resume_from_tokens=tokens if continuation == "RESUMED" else None,
                 runtime_info=runtime,
                 iso_flops=iso_flop_profile,
             )
