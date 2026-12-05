@@ -153,8 +153,10 @@ rounding, 0 dense gradient or Adam/Muon moment bytes). When gradients
 accumulate in host FP16 on CUDA/ROCm or XPU, two bounded pinned staging buffers
 let the CPU gather the next chunk while the device processes the current chunk.
 Each transfer carries FP16 gradients and int64 row indices; the device widens
-gradients to FP32 for Adagrad. Staging uses up to 64 MiB per pool per rank,
-with a synchronous fallback if pinning is unavailable. Each block logs
+gradients to FP32 for Adagrad. Staging requests up to 64 MiB of pinned
+memory per active pool per rank; the allocator may round requests up and
+cache released blocks. The update falls back to synchronous copies if
+pinning is unavailable. Each block logs
 `ultramem_v2/layer_N/{active_row_fraction,top1_slot_share,key_entropy,gate_rms}`.
 
 ## Multi-token prediction (MTP)
