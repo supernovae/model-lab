@@ -99,7 +99,7 @@ make a run work.
 | Multi-Token Prediction (`mtp_heads: 1`) & `--mtp-draft` speculation | Yes | Yes | No | `replicated`, `zero1`, `zero2`, `fsdp` | [MTP](architecture.md#multi-token-prediction-mtp) |
 | Agentic protocol (`agentic_v1`), `role_embeddings`, RSD (`distill-rsd`) & RLVR (`klab rlvr`) | Yes | SFT / chat / probes | `next_token` SFT & chat (`preference`, `role_embeddings`, RSD & RLVR need PyTorch) | Multi-device SFT; single-device RSD / RLVR | [Post-training](post-training.md#verifiable-reward-grpo-rlvr) |
 | Behavioral probes, standalone `klab grmc`, and checkpoint explorer | Yes | Yes | No | Single-device evaluation | [Probes](probes.md) |
-| Periodic in-training GRMC telemetry (`evaluation.grmc`) | Yes | Yes | No | Sharded runs probe all ranks in lockstep (ZeRO-2 regression-tested); single-device and replicated runs use the primary model | [GRMC reports](paper-reports.md) |
+| Periodic in-training GRMC telemetry (`evaluation.grmc`) | Yes | Yes | No | Sharded runs probe all ranks in lockstep (ZeRO-2 regression-tested); single-device and replicated runs use the primary model | [GRMC metrics](metrics.md) |
 
 ## Register an interpreter
 
