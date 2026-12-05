@@ -980,11 +980,16 @@ class PyTorchEngine:
         recomputed = 0.0
         executed_microbatches = 0
         pilot_progress = current_pilot_progress()
-        # Device Engram records gradients through activation leaves, not
-        # model parameters. Restricting backward to parameters prunes that path.
-        device_engram_backward = config.uses_sparse_engram and any(
-            table.sparse_trainable and table.lr_multiplier > 0.0
-            for _, table in sparse_device_engram_tables(model)
+        # Sparse Engram records gradients through activation leaves, not
+        # model parameters. Restricting backward to parameters prunes both
+        # the device bridge and the tiered-store lookup autograd path.
+        tiered_store = tiered_nvme_store_of(model)
+        sparse_engram_backward = config.uses_sparse_engram and (
+            (tiered_store is not None and tiered_store.sparse_trainable)
+            or any(
+                table.sparse_trainable and table.lr_multiplier > 0.0
+                for _, table in sparse_device_engram_tables(model)
+            )
         )
         active_pairs = [
             (batch, chunk_valid)
@@ -1024,7 +1029,7 @@ class PyTorchEngine:
             devices_used = min(len(active_pairs), 1 + len(self._replicas))
             trainable_inputs = (
                 None
-                if device_engram_backward
+                if sparse_engram_backward
                 else [
                     parameter
                     for parameter in model.parameters()
@@ -1218,7 +1223,6 @@ class PyTorchEngine:
                     subject=f"update_{update_index}_backward_dispatches",
                 )
         else:
-            tiered_store = tiered_nvme_store_of(model)
             serial_batches = [
                 (batch, chunk_valid)
                 for batch, chunk_valid in zip(microbatches, chunk_counts, strict=True)
@@ -1502,7 +1506,7 @@ class PyTorchEngine:
                         backward_loss,
                         inputs=(
                             None
-                            if device_engram_backward
+                            if sparse_engram_backward
                             else [
                                 parameter
                                 for parameter in model.parameters()

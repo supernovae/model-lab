@@ -1194,17 +1194,19 @@ class TieredNVMeEngramStore:
             unpinned_budget = self.max_hot_rows - self.pinned_hot_rows
             if unpinned_budget > 0:
                 with self._cache_lock:
-                    alloc_slots: list[int] = []
-                    keep_idx: list[int] = []
+                    # One fetch can wrap the eviction clock and reuse a slot.
+                    # Only its final owner may be written by the indexed copy.
+                    last_miss_by_slot: dict[int, int] = {}
                     for i, gid_val in enumerate(miss_gids):
                         if gid_val in self.global_to_slot:
                             continue
                         slot = self._allocate_slot_locked(pin=False)
                         self.slot_to_global[slot] = gid_val
                         self.global_to_slot[gid_val] = slot
-                        alloc_slots.append(slot)
-                        keep_idx.append(i)
-                    if alloc_slots:
+                        last_miss_by_slot[slot] = i
+                    if last_miss_by_slot:
+                        alloc_slots = list(last_miss_by_slot)
+                        keep_idx = list(last_miss_by_slot.values())
                         self.slot_dirty[alloc_slots] = False
                         self.slot_pinned[alloc_slots] = False
                         self.slot_referenced[alloc_slots] = False
