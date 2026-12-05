@@ -59,8 +59,8 @@ def _policy(value: dict, ref: ModeReceipt):
         or value.get("collection_sha256") != ref.collection_sha256
     ):
         raise ValueError("policy suite, split, or collection mismatch")
-    selected = value.get("metrics", {}).get("selected")
-    if not isinstance(selected, dict):
+    metrics = value.get("metrics")
+    if not isinstance(metrics, dict) or not isinstance(metrics.get("selected"), dict):
         raise TypeError("missing policy execution scores")
     from klab.policy_synthesis.study import Suite, summarize
 
@@ -74,11 +74,11 @@ def _policy(value: dict, ref: ModeReceipt):
         rederived = summarize(rows, suite.revisions)
     except KeyError, TypeError, IndexError, ZeroDivisionError:
         raise ValueError("malformed policy attempt and episode evidence") from None
-    if actual != expected or rederived != value["metrics"]:
+    if actual != expected or rederived != metrics:
         raise ValueError(
             "policy summary disagrees with pinned task and episode evidence"
         )
-    return "simulator_policy_execution", selected
+    return "simulator_policy_execution", metrics["selected"]
 
 
 def _tool(value: dict, ref: ModeReceipt):
@@ -135,8 +135,9 @@ def attached_observations(
     for ref in refs:
         file = run / "evaluations" / f"{ref.kind}-{ref.result_sha256}.json"
         value = _read(file, ref.result_sha256)
-        if not isinstance(value, dict) or any(
-            value.get("identity", {}).get(k) != v for k, v in identity.items()
+        bound_identity = value.get("identity") if isinstance(value, dict) else None
+        if not isinstance(bound_identity, dict) or any(
+            bound_identity.get(k) != v for k, v in identity.items()
         ):
             raise ValueError(
                 "observation does not bind the verified run and checkpoint"

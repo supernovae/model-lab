@@ -34,7 +34,7 @@ def apply_trainable_parameter_filter(
         for pool in pools.values():
             pool.sparse_trainable = True  # type: ignore[attr-defined]
         if tiered_store is not None:
-            tiered_store.sparse_trainable = True
+            tiered_store.sparse_trainable = tiered_store.lr_multiplier > 0.0
         return tuple(
             (name, parameter)
             for name, parameter in model.named_parameters()
@@ -72,7 +72,7 @@ def apply_trainable_parameter_filter(
     for pool_name, pool in pools.items():
         pool.sparse_trainable = pool_name in selected_names  # type: ignore[attr-defined]
     if tiered_store is not None:
-        tiered_store.sparse_trainable = any(
+        tiered_store.sparse_trainable = tiered_store.lr_multiplier > 0.0 and any(
             inventory[n].offloaded_storage == "tiered_nvme"
             for n in selected_names
             if n in inventory
