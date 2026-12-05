@@ -131,6 +131,127 @@ def _bound_corpus(run, artifacts, config):
     }
 
 
+def _bound_stage_lineage(run, artifacts, manifest):
+    artifact = artifacts.get("stage_evidence.json")
+    bundle = manifest.get("stage_bundle_sha256")
+    if artifact is None:
+        return {"available": False, "reason": "no stage evidence bound to this run"}
+    recorded = _json(_read(run / "stage_evidence.json", artifact))
+    reports = recorded.get("pilot_reports")
+    stages = recorded.get("stages")
+    if (
+        not bundle
+        or recorded.get("stage_bundle_sha256") != bundle
+        or not isinstance(reports, list)
+        or reports != manifest.get("pilot_reports")
+        or not isinstance(stages, list)
+    ):
+        raise ValueError("stage evidence disagrees with the verified run manifest")
+
+    stage_ids = ("CONFIGURED", "INSPECTED", "VALIDATED", "SMOKE_TEST", "WARMUP")
+    if (
+        not 3 <= len(stages) <= len(stage_ids)
+        or any(
+            not isinstance(stage, dict)
+            or stage.get("stage") != expected
+            or stage.get("status") != "complete"
+            for stage, expected in zip(stages, stage_ids, strict=False)
+        )
+        or len(reports) != len(stages) - 3
+    ):
+        raise ValueError("invalid bound stage evidence sequence")
+    pilots = []
+    for report, stage, purpose in zip(
+        reports, stages[3:], ("smoke", "warmup"), strict=False
+    ):
+        body = report.get("report") if isinstance(report, dict) else None
+        if not isinstance(body, dict):
+            raise TypeError("invalid bound pilot evidence")
+        digest = canonical_digest({k: v for k, v in body.items() if k != "sha256"})
+        run_id = body.get("run_id")
+        if (
+            body.get("sha256") != digest
+            or report.get("sha256") != digest
+            or body.get("purpose") != purpose
+            or report.get("purpose") != purpose
+            or body.get("status") != "complete"
+            or not isinstance(run_id, str)
+            or report.get("run_id") != run_id
+            or stage.get("payload") != {"pilot_run_id": run_id, "report_sha256": digest}
+        ):
+            raise ValueError("bound pilot digest or stage reference disagrees")
+        pilots.append({"purpose": purpose, "run_id": run_id, "sha256": digest})
+
+    return {
+        "available": True,
+        "scope": "stage evidence copied into this run; no external pilot checkpoints reread",
+        "artifact_sha256": artifact,
+        "stage_bundle_sha256": bundle,
+        "stages": [
+            {
+                key: stage[key]
+                for key in ("stage", "status", "started_at", "finished_at")
+                if key in stage
+            }
+            for stage in stages
+        ],
+        "pilot_reports": pilots,
+    }
+
+
+def _bound_phase_lineage(run, artifacts, manifest, checkpoint):
+    kind = manifest.get("continuation_kind")
+    parent_run = manifest.get("parent_run_id")
+    manifest_parent = manifest.get("checkpoint_sha256")
+    checkpoint_parent = checkpoint.get("parent_checkpoint_sha256")
+    if manifest_parent and checkpoint_parent and manifest_parent != checkpoint_parent:
+        raise ValueError("run and checkpoint disagree about the immediate parent")
+    if parent_run and manifest_parent and manifest_parent == checkpoint_parent:
+        parent = {
+            "available": True,
+            "run_id": parent_run,
+            "checkpoint_sha256": checkpoint_parent,
+            "scope": "recorded immediate parent; parent files were not verified",
+        }
+    else:
+        parent = {"available": False, "reason": "no matching immediate parent binding"}
+
+    exposure = checkpoint.get("exposure")
+    scope = exposure.get("scope") if isinstance(exposure, dict) else None
+    if isinstance(scope, dict) and scope.get("run_id") and scope.get("continuation"):
+        if scope["run_id"] != manifest["run_id"] or (
+            kind is not None and scope["continuation"] != kind
+        ):
+            raise ValueError("checkpoint exposure lineage disagrees with verified run")
+        exposure_lineage = {
+            "available": True,
+            "scope": {
+                key: scope[key]
+                for key in (
+                    "run_id",
+                    "continuation",
+                    "origin_run_id",
+                    "prior_checkpoint_exposure_available",
+                    "counter_basis",
+                )
+                if key in scope
+            },
+        }
+    else:
+        exposure_lineage = {
+            "available": False,
+            "reason": "no checkpoint exposure lineage scope is recorded",
+        }
+    return {
+        "run_manifest_sha256": checkpoint["manifest_sha256"],
+        "continuation_kind": kind,
+        "run_purpose": manifest.get("purpose"),
+        "immediate_parent": parent,
+        "exposure": exposure_lineage,
+        "staging": _bound_stage_lineage(run, artifacts, manifest),
+    }
+
+
 def _dense_baseline(config) -> bool:
     model = config.model
     return (
@@ -182,7 +303,7 @@ def _costs(checkpoint, config):
         },
         "teacher_cost": {
             "value": None,
-            "reason": "no attributable teacher receipt for this checkpoint",
+            "reason": "no verified training or Corpus source binding to a measured teacher collection output",
         },
     }
 
@@ -421,6 +542,7 @@ def _project(
         "parent_checkpoint_sha256": checkpoint.get("parent_checkpoint_sha256"),
         "supervised_targets": checkpoint["tokens_seen"],
         "observed_exposure": checkpoint.get("exposure"),
+        "phase_lineage": _bound_phase_lineage(run, artifacts, manifest, checkpoint),
         "matched_exposure": matched_exposure,
         "corpus": _bound_corpus(run, artifacts, config),
         "observations": attached_observations(

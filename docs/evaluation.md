@@ -595,3 +595,17 @@ substitute for either weights-only arm.
 Tool-assisted receipts are excluded from weights-only capability curves and
 from adaptive Corpus study inputs. Older greedy answer receipts with no mode
 or tool-execution field remain eligible.
+
+Each comparison row includes the native training-phase lineage. The immediate
+parent is reported only when the selected checkpoint and its run manifest
+bind the same parent digest; this does not re-open the parent's files or
+infer older generations. Staging reports the ordered stage labels and pilot
+report digests from the run's own pinned `stage_evidence.json`. Checkpoint
+exposure identifies the recorded counter basis (fresh work versus resumed
+cumulative exposure) independently of those staging pilots. Unrecorded
+evidence stays unavailable, and a modified pinned artifact is refused.
+
+A teacher-collection digest attached to a simulator evaluation establishes
+only that evaluation's context. Collection costs are not attributed to a
+training checkpoint without a verified training or Corpus source binding to
+the collection output that was consumed.
