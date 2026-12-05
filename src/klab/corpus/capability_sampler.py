@@ -315,8 +315,9 @@ def _allocate(spec: Interval, available: dict, weights: dict):
     )
 
 
-def _history(spec, run, snapshot, base_sha):
+def _history(spec, run, snapshot, base_receipt):
     # A native controller checkpoint cannot quietly become a fresh chain.
+    base_sha = canonical_digest(base_receipt)
     dataset = run["effective_config"]["dataset"]
     parent_declaration = None
     parent_lineage = None
@@ -329,6 +330,24 @@ def _history(spec, run, snapshot, base_sha):
         )
     link = parent_declaration.capability_interval if parent_declaration else None
     if link is None:
+        if parent_lineage is not None and (
+            parent_lineage["declaration_sha256"] == base_receipt["declaration_sha256"]
+            or parent_lineage["base_manifest_sha256"]
+            == base_receipt["release_manifest_sha256"]
+            or base_receipt["release_id"]
+            in {
+                parent_lineage["base_release_id"],
+                *(
+                    entry["release_id"]
+                    for entry in parent_lineage["additional_releases"]
+                ),
+            }
+        ):
+            raise ValueError(
+                "parent already trained on this Corpus release without controller "
+                "consumption history; start from a clean parent not trained on the "
+                "release, or continue a controller checkpoint with its pinned receipt"
+            )
         if spec.prior_consumption is not None:
             raise ValueError("prior consumption requires a controller checkpoint")
         return None, {}, None
@@ -446,7 +465,7 @@ def plan_interval(declaration: Path, output: Path, *, replay: Path | None = None
     if pinned != [tokenizer_sha]:
         raise ValueError("controller checkpoint and mixture use different tokenizers")
     base_sha = canonical_digest(base_receipt)
-    prior_receipt, used, prefix_path = _history(spec, run, snapshot, base_sha)
+    prior_receipt, used, prefix_path = _history(spec, run, snapshot, base_receipt)
     available = {
         stratum: count - used.get(stratum, 0)
         for stratum, count in base_receipt["available_unique_positions"].items()

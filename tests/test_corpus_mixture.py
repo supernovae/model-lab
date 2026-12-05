@@ -1971,6 +1971,9 @@ def test_capability_intervals_plan_train_replay_and_resume(tmp_path, monkeypatch
     monkeypatch.setattr(mixture, "load_tokenizer_config", lambda *_: fit)
     raw_mixture = yaml.safe_load(decl.read_bytes())
     raw_mixture["tokenizer_config"] = str(boot_dir / "tokenizer.yaml")
+    raw_mixture["target_quotas"] = {
+        name: count * 4 for name, count in raw_mixture["target_quotas"].items()
+    }
     decl.write_text(yaml.safe_dump(raw_mixture))
 
     boot_id = train(boot, run_id="parent")
@@ -2006,21 +2009,22 @@ def test_capability_intervals_plan_train_replay_and_resume(tmp_path, monkeypatch
             (tmp_path / "runs" / run_id / "checkpoints").glob(f"step_{step:08d}_*")
         )
 
-    def training_config(plan):
-        receipt = json.loads((plan / "mixture" / "receipt.json").read_bytes())
+    def training_config(plan, *, ordinary_declaration=None):
+        output = plan if ordinary_declaration is not None else plan / "mixture"
+        receipt = json.loads((output / "receipt.json").read_bytes())
         raw = boot.model_dump(mode="json")
         raw["dataset"].update(
             source="local_token_mixture",
             revision=receipt["release_id"],
             license=fit.dataset.license,
-            train_path=str(plan / "mixture" / "train.tokens.ids"),
+            train_path=str(output / "train.tokens.ids"),
             train_max_documents=receipt["records"],
-            train_max_tokens=64,
+            train_max_tokens=sum(receipt["actual_target_tokens"].values()),
             validation_path=str(validation),
             validation_max_documents=fit.dataset.validation_max_documents,
             validation_max_tokens=fit.dataset.validation_max_tokens,
-            mixture_declaration_path=str(plan / "mixture.json"),
-            mixture_output_path=str(plan / "mixture"),
+            mixture_declaration_path=str(ordinary_declaration or plan / "mixture.json"),
+            mixture_output_path=str(output),
         )
         raw["training"].update(max_steps=2, max_tokens=64, micro_batch_size=1)
         raw["checkpoint"]["every_steps"] = 1
@@ -2061,6 +2065,47 @@ def test_capability_intervals_plan_train_replay_and_resume(tmp_path, monkeypatch
             interval_command="plan", declaration=spec, output=first, replay=None
         )
         authority = "waive: tiny deterministic controller fixture"
+        baseline = training_config(base, ordinary_declaration=decl)
+        train(
+            baseline,
+            promote=boot_checkpoint,
+            run_id="plain-parent",
+            preflight=authority,
+        )
+        plain = generation("plain-parent", 2)
+        refusal_spec = {
+            **case,
+            "checkpoint": str(plain),
+            "checkpoint_sha256": json.loads((plain / "manifest.json").read_bytes())[
+                "sha256"
+            ],
+        }
+        spec.write_bytes(canonical_json(refusal_spec))
+        with pytest.raises(ValueError, match="already trained on this Corpus release"):
+            capability_sampler.plan_interval(spec, tmp_path / "same-base")
+        alternative_declaration = tmp_path / "alternate-base.yaml"
+        alternative_declaration.write_text(
+            yaml.safe_dump(
+                {
+                    **raw_mixture,
+                    "seed": raw_mixture["seed"] + 1,
+                }
+            )
+        )
+        alternative_base = tmp_path / "alternative-base"
+        mixture.materialize_mixture(alternative_declaration, alternative_base)
+        spec.write_bytes(
+            canonical_json(
+                {
+                    **refusal_spec,
+                    "mixture_declaration": str(alternative_declaration),
+                    "mixture_output": str(alternative_base),
+                }
+            )
+        )
+        with pytest.raises(ValueError, match="already trained on this Corpus release"):
+            capability_sampler.plan_interval(spec, tmp_path / "equivalent-release")
+        write_spec()
         first_config = training_config(first)
         train(
             first_config, promote=boot_checkpoint, run_id="first", preflight=authority
