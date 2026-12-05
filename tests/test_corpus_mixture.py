@@ -2073,6 +2073,70 @@ def test_capability_intervals_plan_train_replay_and_resume(tmp_path, monkeypatch
             (first_ckpt / "manifest.json").read_bytes()
         )["sha256"]
 
+        write_spec()
+        with pytest.raises(ValueError, match="requires pinned prior consumption"):
+            capability_sampler.plan_interval(spec, tmp_path / "missing-prior")
+        first_consumption = first / "consumption.json"
+        case["prior_consumption"] = {
+            "path": str(first_consumption),
+            "sha256": sha256_file(first_consumption),
+        }
+        write_spec()
+        # Same seed/quotas would have selected the same physical prefix without
+        # prior exclusion. Check real materialized records, not controller counters.
+        next_static = tmp_path / "next-static"
+        capability_sampler.plan_interval(spec, next_static)
+
+        def positions(plan):
+            rows = (plan / "mixture" / "train.records.jsonl").read_text().splitlines()
+            return {
+                (r["content_sha256"], i)
+                for r in map(json.loads, rows)
+                for i in range(
+                    r["content_token_start"],
+                    r["content_token_end"] + 1 - r.get("synthetic_boundary_eos", False),
+                )
+            }
+
+        assert len(positions(first)) == len(positions(next_static)) == 61
+        assert not positions(first) & positions(next_static)
+        assert {doc for doc, _ in positions(first)} & {
+            doc for doc, _ in positions(next_static)
+        }, "fixture must exercise partial-document continuation"
+
+        saved_budget = case["replay_targets"].copy()
+        case["replay_targets"]["general"] = 1920
+        # A whole update budget compatible with the exact changed floor.
+        case["updates"], case["exploration_targets"] = 62, 48
+        write_spec()
+        with pytest.raises(
+            ValueError, match="1920 required, 1893 fresh targets available"
+        ):
+            capability_sampler.plan_interval(spec, tmp_path / "exhausted")
+        case["replay_targets"] = saved_budget
+        case["updates"], case["exploration_targets"] = 2, 40
+        write_spec()
+
+        with pytest.raises(ValueError, match="overlap immutable inputs"):
+            capability_sampler.plan_interval(spec, first / "nested")
+        alias = tmp_path / "output-alias"
+        alias.symlink_to(tmp_path / "nowhere", target_is_directory=True)
+        with pytest.raises(ValueError, match="symlinks"):
+            capability_sampler.plan_interval(spec, alias)
+
+        prior_digest = case["prior_consumption"]["sha256"]
+        case["prior_consumption"]["sha256"] = "0" * 64
+        write_spec()
+        with pytest.raises(ValueError, match="digest differs"):
+            capability_sampler.plan_interval(spec, tmp_path / "bad-prior")
+        case["prior_consumption"]["sha256"] = prior_digest
+        original = (first / "consumed-prefixes.jsonl").read_bytes()
+        (first / "consumed-prefixes.jsonl").write_bytes(original + b" ")
+        write_spec()
+        with pytest.raises(ValueError):
+            capability_sampler.plan_interval(spec, tmp_path / "bad-ranges")
+        (first / "consumed-prefixes.jsonl").write_bytes(original)
+
         proof = tmp_path / "development.json"
         answers = {
             "source": "standalone_answers",
@@ -2154,10 +2218,47 @@ def test_capability_intervals_plan_train_replay_and_resume(tmp_path, monkeypatch
             second, generation("second", 2)
         )
         resumed = json.loads((replay / "consumption.json").read_bytes())
+        assert not positions(second) & positions(first)
+        assert positions(second) == positions(replay)
+        assert (
+            uninterrupted["prior_consumption_sha256"]
+            == first_result["consumption_sha256"]
+        )
+        assert uninterrupted["cumulative_supervised_targets"] == 128
+        assert (
+            sum(uninterrupted["cumulative_unique_targets_by_stratum"].values()) == 122
+        )
+        assert uninterrupted["cumulative_synthetic_boundary_targets"] == 6
+        assert uninterrupted["actual_repeated_targets"] == 0
+        assert uninterrupted["cumulative_repeated_targets"] == 0
+        third_spec = tmp_path / "third-controller.json"
+        third = tmp_path / "third"
+        second_consumption = second / "consumption.json"
+        third_spec.write_bytes(
+            canonical_json(
+                {
+                    **case,
+                    "mode": "static",
+                    "evidence": {},
+                    "capability_for_stratum": {},
+                    "checkpoint": str(generation("second", 2)),
+                    "checkpoint_sha256": uninterrupted["checkpoint_sha256"],
+                    "prior_consumption": {
+                        "path": str(second_consumption),
+                        "sha256": sha256_file(second_consumption),
+                    },
+                }
+            )
+        )
+        capability_sampler.plan_interval(third_spec, third)
+        assert not positions(third) & (positions(first) | positions(second))
         for field in (
             "actual_supervised_targets",
             "actual_updates",
             "actual_targets_by_stratum",
+            "consumed_prefixes_sha256",
+            "cumulative_repeated_targets",
+            "cumulative_supervised_targets",
         ):
             assert resumed[field] == uninterrupted[field]
         for run_id in ("second", "resumed"):

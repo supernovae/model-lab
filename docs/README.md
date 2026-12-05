@@ -48,6 +48,7 @@ only read records. A run ID names weights; a try or probe ID names a result. Use
 | [Whole-document batching](document-batching.md) | Document groups, unpadded rows and appending data to a run |
 | [Token store](token-store.md) | The reusable binary token store and mixtures |
 | [Corpus preparation](corpus-preparation.md) | Corpus Forge releases through to a prepared bundle |
+| [Capability-directed Corpus intervals](capability-sampling.md) | Plan and replay verified fresh-token intervals and audit actual consumption |
 
 ## Training
 

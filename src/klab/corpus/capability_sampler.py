@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 import re
 import tempfile
@@ -17,11 +18,17 @@ from pydantic import Field
 
 from klab.canonical import canonical_digest, canonical_json, reject_duplicate_keys
 from klab.config.models import StrictModel
-from klab.corpus.mixture import MixtureDeclaration, materialize_mixture, verify_mixture
+from klab.corpus.mixture import (
+    CapabilityIntervalSource,
+    MixtureDeclaration,
+    interval_prefixes,
+    materialize_mixture,
+    verify_mixture,
+)
 from klab.corpus.mixture_index import rows
 from klab.corpus.recorded_mixture import recorded_mixture_lineage
 from klab.result_publication import sync_directory
-from klab.safe_io import rename_noreplace, write_canonical_json
+from klab.safe_io import rename_noreplace, symlinked, write_canonical_json
 from klab.training.checkpoints import CheckpointManager
 from klab.training.manifest import read_manifest, sha256_file
 
@@ -55,6 +62,7 @@ class Interval(StrictModel):
     gradient_panel_for_stratum: dict[str, Digest] = Field(default_factory=dict)
     capability_for_stratum: dict[str, str] = Field(default_factory=dict)
     evidence: dict[str, Evidence] = Field(default_factory=dict)
+    prior_consumption: Evidence | None = None
 
     @property
     def targets(self) -> int:
@@ -251,8 +259,12 @@ def _allocate(spec: Interval, available: dict, weights: dict):
     # The existing contiguous token-mixture loader prepends its own BOS,
     # so every scheduled position is a supervised target.
     remaining = {s: available[s] - spec.replay_targets[s] for s in strata}
-    if min(remaining.values()) < 0:
-        raise ValueError("replay quota exceeds verified unique stratum supply")
+    for stratum, capacity in remaining.items():
+        if capacity < 0:
+            raise ValueError(
+                f"fixed quota for {stratum}: {spec.replay_targets[stratum]} required, "
+                f"{available[stratum]} fresh targets available"
+            )
     needed = spec.exploration_targets
     chunks = []
     exploration = dict.fromkeys(strata, 0)
@@ -262,7 +274,8 @@ def _allocate(spec: Interval, available: dict, weights: dict):
         eligible = [s for s in strata if remaining[s] >= size]
         if not eligible:
             raise ValueError(
-                "exploration chunk cannot fit verified supply; declare smaller chunks"
+                f"exploration chunk of {size} cannot fit fresh supply "
+                f"{remaining} with {needed} exploration targets still required"
             )
         active = {s: weights[s] for s in eligible}
         if not any(active.values()):
@@ -302,17 +315,121 @@ def _allocate(spec: Interval, available: dict, weights: dict):
     )
 
 
+def _history(spec, run, snapshot, base_sha):
+    # A native controller checkpoint cannot quietly become a fresh chain.
+    dataset = run["effective_config"]["dataset"]
+    parent_declaration = None
+    parent_lineage = None
+    if dataset["source"] == "local_token_mixture":
+        path = Path(dataset["mixture_declaration_path"])
+        run_path = spec.checkpoint.resolve().parent.parent
+        parent_lineage = recorded_mixture_lineage(run_path.parent, run_path.name)
+        parent_declaration = MixtureDeclaration.model_validate(
+            yaml.safe_load(_pinned(path, parent_lineage["declaration_sha256"]))
+        )
+    link = parent_declaration.capability_interval if parent_declaration else None
+    if link is None:
+        if spec.prior_consumption is not None:
+            raise ValueError("prior consumption requires a controller checkpoint")
+        return None, {}, None
+    pin = spec.prior_consumption
+    if pin is None:
+        raise ValueError("controller checkpoint requires pinned prior consumption")
+    receipt = _read_json(pin.path, pin.sha256)
+    if (
+        receipt.get("schema_version") != 2
+        or receipt.get("consumption_sha256")
+        != canonical_digest(
+            {key: val for key, val in receipt.items() if key != "consumption_sha256"}
+        )
+        or receipt.get("checkpoint_sha256") != spec.checkpoint_sha256
+        or receipt.get("run_id") != run["run_id"]
+        or receipt.get("actual_updates") != snapshot["step"]
+        or receipt.get("actual_supervised_targets") != snapshot["tokens_seen"]
+        or receipt.get("actual_targets_by_stratum")
+        != parent_lineage["scheduled_target_tokens"]
+        or receipt.get("child_declaration_sha256")
+        != parent_lineage["declaration_sha256"]
+        or receipt.get("base_mixture_sha256") != base_sha
+        or link.receipt_sha256 != base_sha
+    ):
+        raise ValueError(
+            "prior consumption does not bind this checkpoint and base mixture"
+        )
+    prefixes = interval_prefixes(
+        link.model_copy(
+            update={
+                "consumed_prefixes": Evidence(
+                    path=pin.path.resolve().parent / "consumed-prefixes.jsonl",
+                    sha256=receipt["consumed_prefixes_sha256"],
+                )
+            }
+        )
+    )
+    counts = Counter()
+    for end, stratum in prefixes.values():
+        counts[stratum] += end
+    if (
+        dict(counts) != receipt["cumulative_unique_targets_by_stratum"]
+        or sum(counts.values())
+        + receipt["cumulative_repeated_targets"]
+        + receipt["cumulative_synthetic_boundary_targets"]
+        != receipt["cumulative_supervised_targets"]
+        or receipt["cumulative_repeated_targets"] != 0
+    ):
+        raise ValueError(
+            "prior consumption totals differ from its pinned document prefixes"
+        )
+    return receipt, dict(counts), pin.path.resolve().parent / "consumed-prefixes.jsonl"
+
+
+def _safe_output(output, inputs):
+    if output.exists() and not output.is_dir():
+        raise ValueError("controller output must be a directory")
+    if symlinked(output) or any(
+        symlinked(output / member)
+        for member in (
+            "mixture.json",
+            "mixture",
+            "decision.json",
+            "consumption.json",
+            "consumed-prefixes.jsonl",
+        )
+    ):
+        raise ValueError("controller output may not traverse symlinks")
+    dest = output.resolve()
+    if any(
+        dest.is_relative_to(path.resolve()) or path.resolve().is_relative_to(dest)
+        for path in inputs
+    ):
+        raise ValueError("controller output must not overlap immutable inputs")
+
+
 def plan_interval(declaration: Path, output: Path, *, replay: Path | None = None):
     raw = _pinned(declaration)
     spec = Interval.model_validate(yaml.safe_load(raw))
-    if output.resolve().is_relative_to(spec.mixture_output.resolve()):
-        raise ValueError("controller output must be outside its immutable inputs")
     base_raw = _pinned(spec.mixture_declaration)
     base = MixtureDeclaration.model_validate(yaml.safe_load(base_raw))
+    inputs = [
+        declaration,
+        spec.mixture_declaration,
+        spec.mixture_output,
+        spec.checkpoint.parent.parent,
+        base.release_path,
+        base.tokenizer_config,
+        base.family_inventory,
+        *(e.path for e in spec.evidence.values()),
+    ]
+    if spec.prior_consumption:
+        inputs.append(spec.prior_consumption.path.parent)
+    if replay is not None:
+        inputs.append(replay)
+    _safe_output(output, inputs)
     base_receipt = verify_mixture(spec.mixture_declaration, spec.mixture_output)
     if (
         hashlib.sha256(base_raw).hexdigest() != base_receipt["declaration_sha256"]
         or base.packing != "contiguous"
+        or base.token_output != "contiguous"
         or base.sequence_order is not None
         or base.additional_releases
         or base.strata
@@ -321,14 +438,19 @@ def plan_interval(declaration: Path, output: Path, *, replay: Path | None = None
         raise ValueError(
             "controller needs a verified base selection on one contiguous release"
         )
-    run, _ = _checkpoint(spec.checkpoint, spec.checkpoint_sha256)
+    run, snapshot = _checkpoint(spec.checkpoint, spec.checkpoint_sha256)
     tokenizer_sha = base_receipt["tokenizer_sha256"]
     pinned = [
         f["sha256"] for f in run["artifacts"] if f["relative_path"] == "tokenizer.json"
     ]
     if pinned != [tokenizer_sha]:
         raise ValueError("controller checkpoint and mixture use different tokenizers")
-    available = base_receipt["available_unique_positions"]
+    base_sha = canonical_digest(base_receipt)
+    prior_receipt, used, prefix_path = _history(spec, run, snapshot, base_sha)
+    available = {
+        stratum: count - used.get(stratum, 0)
+        for stratum, count in base_receipt["available_unique_positions"].items()
+    }
     strata = sorted(base.target_quotas)
     if len(strata) > 64:
         raise ValueError("capability controller supports at most 64 strata")
@@ -342,8 +464,8 @@ def plan_interval(declaration: Path, output: Path, *, replay: Path | None = None
         )
     weights, evidence = _scores(spec, strata, tokenizer_sha)
     targets, choices = _allocate(spec, available, weights)
-    # Enforce unique source supply within each interval. Replay is a fixed
-    # target budget across intervals, not a promise about specific record IDs.
+    # Both fixed floors and exploration draw from unconsumed source positions.
+    # Exact branch reconstruction (--replay) is not intentional data repetition.
     child = base.model_dump(mode="json")
     child["target_quotas"] = targets
     child["max_exposures"] = 1
@@ -351,7 +473,13 @@ def plan_interval(declaration: Path, output: Path, *, replay: Path | None = None
     child["capability_interval"] = {
         "declaration": str(spec.mixture_declaration.resolve()),
         "output": str(spec.mixture_output.resolve()),
-        "receipt_sha256": canonical_digest(base_receipt),
+        "receipt_sha256": base_sha,
+        "consumed_prefixes": None
+        if prior_receipt is None
+        else {
+            "path": str(prefix_path),
+            "sha256": prior_receipt["consumed_prefixes_sha256"],
+        },
     }
     child = MixtureDeclaration.model_validate(child).model_dump(mode="json")
     record = {
@@ -360,7 +488,20 @@ def plan_interval(declaration: Path, output: Path, *, replay: Path | None = None
         "mode": spec.mode,
         "scope": "local gradient agreement is not evidence of transfer or retention",
         "controller_sha256": hashlib.sha256(raw).hexdigest(),
-        "mixture_receipt_sha256": canonical_digest(base_receipt),
+        "mixture_receipt_sha256": base_sha,
+        "prior_consumption_sha256": (
+            None if prior_receipt is None else prior_receipt["consumption_sha256"]
+        ),
+        "prior_synthetic_boundary_targets": (
+            0
+            if prior_receipt is None
+            else prior_receipt["cumulative_synthetic_boundary_targets"]
+        ),
+        "prior_supervised_targets": (
+            0
+            if prior_receipt is None
+            else prior_receipt["cumulative_supervised_targets"]
+        ),
         "checkpoint_sha256": spec.checkpoint_sha256,
         "panel_evidence": evidence,
         "eligible_unique_positions": available,
@@ -417,6 +558,7 @@ def _write_once(path, content):
 
 
 def record_consumption(plan: Path, checkpoint: Path):
+    _safe_output(plan, [checkpoint.parent.parent])
     decision = _read_json(plan / "decision.json")
     decision_hash = decision.pop("decision_sha256")
     if (
@@ -493,19 +635,71 @@ def record_consumption(plan: Path, checkpoint: Path):
     ):
         raise ValueError("training did not promote the declared controller checkpoint")
     record_path = plan / "mixture" / "train.records.jsonl"
+    child = MixtureDeclaration.model_validate(yaml.safe_load(_pinned(declaration)))
+    link: CapabilityIntervalSource | None = child.capability_interval
+    if link is None or link.receipt_sha256 != decision["mixture_receipt_sha256"]:
+        raise ValueError("interval does not pin its verified base mixture")
+    previous = interval_prefixes(link)
+    if (
+        sum(end for end, _ in previous.values())
+        + decision["prior_synthetic_boundary_targets"]
+        != decision["prior_supervised_targets"]
+    ):
+        raise ValueError("prior consumption does not match verified document prefixes")
+    phase_prefixes = previous
     digest = hashlib.sha256()
     scheduled = Counter()
     sources = Counter()
+    synthetic_boundaries = 0
     for row in rows(record_path, hash_chunk=digest.update):
+        doc = row["content_sha256"]
+        stratum = row["stratum"]
+        start, past_stratum = phase_prefixes.get(doc, (0, stratum))
+        end = row["content_token_end"] + 1
+        if (
+            row["content_token_start"] != start
+            or stratum != past_stratum
+            or end - start != row["tokens"]
+            or row["exposure"] != 1
+        ):
+            raise ValueError("interval repeated or skipped a verified document range")
+        boundary = row.get("synthetic_boundary_eos", False)
+        if type(boundary) is not bool:
+            raise ValueError("invalid interval boundary EOS flag")
+        synthetic_boundaries += boundary
+        if end - boundary > start:
+            phase_prefixes[doc] = end - boundary, stratum
         scheduled[row["stratum"]] += row["tokens"]
         sources[row["source_id"]] += row["tokens"]
     if digest.hexdigest() != mixture["train_records_sha256"]:
         raise ValueError("interval scheduled records changed while reading")
     if dict(scheduled) != decision["planned_supervised_targets_by_stratum"]:
         raise ValueError("interval records do not match the exact supervised quota")
+    inventory_sha = _write_prefixes(plan / "consumed-prefixes.jsonl", phase_prefixes)
+    unique = Counter()
+    for end, stratum in phase_prefixes.values():
+        unique[stratum] += end
+    cumulative = decision["prior_supervised_targets"] + snapshot["tokens_seen"]
+    cumulative_boundaries = (
+        decision["prior_synthetic_boundary_targets"] + synthetic_boundaries
+    )
+    if sum(unique.values()) + cumulative_boundaries != cumulative:
+        raise ValueError(
+            "original target and boundary counts do not match committed targets"
+        )
     receipt = {
-        "schema_version": 1,
+        "schema_version": 2,
         "decision_sha256": decision_hash,
+        "child_declaration_sha256": decision["child_declaration_sha256"],
+        "base_mixture_sha256": decision["mixture_receipt_sha256"],
+        "prior_consumption_sha256": decision["prior_consumption_sha256"],
+        "consumed_prefixes_sha256": inventory_sha,
+        "cumulative_unique_targets_by_stratum": dict(unique),
+        "cumulative_supervised_targets": cumulative,
+        "cumulative_repeated_targets": 0,
+        "actual_synthetic_boundary_targets": synthetic_boundaries,
+        "cumulative_synthetic_boundary_targets": cumulative_boundaries,
+        "actual_repeated_targets": 0,
         "checkpoint_sha256": snapshot["sha256"],
         "run_id": run["run_id"],
         "actual_supervised_targets": snapshot["tokens_seen"],
@@ -516,3 +710,32 @@ def record_consumption(plan: Path, checkpoint: Path):
     receipt["consumption_sha256"] = canonical_digest(receipt)
     _write_once(plan / "consumption.json", receipt)
     return receipt
+
+
+def _write_prefixes(path, prefixes):
+    with tempfile.TemporaryDirectory(prefix=".capability-", dir=path.parent) as work:
+        temporary = Path(work) / path.name
+        digest = hashlib.sha256()
+        with temporary.open("xb") as stream:
+            for content_sha, (end, stratum) in sorted(prefixes.items()):
+                raw = (
+                    canonical_json(
+                        {"content_sha256": content_sha, "end": end, "stratum": stratum}
+                    )
+                    + b"\n"
+                )
+                stream.write(raw)
+                digest.update(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        sha = digest.hexdigest()
+        try:
+            rename_noreplace(temporary, path)
+        except FileExistsError:
+            if path.is_symlink() or not path.is_file() or sha256_file(path) != sha:
+                raise ValueError(
+                    f"immutable controller output differs: {path}"
+                ) from None
+        else:
+            sync_directory(path.parent)
+        return sha

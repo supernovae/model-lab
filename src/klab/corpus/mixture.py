@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -187,6 +188,38 @@ class CapabilityIntervalSource(BaseModel):
     declaration: Path
     output: Path
     receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    consumed_prefixes: ObservationFile | None = None
+
+
+def interval_prefixes(link):
+    """Read the exact, sorted document prefixes pinned by the controller."""
+    binding = link.consumed_prefixes if link else None
+    if binding is None:
+        return {}
+    if symlinked(binding.path) or not binding.path.is_file():
+        raise ValueError("consumed prefix inventory is not an ordinary file")
+    digest = hashlib.sha256()
+    prefixes = {}
+    last = ""
+    for row in rows(binding.path, hash_chunk=digest.update):
+        document = row["content_sha256"]
+        end = row["end"]
+        stratum = row["stratum"]
+        if (
+            not isinstance(document, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", document)
+            or document <= last
+            or type(end) is not int
+            or end <= 0
+            or not isinstance(stratum, str)
+            or not stratum
+        ):
+            raise ValueError("invalid consumed document prefix")
+        prefixes[document] = (end, stratum)
+        last = document
+    if digest.hexdigest() != binding.sha256:
+        raise ValueError("consumed prefix inventory digest differs")
+    return prefixes
 
 
 class MixtureDeclaration(BaseModel):
@@ -663,11 +696,11 @@ def _finish_mixture_rename(output, completion):
                 _clean_mixture_assembly(assembly)
 
 
-def _verify_interval_source(spec: MixtureDeclaration) -> None:
+def _verify_interval_source(spec: MixtureDeclaration) -> dict[str, tuple[int, str]]:
     """Authenticate the exact base and retain its release/admission constraints."""
     link = spec.capability_interval
     if link is None:
-        return
+        return {}
     base = MixtureDeclaration.model_validate(
         yaml.safe_load(link.declaration.read_bytes())
     )
@@ -675,6 +708,7 @@ def _verify_interval_source(spec: MixtureDeclaration) -> None:
         base.capability_interval is not None
         or base.sequence_order is not None
         or base.packing != "contiguous"
+        or base.token_output != "contiguous"
         or base.additional_releases
         or base.strata
     ):
@@ -711,13 +745,22 @@ def _verify_interval_source(spec: MixtureDeclaration) -> None:
             "capability interval may change only quotas, seed and tighten the exposure bound"
         )
     receipt = verify_mixture(link.declaration, link.output)
-    if canonical_digest(receipt) != link.receipt_sha256 or any(
-        quota > receipt["available_unique_positions"][stratum]
-        for stratum, quota in spec.target_quotas.items()
+    prefixes = interval_prefixes(link)
+    excluded = Counter()
+    for end, stratum in prefixes.values():
+        excluded[stratum] += end
+    if (
+        canonical_digest(receipt) != link.receipt_sha256
+        or set(excluded) - spec.target_quotas.keys()
+        or any(
+            quota > receipt["available_unique_positions"][stratum] - excluded[stratum]
+            for stratum, quota in spec.target_quotas.items()
+        )
     ):
         raise ValueError(
             "capability interval differs from its verified base receipt or supply"
         )
+    return prefixes
 
 
 def _materialize_mixture(
@@ -796,7 +839,7 @@ def _materialize_mixture(
             minimum_train_bytes(specs) is not None
             or train_row_selection(specs) is not None
         )
-    _verify_interval_source(spec)
+    prefixes = _verify_interval_source(spec)
     requested = report.get("requested_mixture")
     total_quota = sum(spec.target_quotas.values())
     if (
@@ -973,6 +1016,7 @@ def _materialize_mixture(
                     family_sha256=family_sha256,
                     reuse_tokens=reuse_tokens,
                     frontier=frontier,
+                    prefixes=prefixes,
                 )
                 index.verify_inputs()
                 if cohorts is not None:
@@ -1059,6 +1103,7 @@ def _schedule(
     family_sha256: str,
     reuse_tokens=True,
     frontier=None,
+    prefixes=None,
 ):
     manifest = release.manifest
     totals: Counter[str] = Counter()
@@ -1070,6 +1115,8 @@ def _schedule(
     records = 0
     excluded: list[dict] = []
     excluded_bytes = 0
+    prefixes = prefixes or {}
+    interval = getattr(spec, "capability_interval", None) is not None
 
     def exclude(doc, reason):
         nonlocal excluded_bytes
@@ -1283,13 +1330,16 @@ def _schedule(
             remaining = quota - totals[stratum]
             if remaining <= 0:
                 return
+            start = doc.get("start", 0)
+            cut = False
             if reference_output:
                 take = min(doc["token_count"], remaining)
             else:
                 ids = doc["token_ids"]
                 take = min(len(ids), remaining)
                 targets = np.asarray(ids[:take], dtype="<i4")
-                if take != len(ids):
+                cut = take != len(ids)
+                if cut:
                     targets = targets.copy()
                     targets[-1] = eos
                 outputs[TRAIN_TOKENS].write(targets.tobytes())
@@ -1299,12 +1349,14 @@ def _schedule(
                 "source_id": doc["source_id"],
                 "stratum": stratum,
                 "exposure": exposure,
-                "content_token_start": 0,
-                "content_token_end": take - 1,
+                "content_token_start": start,
+                "content_token_end": start + take - 1,
                 "tokens": take,
             }
-            if reference_rows:
+            if reference_rows or interval:
                 row["content_sha256"] = doc["content_sha256"]
+            if interval and cut:
+                row["synthetic_boundary_eos"] = True
             encoded_row = canonical_json(row) + b"\n"
             outputs[TRAIN_RECORDS].write(encoded_row)
             totals[stratum] += take
@@ -1348,6 +1400,14 @@ def _schedule(
                     return
                 selected[stratum] += 1
                 count = len(ids) + 1
+                start, prior_stratum = prefixes.get(doc["content_sha256"], (0, stratum))
+                if start > count or prior_stratum != stratum:
+                    raise ValueError(
+                        "consumed prefix differs from its verified document"
+                    )
+                available_content[stratum] += len(ids)
+                if start == count:
+                    return
                 if 4 * count > MAX_ROW_BYTES and (direct or reference_output):
                     raise ValueError("mixture encoded record-byte cap exceeded")
                 encoded_doc = {
@@ -1355,8 +1415,9 @@ def _schedule(
                     "source_id": doc["source_id"],
                     "family_id": family,
                     "stratum": stratum,
+                    "start": start,
                 }
-                if reference_rows:
+                if reference_rows or interval:
                     encoded_doc["content_sha256"] = doc["content_sha256"]
                 if reference_output:
                     encoded_doc["token_count"] = count
@@ -1364,14 +1425,15 @@ def _schedule(
                     targets = np.empty(count, dtype="<i4")
                     targets[:-1] = ids
                     targets[-1] = eos
-                    encoded_doc["token_ids"] = targets if direct else targets.tolist()
+                    encoded_doc["token_ids"] = (
+                        targets[start:] if direct else targets.tolist()
+                    )
                 if direct:
                     index.record_family(stratum, family)
                     emit(encoded_doc, stratum, quota, 1)
                 else:
                     index.append(encoded_doc)
-                available += len(ids) + 1
-                available_content[stratum] += len(ids)
+                available += count - start
 
             candidate_rows = (
                 ()

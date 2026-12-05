@@ -4,13 +4,33 @@ Run this offline controller **between** completed checkpoint intervals. It
 authenticates a native contiguous Corpus mixture and uses its eligible TRAIN
 supply, existing rights checks, split and tokenizer. It neither reads final
 capability panels nor turns a development result into an answer key. The output
-is an ordinary `local_token_mixture` declaration and token export.
+is an ordinary `local_token_mixture` declaration and token export. The
+controller currently requires contiguous token files, not reference-backed
+token schedules.
 
-An interval has fixed replay floors per stratum and a bounded exploration
-budget. Replay **floors** keep exposure available to every declared stratum;
-they do not require past document IDs to be resampled. The optional `--replay`
-decision is distinct: it demands the same verified input and allocation down to
-each exploration choice.
+An interval has fixed per-stratum floors (`replay_targets`, the historical
+field name) and a bounded exploration budget. Both draw **fresh** targets from
+the same verified release. After the first interval, the next declaration must
+pin the immediately preceding terminal checkpoint's `consumption.json`:
+
+```yaml
+prior_consumption:
+  path: /corpus/interval-a/consumption.json
+  sha256: REPLACE_WITH_SHA256_OF_CONSUMPTION_FILE
+```
+
+The receipt pins its sibling `consumed-prefixes.jsonl`; keep both files.
+Only positions not in these cumulative prefixes are eligible. A partially
+used document can contribute its remaining suffix; a cutoff still
+ends in the EOS required by the native packer. That inserted EOS counts
+toward the fixed training budget, not as an original corpus position, so
+the replaced source token is eligible again in the next interval.
+The history is scoped to this contiguous controller chain and does not infer
+what a bootstrap checkpoint saw before it entered the chain. No deliberate
+repetition is supported. If the fixed floor or a requested exploration
+chunk cannot fit the fresh supply, planning fails with the shortfall.
+The optional `--replay` reconstructs an existing decision and its training
+stream for matched branching, not an extra interval of repeated training.
 
 Modes:
 
@@ -80,7 +100,8 @@ Use normal preflight rules. The controller processes one whole, contiguous,
 single-exposure pass; the native packer supplies the initial BOS. The terminal
 checkpoint must prove exact committed targets and updates and bind the
 prepared mixture. The consumption receipt distinguishes counts actually
-committed from mere scheduled quotas. Repeat all four modes with matched
+committed from mere scheduled quotas and reports actual and cumulative
+repetition (zero for an accepted fresh-only interval). Repeat all four modes with matched
 budgets and initial checkpoints; compare on separately sealed evaluation
 after decisions freeze.
 
