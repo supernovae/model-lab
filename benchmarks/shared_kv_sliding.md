@@ -41,8 +41,12 @@ PYTHONPATH=src "$B70_XPU_PYTHON" benchmarks/shared_kv_sliding.py \
 ```
 
 Read the JSON for per-tensor output and Q/K/V gradient parity; each element
-must meet the recorded absolute/relative tolerance, and nonfinite output
-fails. Each measurement includes synchronized median local forward+backward
+must meet the recorded absolute/relative tolerance, and each tensor must also
+meet a relative L2 limit (0.1% in FP32, 1% in BF16). Nonfinite values fail. An
+untimed CPU negative control replaces a small nonzero gradient with zeros:
+the per-element check alone would pass, but the relative L2 check must fail.
+These are benchmark thresholds, not established XPU error measurements.
+Each measurement includes synchronized median local forward+backward
 latency and query positions per second, absolute and incremental allocator
 peak (not host RSS or device-wide memory), Dynamo graph-break reasons before
 and after measurement, and code, recipe and runtime identifiers. Timing

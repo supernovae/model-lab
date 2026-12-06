@@ -62,11 +62,12 @@ def grouped_sdpa(query, key, value, window, tile_group):
     return torch.cat(pieces, dim=2)[:, :, :length]
 
 
-def compare(a, b, atol, rtol):
+def compare(a, b, atol, rtol, relative_l2_limit):
     a, b = a.float(), b.float()
     if not bool(torch.isfinite(a).all() and torch.isfinite(b).all()):
         return {
             "finite": False,
+            "passed": False,
             "max_abs": None,
             "relative_l2": None,
             "mismatched": None,
@@ -74,13 +75,28 @@ def compare(a, b, atol, rtol):
         }
     diff = (a - b).abs()
     tolerance = atol + rtol * a.abs()
+    relative_l2 = (diff.norm() / a.norm().clamp_min(1e-30)).item()
+    mismatched = int((diff > tolerance).sum())
     return {
         "finite": True,
+        "passed": mismatched == 0 and relative_l2 <= relative_l2_limit,
         "max_abs": diff.max().item(),
-        "relative_l2": (diff.norm() / a.norm().clamp_min(1e-30)).item(),
-        "mismatched": int((diff > tolerance).sum()),
+        "relative_l2": relative_l2,
+        "mismatched": mismatched,
         "elements": a.numel(),
     }
+
+
+def parity_limits(dtype):
+    # Allow backend rounding beyond CPU smoke while rejecting missing gradient signal.
+    return (5e-5, 1e-3, 1e-3) if dtype == torch.float32 else (4e-3, 4e-2, 1e-2)
+
+
+def zero_gradient_control(dtype):
+    atol, rtol, relative_l2_limit = parity_limits(dtype)
+    # Every element is small enough that the absolute tolerance alone accepts zero.
+    gradient = torch.full((128,), atol / 4, dtype=dtype, device="cpu")
+    return compare(gradient, torch.zeros_like(gradient), atol, rtol, relative_l2_limit)
 
 
 def trial(fn, inputs, cotangent):
@@ -128,7 +144,7 @@ def benchmark(args, cfg, length):
 
     variants = {"native": native._local_sliding_sdpa, "grouped": grouped}
     timings, outputs = {}, {}
-    atol, rtol = (5e-5, 1e-3) if dtype == torch.float32 else (4e-3, 4e-2)
+    atol, rtol, relative_l2_limit = parity_limits(dtype)
     items = list(variants.items())
     if args.reverse:
         items.reverse()
@@ -187,7 +203,7 @@ def benchmark(args, cfg, length):
     parity = None
     if set(outputs) == set(variants):
         parity = {
-            name: compare(a, b, atol, rtol)
+            name: compare(a, b, atol, rtol, relative_l2_limit)
             for name, a, b in zip(
                 ("output", "dq", "dk", "dv"),
                 outputs["native"],
@@ -206,6 +222,7 @@ def benchmark(args, cfg, length):
         "parity": parity,
         "atol": atol,
         "rtol": rtol,
+        "relative_l2_limit": relative_l2_limit,
     }
 
 
@@ -233,14 +250,18 @@ def main():
     cfg = yaml.safe_load(raw)
     if cfg["model"]["trunk_loop"]["num_loops"] < 2:
         p.error("recipe does not exercise Shared-KV local attention")
+    dtype = torch.float32 if args.precision == "fp32" else torch.bfloat16
+    control = zero_gradient_control(dtype)
+    control_rejected = (
+        control["finite"] and control["mismatched"] == 0 and not control["passed"]
+    )
     results = [benchmark(args, cfg, length) for length in args.length]
-    passed = all(
-        r["parity"] is not None
-        and all(v["finite"] and not v["mismatched"] for v in r["parity"].values())
+    passed = control_rejected and all(
+        r["parity"] is not None and all(v["passed"] for v in r["parity"].values())
         for r in results
     )
     receipt = {
-        "schema_version": 1,
+        "schema_version": 2,
         "scope": "Shared-KV local attention forward + backward only; no optimizer or global attention",
         "objective": "fixed seeded linear cotangent on local attention output",
         "recipe": cfg["name"],
@@ -270,6 +291,7 @@ def main():
         "warmup": args.warmup,
         "measurement_order": "grouped-first" if args.reverse else "native-first",
         "now_wall_unix": time.time(),
+        "zero_gradient_negative_control": {**control, "rejected": control_rejected},
         "parity_passed": passed,
         "cases": results,
     }
