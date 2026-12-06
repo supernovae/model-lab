@@ -618,10 +618,11 @@ def test_owned_directory_publication_never_replaces_a_late_destination(
     monkeypatch.setattr(
         staging_module, "_publish_prepared_directory", competing_destination
     )
-    with pytest.raises(FileExistsError):
-        if operation == "stage":
+    if operation == "stage":
+        with pytest.raises(FileExistsError):
             stage(config, destination, through="validate")
-        else:
+    else:
+        with pytest.raises(FileExistsError):
             staging_module.materialize_prepared_inputs(config, destination)
     assert (destination / "owner.txt").read_bytes() == b"competing transaction"
     assert sorted(path.name for path in destination.iterdir()) == ["owner.txt"]

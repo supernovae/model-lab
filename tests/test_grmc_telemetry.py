@@ -742,6 +742,7 @@ def test_trainer_end_to_end_grmc_and_paper_ledger(
     loaded = load_experiment_runs("e2e-trainer", ledger_root=ledger_root)
     assert len(loaded) == 1
     assert loaded[0].manifest.completed_steps == 3
+    assert loaded[0].manifest.terminal_status == "completed"
     assert (loaded[0].run_dir / "metrics.parquet").is_file()
     assert (
         cfg.logging.root_dir / run_id / "telemetry" / "grmc_slot_tracker_00000003.pt"
@@ -883,6 +884,14 @@ def test_sharded_zero2_darkmatter_grmc_and_resume(
         assert len(stitched) == 1
         assert stitched[0].manifest.completed_steps == 4
         manifest = stitched[0].manifest
+        assert manifest.terminal_status == "completed"
+        segments = load_experiment_runs(
+            "sharded-zero2-e2e", ledger_root=ledger_root, stitch_resumed=False
+        )
+        assert {r.manifest.run_id: r.manifest.terminal_status for r in segments} == {
+            run1: "interrupted",
+            run2: "completed",
+        }
         assert manifest.continuation_kind == "RESUMED"
         assert manifest.parent_run_id == "sharded-seg1"
         assert manifest.resume_from_step == 2

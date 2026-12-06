@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from klab.canonical import canonical_digest, canonical_json
+from klab.result_publication import sync_directory
 from klab.safe_io import rename_noreplace
 from klab.training.manifest import sha256_file
 
@@ -129,9 +130,9 @@ class StageStore:
                 shutil.rmtree(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         rename_noreplace(staging, destination)
-        _sync(destination.parent)
+        sync_directory(destination.parent)
         if staging.parent != destination.parent:
-            _sync(staging.parent)
+            sync_directory(staging.parent)
 
     def discard_incomplete(self, stage: str) -> None:
         """Clear abandoned staging directories while the caller owns the writer lock."""
@@ -164,19 +165,11 @@ class StageStore:
         return removed
 
 
-def _sync(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
 def _sync_stage_files(staging: Path) -> None:
     for item in staging.iterdir():
         with item.open("rb") as handle:
             os.fsync(handle.fileno())
-    _sync(staging)
+    sync_directory(staging)
 
 
 def verify_stage(

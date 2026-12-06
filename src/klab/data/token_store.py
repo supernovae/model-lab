@@ -47,7 +47,6 @@ from klab.token_encode_worker import LineError
 STORE_VERSION = 1
 SHARD_TOKENS = 1 << 26  # 256 MiB of int32 per shard
 _BATCH_BYTES = 2 * 1024 * 1024
-_BATCH_DOCUMENTS = 2048
 _PARALLEL_BYTES = 32 * 1024 * 1024  # source bytes that repay one worker process
 _COPY_BYTES = 4 * 1024 * 1024
 

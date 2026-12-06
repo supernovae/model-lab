@@ -2,6 +2,7 @@
 
 import json
 import sys
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -366,24 +367,14 @@ def test_direct_native_consumers_reject_try_limits(tmp_path, monkeypatch, comman
     monkeypatch.setattr(
         trainer, "_train_impl", lambda *_a, **_k: pytest.fail("training reached")
     )
+    invoke = {
+        "probe": partial(run_probe, "missing", None, lab_dir=tmp_path / "lab"),
+        "explore": partial(explorer.explore, "missing", lab_dir=tmp_path / "lab"),
+        "train": partial(trainer.train, config),
+        "stage": partial(staging.stage, config, tmp_path / "stage", through="inspect"),
+    }[command]
     with pytest.raises(ValueError, match="lab_try limits apply only to try"):
-        if command == "probe":
-            run_probe(
-                "missing", None, lab_dir=tmp_path / "lab", resource_envelope=envelope
-            )
-        elif command == "explore":
-            explorer.explore(
-                "missing", lab_dir=tmp_path / "lab", resource_envelope=envelope
-            )
-        elif command == "train":
-            trainer.train(config, resource_envelope=envelope)
-        else:
-            staging.stage(
-                config,
-                tmp_path / "stage",
-                through="inspect",
-                resource_envelope=envelope,
-            )
+        invoke(resource_envelope=envelope)
     assert not (tmp_path / "lab").exists()
     assert not (tmp_path / "stage").exists()
 

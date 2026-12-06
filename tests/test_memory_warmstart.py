@@ -303,19 +303,17 @@ def test_context_transfer_requires_explicit_growth_and_keeps_architecture_guards
     }
     with pytest.raises(ValueError, match="backbone"):
         migrate_dense_to_ngram(source, target, dense.state_dict(), **args)
+    changed = target.model_copy(
+        update={"attention": target.attention.model_copy(update={"rope_base": 20000.0})}
+    )
     with pytest.raises(ValueError, match="backbone"):
-        changed = target.model_copy(
-            update={
-                "attention": target.attention.model_copy(update={"rope_base": 20000.0})
-            }
-        )
         migrate_dense_to_ngram(
             source, changed, dense.state_dict(), extend_context=True, **args
         )
+    changed = target.model_copy(
+        update={"model": target.model.model_copy(update={"max_seq_len": 8})}
+    )
     with pytest.raises(ValueError, match="larger"):
-        changed = target.model_copy(
-            update={"model": target.model.model_copy(update={"max_seq_len": 8})}
-        )
         migrate_dense_to_ngram(
             source, changed, dense.state_dict(), extend_context=True, **args
         )

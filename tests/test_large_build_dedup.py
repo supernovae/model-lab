@@ -143,12 +143,11 @@ def test_text_shared_by_two_held_out_splits_still_fails(
     with (
         monkeypatch.context() as fault,
         closing(_database(rows)) as connection,
-        pytest.raises(InterruptedError, match="before the conflicting member"),
     ):
         fault.setattr(ViewCheckpoints, "commit", interrupt)
-        _run(
-            connection, tmp_path, checkpoints=ViewCheckpoints(checkpoint_root, "groups")
-        )
+        checkpoints = ViewCheckpoints(checkpoint_root, "groups")
+        with pytest.raises(InterruptedError, match="before the conflicting member"):
+            _run(connection, tmp_path, checkpoints=checkpoints)
     with (
         closing(_database(rows)) as connection,
         pytest.raises(ValueError, match="cross-split exact text overlap"),
@@ -220,10 +219,11 @@ def test_chain_compression_resumes_inside_a_pass(tmp_path: Path, monkeypatch) ->
     with (
         monkeypatch.context() as fault,
         closing(_database(rows)) as connection,
-        pytest.raises(InterruptedError, match="inside duplicate group"),
     ):
         fault.setattr(ViewCheckpoints, "commit", stop_inside_group)
-        _run(connection, interrupted, checkpoints=ViewCheckpoints(checkpoints, "chain"))
+        journal = ViewCheckpoints(checkpoints, "chain")
+        with pytest.raises(InterruptedError, match="inside duplicate group"):
+            _run(connection, interrupted, checkpoints=journal)
     assert partial_groups == [(2, "01")]
     for name in ("groups.jsonl", "links.bin"):
         with (checkpoints / "build" / name).open("ab") as stream:
@@ -235,18 +235,13 @@ def test_chain_compression_resumes_inside_a_pass(tmp_path: Path, monkeypatch) ->
         for index in range(2):
             interrupted = tmp_path / f"interrupted-{index}"
             interrupted.mkdir()
-            with (
-                closing(_database(rows)) as connection,
-                pytest.raises(
-                    InterruptedError, match="stopped after compression window"
-                ),
-            ):
+            with closing(_database(rows)) as connection:
                 connection.set_trace_callback(queries.append)
-                _run(
-                    connection,
-                    interrupted,
-                    checkpoints=ViewCheckpoints(checkpoints, "chain"),
-                )
+                journal = ViewCheckpoints(checkpoints, "chain")
+                with pytest.raises(
+                    InterruptedError, match="stopped after compression window"
+                ):
+                    _run(connection, interrupted, checkpoints=journal)
     assert windows == [3, 6]
     assert [query for query in queries if "AND x.document_id>" in query] == [
         next(query for query in queries if "AND x.document_id>'01'" in query)

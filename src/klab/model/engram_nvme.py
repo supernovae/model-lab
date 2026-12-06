@@ -59,7 +59,6 @@ from klab.model.ultramem_v2 import (
 BLOCK_SIZE = 4096
 _POSIX_FADV_DONTNEED = 4
 _MADV_RANDOM = 1
-_MADV_DONTNEED = 4
 
 _DEVICE_TABLE_REGISTRY: dict[int, weakref.ReferenceType[SparseDeviceEngramTable]] = {}
 _NEXT_DEVICE_HANDLE = 1

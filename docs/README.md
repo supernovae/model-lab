@@ -99,6 +99,7 @@ Lab mode needs none of these.
 | Page | Covers |
 | --- | --- |
 | [Test feedback](test-speed.md) | Fast and slow suites and the CI jobs |
+| [Review debt audit](review-debt.md) | Recurring findings, guardrails and tests removed |
 
 `tests/test_docs.py` checks that every page is listed here once, that links and
 anchors resolve, and that every `klab` command a page shows exists with the

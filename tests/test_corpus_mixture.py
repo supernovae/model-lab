@@ -1422,13 +1422,17 @@ def test_real_batch_cache_survives_interrupted_caller(tmp_path: Path) -> None:
     def listed(arrays):
         return [ids.tolist() for ids in arrays]
 
-    with (
-        pytest.raises(RuntimeError, match="simulated interruption"),
-        PreparationEncoder(tokenizer, max_workers=4) as encoder,
-        ContentTokens(tmp_path / "cache", "b" * 64) as cache,
-    ):
-        assert listed(cache.encode_many(texts, encoder.encode)) == expected
-        raise RuntimeError("simulated interruption")
+    def interrupt_after_encoding():
+        with (
+            PreparationEncoder(tokenizer, max_workers=4) as encoder,
+            ContentTokens(tmp_path / "cache", "b" * 64) as cache,
+        ):
+            assert listed(cache.encode_many(texts, encoder.encode)) == expected
+            raise RuntimeError("simulated interruption")
+
+    # The interruption must propagate through the encoder and cache exits.
+    with pytest.raises(RuntimeError, match="^simulated interruption$"):
+        interrupt_after_encoding()
 
     def unexpected(_texts):
         raise AssertionError("completed encodings must be reused")
@@ -2213,8 +2217,8 @@ def test_capability_intervals_plan_train_replay_and_resume(tmp_path, monkeypatch
         second = tmp_path / "second"
         decision = capability_sampler.plan_interval(spec, second)
         assert {row["stratum"] for row in decision["choices"]} == {"explanatory"}
+        proof.write_bytes(canonical_json({**answers, "source": "tampered"}))
         with pytest.raises(ValueError, match="digest differs"):
-            proof.write_bytes(canonical_json({**answers, "source": "tampered"}))
             capability_sampler.plan_interval(
                 spec, tmp_path / "invalid", replay=second / "decision.json"
             )

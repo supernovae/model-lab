@@ -485,7 +485,17 @@ def test_cpu_smoke_loop_yaml_to_report_within_budget(tmp_path: Path) -> None:
     assert report.returncode == 0, report.stderr[-2000:]
     assert "verdict:" in report.stdout and record["try_id"] in report.stdout
     assert record["comparison"]["comparable"] is True
-    assert record["seed"]["baseline"] == record["seed"]["candidate"] == 7
+    # The public request seed wins over both the baseline and the delta,
+    # and an override is not recorded as a between-arm variable.
+    assert record["seed"] == {
+        "override": 7,
+        "baseline": 7,
+        "candidate": 7,
+        "changed_by_delta": False,
+    }
+    assert record["arms"]["baseline"]["seed"] == 7
+    assert record["arms"]["candidate"]["seed"] == 7
+    assert "seed" not in record["delta"]
     assert record["request"]["seed"] == 7
     assert record["resources"]["tokenizer_batch_documents"] == 8
     assert record["resources"]["tokenizer_batch_source_bytes"] == 1024
@@ -712,25 +722,6 @@ def test_cancel_during_baseline_scoring_is_never_reused(
     assert again["status"] == "completed"
     assert again["arms"]["baseline"]["reused"] is False
     assert again["arms"]["baseline"]["run_id"] != interrupted_baseline
-
-
-def test_seed_option_is_authoritative_for_both_arms(lab: tuple[Path, Path]) -> None:
-    root, baseline = lab
-    record, _ = run_try(
-        _delta(root, "s.yaml", {"model.ffn_dim": 128, "seed": 42}),
-        baseline,
-        work_dir=root / "work",
-        seed=17,
-    )
-    assert record["arms"]["baseline"]["seed"] == 17
-    assert record["arms"]["candidate"]["seed"] == 17
-    assert record["seed"] == {
-        "override": 17,
-        "baseline": 17,
-        "candidate": 17,
-        "changed_by_delta": False,
-    }
-    assert "seed" not in record["delta"]
 
 
 def test_seed_change_in_delta_is_an_explicit_changed_variable(

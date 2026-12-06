@@ -67,7 +67,7 @@ def test_model_research_share_real_ledger_and_keep_scope(tmp_path: Path) -> None
         elapsed_seconds=2,
         metrics={"validation/loss": 2.0, "novel/custom": 0.5},
     )
-    first.finalize(sustained_tokens_per_sec=12)
+    first.finalize(sustained_tokens_per_sec=12, terminal_status="completed")
     other = PaperLedgerWriter(
         ledger,
         run_id="b",
@@ -77,6 +77,17 @@ def test_model_research_share_real_ledger_and_keep_scope(tmp_path: Path) -> None
     other.append_metrics(
         step=1, tokens_seen=4, elapsed_seconds=1, metrics={"novel/custom": 0.125}
     )
+    for run_id, outcome in (("c", "failed"), ("d", "interrupted"), ("e", None)):
+        closed = PaperLedgerWriter(ledger, run_id=run_id, config=cfg)
+        closed.append_metrics(
+            step=1, tokens_seen=4, elapsed_seconds=1, metrics={"novel/custom": 0.25}
+        )
+        closed.finalize(terminal_status=outcome)
+        if outcome is None:
+            # Older writers did not put an outcome field in the sealed payload.
+            assert "terminal_status" not in json.loads(
+                closed.manifest_path.read_bytes()
+            )
     paths = ["--exp", "probe", "--ledger-root", str(tmp_path)]
     output = tmp_path / "model"
     result = _paper(
@@ -85,6 +96,7 @@ def test_model_research_share_real_ledger_and_keep_scope(tmp_path: Path) -> None
     assert result.returncode == 0, result.stderr
     run = _evidence(output)["runs"][0]
     assert run["run_scope"] == "Matches full config"
+    assert run["terminal_status"] == "completed"
     assert run["sustained_targets_per_second"] == 12
     assert run["series"]["validation/loss"] == [[8, 2.5], [16, 2]]
     assert run["manifest_sha256"] == first.manifest_sha256
@@ -107,11 +119,23 @@ def test_model_research_share_real_ledger_and_keep_scope(tmp_path: Path) -> None
     )
     assert result.returncode == 0, result.stderr
     runs = _evidence(research)["runs"]
-    assert len(runs) == 2
+    assert [(r["run_id"], r["terminal_status"]) for r in runs] == [
+        ("a", "completed"),
+        ("b", None),
+        ("c", "failed"),
+        ("d", "interrupted"),
+        ("e", None),
+    ]
     assert runs[1]["parent_run_id"] == "a"
     assert not runs[1]["finalized"]
     assert runs[1]["completed_tokens"] is None
     assert runs[1]["series"] == {"novel/custom": [[4, 0.125]]}
+    assert all(r["finalized"] and r["completed_tokens"] == 4 for r in runs[2:])
+    markdown = (research / "report.md").read_text()
+    for outcome in ("completed", "failed", "interrupted"):
+        assert f"Recorded terminal status: {outcome}." in markdown
+    assert "Finalized ledger; terminal outcome was not recorded." in markdown
+    assert "Unfinalized ledger snapshot; completion is not established." in markdown
     assert (
         _paper(tmp_path, "research", *paths, "--output", str(research)).returncode != 0
     )
