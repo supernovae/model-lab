@@ -19,7 +19,7 @@ throughput. Use `--title` to set a publication title.
 | Input | Draft output |
 | --- | --- |
 | YAML only | An architecture diagram, per-block attention/FFN/head and repeat schedule, model/context dimensions, training plan, formula and parameter/compute tables. No training, model weights or evaluation is needed. |
-| YAML and paper ledger | The above, plus run identity and lineage, backend/device, ledger completion and reported throughput, metric tables and one vector plot per metric/run. |
+| YAML and paper ledger | The above, plus run identity and lineage, backend/device, recorded terminal outcome and throughput, metric tables and one vector plot per metric/run. |
 | Paper ledger only | A model-agnostic research draft with scoped evidence and the same generic plots. Add the question, the experimental protocol and your interpretation as author notes. |
 
 Each bundle includes editable `report.md`, `evidence.json` and SVG assets. The
@@ -44,6 +44,10 @@ Use `paper research` to display evidence across architectures. Parent and child
 runs remain separate rather than silently combining their data. The config
 and architecture digests are Lab's normal identity semantics. The YAML digest
 identifies the exact source file bytes; the ledger manifest seal is checked.
+The evidence distinguishes completed, interrupted and failed training. An old
+sealed ledger without an outcome is unknown, not completed. A ledger that was
+never sealed is shown as unfinalized; a failed or interrupted run can still
+report partial steps, tokens and metric observations.
 Neither a seal nor a plot independently establishes reproducibility or an
 untested capability. Review task protocol, split, run IDs and comparable cost
 before using curves as a claim.
