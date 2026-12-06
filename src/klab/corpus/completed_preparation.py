@@ -11,6 +11,7 @@ import fcntl
 import json
 import os
 import shutil
+from collections.abc import Callable
 from copy import copy
 from pathlib import Path
 
@@ -61,7 +62,7 @@ _POLICY = "completed_local_preparation"
 _CONTROL_COPY_WINDOW_BYTES = 512 * 1024**2
 
 
-def _producer():
+def _producer(read_module: Callable[[str], bytes | None] | None = None):
     """Digests of every corpus module a completed build can run.
 
     Rendering reaches cleaning, qualification, provenance and admission code
@@ -86,6 +87,7 @@ def _producer():
         ),
         within="corpus",
         exclude=frozenset({"corpus.cli"}),
+        read_module=read_module,
     )
 
 

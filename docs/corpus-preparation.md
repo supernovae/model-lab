@@ -2266,6 +2266,15 @@ without reading their source bodies again. A changed input generation or
 renderer invalidates the affected source receipt. The shared decision-table
 adapter participates in both input phases.
 
+When the signed local build proof is unavailable, retained freeze accepts
+only the explicit completed executor evidence for that build. Keep the
+original producer checkout at the path recorded by the executor, with the
+declared Git commit available and its scoped Corpus source files unchanged.
+The executor receipt must match the complete native producer module map at
+that commit; a copied source directory without the pinned commit or a partial
+module list is not sufficient. The checkout's current HEAD need not still
+point to that commit if all scoped files still match it.
+
 The completed row phases reuse authenticated sort, split join, family join,
 duplicate-key, deduplication and final-family outputs by their inputs and
 producer digests. With an external assignment file, the reference sort

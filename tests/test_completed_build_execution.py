@@ -2,6 +2,8 @@
 
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -334,7 +336,36 @@ def test_retained_build_recovers_from_closed_execution(tmp_path, monkeypatch):
     key = key_dir / "verification-key-v1"
     key.write_bytes(bytes(range(32)))
     key.chmod(0o600)
-    source_checkout = Path(__file__).resolve().parents[1]
+    from klab.corpus.completed_preparation import _producer
+
+    # Use the actual producer key format and a distinct, pinned checkout.
+    # Only the executor evidence below is synthetic; no container is launched.
+    source_checkout = tmp_path / "producer"
+    shutil.copytree(
+        Path(__file__).resolve().parents[1] / "src/klab/corpus",
+        source_checkout / "src/klab/corpus",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-C", str(source_checkout), *args], text=True
+        ).strip()
+
+    git("init", "--object-format=sha1")
+    git("add", "src/klab/corpus")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "producer source",
+    )
+    rev = git("rev-parse", "HEAD")
     (root / "sources").mkdir(mode=0o777)
     (root / "sources").chmod(0o777)
     (root / "transforms").mkdir()
@@ -370,21 +401,7 @@ def test_retained_build_recovers_from_closed_execution(tmp_path, monkeypatch):
     project.write_text(yaml.safe_dump(config_data))
     project.chmod(0o600)
     config = ProjectConfig.model_validate(config_data).model_dump(mode="json")
-    producer_names = (
-        "completed_preparation.py",
-        "preparation_inputs.py",
-        "streaming_build_rows.py",
-        "split_runs.py",
-        "large_build.py",
-        "pipeline.py",
-        "rights.py",
-        "project.py",
-        "jsonl_records.py",
-    )
-    producer = {
-        name: sha256_file(source_checkout / "src/klab/corpus" / name)
-        for name in producer_names
-    }
+    producer = _producer()
     request = {
         "producer": producer,
         "project": {"root": str(root), "config": config},
@@ -456,7 +473,7 @@ def test_retained_build_recovers_from_closed_execution(tmp_path, monkeypatch):
         path.write_bytes(obj if isinstance(obj, bytes) else canonical_json(obj) + b"\n")
         return {"path": str(path), "sha256": sha256_file(path)}
 
-    rev, runtime, image = "a" * 40, "b" * 64, "fixture@sha256:" + "c" * 64
+    runtime, image = "b" * 64, "fixture@sha256:" + "c" * 64
     argv = [
         "/opt/venv/bin/python",
         "-B",
@@ -604,6 +621,54 @@ def test_retained_build_recovers_from_closed_execution(tmp_path, monkeypatch):
             freeze(build, root, **{option: True})
     assert consumed_release(build) is None
     assert data.stat() == before
+    sealed = producer.copy()
+    from klab.corpus.completed_build_adoption import _verify_build_producer
+
+    with pytest.raises(ValueError, match="producer checkout unavailable"):
+        _verify_build_producer(source_checkout, "0" * 40, sealed, {})
+
+    selected = "corpus.structure_cleaning"
+    for changed, expected in (
+        ({k: v for k, v in sealed.items() if k != selected}, "closure differs"),
+        ({**sealed, "corpus.extra_module": "0" * 64}, "closure differs"),
+        ({**sealed, "corpus.../outside": "0" * 64}, "invalid .* modules"),
+        ({**sealed, selected: "0" * 64}, "digest differs"),
+        ({**sealed, selected: "no hash"}, "invalid .* modules"),
+    ):
+        with pytest.raises(ValueError, match=expected):
+            _verify_build_producer(source_checkout, rev, changed, {})
+
+    module = source_checkout / "src/klab/corpus/structure_cleaning.py"
+    original_module = module.read_bytes()
+    module.write_bytes(original_module + b"\n")
+    with pytest.raises(ValueError, match="changed from pinned revision"):
+        freeze_retained(build, root)
+    module.unlink()
+    with pytest.raises(ValueError, match="module missing or unsafe"):
+        freeze_retained(build, root)
+    outside = tmp_path / "external-module.py"
+    outside.write_bytes(original_module)
+    module.symlink_to(outside)
+    with pytest.raises(ValueError, match="unsafe completed build producer module"):
+        freeze_retained(build, root)
+    module.unlink()
+    module.write_bytes(original_module)
+
+    # Advancing unrelated HEAD metadata is fine: verify the pinned tree and
+    # actual bytes, not whatever checkout revision the adopter currently runs.
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "later HEAD",
+    )
+    assert git("rev-parse", "HEAD") != rev
     assert freeze_retained(build, root) == build
     release_id = verify_retained_release(build)["release_id"]
     from klab.corpus.release_catalog import release_catalog, release_profile
