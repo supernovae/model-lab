@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -697,28 +698,42 @@ def verifier_authority(kind: str, version: int) -> dict[str, object]:
 
 
 def local_import_closure(
-    roots: tuple[str, ...], *, within: str, exclude: frozenset[str] = frozenset()
+    roots: tuple[str, ...],
+    *,
+    within: str,
+    exclude: frozenset[str] = frozenset(),
+    read_module: Callable[[str], bytes | None] | None = None,
 ) -> dict[str, str]:
     """SHA-256 of every module reachable from ROOTS by static imports inside WITHIN.
 
     Names are relative to the ``klab`` package (``corpus.pipeline``). Imports
-    leaving the WITHIN package, or naming an EXCLUDE module, are not followed.
+    leaving WITHIN or naming an EXCLUDE module are not followed. An explicit
+    reader can supply authenticated source bytes without importing that code.
     """
-    package = Path(__file__).parent
+    if read_module is None:
+        package = Path(__file__).parent
+
+        def read_module(name: str) -> bytes | None:
+            path = package / (name.replace(".", "/") + ".py")
+            return path.read_bytes() if path.is_file() else None
+
     files: dict[str, str] = {}
     pending = list(roots)
+    seen: set[str] = set()
+    root_names = set(roots)
     while pending:
         name = pending.pop()
-        if name in files or name in exclude:
+        if name in seen or name in exclude:
             continue
-        path = package / (name.replace(".", "/") + ".py")
-        source = path.read_bytes()  # a missing root fails rather than hashing nothing
+        seen.add(name)
+        source = read_module(name)
+        if source is None:
+            if name in root_names:
+                raise FileNotFoundError(f"missing local implementation module: {name}")
+            continue
         files[name] = hashlib.sha256(source).hexdigest()
         imports, _, _ = _imports(source, name, package=False)
         pending.extend(
-            imported
-            for imported in imports
-            if imported.startswith(within + ".")
-            and (package / (imported.replace(".", "/") + ".py")).is_file()
+            imported for imported in imports if imported.startswith(within + ".")
         )
     return dict(sorted(files.items()))

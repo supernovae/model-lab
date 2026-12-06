@@ -860,7 +860,10 @@ def test_completed_preparation_recovers_views_and_signed_publication(
         write_rows(shard / "rejected.jsonl", ())
         prepared.append(shard)
     workspace = lab.work / "corpora" / project.config.id
-    request = {"producer": completed_preparation._producer(), "inputs": {}}
+    request = {
+        "producer": completed_preparation.completed_build_producer(),
+        "inputs": {},
+    }
 
     def stages(current=request):
         return SplitStages(workspace / "build-stages", current, work_root=lab.work)

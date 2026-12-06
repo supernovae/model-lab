@@ -5,34 +5,26 @@ This is local execution evidence, not a newly minted verification signature.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import stat
 from pathlib import Path
+from subprocess import TimeoutExpired
 
 import yaml
 
 from klab.canonical import canonical_digest
-from klab.corpus.admission_inspection_cache import unchanged
+from klab.corpus.admission_inspection_cache import capture, unchanged
 from klab.corpus.project import ProjectConfig, project_path
 from klab.corpus.split_inventory_adoption import (
     execution_reference,
     require_successful_execution,
 )
+from klab.runtime_env_subprocess import run_bounded
+from klab.safe_io import symlinked
 from klab.training.manifest import sha256_file
-
-_PRODUCER_FILES = frozenset(
-    (
-        "completed_preparation.py",
-        "preparation_inputs.py",
-        "streaming_build_rows.py",
-        "split_runs.py",
-        "large_build.py",
-        "pipeline.py",
-        "rights.py",
-        "project.py",
-        "jsonl_records.py",
-    )
-)
 
 _ROLES = (
     "job_spec",
@@ -216,19 +208,9 @@ def _adopt(root, path, build, scope, reference):
         dependencies.update(observed)
     if required.get(str(project_file)) != manifest["project"]["sha256"]:
         raise ValueError("completed build project identity differs")
-    producers = scope["request"]["producer"]
-    if not isinstance(producers, dict) or set(producers) != _PRODUCER_FILES:
-        raise ValueError("completed build producer files missing")
-    for name, digest in producers.items():
-        if Path(name).name != name or not name.endswith(".py"):
-            raise ValueError("invalid completed build producer file")
-        file = source_path / "src/klab/corpus" / name
-        if (
-            not file.is_file()
-            or any(part.is_symlink() for part in (file, *file.parents))
-            or sha256_file(file) != digest
-        ):
-            raise ValueError("completed build producer file changed")
+    _verify_build_producer(
+        source_path, producer["revision"], scope["request"]["producer"], dependencies
+    )
     unchanged(scope["request"]["inputs"])
     unchanged(scope["source_bindings"])
     unchanged(dependencies)
@@ -244,3 +226,97 @@ def _adopt(root, path, build, scope, reference):
         "job_report_sha256": refs["job_report"]["sha256"],
         "session_report_sha256": refs["session_report"]["sha256"],
     }
+
+
+def _verify_build_producer(source_path, revision, recorded, dependencies):
+    from klab.corpus.completed_preparation import completed_build_producer
+
+    if not isinstance(recorded, dict) or any(
+        not isinstance(name, str)
+        or re.fullmatch(r"corpus(?:\.[A-Za-z_][A-Za-z_0-9]*)+", name) is None
+        or not isinstance(digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+        for name, digest in recorded.items()
+    ):
+        raise ValueError("invalid completed build producer modules")
+
+    no_follow = getattr(os, "O_NOFOLLOW", None)
+    nonblocking = getattr(os, "O_NONBLOCK", None)
+    if no_follow is None or nonblocking is None:
+        raise ValueError(
+            "completed build executor adoption requires no-follow file access on a POSIX host"
+        )
+
+    def git(*args):
+        try:
+            result = run_bounded(
+                ["git", "--no-replace-objects", "-C", str(source_path), *args],
+                timeout=5,
+                output_limit=512 * 1024,
+            )
+        except (OSError, TimeoutExpired, ValueError) as error:
+            raise ValueError("completed build producer checkout unavailable") from error
+        if result.returncode:
+            raise ValueError("completed build producer checkout unavailable")
+        return result.stdout
+
+    checkout = git("rev-parse", "--show-toplevel").rstrip(b"\n").decode()
+    if Path(checkout) != source_path:
+        raise ValueError("completed build producer checkout root differs")
+    # The old checkout can advance independently. Every scoped byte must
+    # still match the declared commit at the original executor source path.
+    prefix = "src/klab/"
+    raw_tree = git(
+        "ls-tree",
+        "-r",
+        "-z",
+        "--full-tree",
+        f"{revision}^{{commit}}",
+        "--",
+        prefix + "corpus",
+    )
+    tree = {}
+    for entry in raw_tree.split(b"\0"):
+        if entry:
+            header, _, filename = entry.partition(b"\t")
+            mode, kind, oid = header.split()
+            tree[filename.decode("utf-8")] = (mode, kind, oid)
+
+    def read_module(name: str) -> bytes | None:
+        if any(not part.isidentifier() for part in name.split(".")):
+            return None  # includes static star-import alias, not a module
+        relative = prefix + name.replace(".", "/") + ".py"
+        path = source_path / relative
+        pinned = tree.get(relative)
+        if symlinked(path) or (pinned is None and path.exists()):
+            raise ValueError("unsafe completed build producer module")
+        if pinned is None:
+            return None
+        mode, kind, oid = pinned
+        if mode not in {b"100644", b"100755"} or kind != b"blob" or not path.is_file():
+            raise ValueError("completed build producer module missing or unsafe")
+        dependencies.update(capture((path,)))
+        descriptor = os.open(path, os.O_RDONLY | no_follow | nonblocking)
+        with os.fdopen(descriptor, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("unsafe completed build producer module")
+            raw = stream.read(4 * 1024**2 + 1)
+        if len(raw) > 4 * 1024**2:
+            raise ValueError("completed build producer module metadata too large")
+        blob = hashlib.sha1(usedforsecurity=False)
+        blob.update(f"blob {len(raw)}\0".encode("ascii"))
+        blob.update(raw)
+        if blob.hexdigest().encode("ascii") != oid:
+            raise ValueError(
+                "completed build producer module changed from pinned revision"
+            )
+        return raw
+
+    try:
+        expected = completed_build_producer(read_module)
+    except SyntaxError as error:
+        raise ValueError("invalid completed build producer source") from error
+    if set(recorded) != set(expected):
+        raise ValueError("completed build producer closure differs")
+    if recorded != expected:
+        raise ValueError("completed build producer digest differs")

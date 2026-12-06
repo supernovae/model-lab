@@ -11,6 +11,7 @@ import fcntl
 import json
 import os
 import shutil
+from collections.abc import Callable
 from copy import copy
 from pathlib import Path
 
@@ -61,7 +62,7 @@ _POLICY = "completed_local_preparation"
 _CONTROL_COPY_WINDOW_BYTES = 512 * 1024**2
 
 
-def _producer():
+def completed_build_producer(read_module: Callable[[str], bytes | None] | None = None):
     """Digests of every corpus module a completed build can run.
 
     Rendering reaches cleaning, qualification, provenance and admission code
@@ -86,6 +87,7 @@ def _producer():
         ),
         within="corpus",
         exclude=frozenset({"corpus.cli"}),
+        read_module=read_module,
     )
 
 
@@ -212,7 +214,7 @@ def _build_completed(project, root, workspace):
             "assignments-" + assignment["sha256"] + ".jsonl"
         )
         inputs.append(assignment_path)
-    producer_implementation = _producer()
+    producer_implementation = completed_build_producer()
     invocation = {
         "producer": producer_implementation,
         "project": project.model_dump(mode="json"),
@@ -647,7 +649,7 @@ def verify_completed_build(path, manifest=None):
         raise ValueError("invalid completed local build identity")
     root = corpus_work_root(path)
     local_dependencies(manifest, work_root=root)
-    if scope["request"]["producer"] != _producer():
+    if scope["request"]["producer"] != completed_build_producer():
         raise ValueError("completed local build producer changed")
     unchanged(scope["source_bindings"])
     directory = path.parent.parent / "build-stages"

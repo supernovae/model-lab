@@ -6,12 +6,12 @@ import hashlib
 from pathlib import Path
 
 import klab
-from klab.corpus.completed_preparation import _producer
+from klab.corpus.completed_preparation import completed_build_producer
 from klab.verifier_authority import local_import_closure
 
 
 def test_render_code_beyond_the_entry_modules_keys_completed_phases() -> None:
-    producer = _producer()
+    producer = completed_build_producer()
     # Rendering runs these through the entry modules; a change to any of them
     # must invalidate completed phases instead of reusing stale shards.
     for module in (

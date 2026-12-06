@@ -5,7 +5,7 @@ import json
 import pytest
 
 from klab.corpus.admission_inspection_cache import capture
-from klab.corpus.completed_preparation import _producer
+from klab.corpus.completed_preparation import completed_build_producer
 from klab.corpus.retained_mixture import _phase
 from klab.corpus.split_runs import SplitStages, write_rows
 
@@ -24,7 +24,7 @@ def test_retained_stage_refuses_missing_or_bad_proof(tmp_path, monkeypatch):
     input_path = root / "input.json"
     input_path.write_text("{}\n")
     input_path.chmod(0o600)
-    request = {"producer": _producer(), "inputs": capture([input_path])}
+    request = {"producer": completed_build_producer(), "inputs": capture([input_path])}
     stages = SplitStages(root / "stages", request, work_root=root)
     payload = stages.phase(
         "build-frozen-family-bindings",
