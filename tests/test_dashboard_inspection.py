@@ -154,3 +154,46 @@ def test_learning_summary_keeps_missing_loss_unknown_and_observation_delta(tmp_p
     assert app.metric[0].value == "1.5000"
     assert app.metric[0].delta == "-0.5000"
     assert app.metric[1].value == "Not recorded"
+
+
+def _stream_dashboard(root):
+    from pathlib import Path
+
+    from klab.dashboard.engram_view import engram_page
+    from klab.dashboard.queries import snapshot
+
+    selected = ["legacy", "recorded"]
+    view = snapshot(Path(root), tuple(selected))
+    engram_page(view, selected, list(view.runs))
+
+
+def test_engram_dashboard_renders_named_streams_and_legacy_unavailability(tmp_path):
+    store = ExperimentStore(tmp_path)
+    config = {
+        "model": {
+            "memory": "ngram",
+            "memory_ngram_orders": [2, 3, 4],
+            "memory_table_sizes": [37, 53, 67],
+            "memory_dim": 4,
+        }
+    }
+    for name in ("legacy", "recorded"):
+        store.create_run(name, {"name": name, **config}, {"purpose": "training"})
+        store.log_metrics(name, 1, 32, 1.0, {"engram/gate_mean": 0.6})
+    store.log_metrics(
+        "recorded",
+        2,
+        64,
+        2.0,
+        {
+            "engram/stream/order_2/head_0/lookup_count": 32,
+            "engram/stream/order_3/head_0/collision_count": 0,
+        },
+    )
+    app = AppTest.from_function(_stream_dashboard, args=(str(tmp_path),)).run()
+    assert not app.exception
+    assert any("Per-stream diagnostics unavailable" in c.value for c in app.caption)
+    assert any("2 of 3 configured streams" in c.value for c in app.caption)
+    rows = next(frame.value for frame in app.dataframe if "Stream" in frame.value)
+    assert rows["Stream"].tolist() == ["2-gram · head 0", "3-gram · head 0"]
+    assert rows["Repeated reads"].tolist() == ["Unavailable", "0"]

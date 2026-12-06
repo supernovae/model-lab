@@ -203,3 +203,37 @@ def test_memory_map_rejects_different_supplied_tokenizer_object(tmp_path):
     tokenizer.normalizer = normalizers.Lowercase()
     with pytest.raises(ValueError, match="tokenizer object"):
         prepare_data(config, tokenizer)
+
+
+def test_stream_export_is_bounded_and_default_keeps_site_metrics(tmp_path):
+    from klab.model.engram_stream_metrics import STREAM_METRICS
+    from klab.training.metric_registry import metric_spec
+
+    config = model_config(
+        tmp_path,
+        "identity",
+        num_layers=3,
+        memory_block_index=None,
+        memory_block_indices=(0, 1, 2),
+        memory_hash_heads=5,
+        memory_table_sizes=engram_table_sizes(31, 30),
+    )
+    model = DenseLM(config, AttentionConfig())
+    with torch.no_grad():
+        model(torch.tensor([[4, 6, 5, 2, 8, 9]]))
+    shared = model.architecture_metric_tensors()
+    assert not any("/stream/" in key for key in shared)
+    named = model.architecture_metric_tensors(engram_stream_diagnostics=True)
+    extra = named.keys() - shared.keys()
+    assert len(extra) == 16 * len(STREAM_METRICS)
+    assert len({k.rsplit("/", 1)[0] for k in extra if "/port/0/" in k}) == 8
+    assert not any("/port/2/" in name for name in extra)
+    assert all(not named[key].requires_grad for key in extra)
+    assert all(metric_spec(key) is not None for key in extra)
+    assert metric_spec("engram/port/0/stream/order_2/head_0/gate_mean") is None
+    assert all(torch.equal(named[key], tensor) for key, tensor in shared.items())
+    expected = model.extra_memories["1"].last_diagnostics.streams[7]
+    torch.testing.assert_close(
+        named["engram/port/1/stream/order_3/head_2/retrieved_value_norm"],
+        expected.value_norm,
+    )

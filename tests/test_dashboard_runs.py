@@ -300,3 +300,23 @@ def test_dashboard_forecast_reconciles_durable_outcomes(tmp_path) -> None:
         assert rows.loc[active, "state"] == "RUNNING"
         assert rows.loc[active, "optimizer_only_eta_low_seconds"] == 3.0
         assert rows.loc[active, "optimizer_only_eta_high_seconds"] == 5.0
+
+
+def test_stream_readings_do_not_borrow_shared_or_stale_values() -> None:
+    from klab.dashboard.engram_view import stream_rows
+
+    series = {
+        "engram/port/2/gate_mean": [(5, 0.8)],
+        "engram/port/2/value_norm": [(5, 2.0)],
+        "engram/port/2/stream/order_2/head_0/lookup_count": [(4, 32.0), (5, 32.0)],
+        "engram/port/2/stream/order_2/head_0/retrieved_value_norm": [(4, 3.0)],
+        "engram/port/2/stream/order_3/head_1/collision_count": [(5, 0.0)],
+    }
+    result = stream_rows(series, [])
+    assert [r["Stream"] for r in result] == ["2-gram · head 0", "3-gram · head 1"]
+    assert result[0]["Site"] == "after block 2"
+    assert result[0]["Lookups"] == "32"
+    assert result[0]["Retrieved row norm (L2)"] == "Unavailable"
+    assert result[1]["Repeated reads"] == "0"
+    assert result[1]["Lookups"] == "Unavailable"
+    assert all("Gate" not in row for row in result)

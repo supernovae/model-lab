@@ -239,7 +239,10 @@ def execute_replica_microbatches(
                 routing_scores=routing_scores,
                 gradient_routing=config.training.gradient_routing,
             )
-        diagnostics = architecture_metrics(model)
+        diagnostics = architecture_metrics(
+            model,
+            engram_stream_diagnostics=config.logging.engram_stream_diagnostics,
+        )
         if batch.decision_targets is not None:
             assert batch.decision_option_tokens is not None
             ce_sum = decision_readout_loss(
