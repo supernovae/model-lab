@@ -167,6 +167,7 @@ def _run_evidence(run: LoadedLedgerRun, metrics: Sequence[str]) -> dict[str, Any
         "git_commit": manifest.git.git_commit,
         "git_dirty": manifest.git.git_dirty,
         "finalized": manifest.finalized_at is not None,
+        "terminal_status": manifest.terminal_status,
         "completed_steps": manifest.completed_steps if manifest.finalized_at else None,
         "completed_tokens": manifest.completed_tokens
         if manifest.finalized_at
@@ -369,7 +370,9 @@ def _render(report: dict[str, Any]) -> str:
         lines += [
             f"### {_md(run['run_id'])}",
             "",
-            "Finalized ledger."
+            f"Recorded terminal status: {run['terminal_status']}."
+            if run["terminal_status"] is not None
+            else "Finalized ledger; terminal outcome was not recorded."
             if run["finalized"]
             else "Unfinalized ledger snapshot; completion is not established.",
             "",

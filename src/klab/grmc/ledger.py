@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
 PAPER_MANIFEST_VERSION = 1
 PaperContinuationKind = Literal["FRESH", "RESUMED", "PROMOTED"]
+PaperTerminalStatus = Literal["completed", "interrupted", "failed"]
 
 
 class StackIdentity(BaseModel):
@@ -81,6 +82,7 @@ class PaperRunManifest(BaseModel):
     ablation_tier: str | None = None
     created_at: str
     finalized_at: str | None = None
+    terminal_status: PaperTerminalStatus | None = None
     seed: int
     git: GitProvenance
     config_sha256: str
@@ -93,7 +95,9 @@ class PaperRunManifest(BaseModel):
     completed_tokens: int = 0
 
     @model_validator(mode="after")
-    def verify_resume_anchor(self) -> PaperRunManifest:
+    def verify_lifecycle(self) -> PaperRunManifest:
+        if self.terminal_status is not None and self.finalized_at is None:
+            raise ValueError("paper terminal status requires a finalized ledger")
         if self.continuation_kind == "RESUMED":
             if (
                 self.parent_run_id is None
@@ -230,6 +234,8 @@ def resolve_experiment_dir(
 def _write_sealed_manifest(path: Path, manifest: PaperRunManifest) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = manifest.model_dump(mode="json")
+    if manifest.terminal_status is None:
+        payload.pop("terminal_status")
     digest = canonical_digest(payload)
     sealed = {**payload, "sha256": digest}
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -393,9 +399,10 @@ class PaperLedgerWriter:
         self,
         *,
         sustained_tokens_per_sec: float | None = None,
+        terminal_status: PaperTerminalStatus | None = None,
         lock_readonly: bool = False,
     ) -> str:
-        """Seal final sustained ``tokens_per_sec`` and optional Parquet rollup."""
+        """Seal recorded progress and the outcome, if the runner knows it."""
         # Ignore step-1 compile warmup when >= 3 step TPS observations exist
         samples = (
             self._tps_samples[1:] if len(self._tps_samples) >= 3 else self._tps_samples
@@ -405,9 +412,11 @@ class PaperLedgerWriter:
             if sustained_tokens_per_sec is not None
             else (float(median(samples)) if samples else None)
         )
-        self._manifest = self._manifest.model_copy(
-            update={
+        self._manifest = PaperRunManifest.model_validate(
+            {
+                **self._manifest.model_dump(),
                 "finalized_at": datetime.now(UTC).isoformat(),
+                "terminal_status": terminal_status,
                 "sustained_tokens_per_sec": computed_tps,
                 "completed_steps": self._last_step,
                 "completed_tokens": self._last_tokens,

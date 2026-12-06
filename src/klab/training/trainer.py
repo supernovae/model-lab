@@ -61,7 +61,7 @@ from klab.evaluation.panel_data import (
 from klab.evaluation.positions import PositionLoss
 from klab.evaluation.post_train_triage import triage_completed_run
 from klab.grmc.iso_flops import compute_iso_flop_profile
-from klab.grmc.ledger import PaperLedgerWriter
+from klab.grmc.ledger import PaperLedgerWriter, PaperTerminalStatus
 from klab.grmc.runner import GRMCProbeRunner
 from klab.memory import (
     calibrated_estimate,
@@ -2290,7 +2290,7 @@ def _train_impl(
             if record is not None:
                 commit_checkpoint(record, context)
 
-        def finish_run(status: str, reason: str | None = None) -> None:
+        def finish_run(status: PaperTerminalStatus, reason: str | None = None) -> None:
             # A failing run still waits for its writer, but keeps its own error.
             drain_checkpoint(tolerate=status == "failed")
             flush_metrics()
@@ -2474,7 +2474,7 @@ def _train_impl(
                 observed,
             )
             if paper_ledger is not None:
-                paper_ledger.finalize()
+                paper_ledger.finalize(terminal_status=status)
             progress(status)
             runtime_reporter.close(
                 failed=status == "failed",
