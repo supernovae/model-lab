@@ -229,7 +229,7 @@ def _adopt(root, path, build, scope, reference):
 
 
 def _verify_build_producer(source_path, revision, recorded, dependencies):
-    from klab.corpus.completed_preparation import _producer
+    from klab.corpus.completed_preparation import completed_build_producer
 
     if not isinstance(recorded, dict) or any(
         not isinstance(name, str)
@@ -239,6 +239,13 @@ def _verify_build_producer(source_path, revision, recorded, dependencies):
         for name, digest in recorded.items()
     ):
         raise ValueError("invalid completed build producer modules")
+
+    no_follow = getattr(os, "O_NOFOLLOW", None)
+    nonblocking = getattr(os, "O_NONBLOCK", None)
+    if no_follow is None or nonblocking is None:
+        raise ValueError(
+            "completed build executor adoption requires no-follow file access on a POSIX host"
+        )
 
     def git(*args):
         try:
@@ -289,7 +296,7 @@ def _verify_build_producer(source_path, revision, recorded, dependencies):
         if mode not in {b"100644", b"100755"} or kind != b"blob" or not path.is_file():
             raise ValueError("completed build producer module missing or unsafe")
         dependencies.update(capture((path,)))
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        descriptor = os.open(path, os.O_RDONLY | no_follow | nonblocking)
         with os.fdopen(descriptor, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ValueError("unsafe completed build producer module")
@@ -306,7 +313,7 @@ def _verify_build_producer(source_path, revision, recorded, dependencies):
         return raw
 
     try:
-        expected = _producer(read_module)
+        expected = completed_build_producer(read_module)
     except SyntaxError as error:
         raise ValueError("invalid completed build producer source") from error
     if set(recorded) != set(expected):

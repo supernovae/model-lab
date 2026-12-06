@@ -27,7 +27,7 @@ from klab.corpus.admission_inspection_cache import (
     unchanged,
 )
 from klab.corpus.build_stages import implementation_digests
-from klab.corpus.completed_preparation import _producer
+from klab.corpus.completed_preparation import completed_build_producer
 from klab.corpus.completed_release import verify_retained_release
 from klab.corpus.jsonl_records import records_from_path
 from klab.corpus.mixture_index import MAX_ROW_BYTES, MixtureIndex, document_rank
@@ -85,7 +85,10 @@ def _phase(
     if cache.proofs is None:
         raise ValueError("retained mixture proof store unavailable")
     cache.directory = stage_root / "sealed"
-    cache.authority = {**cache.authority, "streaming_producer": _producer()}
+    cache.authority = {
+        **cache.authority,
+        "streaming_producer": completed_build_producer(),
+    }
     cache_path = cache.entry_path("split-phase", request)
     raw = _small(cache_path, root)
     value = json.loads(raw)

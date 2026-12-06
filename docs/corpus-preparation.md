@@ -2273,7 +2273,8 @@ declared Git commit available and its scoped Corpus source files unchanged.
 The executor receipt must match the complete native producer module map at
 that commit; a copied source directory without the pinned commit or a partial
 module list is not sufficient. The checkout's current HEAD need not still
-point to that commit if all scoped files still match it.
+point to that commit if all scoped files still match it. Explicit executor
+adoption requires a POSIX host with no-follow file access.
 
 The completed row phases reuse authenticated sort, split join, family join,
 duplicate-key, deduplication and final-family outputs by their inputs and

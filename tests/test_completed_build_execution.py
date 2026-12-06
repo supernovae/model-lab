@@ -336,7 +336,7 @@ def test_retained_build_recovers_from_closed_execution(tmp_path, monkeypatch):
     key = key_dir / "verification-key-v1"
     key.write_bytes(bytes(range(32)))
     key.chmod(0o600)
-    from klab.corpus.completed_preparation import _producer
+    from klab.corpus.completed_preparation import completed_build_producer
 
     # Use the actual producer key format and a distinct, pinned checkout.
     # Only the executor evidence below is synthetic; no container is launched.
@@ -401,7 +401,7 @@ def test_retained_build_recovers_from_closed_execution(tmp_path, monkeypatch):
     project.write_text(yaml.safe_dump(config_data))
     project.chmod(0o600)
     config = ProjectConfig.model_validate(config_data).model_dump(mode="json")
-    producer = _producer()
+    producer = completed_build_producer()
     request = {
         "producer": producer,
         "project": {"root": str(root), "config": config},
@@ -623,6 +623,11 @@ def test_retained_build_recovers_from_closed_execution(tmp_path, monkeypatch):
     assert data.stat() == before
     sealed = producer.copy()
     from klab.corpus.completed_build_adoption import _verify_build_producer
+
+    with monkeypatch.context() as patch:
+        patch.delattr(os, "O_NOFOLLOW")
+        with pytest.raises(ValueError, match="requires no-follow file access"):
+            _verify_build_producer(source_checkout, rev, sealed, {})
 
     with pytest.raises(ValueError, match="producer checkout unavailable"):
         _verify_build_producer(source_checkout, "0" * 40, sealed, {})
