@@ -15,7 +15,7 @@ are in [Corpus preparation](../corpus-preparation.md) and
 [#459](https://github.com/supernovae/model-lab/issues/459) for the design,
 [#450](https://github.com/supernovae/model-lab/issues/450) for bounded build and
 verification, and [#485](https://github.com/supernovae/model-lab/issues/485)
-for recovery. The [rolling backlog](https://github.com/supernovae/model-lab/issues/497)
+for recovery. The [historical backlog](https://github.com/supernovae/model-lab/issues/497)
 records the decisions from [the original design](https://github.com/supernovae/model-lab/pull/493).
 The [D1–D12 decision table](https://github.com/supernovae/model-lab/blob/b53022b2/docs/design/corpus-workarea.md#9-open-decisions-for-the-owner) preserves the labels used in that backlog.
 
