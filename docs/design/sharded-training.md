@@ -1,7 +1,9 @@
 # Design: sharded training across the devices of one host
 
-Status: proposal for owner review; the implementation follows in the next two
-pull requests. Backlog: [#497](https://github.com/supernovae/model-lab/issues/497).
+Status: historical design proposal. The feasibility notes below describe the
+original investigation; see [Runtime](../runtime.md) for current parallel modes
+and configuration. [#497](https://github.com/supernovae/model-lab/issues/497)
+records the original backlog and decisions.
 
 Marking: **Verified** was run and the result is stated. **Gloo only** was run on
 CPU with `gloo` collectives and not on a card. **Not verified** is a design
