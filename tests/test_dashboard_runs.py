@@ -211,3 +211,92 @@ def test_overview_states_recorded_facts_and_course_changing_events_only() -> Non
         ("resumable", "pass", ""),
         ("run_failed", "fail", "nonfinite training loss"),
     ]
+
+
+def _forecast_script(root, run_ids):
+    from pathlib import Path
+
+    from klab.dashboard.app import _runtime_forecast_panel
+    from klab.dashboard.queries import snapshot
+
+    _runtime_forecast_panel(snapshot(Path(root)), run_ids)
+
+
+def test_dashboard_forecast_reconciles_durable_outcomes(tmp_path) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    store = ExperimentStore(tmp_path)
+    cases = {
+        "stopped": (None, "interrupted"),
+        "resumed": ("stopped", None),
+        "unrelated": (None, "failed"),
+        "final-only": (None, "completed"),
+    }
+    for run_id, (parent_id, status) in cases.items():
+        store.create_run(run_id, {"name": run_id}, {}, parent_run_id=parent_id)
+        if run_id != "final-only":
+            store.upsert_runtime_progress_snapshot(
+                run_id,
+                3,
+                30,
+                3.0,
+                {
+                    "run_id": run_id,
+                    "phase": "training",
+                    "event": "heartbeat",
+                    "derived": {
+                        "live": {
+                            "state": "RUNNING",
+                            "completed_targets": 30,
+                            "total_targets": 80,
+                            "progress_fraction": 30 / 80,
+                            "eta_low_seconds": 3.0,
+                            "eta_high_seconds": 5.0,
+                            "eta_status": "observed",
+                        }
+                    },
+                },
+            )
+        if status is not None:
+            # Write the terminal receipt but leave the stored live snapshot
+            # intact, as when the final snapshot publication did not happen.
+            store.log_event(
+                run_id,
+                4,
+                40,
+                4.0,
+                "runtime_final_observation",
+                {
+                    "run_id": "stopped" if run_id == "unrelated" else run_id,
+                    "run_status": status,
+                    "completed_targets": 40,
+                    "total_targets": 40 if status == "completed" else 80,
+                },
+            )
+
+    app = AppTest.from_function(
+        _forecast_script, args=(str(tmp_path), list(cases))
+    ).run()
+    assert not app.exception
+    rows = app.dataframe[0].value.set_index("run_id")
+    assert rows.loc["stopped", "state"] == "INTERRUPTED"
+    assert rows.loc["stopped", "completed_targets"] == 40
+    assert rows.loc["stopped", "progress_percent"] == 50.0
+    assert rows.loc["stopped", "optimizer_only_eta_status"] == "unavailable"
+    assert (
+        rows.loc[["stopped", "final-only"], "optimizer_only_eta_low_seconds"]
+        .isna()
+        .all()
+    )
+    assert (
+        rows.loc[["stopped", "final-only"], "optimizer_only_eta_high_seconds"]
+        .isna()
+        .all()
+    )
+    assert rows.loc["final-only", "state"] == "COMPLETE"
+    assert rows.loc["final-only", "optimizer_only_eta_status"] == "complete"
+    assert rows.loc["final-only", "progress_percent"] == 100.0
+    for active in ("resumed", "unrelated"):
+        assert rows.loc[active, "state"] == "RUNNING"
+        assert rows.loc[active, "optimizer_only_eta_low_seconds"] == 3.0
+        assert rows.loc[active, "optimizer_only_eta_high_seconds"] == 5.0

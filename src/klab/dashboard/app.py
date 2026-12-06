@@ -518,7 +518,12 @@ def overview(view: DashboardSnapshot, root: Path | None = None) -> None:
 
 def _runtime_forecast_panel(view: DashboardSnapshot, selected_ids: list[str]) -> None:
     progress_rows = _rows_for(view.runtime_progress, selected_ids)
-    final_by_run: dict[str, dict[str, object]] = {}
+    final_states = {
+        "completed": "COMPLETE",
+        "interrupted": "INTERRUPTED",
+        "failed": "FAILED",
+    }
+    final_by_run: dict[str, tuple[str, dict[str, object]]] = {}
     for event in _rows_for(view.events, selected_ids):
         if event.get("kind") != "runtime_final_observation":
             continue
@@ -526,8 +531,12 @@ def _runtime_forecast_panel(view: DashboardSnapshot, selected_ids: list[str]) ->
             decoded = json.loads(str(event.get("payload_json", "{}")))
         except json.JSONDecodeError:
             continue
-        if isinstance(decoded, dict):
-            final_by_run[str(event["run_id"])] = decoded
+        run_id = str(event["run_id"])
+        if not isinstance(decoded, dict) or decoded.get("run_id") != run_id:
+            continue
+        status = decoded.get("run_status")
+        if isinstance(status, str) and status in final_states:
+            final_by_run[run_id] = (final_states[status], decoded)
     if not progress_rows and not final_by_run:
         return
 
@@ -547,6 +556,30 @@ def _runtime_forecast_panel(view: DashboardSnapshot, selected_ids: list[str]) ->
                 payload = decoded
         derived = _as_object(payload.get("derived"))
         live = _as_object(derived.get("live"))
+        final = final_by_run.get(run_id)
+        if final is not None:
+            # Continuations create distinct run IDs. An older attempt's final
+            # event cannot terminate the new attempt's live forecast.
+            state, outcome = final
+            completed = outcome.get("completed_targets")
+            total = outcome.get("total_targets")
+            live = {
+                **live,
+                "state": state,
+                "completed_targets": completed,
+                "total_targets": total,
+                "progress_fraction": (
+                    completed / total
+                    if type(completed) is int
+                    and completed >= 0
+                    and type(total) is int
+                    and total > 0
+                    else None
+                ),
+                "eta_low_seconds": None,
+                "eta_high_seconds": None,
+                "eta_status": "complete" if state == "COMPLETE" else "unavailable",
+            }
         fraction = live.get("progress_fraction")
         summaries.append(
             {
@@ -569,7 +602,7 @@ def _runtime_forecast_panel(view: DashboardSnapshot, selected_ids: list[str]) ->
         )
         detail[run_id] = {
             "latest_progress": payload or None,
-            "final_observed": final_by_run.get(run_id),
+            "final_observed": final[1] if final else None,
         }
 
     st.subheader("Runtime forecast")
