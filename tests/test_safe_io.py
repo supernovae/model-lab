@@ -31,5 +31,6 @@ def test_full_database_reports_the_named_cap(tmp_path):
         pytest.raises(ValueError, match="cap exceeded"),
         database_byte_cap("cap exceeded"),
     ):
-        for _ in range(100):
-            db.execute("INSERT INTO rows VALUES(?)", (b"x" * 4096,))
+        db.executemany(
+            "INSERT INTO rows VALUES(?)", ((b"x" * 4096,) for _ in range(100))
+        )

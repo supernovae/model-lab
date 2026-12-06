@@ -2672,8 +2672,8 @@ def test_cache_hit_needs_the_cache_host_setting_and_never_a_recipe_path(
     _widen_cap(recipe)
     acquire(load_project(recipe), tmp_path / "work")
     assert len(calls) == 2  # no setting, no cache
+    _edit_source(recipe, transport_cache=str(cache))
     with pytest.raises(ValueError, match="extra|Extra|permitted"):
-        _edit_source(recipe, transport_cache=str(cache))
         load_project(recipe)
 
 

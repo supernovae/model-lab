@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,7 @@ from klab.evaluation.answers import _accuracy, read_answers, summarize_answer_ro
 from klab.evaluation.checkpoint_pairs import compare_answers
 from klab.evaluation.inference import load_run, write_inference_result
 from klab.lab_records import is_sealed
+from klab.training import manifest as artifact_manifest
 from klab.training.trainer import train
 from klab.verification_proofs import ProofStore
 
@@ -183,7 +185,24 @@ def test_matched_inventory_reuse_preserves_report_and_refuses_same_size_edits(
     spec = tmp_path / "spec.json"
     spec.write_text(json.dumps(declaration))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "private-config"))
+    arrays = {
+        runs / run_id / "data" / f"{split}.npy"
+        for run_id in ("a", "b")
+        for split in ("train", "validation")
+    }
+    bytes_reads = Counter()
+    sha256_file = artifact_manifest.sha256_file
+
+    def count_array_reads(path):
+        if path in arrays:
+            bytes_reads[path] += 1
+        return sha256_file(path)
+
+    monkeypatch.setattr(artifact_manifest, "sha256_file", count_array_reads)
+    once_per_array = Counter(dict.fromkeys(arrays, 1))
     cold = compare_answers(spec, panel, runs)
+    assert bytes_reads == once_per_array
+    bytes_reads.clear()
     root = runs.parent
     monkeypatch.setenv("KLAB_WORK_DIR", str(root))
     monkeypatch.setattr(
@@ -203,6 +222,8 @@ def test_matched_inventory_reuse_preserves_report_and_refuses_same_size_edits(
     capsys.readouterr()
     main()  # first invocation hashes and signs the exact artifact bytes
     assert json.loads(capsys.readouterr().out) == cold
+    assert bytes_reads == once_per_array
+    bytes_reads.clear()
 
     store = ProofStore(root)
     assert (
@@ -211,6 +232,7 @@ def test_matched_inventory_reuse_preserves_report_and_refuses_same_size_edits(
         )
         == cold
     )
+    assert not bytes_reads
     hits = {
         event.get("path")
         for event in store.diagnostics()["events"]
@@ -230,6 +252,7 @@ def test_matched_inventory_reuse_preserves_report_and_refuses_same_size_edits(
             )
     finally:
         train_path.write_bytes(original)
+    assert bytes_reads[train_path] == 1
 
 
 @pytest.mark.parametrize(

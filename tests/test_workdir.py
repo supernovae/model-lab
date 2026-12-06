@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -60,23 +61,23 @@ def test_unsafe_scratch_refuses_without_mutation(
 
     error = FileExistsError if kind == "file" else ValueError
     match = None if kind == "file" else "scratch directory must not be a symlink"
+    if caller == "worker":
+        worker = WorkerDefinition(
+            worker_id="test-worker",
+            name="test-worker",
+            transport="local",
+            python=Path(sys.executable),
+            root=tmp_path,
+            engine="pytorch",
+            backend="cpu",
+            device_index=0,
+        )
+        invoke = partial(transport.call_worker, worker, "status", {"attempt_id": None})
+    else:
+        prepare = {"scratch": ensure_scratch_dir, "work": ensure_work_dir}[caller]
+        invoke = partial(prepare, root)
     with pytest.raises(error, match=match):
-        if caller == "scratch":
-            ensure_scratch_dir(root)
-        elif caller == "work":
-            ensure_work_dir(root)
-        else:
-            worker = WorkerDefinition(
-                worker_id="test-worker",
-                name="test-worker",
-                transport="local",
-                python=Path(sys.executable),
-                root=tmp_path,
-                engine="pytorch",
-                backend="cpu",
-                device_index=0,
-            )
-            transport.call_worker(worker, "status", {"attempt_id": None})
+        invoke()
 
     mkdtemp.assert_not_called()
     popen.assert_not_called()
