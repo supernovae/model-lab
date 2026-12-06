@@ -21,6 +21,7 @@ import numpy as np
 import psutil
 
 from klab import device_visibility, host_capacity
+from klab.runtime_identity_probe import detect_host_environment
 
 try:
     import torch
@@ -118,32 +119,6 @@ def _now() -> str:
 def _ram() -> tuple[int, int]:
     memory = host_capacity.measure_memory()
     return int(memory.total), int(memory.available)
-
-
-def detect_host_environment() -> dict[str, str]:
-    """Describe the host independently of installed or available accelerators.
-
-    Distro/session variables identify WSL but do not establish its generation.
-    A custom WSL kernel can lack the usual WSL2 release marker; retain that
-    uncertainty instead of claiming native Linux or a particular WSL version.
-    """
-    system = platform.system().lower()
-    environment = "native"
-    if system == "linux":
-        release = platform.release().lower()
-        if "wsl2" in release or "microsoft-standard" in release:
-            environment = "wsl2"
-        elif (
-            "microsoft" in release
-            or os.environ.get("WSL_DISTRO_NAME")
-            or os.environ.get("WSL_INTEROP")
-        ):
-            environment = "unknown-wsl"
-    return {
-        "host_os": "macos" if system == "darwin" else system,
-        "host_environment": environment,
-        "host_architecture": platform.machine(),
-    }
 
 
 def _os_identity() -> str:

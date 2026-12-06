@@ -43,8 +43,13 @@ def _optional(call: Any) -> Any | None:
         return None
 
 
-def _host_environment() -> dict[str, str]:
-    # Keep this entrypoint importable by a standalone MLX environment without Torch.
+def detect_host_environment() -> dict[str, str]:
+    """Describe the host independently of installed or available accelerators.
+
+    Distro/session variables identify WSL but do not establish its generation.
+    A custom WSL kernel can lack the usual WSL2 release marker; retain that
+    uncertainty instead of claiming native Linux or a particular WSL version.
+    """
     system = platform.system().lower()
     environment = "native"
     if system == "linux":
@@ -179,7 +184,7 @@ def probe(request: dict[str, object], *, devices: bool = True) -> dict[str, obje
         "device_names": names,
         "bf16_supported": bf16,
         **source_identity(),
-        **_host_environment(),
+        **detect_host_environment(),
         "platform": platform.platform(),
     }
 
