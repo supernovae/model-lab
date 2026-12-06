@@ -377,6 +377,20 @@ long rows on the real weights, and `klab train CHILD.yaml --stage-bundle STAGE`
 then starts from the same parent. A child stage on a token mixture is not a
 pretraining run and needs no [preflight](pretraining-preflight.md#the-training-gate).
 
+#### Compare the two Muon+AdamW rates separately
+
+Without `optimizer.adamw_lr`, AdamW inherits the Muon peak. Setting it
+explicitly makes it the AdamW peak, not a constant rate: AdamW follows the
+same warmup and decay shape at the configured ratio to the Muon peak.
+Changing just `optimizer.peak` without an explicit AdamW rate therefore moves
+both groups. To compare only the Muon schedule amplitude, set `adamw_lr` to
+the same value in both arms and scale `peak` and `floor` together so the
+floor-to-peak ratio stays fixed. Keep the RMS scale, momentum, decay, batch
+size and schedule horizon fixed. To test the AdamW amplitude instead, hold
+the Muon peak and floor fixed and vary only `adamw_lr`. Compare paired seeds
+at the same held-out target count before applying either result to a larger
+model.
+
 Which schedule works best for a model is an experiment. Run each as a `klab
 try` arm from the same parent, on the same long held-out data, and compare
 them on held-out loss at long positions and on retrieval from far back in the
