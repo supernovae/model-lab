@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import tempfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
@@ -1924,6 +1925,34 @@ class SpillLimits:
         return cls(
             memory.max_device_memory_fraction, memory.spill_guard.host_drop_fraction
         )
+
+
+def translate_torch_allocation_error(
+    error: Exception, allocator_cap: SpillLimits | None
+) -> Exception:
+    """Normalize a PyTorch OOM without claiming a cap that was never installed."""
+    if isinstance(error, EngineOutOfMemory):
+        return error
+    if not (
+        isinstance(error, (torch.OutOfMemoryError, MemoryError))
+        or (
+            isinstance(error, RuntimeError)
+            and re.search(
+                r"\b(out of memory|cannot allocate memory|can't allocate memory|"
+                r"allocation (?:failed|failure))\b",
+                str(error),
+                re.IGNORECASE,
+            )
+        )
+    ):
+        return error
+    if allocator_cap is not None:
+        return DeviceMemorySpill(
+            "device memory spill: an allocation would exceed "
+            f"{allocator_cap.device_fraction:g} of device memory "
+            f"(runtime.memory.max_device_memory_fraction): {error}"
+        )
+    return EngineOutOfMemory(f"PyTorch allocation failed: {error}")
 
 
 class MemoryMonitor:
