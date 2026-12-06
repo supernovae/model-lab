@@ -448,6 +448,12 @@ klab eval RUN --checkpoint GENERATION --answers panel.json --engram-off --engram
 klab answer-pairs declared-pair.json --panel panel.json --runs-dir RUNS --output paired.json
 ```
 
+For repeated matched-dense comparisons, pass `--reuse-verified-inventory`
+with the work root containing the runs. Signed proofs can avoid reading unchanged
+run inventory bytes again; changed files and runs outside the trusted work root
+are hashed normally. Checkpoint weights and answer receipts are still verified
+per invocation. The default is to hash the full matched-dense inventory.
+
 The comparison declaration names each arm and pins its answer result file
 digest (the hash in the saved `answers-*.json` name), exact checkpoint digest
 and generation, run ID, training seed, panel SHA-256, and a minimum candidate
