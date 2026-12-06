@@ -52,7 +52,7 @@ from klab.training.muon import (
     newton_schulz_bf16,
     orthogonalize_update,
 )
-from klab.training.optimizer import build_optimizer
+from klab.training.optimizer import build_optimizer, set_optimizer_learning_rate
 from klab.training.trainer import train
 
 
@@ -474,6 +474,22 @@ def test_muon_adamw_parameter_routing_and_byte_accounting() -> None:
     assert "memory.table.weight" in adamw_names
     assert "memory.gate.weight" in adamw_names
     assert muon_names.isdisjoint(adamw_names)
+
+    # The explicit AdamW peak follows the common schedule's shape. Omitting
+    # it preserves the historical behavior of inheriting the Muon peak.
+    for adamw_peak in (0.003, None):
+        rates_payload = copy.deepcopy(payload)
+        rates_payload["optimizer"]["adamw_lr"] = adamw_peak
+        rates = build_optimizer(model, RunConfig.model_validate(rates_payload))
+        for fraction in (1.0, 0.1):
+            set_optimizer_learning_rate(rates, 0.02 * fraction)
+            for group in rates.param_groups:
+                target = (
+                    0.02
+                    if group["kind"] == "muon" or adamw_peak is None
+                    else adamw_peak
+                )
+                assert group["lr"] == pytest.approx(target * fraction)
 
     # Verify exact optimizer state bytes (1 moment for Muon, 2 for AdamW).
     inventory = named_tensor_inventory(muon_cfg.model, muon_cfg.attention)
