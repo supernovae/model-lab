@@ -88,7 +88,13 @@ def generate_result(
     even if decoding cannot be reversed by encoding the displayed text.
     """
     _validate_generation_options(
-        max_seq_len, max_new_tokens, temperature, top_k, seed, stop_sequences
+        max_seq_len=max_seq_len,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        top_k=top_k,
+        top_p=1.0,
+        seed=seed,
+        stop_sequences=stop_sequences,
     )
     if engine is not None:
         if device != "metal" or model is not engine.model:

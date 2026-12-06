@@ -41,6 +41,7 @@ def _prompt_byte_addresses(
 
 
 def _validate_generation_options(
+    *,
     max_seq_len: int,
     max_new_tokens: int,
     temperature: float,
@@ -279,7 +280,13 @@ def generate_with_token_ids(
     even if decoding cannot be reversed by encoding the displayed text.
     """
     _validate_generation_options(
-        max_seq_len, max_new_tokens, temperature, top_k, top_p, seed, stop_sequences
+        max_seq_len=max_seq_len,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        top_k=top_k,
+        top_p=top_p,
+        seed=seed,
+        stop_sequences=stop_sequences,
     )
     if engine is not None:
         if top_p != 1:
