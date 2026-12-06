@@ -19,7 +19,7 @@ from plotly.subplots import make_subplots
 from klab.dashboard import ui
 from klab.dashboard.inspection import latest_metrics
 from klab.dashboard.queries import DashboardSnapshot, RunRecord
-from klab.engram_stream_metrics import STREAM_KEY, STREAM_METRICS
+from klab.model.engram_stream_metrics import STREAM_KEY, STREAM_METRICS
 
 ENGRAM_HELP = (Path(__file__).parent / "help" / "engram.md").read_text(encoding="utf-8")
 
@@ -464,6 +464,15 @@ def engram_page(
             if streams:
                 st.markdown("##### Per-stream lookup and retrieval")
                 st.dataframe(streams, hide_index=True, width="stretch")
+                if (
+                    layout
+                    and len(streams) < len(layout)
+                    and all(table.order is not None for table in layout)
+                ):
+                    st.caption(
+                        f"{len(streams)} of {len(layout)} configured streams have "
+                        "recorded diagnostics. The other streams are not shown."
+                    )
                 st.caption(
                     "The gate and projected residual belong to the site, not to "
                     "individual streams. Retrieved row norms are measured before projection."

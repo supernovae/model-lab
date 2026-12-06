@@ -206,7 +206,7 @@ def test_memory_map_rejects_different_supplied_tokenizer_object(tmp_path):
 
 
 def test_stream_export_is_bounded_and_default_keeps_site_metrics(tmp_path):
-    from klab.engram_stream_metrics import STREAM_METRICS
+    from klab.model.engram_stream_metrics import STREAM_METRICS
     from klab.training.metric_registry import metric_spec
 
     config = model_config(

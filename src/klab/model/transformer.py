@@ -10,16 +10,16 @@ import torch
 from torch import Tensor, nn
 
 from klab.components import build as build_component
-from klab.engram_stream_metrics import (
-    MAX_STREAMS_PER_MODEL,
-    MAX_STREAMS_PER_SITE,
-    STREAM_METRICS,
-    stream_prefix,
-)
 from klab.model.cache import (
     AttentionKVCache,
     GenerationCache,
     IncrementalCacheCapability,
+)
+from klab.model.engram_stream_metrics import (
+    MAX_STREAMS_PER_MODEL,
+    MAX_STREAMS_PER_SITE,
+    STREAM_METRICS,
+    stream_prefix,
 )
 from klab.model.memory import build_token_memory
 from klab.model.moe import diagnostic_writes_enabled, suppress_diagnostic_writes

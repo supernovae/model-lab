@@ -172,8 +172,8 @@ def test_engram_dashboard_renders_named_streams_and_legacy_unavailability(tmp_pa
     config = {
         "model": {
             "memory": "ngram",
-            "memory_ngram_orders": [2, 3],
-            "memory_table_sizes": [37, 53],
+            "memory_ngram_orders": [2, 3, 4],
+            "memory_table_sizes": [37, 53, 67],
             "memory_dim": 4,
         }
     }
@@ -193,6 +193,7 @@ def test_engram_dashboard_renders_named_streams_and_legacy_unavailability(tmp_pa
     app = AppTest.from_function(_stream_dashboard, args=(str(tmp_path),)).run()
     assert not app.exception
     assert any("Per-stream diagnostics unavailable" in c.value for c in app.caption)
+    assert any("2 of 3 configured streams" in c.value for c in app.caption)
     rows = next(frame.value for frame in app.dataframe if "Stream" in frame.value)
     assert rows["Stream"].tolist() == ["2-gram · head 0", "3-gram · head 0"]
     assert rows["Repeated reads"].tolist() == ["Unavailable", "0"]

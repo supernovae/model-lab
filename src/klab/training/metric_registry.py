@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from klab.engram_stream_metrics import STREAM_KEY, STREAM_METRICS
+from klab.model.engram_stream_metrics import STREAM_KEY, STREAM_METRICS
 
 
 @dataclass(frozen=True)
