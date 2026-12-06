@@ -204,13 +204,24 @@ To train only the memory, list every memory tensor (by full name) in
 
 ### Diagnostics
 
-Each update logs, per memory and per stream (`engram/stream_N/*`, and
-`engram/port/<block>/*` for multiple sites): lookup count, distinct rows used,
-repeated row accesses (`collision_count`, which includes identical keys), row
-reuse rate, table utilization, the largest row's share, mean gate value and
-vector norms. High reuse can come from a small table or repetitive text; it does
-not by itself mean the memory helps. The Engram memory tab of the
-dashboard's Run detail page and `klab explore` show the same values.
+Logged updates retain the existing site and aggregate Engram metrics. Opt in
+with `logging.engram_stream_diagnostics: true` to see the dashboard's
+**Engram memory → Per-stream lookup and retrieval** table. It identifies
+token n-gram streams by site, order and zero-based hash head. A multi-site key
+looks like `engram/port/4/stream/order_2/head_1/lookup_count`; a single site
+uses `engram/stream/…`. Export is bounded to the first 8 streams per site and
+16 across the model in configured order.
+
+Each stream reports lookups, distinct rows, repeated reads (including
+identical keys), reuse, utilization, busiest-row fraction and retrieved row
+norm. This norm measures the raw lookup before the shared projection. The
+gate and projected residual remain site-level. Byte-addressed memory has no
+token stream breakdown. Missing readings, including older runs, are
+unavailable rather than zero. Reuse is not evidence that memory helps.
+
+Export reuses detached counters. Additional aggregation and logging occur
+only when enabled. Measure throughput on the target accelerator before
+enabling this option for a large run.
 
 ## Size the tables
 

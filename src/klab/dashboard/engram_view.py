@@ -19,6 +19,7 @@ from plotly.subplots import make_subplots
 from klab.dashboard import ui
 from klab.dashboard.inspection import latest_metrics
 from klab.dashboard.queries import DashboardSnapshot, RunRecord
+from klab.engram_stream_metrics import STREAM_KEY, STREAM_METRICS
 
 ENGRAM_HELP = (Path(__file__).parent / "help" / "engram.md").read_text(encoding="utf-8")
 
@@ -197,6 +198,42 @@ def readings(
         gate.first_step if gate else None,
     )
     return result
+
+
+def stream_rows(
+    series: dict[str, list[tuple[int, float | None]]], layout: list[Table]
+) -> list[dict[str, object]]:
+    """Latest named readings per stream; no site-level fallbacks."""
+    scopes: dict[tuple[str, int, int], str] = {}
+    for name in series:
+        match = STREAM_KEY.fullmatch(name)
+        if match is None or match["metric"] not in STREAM_METRICS:
+            continue
+        port = match["port"]
+        site = (
+            f"after block {port}"
+            if port is not None
+            else (layout[0].site if layout else "single site")
+        )
+        scopes[site, int(match["order"]), int(match["head"])] = (
+            name.rsplit("/", 1)[0] + "/"
+        )
+    rows: list[dict[str, object]] = []
+    for (site, order, head), prefix in sorted(scopes.items()):
+        points = {name: series.get(prefix + name, []) for name in STREAM_METRICS}
+        step = max(
+            (step for values in points.values() for step, _ in values), default=None
+        )
+        row: dict[str, object] = {
+            "Site": site,
+            "Stream": f"{order}-gram · head {head}",
+            "Step": step if step is not None else "Unavailable",
+        }
+        for name, (_, title) in STREAM_METRICS.items():
+            value = next((v for at, v in reversed(points[name]) if at == step), None)
+            row[title] = "Unavailable" if value is None else f"{value:,.5g}"
+        rows.append(row)
+    return rows
 
 
 def _series(
@@ -423,6 +460,19 @@ def engram_page(
             if layout:
                 st.markdown("##### How this memory is built")
                 _layout_table(layout)
+            streams = stream_rows(series, layout)
+            if streams:
+                st.markdown("##### Per-stream lookup and retrieval")
+                st.dataframe(streams, hide_index=True, width="stretch")
+                st.caption(
+                    "The gate and projected residual belong to the site, not to "
+                    "individual streams. Retrieved row norms are measured before projection."
+                )
+            elif len(layout) > 1:
+                st.caption(
+                    "Per-stream diagnostics unavailable. This run did not record "
+                    "the optional per-stream metrics."
+                )
             if not sites:
                 st.info(
                     "No memory values are recorded yet. Missing values are not zero."

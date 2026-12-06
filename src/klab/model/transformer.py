@@ -10,6 +10,12 @@ import torch
 from torch import Tensor, nn
 
 from klab.components import build as build_component
+from klab.engram_stream_metrics import (
+    MAX_STREAMS_PER_MODEL,
+    MAX_STREAMS_PER_SITE,
+    STREAM_METRICS,
+    stream_prefix,
+)
 from klab.model.cache import (
     AttentionKVCache,
     GenerationCache,
@@ -719,7 +725,37 @@ class DenseLM(nn.Module):
             )
         return out_logits, auxiliary_loss
 
-    def architecture_metric_tensors(self) -> dict[str, Tensor]:
+    def _record_engram_stream_metrics(self, result: dict[str, Tensor]) -> None:
+        # Reuse detached counters already computed for site aggregates. There is
+        # no additional hashing, reduction, or host/device transfer here.
+        sites = (
+            [
+                (f"engram/port/{site}/", memory)
+                for site, memory in [
+                    (str(self.config.memory_block_sites[0]), self.memory),
+                    *self.extra_memories.items(),
+                ]
+            ]
+            if self.config.memory_block_indices
+            else [("engram/", self.memory)]
+        )
+        emitted = 0
+        for site, memory in sites:
+            diagnostic = getattr(memory, "last_diagnostics", None)
+            if diagnostic is None:
+                continue
+            for index, stream in enumerate(diagnostic.streams[:MAX_STREAMS_PER_SITE]):
+                if emitted == MAX_STREAMS_PER_MODEL:
+                    return
+                order_index, head = divmod(index, memory.hash_heads)
+                prefix = stream_prefix(site, memory.ngram_orders[order_index], head)
+                for name, (field, _) in STREAM_METRICS.items():
+                    result[prefix + name] = getattr(stream, field).detach()
+                emitted += 1
+
+    def architecture_metric_tensors(
+        self, *, engram_stream_diagnostics: bool = False
+    ) -> dict[str, Tensor]:
         """Detached scalar diagnostics from the most recent forward on this device.
 
         The engine deliberately materializes these only at its update boundary so
@@ -810,6 +846,8 @@ class DenseLM(nn.Module):
                     result[f"engram/{name}"] = torch.stack(
                         [getattr(item, name) for item in diagnostics]
                     ).mean()
+        if engram_stream_diagnostics and self.config.memory == "ngram":
+            self._record_engram_stream_metrics(result)
         tiered_store = getattr(self, "_tiered_nvme_engram_store", None)
         if tiered_store is not None:
             hits = float(tiered_store.hot_cache_hits)
