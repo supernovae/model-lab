@@ -213,3 +213,56 @@ def test_drafters_for_generate_never_change_its_tokens(
     assert measured["results"]["draft_model:draft"]["drafted_tokens"] > 0
     assert measured["host"]["backend"] == "cpu"
     assert "SPECULATION" in klab("report", measured["speculation_id"])
+
+    sampling = (
+        "--temperature",
+        "0.8",
+        "--top-k",
+        "16",
+        "--top-p",
+        "0.9",
+        "--seed",
+        "43",
+    )
+    sampled = json.loads(klab(*request, "--draft-run", "draft", *sampling))
+    assert sampled["speculation"]["verification"] == "rejection_residual_v1"
+    assert sampled["speculation"]["drafted_tokens"] > 0
+    assert (
+        sampled["response"]
+        == json.loads(klab(*request, "--draft-run", "draft", *sampling))["response"]
+    )
+    prompts = tmp_path / "fixed-prompts.json"
+    prompts.write_text(json.dumps(["The baker counts", "The apprentice writes"]))
+    sampled_measurement = json.loads(
+        klab(
+            "speculation",
+            "target",
+            "--runs-dir",
+            "work/runs",
+            "--backend",
+            "cpu",
+            "--draft-run",
+            "draft",
+            "--prompts",
+            str(prompts),
+            "--repeats",
+            "3",
+            "--max-new-tokens",
+            "12",
+            "--json",
+            *sampling,
+        )
+    )
+    assert sampled_measurement["status"] == "complete"
+    assert (
+        sampled_measurement["protocol"]["protocol"] == "speculation-sampling-bench-v1"
+    )
+    assert sampled_measurement["protocol"]["top_p"] == 0.9
+    assert all(
+        row["repeatable"] and "matches_plain" not in row
+        for row in sampled_measurement["results"].values()
+    )
+    pair = sampled_measurement["results"]["draft_model:draft"]
+    assert pair["drafted_tokens"] > 0 and 0 <= pair["acceptance_rate"] <= 1
+    assert pair["tokens_per_second"] > 0
+    assert "sampling" in klab("report", sampled_measurement["speculation_id"])

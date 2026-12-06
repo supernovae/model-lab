@@ -775,7 +775,7 @@ def test_prompt_lookup_drafts_what_followed_the_latest_repeat() -> None:
     assert speculation.draft([4, 1, 2], 8) == []
 
 
-def test_speculation_refuses_sampling() -> None:
+def test_prompt_lookup_speculation_refuses_sampling() -> None:
     from klab.evaluation.speculation import PromptLookupSpeculation
 
     tokenizer = _tokenizer()
@@ -790,7 +790,9 @@ def test_speculation_refuses_sampling() -> None:
         ),
         AttentionConfig(),
     ).eval()
-    with pytest.raises(ValueError, match="speculation requires greedy"):
+    with pytest.raises(
+        ValueError, match="sampling speculation requires a paired draft model"
+    ):
         generate(
             model,
             tokenizer,
@@ -1086,3 +1088,121 @@ def test_the_speculation_measurement_flags_a_drafter_that_changes_the_tokens(
     assert record["status"] == "mismatch"
     assert not record["results"]["broken"]["matches_plain"]
     assert read_lab_record(path, "speculation")[1]["status"] == "mismatch"
+
+
+def test_rejection_algebra_reproduces_filtered_target() -> None:
+    from klab.evaluation.generation import _token_distribution
+    from klab.evaluation.speculation import sampled_acceptance, sampled_residual
+
+    options = {"temperature": 0.5, "top_k": 3, "top_p": 0.85, "blocked_ids": {4}}
+    p = _token_distribution(
+        torch.log(torch.tensor([0.35, 0.38, 0.24, 0.03, 0.6])), **options
+    )
+    q = _token_distribution(
+        torch.log(torch.tensor([0.15, 0.1, 0.45, 0.30, 0.8])), **options
+    )
+    assert p[4] == q[4] == 0 and p[3] == q[0] == 0
+    accepted = torch.tensor(
+        [
+            float(q[token]) * sampled_acceptance(p, q, token) if q[token] else 0
+            for token in range(len(q))
+        ]
+    )
+    assert 0 < accepted.sum() < 1
+    reconstructed = accepted + (1 - accepted.sum()) * sampled_residual(p, q)
+    torch.testing.assert_close(reconstructed, p, atol=1e-6, rtol=0)
+
+
+class _DistributionModel(_ScriptedModel):
+    def __init__(self, tokenizer, by_position, *, max_seq_len):
+        super().__init__(tokenizer, [])
+        self.config.max_seq_len = max_seq_len
+        self.config.vocab_size = tokenizer.get_vocab_size()
+        self.by_position = by_position
+
+    def forward_cached(self, input_ids, *, cache=None, cache_capacity=None, **_):
+        if cache is None:
+
+            class Cache:
+                length = 0
+                memory_history = None
+                memory_histories = None
+
+                def rewind(self, length, **_):
+                    self.length = length
+
+            cache = Cache()
+            cache.capacity = cache_capacity
+            cache.memory_histories = {}
+        size = input_ids.shape[1]
+        logits = torch.full((1, size, self.vocab_size), -100.0)
+        for offset in range(size):
+            logits[0, offset, self.by_position(cache.length + offset)] = 100.0
+        cache.length += size
+        assert cache.length <= cache.capacity
+        return logits, cache
+
+
+def test_sampling_speculation_rewinds_rejections_and_falls_back_at_context() -> None:
+    from klab.evaluation.speculation import DraftModelSpeculation
+
+    tokenizer = _tokenizer()
+    a, b = _ids(tokenizer, "ab")
+    assert len(_ids(tokenizer, "h")) == 1
+    target = _DistributionModel(tokenizer, lambda pos: (a, b)[pos % 2], max_seq_len=6)
+    draft = _DistributionModel(tokenizer, lambda pos: (b, a)[pos % 2], max_seq_len=4)
+    device = torch.device("cpu")
+    pair = DraftModelSpeculation(draft, device, max_draft_tokens=3, tokenizer=tokenizer)
+    before = torch.random.get_rng_state()
+    args = (target, tokenizer, "h", 6, 10, device)
+    options = {"temperature": 0.6, "top_k": 1, "top_p": 0.9, "seed": 100}
+    assert generate_with_token_ids(
+        *args, speculation=pair, **options
+    ) == generate_with_token_ids(*args, **options)
+    assert pair.drafted_tokens > 0 and pair.accepted_tokens == 0
+    torch.testing.assert_close(torch.random.get_rng_state(), before)
+    with pytest.raises(ValueError, match="requires PyTorch KV-cache"):
+        generate_with_token_ids(*args, use_cache=False, speculation=pair, **options)
+    with pytest.raises(ValueError, match="top_p"):
+        generate_with_token_ids(*args, temperature=1, top_p=0)
+    mismatch = Tokenizer(BPE(unk_token="<unk>"))
+    pair.tokenizer = mismatch
+    with pytest.raises(ValueError, match="same target and draft tokenizer"):
+        generate_with_token_ids(*args, speculation=pair, **options)
+    pair.tokenizer = tokenizer
+    draft.config.vocab_size += 1
+    with pytest.raises(ValueError, match="matching tokenizer"):
+        generate_with_token_ids(*args, speculation=pair, **options)
+
+
+@pytest.mark.parametrize("native_eos", [False, True])
+def test_sampling_speculation_accepts_a_stop_without_drafting_past_it(
+    native_eos,
+) -> None:
+    from klab.evaluation.speculation import DraftModelSpeculation
+
+    tokenizer = _tokenizer()
+    a, b = _ids(tokenizer, "ab")
+    stop = tokenizer.token_to_id("<eos>") if native_eos else b
+
+    def by_position(pos):
+        return a if pos == 0 else stop
+
+    target = _DistributionModel(tokenizer, by_position, max_seq_len=16)
+    draft = _DistributionModel(tokenizer, by_position, max_seq_len=16)
+    device = torch.device("cpu")
+    pair = DraftModelSpeculation(draft, device, max_draft_tokens=4, tokenizer=tokenizer)
+    _, tokens = generate_with_token_ids(
+        target,
+        tokenizer,
+        "h",
+        16,
+        8,
+        device,
+        temperature=1.0,
+        top_k=1,
+        speculation=pair,
+        stop_token_ids=() if native_eos else (stop,),
+    )
+    assert tokens == [a]
+    assert pair.drafted_tokens == pair.accepted_tokens == 1

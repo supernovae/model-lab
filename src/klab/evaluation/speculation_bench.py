@@ -1,7 +1,7 @@
-"""Measure speculative drafters against plain greedy decoding on fixed prompts.
+"""Measure speculative drafters against plain decoding on fixed prompts.
 
-Every drafter is held to one criterion before any speed is reported: its
-completion must equal plain greedy decoding's, token for token. Then each
+Greedy completions must match plain token for token. A sampled pair instead
+checks within-decoder seeded repeatability; timing is not a distribution test. Each
 reports the share of drafted tokens the target accepted, the verifying model
 calls it used and wall-time tokens per second against the plain decoding of the
 same prompts on the same device.
@@ -27,7 +27,7 @@ import torch
 
 from klab.canonical import canonical_digest
 from klab.evaluation.generation import generate_with_token_ids
-from klab.evaluation.speculation import Drafter
+from klab.evaluation.speculation import Drafter, DraftModelSpeculation
 from klab.lab_records import KINDS, read_lab_record, write_sealed
 
 SPECULATION_FORMAT = KINDS["speculation"][0]
@@ -75,7 +75,11 @@ def read_prompts(path: Path) -> list[str]:
 
 
 def _decode(
-    loaded: Any, prompt: str, max_new_tokens: int, drafter: Drafter | None
+    loaded: Any,
+    prompt: str,
+    max_new_tokens: int,
+    drafter: Drafter | None,
+    sampling: dict[str, Any],
 ) -> tuple[list[int], float, dict[str, int]]:
     before = {name: getattr(drafter, name, 0) for name in COUNTERS}
     started = time.perf_counter()
@@ -87,6 +91,7 @@ def _decode(
         max_new_tokens,
         loaded.device,
         speculation=drafter,
+        **sampling,
     )
     seconds = time.perf_counter() - started
     used = {name: getattr(drafter, name, 0) - before[name] for name in COUNTERS}
@@ -100,35 +105,62 @@ def measure(
     *,
     max_new_tokens: int,
     repeats: int,
+    temperature: float = 0.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    seed: int = 0,
 ) -> dict[str, Any]:
-    """Run plain greedy and each drafter over ``prompts``; return their summaries.
+    """Run plain decoding and each drafter over ``prompts``; return their summaries.
 
     One untimed pass per decoder comes first (warm-up: kernels, caches). Each
     timed prompt is decoded ``repeats`` times and its median kept. Token
-    equality with plain decoding is checked on every run.
+    equality with plain decoding is checked for greedy. Sampling instead checks repeatability within each decoder.
     """
     if repeats < 1 or max_new_tokens < 1:
         raise ValueError("repeats and max_new_tokens must be at least 1")
+    sampled = temperature > 0
+    if sampled and repeats < 2:
+        raise ValueError("sampling benchmark needs at least two repeats per prompt")
+    if sampled and (
+        len(drafters) != 1
+        or not isinstance(next(iter(drafters.values())), DraftModelSpeculation)
+    ):
+        raise ValueError("sampling benchmark needs exactly one paired draft model")
+    settings = {
+        "temperature": temperature,
+        "top_k": top_k,
+        "top_p": top_p,
+        "seed": seed,
+    }
     loaded.model.eval()
     decoders: dict[str, Drafter | None] = {"plain": None, **drafters}
     for decoder in decoders.values():
-        _decode(loaded, prompts[0], max_new_tokens, decoder)
+        _decode(loaded, prompts[0], max_new_tokens, decoder, settings)
     reference: list[list[int]] = []
     results: dict[str, dict[str, Any]] = {}
     for name, decoder in decoders.items():
         rows = []
         for index, prompt in enumerate(prompts):
             runs = [
-                _decode(loaded, prompt, max_new_tokens, decoder) for _ in range(repeats)
+                _decode(loaded, prompt, max_new_tokens, decoder, settings)
+                for _ in range(repeats)
             ]
             tokens, _, used = runs[-1]
-            if name == "plain":
+            if name == "plain" and not sampled:
                 reference.append(tokens)
             rows.append(
                 {
                     "tokens": len(tokens),
                     "wall_seconds": statistics.median(run[1] for run in runs),
-                    "matches_plain": all(run[0] == reference[index] for run in runs),
+                    **(
+                        {"repeatable": all(run[0] == tokens for run in runs)}
+                        if sampled
+                        else {
+                            "matches_plain": all(
+                                run[0] == reference[index] for run in runs
+                            )
+                        }
+                    ),
                     **used,
                 }
             )
@@ -139,7 +171,11 @@ def measure(
             "generated_tokens": generated,
             "wall_seconds": wall,
             "tokens_per_second": generated / wall if wall else 0.0,
-            "matches_plain": all(row["matches_plain"] for row in rows),
+            **(
+                {"repeatable": all(row["repeatable"] for row in rows)}
+                if sampled
+                else {"matches_plain": all(row["matches_plain"] for row in rows)}
+            ),
         }
         if decoder is not None:
             totals = {name: sum(row[name] for row in rows) for name in COUNTERS}
@@ -182,18 +218,32 @@ def run_speculation_bench(
     max_new_tokens: int,
     repeats: int,
     arm_identity: Callable[[Any], dict[str, Any]],
+    temperature: float = 0.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    seed: int = 0,
 ) -> tuple[dict[str, Any], Path]:
     """Measure and publish ``LAB/speculation/<id>/speculation.json`` (sealed).
 
-    A drafter whose output differs from plain greedy decoding makes the record
+    A failed greedy equality or sampled repeatability check makes the record
     ``mismatch``; it is still published, because a failure is a result.
     """
     if loaded.engine is not None:
         raise ValueError("speculation is measured on the PyTorch engine only")
     if not drafters:
         raise ValueError("choose at least one drafter")
+    sampled = temperature > 0
+    criterion = "repeatable" if sampled else "matches_plain"
     results = measure(
-        loaded, prompts, drafters, max_new_tokens=max_new_tokens, repeats=repeats
+        loaded,
+        prompts,
+        drafters,
+        max_new_tokens=max_new_tokens,
+        repeats=repeats,
+        temperature=temperature,
+        top_k=top_k,
+        top_p=top_p,
+        seed=seed,
     )
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     record_id = f"speculation-{stamp}-{secrets.token_hex(4)}"
@@ -204,14 +254,26 @@ def run_speculation_bench(
         "speculation_id": record_id,
         "created_at": datetime.now(UTC).isoformat(),
         "status": "complete"
-        if all(result["matches_plain"] for result in results.values())
+        if all(result[criterion] for result in results.values())
         else "mismatch",
         "request": dict(request),
         "target": arm_identity(loaded),
         "host": host_description(loaded),
         "protocol": {
-            "protocol": PROTOCOL,
-            "decoding": "greedy",
+            "protocol": "speculation-sampling-bench-v1" if sampled else PROTOCOL,
+            "decoding": "sampling" if sampled else "greedy",
+            **(
+                {
+                    "acceptance": "rejection_residual_v1",
+                    "temperature": temperature,
+                    "top_k": top_k,
+                    "top_p": top_p,
+                    "seed": seed,
+                    "criterion": "same-decoder seeded repeatability only",
+                }
+                if sampled
+                else {}
+            ),
             "max_new_tokens": max_new_tokens,
             "repeats": repeats,
             "timing": "median wall seconds per prompt after one untimed warm-up",
@@ -234,6 +296,9 @@ def render(record: Mapping[str, Any]) -> str:
     """Plain-text report of one sealed speculation record."""
     target, host, protocol = record["target"], record["host"], record["protocol"]
     kind = protocol["prompt_source"]["kind"]
+    sampling = protocol["decoding"] == "sampling"
+    criterion = "repeatable" if sampling else "matches_plain"
+    label = "repeat" if sampling else "match"
     lines = [
         (
             f"SPECULATION {record['speculation_id']}  "
@@ -246,16 +311,16 @@ def render(record: Mapping[str, Any]) -> str:
         (
             f"  protocol  {protocol['prompts']} prompts from {kind} · up to "
             f"{protocol['max_new_tokens']} new tokens · median of "
-            f"{protocol['repeats']} · greedy"
+            f"{protocol['repeats']} · {protocol['decoding']}"
         ),
         "",
-        f"  {'decoder':<30}{'match':>6}{'accept':>8}{'calls':>7}{'tok/s':>9}{'x plain':>9}",
+        f"  {'decoder':<30}{label:>6}{'accept':>8}{'calls':>7}{'tok/s':>9}{'x plain':>9}",
     ]
     for name, result in record["results"].items():
         accept = result.get("acceptance_rate")
         calls = result.get("model_calls")
         shown = {
-            "match": "yes" if result["matches_plain"] else "NO",
+            "match": "yes" if result[criterion] else "NO",
             "accept": "-" if accept is None else f"{accept:.2f}",
             "calls": "-" if calls is None else str(calls),
         }
