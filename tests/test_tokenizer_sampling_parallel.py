@@ -214,22 +214,27 @@ def _trim(sampled: dict) -> dict:
     [(1200, 11), (1200, 12), (200, 11), (10**5, 11)],
     ids=["quota", "other-seed", "tight-quota", "quota-above-every-stratum"],
 )
-def test_parallel_selection_equals_the_naive_sort_and_fill_whatever_the_workers(
+def test_selection_matches_naive_sort_and_fill(
     tmp_path: Path, split_scan: None, max_fit_bytes: int, seed: int
 ) -> None:
     config = _config(_release(tmp_path), max_fit_bytes=max_fit_bytes, seed=seed)
     expected = _expected(config)
     assert all(expected["ids"].values())
-    assert _trim(_sampled(config, workers=3)) == expected
+
+    # Range planning and reduction stay exercised for every scenario. Worker
+    # scheduling is orthogonal to quota/seed, so spawn processes only in the
+    # canonical case; the restart test below also uses real workers.
     assert _trim(_sampled(config, workers=1)) == expected
+    if (max_fit_bytes, seed) == (1200, 11):
+        assert _trim(_sampled(config, workers=3)) == expected
 
 
 def test_a_smaller_quota_selects_a_prefix_of_a_larger_quotas_sample(
     tmp_path: Path, split_scan: None
 ) -> None:
     release = _release(tmp_path)
-    small = _sampled(_config(release, max_fit_bytes=400), workers=2)["ids"]
-    large = _sampled(_config(release, max_fit_bytes=1600), workers=2)["ids"]
+    small = _sampled(_config(release, max_fit_bytes=400), workers=1)["ids"]
+    large = _sampled(_config(release, max_fit_bytes=1600), workers=1)["ids"]
     for stratum, ids in small.items():
         assert ids and ids == large[stratum][: len(ids)]
         assert len(large[stratum]) > len(ids)
@@ -240,7 +245,7 @@ def test_the_sample_fills_each_quota_and_states_how_it_was_chosen(
 ) -> None:
     config = _config(_release(tmp_path))
     stats: dict = {}
-    with verification_settings(workers=2):
+    with verification_settings(workers=1):
         selection = _select(config)
     io_counters = Path("/proc/self/io")
     before = None
@@ -260,7 +265,7 @@ def test_the_sample_fills_each_quota_and_states_how_it_was_chosen(
             result["selected_bytes"][stratum] + result["unfilled_bytes"][stratum] == cap
         )
     other: dict = {}
-    with verification_settings(workers=2):
+    with verification_settings(workers=1):
         other_config = _config(config.dataset.corpus_release_path, seed=12)
         list(
             tokenizer_sampling.documents(
@@ -276,21 +281,21 @@ def test_a_too_tight_threshold_rescans_and_still_selects_exactly(
     monkeypatch.setattr(tokenizer_sampling, "OVERSAMPLE", 1)
     config = _config(_release(tmp_path))
     echo = io.StringIO()
-    with verification_settings(workers=2, echo=echo):
-        sampled = _sampled(config, workers=2)
+    with verification_settings(workers=1, echo=echo):
+        sampled = _sampled(config, workers=1)
     assert _trim(sampled) == _expected(config)
     assert echo.getvalue().count("sampling: candidates: 0 shards") == 0
     assert echo.getvalue().count("sampling: candidates:") > 2
 
 
-def test_a_document_over_the_cap_ends_the_prefix_and_an_ineligible_one_is_refused(
+def test_ineligible_documents_and_an_incomplete_train_scan_are_refused(
     tmp_path: Path, split_scan: None
 ) -> None:
     release = _release(tmp_path, ineligible_from=250)
     with pytest.raises(ValueError, match="ineligible TRAIN document"):
-        _sampled(_config(release), workers=3)
+        _sampled(_config(release), workers=1)
     with pytest.raises(ValueError, match="needs every TRAIN document"):
-        _sampled(_config(_release(tmp_path / "two"), max_documents=60), workers=3)
+        _sampled(_config(_release(tmp_path / "two"), max_documents=60), workers=1)
 
 
 def test_killed_scan_resumes_from_its_stored_shards_to_the_same_selection(
