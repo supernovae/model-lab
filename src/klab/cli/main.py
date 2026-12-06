@@ -2874,11 +2874,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         "speculation",
         help="Measure speculative drafters against plain decoding",
         description=(
-            "Decode fixed prompts greedily with and without each drafter. Every "
-            "drafter must produce the same tokens as plain decoding (exit 1 "
-            "otherwise); the sealed record then reports acceptance rate, "
-            "verifying model calls and wall-time tokens per second on this host "
-            "and backend."
+            "Decode fixed prompts with and without a drafter. Greedy decoding "
+            "must match plain tokens; paired sampling checks seeded repeatability "
+            "within each decoder, not equality with plain tokens. A mismatch "
+            "exits 1. The record reports acceptance rate, verifying model calls "
+            "and wall-time tokens per second on this host and backend."
         ),
     )
     speculation.add_argument(

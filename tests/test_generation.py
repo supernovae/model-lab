@@ -1114,31 +1114,34 @@ def test_rejection_algebra_reproduces_filtered_target() -> None:
 
 
 class _DistributionModel(_ScriptedModel):
-    def __init__(self, tokenizer, by_position, *, max_seq_len):
+    def __init__(self, tokenizer, next_token, *, max_seq_len, rolling_memory=False):
         super().__init__(tokenizer, [])
         self.config.max_seq_len = max_seq_len
         self.config.vocab_size = tokenizer.get_vocab_size()
-        self.by_position = by_position
+        self.next_token = next_token
+        self.rolling_memory = rolling_memory
 
     def forward_cached(self, input_ids, *, cache=None, cache_capacity=None, **_):
         if cache is None:
 
             class Cache:
-                length = 0
-                memory_history = None
-                memory_histories = None
+                @property
+                def length(self):
+                    return len(self.ids)
 
                 def rewind(self, length, **_):
-                    self.length = length
+                    del self.ids[length:]
 
             cache = Cache()
+            cache.ids = []
             cache.capacity = cache_capacity
+            cache.memory_history = () if self.rolling_memory else None
             cache.memory_histories = {}
         size = input_ids.shape[1]
         logits = torch.full((1, size, self.vocab_size), -100.0)
-        for offset in range(size):
-            logits[0, offset, self.by_position(cache.length + offset)] = 100.0
-        cache.length += size
+        for offset, token in enumerate(input_ids[0].tolist()):
+            cache.ids.append(token)
+            logits[0, offset, self.next_token(tuple(cache.ids))] = 100.0
         assert cache.length <= cache.capacity
         return logits, cache
 
@@ -1149,8 +1152,12 @@ def test_sampling_speculation_rewinds_rejections_and_falls_back_at_context() -> 
     tokenizer = _tokenizer()
     a, b = _ids(tokenizer, "ab")
     assert len(_ids(tokenizer, "h")) == 1
-    target = _DistributionModel(tokenizer, lambda pos: (a, b)[pos % 2], max_seq_len=6)
-    draft = _DistributionModel(tokenizer, lambda pos: (b, a)[pos % 2], max_seq_len=4)
+    target = _DistributionModel(
+        tokenizer, lambda prefix: (a, b)[(len(prefix) - 1) % 2], max_seq_len=6
+    )
+    draft = _DistributionModel(
+        tokenizer, lambda prefix: (b, a)[(len(prefix) - 1) % 2], max_seq_len=4
+    )
     device = torch.device("cpu")
     pair = DraftModelSpeculation(draft, device, max_draft_tokens=3, tokenizer=tokenizer)
     before = torch.random.get_rng_state()
@@ -1175,6 +1182,35 @@ def test_sampling_speculation_rewinds_rejections_and_falls_back_at_context() -> 
         generate_with_token_ids(*args, speculation=pair, **options)
 
 
+def test_sampling_speculation_recaches_the_accepted_prefix_after_partial_rejection() -> (
+    None
+):
+    from klab.evaluation.speculation import DraftModelSpeculation
+
+    tokenizer = _tokenizer()
+    h, a, b, c, d = _ids(tokenizer, "habcd")
+    # Draft B,D together. The target prefers B,C, and the next target token
+    # distinguishes the complete committed prefix from a stale or lost suffix.
+    predictions = {(h,): a, (h, a): b, (h, a, b): c, (h, a, b, c): a}
+    target = _DistributionModel(
+        tokenizer,
+        lambda prefix: predictions.get(prefix, d),
+        max_seq_len=8,
+        rolling_memory=True,
+    )
+    draft = _DistributionModel(
+        tokenizer, lambda prefix: b if prefix == (h, a) else d, max_seq_len=8
+    )
+    device = torch.device("cpu")
+    pair = DraftModelSpeculation(draft, device, max_draft_tokens=2, tokenizer=tokenizer)
+    args = (target, tokenizer, "h", 8, 4, device)
+    options = {"temperature": 1.0, "top_k": 1, "seed": 100}
+    _, plain = generate_with_token_ids(*args, **options)
+    _, speculative = generate_with_token_ids(*args, speculation=pair, **options)
+    assert plain == speculative == [a, b, c, a]
+    assert (pair.drafted_tokens, pair.accepted_tokens) == (2, 1)
+
+
 @pytest.mark.parametrize("native_eos", [False, True])
 def test_sampling_speculation_accepts_a_stop_without_drafting_past_it(
     native_eos,
@@ -1185,11 +1221,11 @@ def test_sampling_speculation_accepts_a_stop_without_drafting_past_it(
     a, b = _ids(tokenizer, "ab")
     stop = tokenizer.token_to_id("<eos>") if native_eos else b
 
-    def by_position(pos):
-        return a if pos == 0 else stop
+    def next_token(prefix):
+        return a if len(prefix) == 1 else stop
 
-    target = _DistributionModel(tokenizer, by_position, max_seq_len=16)
-    draft = _DistributionModel(tokenizer, by_position, max_seq_len=16)
+    target = _DistributionModel(tokenizer, next_token, max_seq_len=16)
+    draft = _DistributionModel(tokenizer, next_token, max_seq_len=16)
     device = torch.device("cpu")
     pair = DraftModelSpeculation(draft, device, max_draft_tokens=4, tokenizer=tokenizer)
     _, tokens = generate_with_token_ids(
