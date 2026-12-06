@@ -10,11 +10,12 @@ repeats inside the running context and needs no second model or table;
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import torch
+from tokenizers import Tokenizer
 
 
 class Drafter(Protocol):
@@ -78,7 +79,7 @@ class PromptLookupSpeculation:
 
 
 class DraftModelSpeculation:
-    """Draft with a smaller model's own greedy continuation.
+    """Draft with a smaller model's greedy or filtered sampled continuation.
 
     The draft model must share the target's tokenizer. It keeps its own KV
     cache across calls within one request: each call rewinds to where the
@@ -95,6 +96,7 @@ class DraftModelSpeculation:
         *,
         max_draft_tokens: int = 4,
         blocked_ids: Sequence[int] = (),
+        tokenizer: Tokenizer | None = None,
     ) -> None:
         if (
             isinstance(max_draft_tokens, bool)
@@ -110,6 +112,7 @@ class DraftModelSpeculation:
                 f"draft model cannot decode incrementally: {capability.reason}"
             )
         self.model = model
+        self.tokenizer = tokenizer
         self.device = device
         self.max_draft_tokens = max_draft_tokens
         self.capacity = int(model.config.max_seq_len)
@@ -142,10 +145,41 @@ class DraftModelSpeculation:
         return int(scores.argmax())
 
     def draft(self, ids: Sequence[int], limit: int) -> list[int]:
-        """Return at most ``limit`` tokens the draft model would produce next.
+        """Return at most ``limit`` greedy continuation tokens."""
+        return [
+            token
+            for token, _ in self._draft(
+                ids, limit, lambda scores: (self._greedy(scores), None)
+            )
+        ]
 
-        ``ids`` only grows between calls of one request, as generation calls it.
-        """
+    def sample_draft(
+        self,
+        ids: Sequence[int],
+        limit: int,
+        distribution: Callable[[torch.Tensor], torch.Tensor],
+        generator: torch.Generator,
+        stop_ids: frozenset[int],
+    ) -> list[tuple[int, torch.Tensor]]:
+        """Propose from q and retain the actual conditional q for verification."""
+
+        def draw(logits):
+            probabilities = distribution(logits)
+            token = int(torch.multinomial(probabilities, 1, generator=generator))
+            return token, probabilities
+
+        return [
+            (token, probabilities)
+            for token, probabilities in self._draft(ids, limit, draw, stop_ids)
+        ]
+
+    def _draft(
+        self,
+        ids: Sequence[int],
+        limit: int,
+        choose: Callable[[torch.Tensor], tuple[int, Any]],
+        stop_ids: frozenset[int] = frozenset(),
+    ) -> list[tuple[int, Any]]:
         limit = min(limit, self.max_draft_tokens, self.capacity - len(ids))
         if limit <= 0:
             return []
@@ -164,12 +198,48 @@ class DraftModelSpeculation:
                 cache.memory_history,
                 dict(cache.memory_histories),
             )
-            proposed: list[int] = []
+            proposed = []
             while True:
-                proposed.append(self._greedy(logits))
-                if len(proposed) == limit:
+                token, probabilities = choose(logits)
+                proposed.append((token, probabilities))
+                if len(proposed) == limit or token in stop_ids:
                     return proposed
-                logits = self._forward(proposed[-1:], cache=self._cache)
+                logits = self._forward([token], cache=self._cache)
+
+
+def sampled_acceptance(target: torch.Tensor, draft: torch.Tensor, token: int) -> float:
+    """Conditional acceptance probability for a proposal drawn from q."""
+    if target.shape != draft.shape or token < 0 or token >= len(draft):
+        raise ValueError("incompatible target/draft probability vocabularies")
+    q = float(draft[token])
+    if not q > 0:
+        raise ValueError("draft token must have positive proposal probability")
+    return min(1.0, float(target[token]) / q)
+
+
+def sampled_residual(target: torch.Tensor, draft: torch.Tensor) -> torch.Tensor:
+    """Conditional replacement distribution after rejecting the proposal."""
+    leftover = (target - draft).clamp_min(0)
+    mass = leftover.sum()
+    if not mass > 0:
+        raise ValueError("rejected proposal leaves no target residual mass")
+    return leftover / mass
+
+
+def verify_sample(
+    target: torch.Tensor,
+    draft: torch.Tensor,
+    token: int,
+    generator: torch.Generator,
+) -> tuple[int, bool]:
+    accept = sampled_acceptance(target, draft, token)
+    if (
+        accept == 1.0
+        or torch.rand((), dtype=torch.float64, generator=generator) < accept
+    ):
+        return token, True
+    probabilities = sampled_residual(target, draft)
+    return int(torch.multinomial(probabilities, 1, generator=generator)), False
 
 
 def load_draft_model(
@@ -199,6 +269,10 @@ def load_draft_model(
     )
     if drafting.identity["tokenizer_sha256"] != target.identity["tokenizer_sha256"]:
         raise ValueError("the draft run must use the target run's tokenizer")
+    if drafting.config.model.vocab_size != target.config.model.vocab_size:
+        raise ValueError(
+            "the draft run must use the target run's model vocabulary size"
+        )
     if drafting.engine is not None:
         raise ValueError("a draft model needs the PyTorch engine")
     return (
@@ -206,6 +280,7 @@ def load_draft_model(
             drafting.model,
             drafting.device,
             max_draft_tokens=max_draft_tokens,
+            tokenizer=drafting.tokenizer,
             blocked_ids=[
                 token_id
                 for name in ("<pad>", "<bos>", "<unk>")

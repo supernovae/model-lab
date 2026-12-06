@@ -150,14 +150,54 @@ rate and `model_calls` do not depend on the device. Prompts that fit the context
 only: decoding past the model's context window re-encodes it and proposes no
 drafts (see above).
 
+## Sample with a paired draft model
+
+The paired PyTorch run can also propose sampled tokens. Other drafters remain
+greedy-only.
+
+```sh
+klab generate TARGET_RUN_ID --prompt "$PROMPT" --draft-run DRAFT_RUN_ID \
+  --temperature 0.8 --top-k 32 --top-p 0.9 --seed 43 --json
+klab speculation TARGET_RUN_ID --backend cpu --draft-run DRAFT_RUN_ID \
+  --temperature 0.8 --top-k 32 --top-p 0.9 --seed 43 \
+  --prompts prompts.json --draft-tokens 4 --max-new-tokens 64 --repeats 3
+```
+
+Both models mask the same forbidden special tokens and apply temperature,
+top-k, then nucleus (top-p) to get their own conditional distributions
+`q` (draft) and `p` (target). The nucleus retains the first token whose
+cumulative mass reaches the threshold; ties are ordered stably. For a proposed
+token `x`, verification accepts with probability `min(1, p(x)/q(x))`. At the
+first rejection it samples proportionally to `max(p-q, 0)`, discards the later
+proposals and rewinds the caches. After an entirely accepted draft it samples
+the next token from the target, if the budget permits. The same tokenizer
+digest and vocabulary are required. In Python, give `DraftModelSpeculation`
+the draft run's tokenizer via `tokenizer=` when requesting sampling. EOS and any declared stop token stop the
+draft and target; no proposals cross the cache/context boundary. When a model
+cannot draft further, ordinary target sampling still applies.
+
+This preserves the target sampling distribution, not the same-seed token
+trajectory of plain decoding: draft and acceptance draws also consume the
+local random stream. The sealed `speculation-sampling-bench-v1` receipt pins
+the filtering settings, seed, prompt digest, and both model identities. It
+measures acceptance and wall-time throughput against plain sampling on the
+same prompts and host. The observed check is repeatability **within** each
+decoder (at least two repeats), not cross-decoder equality or a statistical proof
+of equivalence.
+Distribution equivalence is separately exercised by the enumerated rejection
+test. The filtered logits can still differ at floating-point boundaries
+between single-token and batched cached scoring.
+
 ## Scope
 
 - Drafts run only while the prompt and completion fit in `max_seq_len`; see
   the note under the table.
-- Greedy decoding only (`--temperature 0`), on the PyTorch KV-cache path: dense,
-  grouped-query, sliding-window and MLA attention, with or without token n-gram
-  memory. Block-sparse attention, byte-addressed memory, sampling and the MLX engine are refused.
-- Tokens match plain greedy decoding. Verifying several positions in one call can
+- PyTorch KV-cache path: dense, grouped-query, sliding-window and MLA
+  attention, with or without token n-gram memory. Block-sparse attention,
+  byte-addressed memory and MLX are not supported by speculative decoding.
+  Positive temperature is supported only with a paired draft model, and not
+  with constrained/logits-processor generation.
+- Greedy tokens match plain greedy decoding. Verifying several positions in one call can
   differ from single-token calls in the last floating-point bits, the same as the
   KV cache against full-prefix decoding.
 - A draft model runs on the PyTorch KV-cache path with its own cache, which

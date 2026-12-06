@@ -1432,6 +1432,7 @@ def _generate(args: argparse.Namespace) -> None:
         "max_new_tokens": args.max_new_tokens,
         "temperature": args.temperature,
         "top_k": args.top_k,
+        "top_p": args.top_p,
         "seed": args.seed,
         "stop_sequences": args.stop,
         "use_cache": not args.no_cache,
@@ -1529,6 +1530,7 @@ def _generate(args: argparse.Namespace) -> None:
         loaded.device,
         temperature=args.temperature,
         top_k=args.top_k,
+        top_p=args.top_p,
         seed=args.seed,
         stop_sequences=args.stop,
         use_cache=not args.no_cache,
@@ -1570,6 +1572,9 @@ def _generate(args: argparse.Namespace) -> None:
                 drafter="draft_model",
                 draft_identity=draft_identity,
                 draft_model_calls=speculation.draft_model_calls,
+                verification="rejection_residual_v1"
+                if args.temperature > 0
+                else "greedy",
             )
         elif args.ngram_table is not None:
             speculation_report.update(
@@ -2315,7 +2320,7 @@ def _probe(args: argparse.Namespace) -> None:
 
 
 def _speculation(args: argparse.Namespace) -> None:
-    """Measure drafters against plain greedy decoding and publish a sealed record."""
+    """Measure drafters against plain decoding and publish a sealed record."""
     from klab.evaluation.ngram_table import CorpusNgramSpeculation, load_ngram_table
     from klab.evaluation.speculation import PromptLookupSpeculation, load_draft_model
     from klab.evaluation.speculation_bench import (
@@ -2333,6 +2338,15 @@ def _speculation(args: argparse.Namespace) -> None:
         raise SystemExit(
             "klab speculation: choose a drafter: --prompt-lookup, --ngram-table, "
             "--draft-run or --mtp-draft"
+        )
+    if args.temperature > 0 and (
+        len(args.draft_run or ()) != 1
+        or args.prompt_lookup
+        or args.ngram_table
+        or args.mtp_draft
+    ):
+        raise SystemExit(
+            "klab speculation: sampling requires exactly one paired draft run"
         )
     lab_dir = lab_root(resolve_work_dir(args.work_dir), args.lab_dir)
     runs_dir = Path(args.runs_dir) if args.runs_dir else None
@@ -2421,6 +2435,10 @@ def _speculation(args: argparse.Namespace) -> None:
             max_new_tokens=args.max_new_tokens,
             repeats=args.repeats,
             arm_identity=arm_identity,
+            temperature=args.temperature,
+            top_k=args.top_k,
+            top_p=args.top_p,
+            seed=args.seed,
         )
     except (ValueError, OSError) as error:
         _lab_lookup_failure(args, error)
@@ -2854,13 +2872,13 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     bench.set_defaults(handler=_bench, runtime_profile=None)
     speculation = commands.add_parser(
         "speculation",
-        help="Measure speculative drafters against plain greedy decoding",
+        help="Measure speculative drafters against plain decoding",
         description=(
-            "Decode fixed prompts greedily with and without each drafter. Every "
-            "drafter must produce the same tokens as plain decoding (exit 1 "
-            "otherwise); the sealed record then reports acceptance rate, "
-            "verifying model calls and wall-time tokens per second on this host "
-            "and backend."
+            "Decode fixed prompts with and without a drafter. Greedy decoding "
+            "must match plain tokens; paired sampling checks seeded repeatability "
+            "within each decoder, not equality with plain tokens. A mismatch "
+            "exits 1. The record reports acceptance rate, verifying model calls "
+            "and wall-time tokens per second on this host and backend."
         ),
     )
     speculation.add_argument(
@@ -2893,6 +2911,15 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         help="Measure the target model's built-in Multi-Token Prediction head as a drafter",
     )
     speculation.add_argument("--draft-tokens", type=int, default=4)
+    speculation.add_argument(
+        "--temperature",
+        type=float,
+        default=0,
+        help="Positive values require one paired draft model",
+    )
+    speculation.add_argument("--top-k", type=int, default=0)
+    speculation.add_argument("--top-p", type=float, default=1.0)
+    speculation.add_argument("--seed", type=int, default=0)
     speculation.add_argument(
         "--prompts",
         type=Path,
@@ -3660,6 +3687,9 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     )
     generation.add_argument("--temperature", type=float, default=0.0)
     generation.add_argument("--top-k", type=int, default=0)
+    generation.add_argument(
+        "--top-p", type=float, default=1.0, help="Nucleus threshold (PyTorch only)"
+    )
     generation.add_argument("--seed", type=int, default=0)
     generation.add_argument(
         "--stop",
