@@ -557,6 +557,14 @@ def test_a_local_selected_ngram_run_exports_and_generates_without_lab(
     assert receipt["format"] == "hf_remote_code"
     source = json.loads((exported / "config.json").read_text())["klab_source"]
     assert source["checkpoint_sha256"] == loaded.identity["checkpoint_sha256"]
+    expected_template = run.dataset.template.to_jinja()
+    assert (exported / "chat_template.jinja").read_bytes() == expected_template.encode(
+        "utf-8"
+    )
+    assert (
+        json.loads((exported / "tokenizer_config.json").read_text())["chat_template"]
+        == expected_template
+    )
 
     use_transformers = importlib.util.find_spec("transformers") is not None
     isolated = tmp_path / "isolated"
@@ -591,7 +599,7 @@ def test_a_local_selected_ngram_run_exports_and_generates_without_lab(
     same_decoding(result["package"])
     pytest.importorskip("transformers")
     same_decoding(result["transformers"])
-    assert result["chat_template"] == run.dataset.template.to_jinja()
+    assert result["chat_template"] == expected_template
 
 
 @pytest.mark.parametrize("scaling", ["linear", "ntk", "yarn", "llama3"])

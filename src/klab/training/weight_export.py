@@ -315,8 +315,10 @@ def export_weights(
         chat_template_jinja = template.to_jinja(
             default_system_prompt=default_system_prompt
         )
-        (staged / "chat_template.jinja").write_text(
-            chat_template_jinja + "\n", encoding="utf-8"
+        # Transformers prefers the standalone file to the JSON field. Keep
+        # the two representations identical, including terminal whitespace.
+        (staged / "chat_template.jinja").write_bytes(
+            chat_template_jinja.encode("utf-8")
         )
         extra_special_tokens = (
             list(AGENTIC_V1_TOKENS)
