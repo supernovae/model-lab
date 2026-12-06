@@ -57,6 +57,7 @@ from klab.engines.multi_device import (
     stop_replica_processes,
     to_host,
 )
+from klab.memory import SpillLimits, translate_torch_allocation_error
 from klab.model.engram_nvme import (
     EngramLookaheadPrefetcher,
     PortPrefetchBundle,
@@ -372,8 +373,11 @@ class ShardedRank:
         model: DenseLM,
         device: torch.device,
         compiled_output_head_loss: Any = None,
+        *,
+        allocator_cap: SpillLimits | None = None,
     ) -> None:
         self.config = config
+        self.allocator_cap = allocator_cap
         self.mode = config.runtime.parallel.mode
         self.rank = rank
         self.world_size = world_size
@@ -1217,9 +1221,18 @@ def build_worker_rank(
     )
     built()
     model, compiled_loss = replica.model, replica.compiled_output_head_loss
+    allocator_cap = replica.allocator_cap
     del replica
     return ShardedRank(
-        config, backend, rank, world_size, store, model, device, compiled_loss
+        config,
+        backend,
+        rank,
+        world_size,
+        store,
+        model,
+        device,
+        compiled_loss,
+        allocator_cap=allocator_cap,
     )
 
 
@@ -1315,15 +1328,16 @@ def _shard_worker_main(
                 raise ValueError(f"unknown shard command {command!r}")
             connection.send(("done", result))
         except Exception as err:  # noqa: BLE001 - the primary reports the rank's error
-            if not isinstance(err, EngineNonFiniteError):
+            error = translate_torch_allocation_error(err, worker.allocator_cap)
+            if not isinstance(error, EngineNonFiniteError):
                 import sys
 
                 print(
-                    f"[rank {rank}] shard worker error: {err!r}",
+                    f"[rank {rank}] shard worker error: {error!r}",
                     file=sys.stderr,
                     flush=True,
                 )
-            report_failure(connection)
+            report_failure(connection, error)
 
 
 class ShardGroup:

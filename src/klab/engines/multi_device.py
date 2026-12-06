@@ -34,6 +34,7 @@ from klab.engines.output_head import (
     chunked_output_head_cross_entropy,
     decision_readout_loss,
 )
+from klab.memory import SpillLimits, translate_torch_allocation_error
 from klab.model.inspection import architecture_metrics
 from klab.model.transformer import DenseLM
 from klab.runtime import precision_context, synchronize
@@ -54,6 +55,7 @@ class SecondaryReplica:
     trainable_params: tuple[torch.nn.Parameter, ...] = field(default=())
     # Parameters are sharded tensors that autograd cannot be restricted to.
     sharded: bool = False
+    allocator_cap: SpillLimits | None = None
 
     def __post_init__(self) -> None:
         if not self.trainable_params:
@@ -464,7 +466,6 @@ def build_replica(
 ) -> SecondaryReplica:
     """Build the replica the primary's model would be on ``device``."""
     from klab.engines.pytorch import apply_recomputation_strategy, cap_allocator
-    from klab.memory import SpillLimits
     from klab.model.engram_nvme import (
         engram_runtime_context,
         sparse_device_engram_tables,
@@ -477,7 +478,8 @@ def build_replica(
     # The same limit as the primary: without it this rank's caching allocator grows
     # until the card is over-committed, which an Arc card answers by spilling to host
     # memory and stalling instead of raising.
-    cap_allocator(device, SpillLimits.from_config(config))
+    spill_limits = SpillLimits.from_config(config)
+    allocator_cap = spill_limits if cap_allocator(device, spill_limits) else None
     # Built on the device: the weights are overwritten from ``state`` anyway,
     # and a host copy per replica is memory the host does not have to spare.
     with (
@@ -524,13 +526,20 @@ def build_replica(
     apply_recomputation_strategy(model, config)
     compiled_loss = compile_training_kernels(model, config, device)
     return SecondaryReplica(
-        device=device, model=model, compiled_output_head_loss=compiled_loss
+        device=device,
+        model=model,
+        compiled_output_head_loss=compiled_loss,
+        allocator_cap=allocator_cap,
     )
 
 
-def report_failure(connection: multiprocessing.connection.Connection) -> None:
-    """Send the exception itself, so the primary raises the same kind of error."""
-    error = sys.exc_info()[1]
+def report_failure(
+    connection: multiprocessing.connection.Connection,
+    error: Exception | None = None,
+) -> None:
+    """Send the error and original worker traceback to the primary."""
+    if error is None:
+        error = sys.exc_info()[1]
     trace = traceback.format_exc()
     try:
         connection.send(("error", (error, trace)))
@@ -620,8 +629,11 @@ def _replica_main(
             replica.model.zero_grad(set_to_none=True)
             zero_sparse_row_adagrad(replica.model)
             connection.send(("done", to_host(result)))
-        except Exception:  # noqa: BLE001 - the primary reports the replica's error
-            report_failure(connection)
+        except Exception as error:  # noqa: BLE001 - report to the primary
+            report_failure(
+                connection,
+                translate_torch_allocation_error(error, replica.allocator_cap),
+            )
 
 
 _ENVIRONMENT_LOCK = threading.Lock()

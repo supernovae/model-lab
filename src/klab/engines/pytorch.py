@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import random
-import re
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -19,7 +18,6 @@ from klab.config.models import AdamWConfig, MuonAdamWConfig, RunConfig
 from klab.engines.base import (
     CanonicalTensor,
     EngineNonFiniteError,
-    EngineOutOfMemory,
     EngineState,
     EvaluationResult,
     Microbatch,
@@ -40,7 +38,7 @@ from klab.engines.output_head import (
 )
 from klab.engines.sharded import ShardGroup
 from klab.evaluation.positions import PositionLoss
-from klab.memory import DeviceMemorySpill, MemoryMonitor, SpillLimits
+from klab.memory import MemoryMonitor, SpillLimits, translate_torch_allocation_error
 from klab.model.engram_nvme import (
     EngramLookaheadPrefetcher,
     PortPrefetchBundle,
@@ -129,39 +127,17 @@ def _restore_rng(state: Mapping[str, object], device: torch.device) -> None:
         torch.xpu.set_rng_state(state["device_rng"], device)  # type: ignore[arg-type]
 
 
-def _is_allocation_failure(error: BaseException) -> bool:
-    """Recognize only PyTorch/backend allocation failures, preserving other errors."""
-    if isinstance(error, (torch.OutOfMemoryError, MemoryError)):
-        return True
-    return isinstance(error, RuntimeError) and bool(
-        re.search(
-            r"\b(out of memory|cannot allocate memory|can't allocate memory|"
-            r"allocation (?:failed|failure))\b",
-            str(error),
-            re.IGNORECASE,
-        )
-    )
-
-
 @contextmanager
 def _translate_allocation_failures(
     spill_limits: SpillLimits | None = None,
 ) -> Iterator[None]:
     try:
         yield
-    except EngineOutOfMemory:
-        raise
     except (RuntimeError, MemoryError) as error:
-        if not _is_allocation_failure(error):
+        translated = translate_torch_allocation_error(error, spill_limits)
+        if translated is error:
             raise
-        if spill_limits is not None:
-            # The allocator itself is capped at the spill guard's device limit.
-            raise DeviceMemorySpill(
-                "device memory spill: an allocation would exceed "
-                f"{spill_limits.device_fraction:g} of device memory "
-                f"(runtime.memory.max_device_memory_fraction): {error}"
-            ) from error
-        raise EngineOutOfMemory(f"PyTorch allocation failed: {error}") from error
+        raise translated from error
 
 
 def apply_recomputation_strategy(model: DenseLM, config: RunConfig) -> None:

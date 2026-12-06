@@ -1135,6 +1135,103 @@ def test_a_worker_rank_gets_the_primarys_allocator_limit(
     assert capped == [(device, SpillLimits.from_config(config))]
 
 
+@pytest.mark.parametrize("sharded_worker", [False, True], ids=["replica", "sharded"])
+@pytest.mark.parametrize(
+    "scenario", ["capped", "guard-off", "no-allocator-api", "non-allocation"]
+)
+def test_worker_errors_retain_device_and_report_only_an_applied_memory_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sharded_worker: bool,
+    scenario: str,
+) -> None:
+    from multiprocessing import Pipe
+
+    from klab.config.models import SpillGuardConfig
+    from klab.engines import multi_device, sharded
+    from klab.engines import pytorch as pytorch_engine
+    from klab.engines.base import EngineOutOfMemory
+    from klab.memory import DeviceMemorySpill
+    from klab.model.transformer import DenseLM
+
+    config = _make_run_config(
+        tmp_path,
+        runtime_options={
+            "memory": MemoryConfig(
+                max_device_memory_fraction=0.73,
+                spill_guard=SpillGuardConfig(enabled=scenario != "guard-off"),
+            )
+        },
+    )
+    monkeypatch.setattr(
+        pytorch_engine,
+        "cap_allocator",
+        lambda device, limits: limits is not None and scenario != "no-allocator-api",
+    )
+
+    def run_slice(*args: object) -> None:
+        if scenario == "non-allocation":
+            raise RuntimeError("bad worker input")
+        raise torch.OutOfMemoryError("test device allocation failure")
+
+    # Exercise both worker entry points with an actual pipe. Only the allocator
+    # and the failing accelerator operation/collective are simulated.
+    model = DenseLM(config.model, config.attention)
+    state = model.state_dict()
+    parent, child = Pipe()
+    try:
+        if sharded_worker:
+            monkeypatch.setattr(sharded.dist, "TCPStore", lambda *a, **kw: None)
+            monkeypatch.setattr(
+                sharded,
+                "ShardedRank",
+                lambda *a, **kw: SimpleNamespace(
+                    update=run_slice, close=lambda: None, **kw
+                ),
+            )
+            parent.send(("update",))
+            parent.send(("stop",))
+            sharded._shard_worker_main(child, config, "cpu", 0, 1, 2, 0, state)
+        else:
+            monkeypatch.setattr(multi_device, "execute_replica_microbatches", run_slice)
+            weights = list(
+                multi_device.build_replica(
+                    config, torch.device("cpu"), state
+                ).trainable_params
+            )
+            parent.send(("slice", -1, [], 0))
+            parent.send(("stop",))
+            multi_device._replica_main(
+                child, config, "cpu", 0, state, weights, [], torch.empty(0)
+            )
+
+        replica = multi_device.ReplicaProcess(3, SimpleNamespace(), parent)
+        if sharded_worker:
+            assert replica.receive() is None  # built
+        assert replica.receive() is None  # ready
+        error_type = {
+            "capped": DeviceMemorySpill,
+            "non-allocation": RuntimeError,
+        }.get(scenario, EngineOutOfMemory)
+        with pytest.raises(error_type) as captured:
+            replica.receive()
+        assert type(captured.value) is error_type
+        assert "replica process for device 3" in captured.value.__notes__[0]
+        assert "run_slice" in captured.value.__notes__[1]
+        hint = "0.73 of device memory (runtime.memory.max_device_memory_fraction)"
+        if scenario == "capped":
+            assert hint in str(captured.value)
+        else:
+            assert "runtime.memory.max_device_memory_fraction" not in str(
+                captured.value
+            )
+        if scenario == "non-allocation":
+            assert str(captured.value) == "bad worker input"
+    finally:
+        parent.close()
+        child.close()
+
+
 def test_a_sharded_restore_runs_no_collective(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

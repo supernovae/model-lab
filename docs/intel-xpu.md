@@ -205,10 +205,13 @@ middle of device work can leave its card's copy engine wedged until the kernel
 resets it (a `bcs` job timeout in the kernel log), and the next run then hangs
 while loading weights onto that card.
 
-Every rank's allocator stops at `runtime.memory.max_device_memory_fraction` of its
-card (0.9 by default). A configuration that does not fit therefore fails with an
-out-of-memory error that names the rank, instead of over-committing the card, which
-an Arc card answers by spilling into host memory and stalling. On the B70 box,
+With `runtime.memory.spill_guard.enabled` on (the default) and a PyTorch XPU
+allocator that supports the limit, every rank is capped at
+`runtime.memory.max_device_memory_fraction` of its card (0.9 by default).
+An allocation failure during an update names the setting when that cap is
+active. A worker error also identifies its device. If the guard is disabled,
+Lab does not install the allocator cap on any rank, so over-commit can spill
+into host memory and stall the card again. On the B70 box,
 `zero1` at micro-batch 2 (27.6 GiB live against a 28.7 GiB limit) and `zero1` with
 4x-sized Engram tables (whole weights and whole gradients of 25M table rows on each
 card) do not fit a 32 GiB card and now say so. Micro-batch 2 is no faster than
