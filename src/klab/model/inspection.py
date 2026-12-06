@@ -929,11 +929,15 @@ def inspect_model(model: nn.Module) -> dict[str, int | str]:
     }
 
 
-def architecture_metrics(model: DenseLM) -> dict[str, Tensor]:
+def architecture_metrics(
+    model: DenseLM, *, engram_stream_diagnostics: bool = False
+) -> dict[str, Tensor]:
     """Return detached device diagnostics from the most recent model forward.
 
     This compatibility wrapper intentionally leaves scalar materialization to
     the execution boundary; converting accelerator tensors here would serialize
     every accumulated microbatch.
     """
-    return model.architecture_metric_tensors()
+    return model.architecture_metric_tensors(
+        engram_stream_diagnostics=engram_stream_diagnostics
+    )

@@ -1691,3 +1691,57 @@ def test_pretraining_needs_a_preflight_or_a_recorded_waiver(
     run_id = train(configured, run_id="waived", preflight="waive:owner accepts")
     manifest = read_manifest(configured.logging.root_dir / run_id / "manifest.json")
     assert manifest["preflight"] == {"waived": "owner accepts"}
+
+
+def test_named_engram_streams_train_and_reach_dashboard(tmp_path: Path) -> None:
+    pytest.importorskip("streamlit")
+    from klab.dashboard.engram_view import _series, stream_rows, tables
+    from klab.dashboard.queries import snapshot
+    from klab.training.metric_registry import metric_spec
+
+    baseline = config(tmp_path)
+    model = type(baseline.model).model_validate(
+        {
+            **baseline.model.model_dump(),
+            "memory": "ngram",
+            "memory_ngram_size": 3,
+            "memory_ngram_orders": [2, 3],
+            "memory_table_size": 37,
+            "memory_table_sizes": [37, 53],
+            "memory_dim": 4,
+        }
+    )
+    experiment = baseline.model_copy(
+        update={
+            "model": model,
+            "training": baseline.training.model_copy(
+                update={"max_steps": 2, "max_tokens": 64}
+            ),
+            "optimizer": baseline.optimizer.model_copy(update={"warmup_steps": 1}),
+        }
+    )
+    opt_in = experiment.model_copy(
+        update={
+            "logging": experiment.logging.model_copy(
+                update={"engram_stream_diagnostics": True}
+            )
+        }
+    )
+    assert "engram_stream_diagnostics" not in experiment.logging.model_dump()
+    results = [
+        train(experiment, run_id="legacy"),
+        train(opt_in, run_id="per-stream"),
+    ]
+    view = snapshot(experiment.logging.root_dir, tuple(results))
+    by_id = {r.run_id: r for r in view.runs}
+    old, new = [_series(view, run_id) for run_id in results]
+    assert old and old.keys() < new.keys()
+    assert not any("/stream/" in key for key in old)
+    assert {key: new[key] for key in old} == old
+    assert not stream_rows(old, tables(by_id["legacy"].config))
+    result = stream_rows(new, tables(by_id["per-stream"].config))
+    assert [row["Stream"] for row in result] == ["2-gram · head 0", "3-gram · head 0"]
+    assert len({row["Utilization"] for row in result}) == 2
+    assert all(row["Retrieved row norm (L2)"] != "Unavailable" for row in result)
+    assert not any("/stream/" in key and "gate" in key for key in new)
+    assert metric_spec("engram/stream/order_2/head_0/retrieved_value_norm").unit == "L2"

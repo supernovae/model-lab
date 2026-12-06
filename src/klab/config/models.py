@@ -1422,6 +1422,9 @@ class LoggingConfig(StrictModel):
     root_dir: Path
     every_steps: int = Field(default=1, gt=0)
     architecture_diagnostics: Literal["scalar", "full"] = "scalar"
+    engram_stream_diagnostics: bool = Field(
+        default=False, strict=True, exclude_if=lambda enabled: not enabled
+    )
     paper_ledger: PaperLedgerConfig | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

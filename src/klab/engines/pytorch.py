@@ -1063,7 +1063,10 @@ class PyTorchEngine:
                             routing_scores=routing_scores,
                             gradient_routing=config.training.gradient_routing,
                         )
-                    diagnostics = architecture_metrics(model)
+                    diagnostics = architecture_metrics(
+                        model,
+                        engram_stream_diagnostics=config.logging.engram_stream_diagnostics,
+                    )
                     monitor.sample("forward")
                     if batch.decision_targets is not None:
                         assert batch.decision_option_tokens is not None
@@ -1291,7 +1294,10 @@ class PyTorchEngine:
                                 objective_sums.get(name, 0.0)
                                 + value.detach().float() * chunk_valid
                             )
-                        diagnostics = architecture_metrics(model)
+                        diagnostics = architecture_metrics(
+                            model,
+                            engram_stream_diagnostics=config.logging.engram_stream_diagnostics,
+                        )
                         monitor.sample("forward")
                     else:
                         with (
@@ -1317,7 +1323,10 @@ class PyTorchEngine:
                                 routing_scores=routing_scores,
                                 gradient_routing=config.training.gradient_routing,
                             )
-                        diagnostics = architecture_metrics(model)
+                        diagnostics = architecture_metrics(
+                            model,
+                            engram_stream_diagnostics=config.logging.engram_stream_diagnostics,
+                        )
                         monitor.sample("forward")
                         if batch.decision_targets is not None:
                             assert batch.decision_option_tokens is not None

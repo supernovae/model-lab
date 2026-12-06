@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from klab.engram_stream_metrics import STREAM_KEY, STREAM_METRICS
+
 
 @dataclass(frozen=True)
 class MetricSpec:
@@ -526,4 +528,15 @@ def metric_spec(name: str) -> MetricSpec | None:
         base = METRICS.get(f"engram/{parts[3]}")
         if base is not None:
             return replace(base, name=name)
+    match = STREAM_KEY.fullmatch(name)
+    if match is not None and match["metric"] in STREAM_METRICS:
+        field, _ = STREAM_METRICS[match["metric"]]
+        base = METRICS[f"engram/{field}"]
+        if match["metric"] == "retrieved_value_norm":
+            return replace(
+                base,
+                name=name,
+                summary="Mean retrieved row norm before site projection.",
+            )
+        return replace(base, name=name)
     return None
