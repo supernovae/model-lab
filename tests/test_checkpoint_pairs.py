@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from klab.evaluation.checkpoint_pairs import compare_answers
 from klab.evaluation.inference import load_run, write_inference_result
 from klab.lab_records import is_sealed
 from klab.training.trainer import train
+from klab.verification_proofs import ProofStore
 
 
 @pytest.fixture(scope="module")
@@ -172,6 +174,62 @@ def test_answer_pairs_cli(evidence, tmp_path, monkeypatch, capsys):
     assert singleton["items"] == 1
     assert singleton["item_bootstrap_95"] is None
     assert singleton["lower_bound_meets_threshold"] is None
+
+
+def test_matched_inventory_reuse_preserves_report_and_refuses_same_size_edits(
+    evidence, tmp_path, monkeypatch, capsys
+):
+    declaration, panel, runs = evidence
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps(declaration))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "private-config"))
+    cold = compare_answers(spec, panel, runs)
+    root = runs.parent
+    monkeypatch.setenv("KLAB_WORK_DIR", str(root))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "klab",
+            "answer-pairs",
+            str(spec),
+            "--panel",
+            str(panel),
+            "--runs-dir",
+            str(runs),
+            "--reuse-verified-inventory",
+        ],
+    )
+    capsys.readouterr()
+    main()  # first invocation hashes and signs the exact artifact bytes
+    assert json.loads(capsys.readouterr().out) == cold
+
+    store = ProofStore(root)
+    assert (
+        compare_answers(
+            spec, panel, runs, proof_store=store, verification_mode="verified_reuse"
+        )
+        == cold
+    )
+    hits = {
+        event.get("path")
+        for event in store.diagnostics()["events"]
+        if event["reason"] == "hit"
+    }
+    assert str(runs / "a" / "data" / "train.npy") in hits
+
+    train_path = runs / "a" / "data" / "train.npy"
+    original = train_path.read_bytes()
+    info = train_path.stat()
+    try:
+        train_path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        os.utime(train_path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        with pytest.raises(ValueError, match="digest mismatch.*train.npy"):
+            compare_answers(
+                spec, panel, runs, proof_store=store, verification_mode="verified_reuse"
+            )
+    finally:
+        train_path.write_bytes(original)
 
 
 @pytest.mark.parametrize(

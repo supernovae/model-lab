@@ -67,7 +67,12 @@ def _answer_pairs(args: argparse.Namespace) -> None:
     from klab.lab_records import write_json_atomic
 
     try:
-        result = compare_answers(args.declaration, args.panel, args.runs_dir)
+        options = (
+            verification_options(resolve_work_dir(args.work_dir))
+            if args.reuse_verified_inventory
+            else {}
+        )
+        result = compare_answers(args.declaration, args.panel, args.runs_dir, **options)
         if args.output is not None:
             write_json_atomic(args.output, result, exclusive=True)
     except (OSError, ValueError, TypeError) as error:
@@ -3494,6 +3499,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     answer_pairs.add_argument("--panel", type=Path, required=True)
     answer_pairs.add_argument("--runs-dir", type=Path, default=Path(runs_dir_default))
     answer_pairs.add_argument("--output", type=Path)
+    answer_pairs.add_argument(
+        "--reuse-verified-inventory",
+        action="store_true",
+        help="Reuse signed, unchanged matched-dense artifact proofs under the selected work root",
+    )
     answer_pairs.set_defaults(handler=_answer_pairs)
     evaluation = commands.add_parser("eval")
     evaluation.add_argument("run_id")

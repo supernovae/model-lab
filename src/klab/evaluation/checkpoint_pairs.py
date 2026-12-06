@@ -24,6 +24,7 @@ from klab.evaluation.inference import _verified_checkpoint
 from klab.evaluation.observation_modes import ModeReceipt, attached_observations
 from klab.lab_records import seal
 from klab.safe_io import symlinked
+from klab.verification_proofs import ProofStore, VerificationMode, validate_mode
 
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Identifier = Annotated[
@@ -302,6 +303,9 @@ def _project(
     verified,
     declaration_root: Path,
     input_inventory,
+    *,
+    proof_store: ProofStore | None,
+    verification_mode: VerificationMode,
 ):
     run = runs_root / ref.run_id
     ck = run / "checkpoints" / ref.checkpoint
@@ -340,7 +344,12 @@ def _project(
     matched_exposure = None
     if input_inventory is not None:
         if ref.run_id not in input_inventory:
-            input_inventory[ref.run_id], _ = _validated_artifacts(run, manifest)
+            input_inventory[ref.run_id], _ = _validated_artifacts(
+                run,
+                manifest,
+                proof_store=proof_store,
+                verification_mode=verification_mode,
+            )
         matched_exposure = _matched_exposure(
             run, config, input_inventory[ref.run_id], checkpoint
         )
@@ -481,8 +490,16 @@ def _summarize_paired_delta(delta: np.ndarray, minimum: float) -> dict:
     }
 
 
-def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dict:
+def compare_answers(
+    declaration: Path,
+    panel_path: Path,
+    runs_root: Path,
+    *,
+    proof_store: ProofStore | None = None,
+    verification_mode: VerificationMode = "cold",
+) -> dict:
     """Verify checkpoint bytes and native score receipts; never execute a model."""
+    validate_mode(verification_mode)
     runs_root = runs_root.resolve()
     spec = AnswerComparison.model_validate(_json(_read(declaration)))
     if symlinked(panel_path):
@@ -509,6 +526,8 @@ def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dic
             verified,
             declaration.parent,
             input_inventory,
+            proof_store=proof_store,
+            verification_mode=verification_mode,
         )
         right, b = _project(
             runs_root,
@@ -519,6 +538,8 @@ def compare_answers(declaration: Path, panel_path: Path, runs_root: Path) -> dic
             verified,
             declaration.parent,
             input_inventory,
+            proof_store=proof_store,
+            verification_mode=verification_mode,
         )
         for row in (left, right):
             digest_for_arm = architectures.setdefault(
