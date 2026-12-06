@@ -552,6 +552,25 @@ cache tensor bytes and logical backing-file bytes where supported, not
 process resident or physical disk allocation. Energy and teacher cost stay
 unavailable without an attributable measurement.
 
+Scoped tiered-cache counters are differences between the start and end of
+each evaluation, after checkpoint hydration. They report resident evictions,
+dirty evictions, logical row writebacks, and backing-file bytes counted by
+the weights and Adagrad files separately; `read_bytes` and `write_bytes`
+remain the weights-file counters. Lookups from a frozen evaluation may
+evict clean rows but do not train or write them back. A measured zero is
+distinct from an unavailable counter on a backend without a tiered store.
+
+Add `--engram-lookup-latency` to a CPU capability answer evaluation with a
+named checkpoint to collect bounded host timings along with the counters.
+The report summarizes every fourth eligible lookup, starting at the first,
+up to 256 samples. It times synchronous tiered cache/backing-store fetches
+or device-resident CPU table lookups, excluding address construction, tensor
+copies, projection, and gate diagnostics. Timings include observer overhead
+and run conditions: they are diagnostic wall-clock samples, not a
+production throughput or physical NVMe latency benchmark. No timers run
+unless requested. Accelerator timings and evaluations with no synchronous
+lookups report an explicit unavailable reason.
+
 #### Separately score a local tool-assisted answer condition
 
 For a bounded positive control, add `--answer-local-lookup lookup.json` to
@@ -570,9 +589,24 @@ as `suite_sha256`, the `split`, a declaration-relative `lookup_path`, and
 `lookup_sha256` from the saved tool-execution receipt. The comparison
 requires the same lexical Engram condition as the arm. It recomputes the local
 lookup outputs using the pinned file and verifies answer credit under the
-tool-assisted mode. These metrics are reported separately and never
-substitute for either weights-only arm.
+tool-assisted mode. These metrics and any scoped Engram observations are
+reported separately and never substitute for either weights-only arm.
+Older receipts without an Engram observation stay explicitly unavailable.
 
 Tool-assisted receipts are excluded from weights-only capability curves and
 from adaptive Corpus study inputs. Older greedy answer receipts with no mode
 or tool-execution field remain eligible.
+
+Each comparison row includes the native training-phase lineage. The immediate
+parent is reported only when the selected checkpoint and its run manifest
+bind the same parent digest; this does not re-open the parent's files or
+infer older generations. Staging reports the ordered stage labels and pilot
+report digests from the run's own pinned `stage_evidence.json`. Checkpoint
+exposure identifies the recorded counter basis (fresh work versus resumed
+cumulative exposure) independently of those staging pilots. Unrecorded
+evidence stays unavailable, and a modified pinned artifact is refused.
+
+A teacher-collection digest attached to a simulator evaluation establishes
+only that evaluation's context. Collection costs are not attributed to a
+training checkpoint without a verified training or Corpus source binding to
+the collection output that was consumed.

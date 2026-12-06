@@ -339,6 +339,52 @@ def test_engram_observer_counts_actual_full_and_incremental_calls():
     assert report["gate_mean"] is None
 
 
+def test_cpu_lookup_timing_respects_enable_and_bounded_sampling(monkeypatch):
+    import itertools
+
+    import torch
+
+    from klab.model import engram_observation
+    from klab.model.engram_observation import EngramObservation, observe_engram
+    from klab.model.memory import TokenNgramMemory
+
+    ticks = itertools.count(start=0, step=42)
+    clock_calls = []
+
+    def clock():
+        clock_calls.append(True)
+        return next(ticks)
+
+    monkeypatch.setattr(engram_observation, "perf_counter_ns", clock)
+    memory = TokenNgramMemory(32, 31, 2, 4, table_sizes=(31,), vocab_size=64)
+    tokens = torch.tensor([[1, 2, 2, 2]])
+    hidden = torch.randn(1, 4, 32)
+    disabled = EngramObservation()
+    reference = memory(hidden, tokens)
+    with observe_engram(disabled):
+        assert torch.equal(reference, memory(hidden, tokens))
+    assert not clock_calls
+    assert not disabled.report("enabled")["lookup_latency"]["available"]
+
+    timing = EngramObservation(measure_lookup_latency=True)
+    monkeypatch.setattr(timing, "_LOOKUP_SAMPLE_LIMIT", 2)
+    with observe_engram(timing):
+        for _ in range(11):
+            assert torch.equal(reference, memory(hidden, tokens))
+    report = timing.report("enabled")["lookup_latency"]
+    assert report["scope"] == "device-resident CPU table lookup"
+    assert report["eligible_lookup_calls"] == 11
+    assert report["sample_count"] == 2
+    assert report["p50_ns"] == report["p95_ns"] == 42
+    assert len(clock_calls) == 4
+
+    unsupported = EngramObservation(measure_lookup_latency=True, backend="cuda")
+    assert unsupported.report("enabled")["lookup_latency"] == {
+        "available": False,
+        "reason": "lookup latency is supported on CPU only",
+    }
+
+
 @pytest.mark.parametrize(
     ("corrupt", "message"),
     [
@@ -635,7 +681,22 @@ def test_tool_assisted_answer_cli_is_reproduced_from_local_data(
     assert row["correct"] == 1
     assert row["observations"][0]["evaluation_mode"] == "tool_assisted_answer"
     assert row["observations"][0]["metrics"]["correct"] == 2
+    assert row["observations"][0]["engram_telemetry"]["available"] is False
     assert paired["summary"]["overall"]["candidate_minus_baseline"] == 0.5
+    wrong_telemetry = json.loads(json.dumps(report))
+    wrong_telemetry["answers"]["engram_telemetry"] = {
+        "available": True,
+        "condition": "bypassed",
+    }
+    wrong_receipt = write_inference_result(root / "a", "answers", wrong_telemetry)
+    original_digest = ref["observations"][0]["result_sha256"]
+    ref["observations"][0]["result_sha256"] = wrong_receipt.stem.removeprefix(
+        "answers-"
+    )
+    comparison.write_text(json.dumps(spec))
+    with pytest.raises(ValueError, match="Engram telemetry condition differs"):
+        compare_answers(comparison, panel, root)
+    ref["observations"][0]["result_sha256"] = original_digest
     wrong_condition = json.loads(json.dumps(report))
     wrong_condition["answers"]["lexical_engram"] = "bypassed"
     wrong_receipt = write_inference_result(root / "a", "answers", wrong_condition)
@@ -715,3 +776,89 @@ def test_only_weights_only_receipts_feed_curve_and_corpus_adaptation(tmp_path, m
     else:
         assert [row["accuracy"] for row in observed] == [0.5]
         assert _evaluation(*args)["correct"] == 1
+
+
+def test_answer_pairs_exports_native_staging_and_immediate_parent(evidence, tmp_path):
+    from klab.config.models import RunConfig
+    from klab.staging import stage
+
+    given, panel, runs = evidence
+    spec = json.loads(json.dumps(given))
+    parent = spec["baseline"]["receipts"][0]
+    raw = json.loads((runs / "a" / "resolved_config.yaml").read_text())
+    raw["training"]["parent_checkpoint"] = str(
+        runs / "a" / "checkpoints" / parent["checkpoint"]
+    )
+    cfg = RunConfig.model_validate(raw)
+    bundle = stage(cfg, tmp_path / "stage", through="warmup")
+    name = train(cfg, run_id="promoted-phase", stage_bundle=bundle)
+    loaded = load_run(name, runs)
+    ref = spec["candidate"]["receipts"][0]
+    previous = runs / "b" / "evaluations" / f"answers-{ref['result_sha256']}.json"
+    result = json.loads(previous.read_text())
+    result["identity"] = loaded.identity
+    receipt = write_inference_result(loaded.run, "answers", result)
+    ref.update(
+        run_id=name,
+        checkpoint=Path(loaded.identity["checkpoint_relative_path"]).name,
+        checkpoint_sha256=loaded.identity["checkpoint_sha256"],
+        result_sha256=receipt.stem.removeprefix("answers-"),
+    )
+    doc = tmp_path / "comparison.json"
+    doc.write_text(json.dumps(spec))
+
+    rows = compare_answers(doc, panel, runs)["rows"]
+    fresh, child = [row["phase_lineage"] for row in rows]
+    assert fresh["continuation_kind"] == "FRESH"
+    assert not fresh["staging"]["available"]
+    assert not fresh["immediate_parent"]["available"]
+    assert child["continuation_kind"] == "PROMOTED"
+    assert child["run_purpose"] == "training"
+    assert child["immediate_parent"]["checkpoint_sha256"] == parent["checkpoint_sha256"]
+    assert child["immediate_parent"]["run_id"] == "a"
+    assert child["exposure"]["scope"]["origin_run_id"] == name
+    assert child["exposure"]["scope"]["counter_basis"] == "new run"
+    staged = child["staging"]
+    assert [row["stage"] for row in staged["stages"]] == [
+        "CONFIGURED",
+        "INSPECTED",
+        "VALIDATED",
+        "SMOKE_TEST",
+        "WARMUP",
+    ]
+    assert [row["purpose"] for row in staged["pilot_reports"]] == ["smoke", "warmup"]
+    assert (
+        staged["stage_bundle_sha256"]
+        == json.loads((bundle / "bundle.json").read_text())["sha256"]
+    )
+    assert rows[1]["compute_energy_teacher_cost"]["teacher_cost"]["value"] is None
+
+    artifact = loaded.run / "stage_evidence.json"
+    original = artifact.read_bytes()
+    mutated = original.replace(b"WARMUP", b"FAILED", 1)
+    assert len(mutated) == len(original) and mutated != original
+    artifact.write_bytes(mutated)
+    # Fail via the lineage verifier itself, even without the full input audit.
+    spec["require_matched_dense_baseline"] = False
+    doc.write_text(json.dumps(spec))
+    with pytest.raises(ValueError, match="stage_evidence.json"):
+        compare_answers(doc, panel, runs)
+
+
+def test_phase_lineage_refuses_inconsistent_native_receipts(tmp_path):
+    from klab.evaluation.checkpoint_pairs import _bound_phase_lineage
+
+    manifest = {
+        "run_id": "child",
+        "continuation_kind": "RESUMED",
+        "checkpoint_sha256": "a" * 64,
+    }
+    checkpoint = {"parent_checkpoint_sha256": "b" * 64, "manifest_sha256": "c" * 64}
+    with pytest.raises(ValueError, match="disagree about the immediate parent"):
+        _bound_phase_lineage(tmp_path, {}, manifest, checkpoint)
+    checkpoint.update(
+        parent_checkpoint_sha256=manifest["checkpoint_sha256"],
+        exposure={"scope": {"run_id": "different", "continuation": "RESUMED"}},
+    )
+    with pytest.raises(ValueError, match="exposure lineage disagrees"):
+        _bound_phase_lineage(tmp_path, {}, manifest, checkpoint)

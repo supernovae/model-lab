@@ -218,6 +218,8 @@ def attached_observations(
     panel_digest: str,
     lexical_engram: str,
 ) -> list[dict]:
+    from klab.evaluation.answers import receipt_engram_telemetry
+
     rows = []
     for ref in refs:
         prefix = "answers" if ref.kind == "tool_assisted_answer" else ref.kind
@@ -247,6 +249,15 @@ def attached_observations(
                 **ref.model_dump(mode="json"),
                 "evaluation_mode": mode,
                 "metrics": metrics,
+                **(
+                    {
+                        "engram_telemetry": receipt_engram_telemetry(
+                            value["answers"], lexical_engram
+                        )
+                    }
+                    if ref.kind == "tool_assisted_answer"
+                    else {}
+                ),
                 "comparability": "separate protocol; not an answer-pair delta",
             }
         )

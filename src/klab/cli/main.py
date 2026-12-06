@@ -1175,13 +1175,13 @@ def _train(args: argparse.Namespace) -> None:
 def _eval(args: argparse.Namespace) -> None:
     from klab.evaluation.inference import load_run, write_inference_result
 
-    if args.engram_telemetry and (
+    if (args.engram_telemetry or args.engram_lookup_latency) and (
         args.answers is None
         or not args.checkpoint
         or Path(args.checkpoint).name in {"latest.json", "best.json"}
     ):
         raise ValueError(
-            "--engram-telemetry requires --answers and a named --checkpoint"
+            "Engram telemetry or timing requires --answers and a named --checkpoint"
         )
     if args.answer_local_lookup is not None and (
         args.answers is None
@@ -1339,6 +1339,7 @@ def _eval(args: argparse.Namespace) -> None:
             digest,
             engram_off=args.engram_off,
             engram_telemetry=args.engram_telemetry,
+            engram_lookup_latency=args.engram_lookup_latency,
             local_lookup=(
                 read_local_lookup(args.answer_local_lookup)
                 if args.answer_local_lookup is not None
@@ -3512,6 +3513,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         "--engram-telemetry",
         action="store_true",
         help="Collect scoped lexical Engram counters during capability answer evaluation",
+    )
+    evaluation.add_argument(
+        "--engram-lookup-latency",
+        action="store_true",
+        help="Collect Engram counters and bounded CPU lookup timings for a named checkpoint",
     )
     evaluation.add_argument(
         "--answer-local-lookup",
