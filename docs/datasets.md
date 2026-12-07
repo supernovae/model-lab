@@ -92,6 +92,41 @@ pieces, would make the symbol count equal the vocabulary size as in the paper.
 Lab does not build one yet; it would be a new tokenizer kind beside ByteLevel
 BPE, worth adding if an experiment needs that exactness.
 
+### Binary experimental designs
+
+`klab data binary-design STUDY.json --output RECEIPT.json` runs a small
+CPU-only identifiability check before training a model. It assigns each
+configuration a mask from 0 to `2**variables - 1`: bit 0 corresponds to
+variable 0, with unset bits mapped to -1 and set bits to +1. The JSON declares
+exactly these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `variables` | 2 through 8 binary variables |
+| `test_masks` | Nonempty, unique untouched configurations; no learner or sampler observes their labels |
+| `budget` | Meaningful observations per acquisition policy, without replacement; must fit even with bit 0 held at zero |
+| `seeds` | 1 through 16 unique 32-bit nonnegative random seeds |
+| `terms` | Extra interaction terms of order three or higher; each term is a sorted list of distinct zero-based variable indices. The intercept, main effects, and all pairs are automatic |
+| `worlds` | Named `independent` worlds generate independent standard normal labels, or `polynomial` worlds specify `coefficients` with `term` and numeric `value`. Omitted coefficients are zero; the intercept term is `[]` |
+
+The random design draws uniformly from the training pool. The informative
+design greedily chooses the largest residual row norm in the declared
+interaction basis, breaking ties by mask. The restricted control uses the
+same greedy rule but only where bit 0 is zero. The design knows the declared
+basis, not the labels. Each policy sees the same number of observations and
+is scored on the same untouched masks.
+
+The receipt reports the training masks, observation count, held-out RMSE for
+a lookup table with training-mean fallback, additive regression, interaction
+regression, and the ground-truth oracle. It records the NumPy least-squares
+numerical rank, full-column-rank condition number (null when underidentified),
+and polynomial coefficient RMSE when ground truth exists. The oracle has
+access to the true labels for score validation only. Ranking these learners by
+this fixture does not establish a neural scaling law. The versioned receipt
+binds the input SHA-256 and NumPy version; wall seconds describe that run and
+are not expected to reproduce exactly. Output must not already exist.
+
+
 ## Pin a dataset
 
 For a Hugging Face dataset you want to keep, write a source declaration, lock it
