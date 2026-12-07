@@ -729,6 +729,12 @@ def _runtime_probe(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2 if args.json else None, sort_keys=True))
 
 
+def _data_binary_design(args: argparse.Namespace) -> None:
+    from klab.data.binary_design import command
+
+    command(args.study, args.output)
+
+
 def _data_prepare(args: argparse.Namespace) -> None:
     from klab.data.packing import prepare_data
     from klab.data.tokenizer import load_tokenizer, verify_run_tokenizer
@@ -3249,6 +3255,12 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     register_memory_map_parser(tokenizer_commands)
     data = commands.add_parser("data")
     data_commands = data.add_subparsers(dest="data_command", required=True)
+    data_design = data_commands.add_parser(
+        "binary-design", help="Calibrate identifiability on a small binary design"
+    )
+    data_design.add_argument("study", type=Path)
+    data_design.add_argument("--output", required=True, type=Path)
+    data_design.set_defaults(handler=_data_binary_design)
     data_prepare = data_commands.add_parser("prepare")
     data_prepare.add_argument("config")
     data_prepare.add_argument("--resource-envelope", type=Path)
