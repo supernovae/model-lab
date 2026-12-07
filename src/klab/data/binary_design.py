@@ -81,7 +81,7 @@ def _fit(matrix, observations, train, test, truth, oracle_coefficients=None):
         "condition": _condition(singular, rank, matrix.shape[1]),
         "rmse": _rmse(error),
     }
-    if oracle_coefficients is not None:
+    if oracle_coefficients is not None and rank == matrix.shape[1]:
         result["coefficient_rmse"] = _rmse(fit - oracle_coefficients)
     return result
 

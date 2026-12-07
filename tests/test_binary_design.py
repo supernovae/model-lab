@@ -65,6 +65,7 @@ def test_native_design_recovers_ground_truth_only_with_identifying_information(
     assert all(mask % 2 == 0 for mask in bad["train_masks"])
     assert bad["interaction"]["rank"] < 23
     assert bad["interaction"]["condition"] is None
+    assert "coefficient_rmse" not in bad["interaction"]
     assert bad["interaction"]["rmse"] > 1
 
 

@@ -120,7 +120,8 @@ The receipt reports the training masks, observation count, held-out RMSE for
 a lookup table with training-mean fallback, additive regression, interaction
 regression, and the ground-truth oracle. It records the NumPy least-squares
 numerical rank, full-column-rank condition number (null when underidentified),
-and polynomial coefficient RMSE when ground truth exists. The oracle has
+and polynomial coefficient RMSE only when ground truth exists and the
+design identifies every coefficient. The oracle has
 access to the true labels for score validation only. Ranking these learners by
 this fixture does not establish a neural scaling law. The versioned receipt
 binds the input SHA-256 and NumPy version; wall seconds describe that run and
