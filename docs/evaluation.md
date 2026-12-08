@@ -653,7 +653,9 @@ includes count, median, range and the empirical cumulative distribution
 at each **exact applied target budget**, the
 number passing the threshold, input and checkpoint digests, and per-run
 acquisition intervals. Optional pairing requires identical seed sets and
-reports candidate minus baseline only when both members are observed. Use
+reports candidate minus baseline and the four pass/fail transitions only
+when both members are observed. Equal arm distributions can still hide some
+seeds improving while others worsen. Use
 `at_most` for a metric such as loss.
 
 Each run contributes once per budget, and its observations must form a

@@ -11,12 +11,14 @@ from klab.cli.entry import main
 from klab.evaluation.distribution import compare_distribution
 
 
-def _study(root: Path) -> Path:
+def _study(root: Path, scores_by_arm=None) -> Path:
     cohorts = {"repeat": [], "coverage": []}
-    for arm, scores in {
-        "repeat": {41: (0.4, 0.9, 0.6), 47: (0.2, 0.4, 0.8)},
-        "coverage": {41: (0.5, 0.8, 0.9), 47: (0.3, 0.5)},
-    }.items():
+    if scores_by_arm is None:
+        scores_by_arm = {
+            "repeat": {41: (0.4, 0.9, 0.6), 47: (0.2, 0.4, 0.8)},
+            "coverage": {41: (0.5, 0.8, 0.9), 47: (0.3, 0.5)},
+        }
+    for arm, scores in scores_by_arm.items():
         for seed, values in scores.items():
             for step, value in enumerate(values, 1):
                 run = f"{arm}-{seed}"
@@ -140,3 +142,28 @@ def test_eval_distribution_refuses_incompatible_or_duplicate_evidence(
     manifest.write_text(json.dumps(study))
     with pytest.raises(ValueError, match=message):
         compare_distribution(manifest)
+
+
+def test_equal_marginals_can_hide_opposite_matched_flips(tmp_path):
+    seeds = (41, 43, 47, 49)
+    manifest = _study(
+        tmp_path,
+        {
+            "repeat": dict(zip(seeds, [(0,), (0,), (1,), (1,)], strict=True)),
+            "coverage": dict(zip(seeds, [(0,), (1,), (0,), (1,)], strict=True)),
+        },
+    )
+    result = compare_distribution(manifest)
+    at_first, _, at_last = result["budgets"]
+    assert at_first["cohorts"]["repeat"] == at_first["cohorts"]["coverage"]
+    paired = at_first["paired_candidate_minus_baseline"]
+    assert paired["threshold_transitions"] == {
+        "fail_to_fail": 1,
+        "fail_to_pass": 1,
+        "pass_to_fail": 1,
+        "pass_to_pass": 1,
+    }
+    assert [d["delta"] for d in paired["by_seed"]] == [0, 1, -1, 0]
+    missing = at_last["paired_candidate_minus_baseline"]
+    assert missing["missing_pairs"] == 4 and missing["n"] == 0
+    assert sum(missing["threshold_transitions"].values()) == 0

@@ -248,14 +248,25 @@ def compare_distribution(manifest: Path) -> dict:
         row = {"targets": target, "cohorts": arms}
         if spec.paired_by_seed:
             control, treatment = values[spec.baseline], values[spec.candidate]
+            matched = sorted(control.keys() & treatment.keys())
+            transitions = {
+                "fail_to_fail": 0,
+                "fail_to_pass": 0,
+                "pass_to_fail": 0,
+                "pass_to_pass": 0,
+            }
+            deltas = []
+            for seed in matched:
+                before = "pass" if _passes(control[seed], spec) else "fail"
+                after = "pass" if _passes(treatment[seed], spec) else "fail"
+                transitions[f"{before}_to_{after}"] += 1
+                deltas.append({"seed": seed, "delta": treatment[seed] - control[seed]})
             row["paired_candidate_minus_baseline"] = {
-                **_summary(
-                    [
-                        treatment[s] - control[s]
-                        for s in sorted(control.keys() & treatment.keys())
-                    ]
-                ),
+                **_summary([d["delta"] for d in deltas]),
                 "total_pairs": len(baseline),
+                "missing_pairs": len(baseline) - len(matched),
+                "threshold_transitions": transitions,
+                "by_seed": deltas,
             }
         budgets.append(row)
     return {
