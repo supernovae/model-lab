@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from itertools import pairwise
 from pathlib import Path
 from statistics import median
@@ -47,8 +48,20 @@ def _digest(value: str) -> str:
     return value
 
 
-def _summary(values: list[float]) -> dict[str, float | int | None]:
+def _summary(values: list[float]) -> dict:
+    observed = 0
+    cdf = []
+    for value, count in sorted(Counter(values).items()):
+        observed += count
+        cdf.append(
+            {
+                "value": value,
+                "count_at_or_below": observed,
+                "fraction_at_or_below": observed / len(values),
+            }
+        )
     return {
+        "empirical_cdf": cdf,
         "n": len(values),
         "median": median(values) if values else None,
         "min": min(values) if values else None,

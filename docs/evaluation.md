@@ -649,7 +649,8 @@ klab eval-distribution MANIFEST.json > comparison.json
 
 Add separately trained seeds to each list for a population. One example
 pair is only a wiring check, not an estimate of a treatment effect. The report
-includes count, median and range at each **exact applied target budget**, the
+includes count, median, range and the empirical cumulative distribution
+at each **exact applied target budget**, the
 number passing the threshold, input and checkpoint digests, and per-run
 acquisition intervals. Optional pairing requires identical seed sets and
 reports candidate minus baseline only when both members are observed. Use

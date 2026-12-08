@@ -85,6 +85,9 @@ def test_eval_distribution_cli_counts_seeds_and_reports_incomplete_followup(
     assert len(output["trajectories"]["repeat"]) == 2
     at_end = output["budgets"][-1]
     assert at_end["cohorts"]["coverage"] == {
+        "empirical_cdf": [
+            {"value": 0.9, "count_at_or_below": 1, "fraction_at_or_below": 1.0}
+        ],
         "n": 1,
         "min": 0.9,
         "median": 0.9,
