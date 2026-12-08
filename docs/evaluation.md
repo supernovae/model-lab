@@ -616,3 +616,58 @@ A teacher-collection digest attached to a simulator evaluation establishes
 only that evaluation's context. Collection costs are not attributed to a
 training checkpoint without a verified training or Corpus source binding to
 the collection output that was consumed.
+
+## Compare distributions across independent runs
+
+`klab eval-distribution MANIFEST.json` reads existing standalone `--answers`,
+`--ranking`, or `--decisions` JSON receipts. It neither opens checkpoints nor
+starts training. Save the JSON returned by those commands (or use their saved
+receipts). Designate a baseline and a candidate and select a numeric aggregate
+from the native readout. Receipt paths are relative to the manifest:
+
+```json
+{
+  "schema_version": 1,
+  "evaluation": "decisions",
+  "metric": ["overall", "accuracy"],
+  "budgets": [32768, 65536, 131072],
+  "threshold": 0.85,
+  "direction": "at_least",
+  "baseline": "repeat",
+  "candidate": "varied",
+  "paired_by_seed": true,
+  "cohorts": {
+    "repeat": ["repeat-41-256.json", "repeat-41-512.json", "repeat-41-1024.json"],
+    "varied": ["varied-41-256.json", "varied-41-512.json", "varied-41-1024.json"]
+  }
+}
+```
+
+```sh
+klab eval-distribution MANIFEST.json > comparison.json
+```
+
+Add separately trained seeds to each list for a population. One example
+pair is only a wiring check, not an estimate of a treatment effect. The report
+includes count, median and range at each **exact applied target budget**, the
+number passing the threshold, input and checkpoint digests, and per-run
+acquisition intervals. Optional pairing requires identical seed sets and
+reports candidate minus baseline only when both members are observed. Use
+`at_most` for a metric such as loss.
+
+Each run contributes once per budget, and its observations must form a
+contiguous prefix of the declared grid. Missing later checkpoints reduce the
+observed count; they are not failures, zero scores, or interpolated points.
+An acquisition is the first observed pass after the last fail, sustained
+through the declared horizon at saved checkpoints. It is interval-censored
+between those observations; a pass at the first positive budget is bounded
+only above. A truncated trajectory is marked incomplete instead of being
+called acquired. This is not a guarantee about behavior between saves.
+
+Model Lab rejects incompatible panel digests, protocols, evaluator runtimes,
+calibration conditions, duplicated runs/seeds or checkpoints, and
+tool-assisted answer receipts. The report is descriptive: matching the
+evaluation contract does not establish that training was randomized,
+independent, or compute-matched. Declare those controls in the study and
+confirm on untouched seeds before inferring a population effect. A native
+single-item aggregate does not stand in for a stricter Workshop pair score.

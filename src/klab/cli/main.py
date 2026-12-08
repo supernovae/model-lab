@@ -1183,6 +1183,16 @@ def _train(args: argparse.Namespace) -> None:
         )
 
 
+def _eval_distribution(args: argparse.Namespace) -> None:
+    from klab.evaluation.distribution import compare_distribution
+
+    try:
+        report = compare_distribution(args.manifest)
+        print(json.dumps(report, indent=2, allow_nan=False))
+    except (ValueError, OSError) as error:
+        raise SystemExit(f"klab eval-distribution: {error}") from None
+
+
 def _eval(args: argparse.Namespace) -> None:
     from klab.evaluation.inference import load_run, write_inference_result
 
@@ -3643,6 +3653,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     eval_runtime.add_argument("--runtime-profile", type=Path)
     eval_runtime.add_argument("--runtime", metavar="ID")
     evaluation.set_defaults(handler=_eval)
+    distribution = commands.add_parser(
+        "eval-distribution", help="Compare cohorts of existing evaluation trajectories"
+    )
+    distribution.add_argument("manifest", type=Path)
+    distribution.set_defaults(handler=_eval_distribution)
     learn = commands.add_parser("learn", help="Learn and probe one mechanism")
     learn_commands = learn.add_subparsers(dest="learn_command", required=True)
     learn_list = learn_commands.add_parser("list")
@@ -4154,6 +4169,7 @@ def _read_only_command(args: argparse.Namespace) -> bool:
         "checkpoint",
         "report",
         "compare",
+        "eval-distribution",
     }
 
 
