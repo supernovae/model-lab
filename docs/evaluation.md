@@ -172,6 +172,39 @@ training and validation payloads. Use a fixed prompt and decoding budget when
 comparing checkpoints. This score measures the requested answer format on the
 declared tasks. Keep separate development and final families.
 
+### Score complete worlds within an answer panel
+
+Declare optional `groups` alongside `items` to ask whether all related responses
+were correct. For example, these group entries use the IDs of four items
+already in the panel:
+
+```json
+[
+  {"id":"world-1-effect","category":"effect","members":["before","after"]},
+  {"id":"world-1-scope","category":"scope","members":["scope-before","scope-after"]},
+  {"id":"world-1-joint","category":"joint","members":["before","after","scope-before","scope-after"]}
+]
+```
+
+A group passes only if every listed item receives exact credit. Group
+metadata never enters the prompts and adds no model calls. The receipt
+reports each group's verdict and failed member IDs and counts by category
+and overall under `answers.groups`. IDs must be unique, members must name
+at least two distinct items, and the same membership cannot occur twice
+within a category. Items can belong to different groups, so do not treat
+overlapping groups as independent trials or use the overall count as a
+substitute for a named category. Panels without groups are unchanged.
+
+For a trajectory, keep the **same** declaration and use
+`["groups", "categories", "joint", "accuracy"]` as an `eval-distribution`
+metric. Adding or changing groups changes the panel hash; do not mix old
+and new receipts. This evaluates full answers within one panel, not
+components of the same generated answer or checkpoint-condition pairs
+(`klab answer-pairs`). The study supplies the semantic truth, the expected
+invariants, and the controls; a group name does not establish any of them.
+
+#### Capability answer panels
+
 Set `"capability_panel": true` to use the capability registry in
 `klab.evaluation.capabilities.CAPABILITIES`. Each item's category is then a
 registered identifier such as `language.coreference` or `context.override`.
