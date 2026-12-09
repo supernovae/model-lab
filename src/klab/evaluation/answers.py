@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 from collections import defaultdict
@@ -11,6 +12,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints, model_validator
 
+from klab.canonical import reject_duplicate_keys
 from klab.config.models import StrictModel
 from klab.evaluation.answer_tool import LocalLookup, augmented_prompt, lookup_receipt
 from klab.evaluation.capabilities import CAPABILITY_IDS, CAPABILITY_REGISTRY_VERSION
@@ -126,7 +128,8 @@ def read_answers(path: Path) -> tuple[AnswerPanel, str]:
         data = stream.read(_MAX_PANEL_BYTES + 1)
     if len(data) > _MAX_PANEL_BYTES:
         raise ValueError("answer declaration exceeds 4 MiB")
-    return AnswerPanel.model_validate_json(data), hashlib.sha256(data).hexdigest()
+    raw = json.loads(data, object_pairs_hook=reject_duplicate_keys)
+    return AnswerPanel.model_validate(raw), hashlib.sha256(data).hexdigest()
 
 
 def _accuracy(correct: int, items: int) -> dict:

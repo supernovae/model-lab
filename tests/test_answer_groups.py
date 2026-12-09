@@ -209,3 +209,13 @@ def test_ordinary_shortcut_and_failed_composition_do_not_qualify(tmp_path, monke
         cats["primitives"]["correct"],
         cats["composition"]["correct"],
     ) == (0, 1, 0)
+
+
+@pytest.mark.parametrize("key", ["groups", "members"])
+def test_refuse_duplicate_json_keys_before_group_scoring(tmp_path, key):
+    data = json.dumps(_panel())
+    overwritten = data.replace(f'"{key}":', f'"{key}": [], "{key}":', 1)
+    path = tmp_path / "duplicated.json"
+    path.write_text(overwritten)
+    with pytest.raises(ValueError, match=f"duplicate JSON key: {key}"):
+        answers.read_answers(path)
