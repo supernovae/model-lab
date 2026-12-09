@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 from collections import defaultdict
@@ -11,6 +12,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints, model_validator
 
+from klab.canonical import reject_duplicate_keys
 from klab.config.models import StrictModel
 from klab.evaluation.answer_tool import LocalLookup, augmented_prompt, lookup_receipt
 from klab.evaluation.capabilities import CAPABILITY_IDS, CAPABILITY_REGISTRY_VERSION
@@ -62,6 +64,24 @@ class AnswerItem(StrictModel):
         return self
 
 
+class AnswerGroup(StrictModel):
+    id: Label
+    category: Label
+    members: Annotated[list[Label], Field(min_length=2, max_length=2000)]
+
+    @model_validator(mode="after")
+    def unique_members(self):
+        if any(
+            value.strip() != value or not value for value in (self.id, self.category)
+        ):
+            raise ValueError(
+                "answer group ID and category must be nonblank and unpadded"
+            )
+        if len(set(self.members)) != len(self.members):
+            raise ValueError(f"answer group {self.id}: members must be unique")
+        return self
+
+
 class AnswerPanel(StrictModel):
     schema_version: Literal[1]
     name: Label
@@ -69,11 +89,31 @@ class AnswerPanel(StrictModel):
     split: Literal["development", "final"] = "development"
     max_new_tokens: Annotated[int, Field(strict=True, ge=1, le=32)]
     items: Annotated[list[AnswerItem], Field(min_length=1, max_length=2000)]
+    groups: Annotated[list[AnswerGroup], Field(max_length=2000)] = Field(
+        default_factory=list
+    )
 
     @model_validator(mode="after")
     def distinct_ids(self):
-        if len({item.id for item in self.items}) != len(self.items):
+        item_ids = {item.id for item in self.items}
+        if len(item_ids) != len(self.items):
             raise ValueError("answer item IDs must be unique")
+        if len({group.id for group in self.groups}) != len(self.groups):
+            raise ValueError("answer group IDs must be unique")
+        seen_groups = set()
+        for group in self.groups:
+            members = frozenset(group.members)
+            unknown_members = members - item_ids
+            if unknown_members:
+                raise ValueError(
+                    f"answer group {group.id}: unknown members: {', '.join(sorted(unknown_members))}"
+                )
+            key = (group.category, members)
+            if key in seen_groups:
+                raise ValueError(
+                    f"answer group {group.id}: duplicate membership in category"
+                )
+            seen_groups.add(key)
         if self.capability_panel:
             unknown = {item.category for item in self.items} - CAPABILITY_IDS
             if unknown:
@@ -88,7 +128,8 @@ def read_answers(path: Path) -> tuple[AnswerPanel, str]:
         data = stream.read(_MAX_PANEL_BYTES + 1)
     if len(data) > _MAX_PANEL_BYTES:
         raise ValueError("answer declaration exceeds 4 MiB")
-    return AnswerPanel.model_validate_json(data), hashlib.sha256(data).hexdigest()
+    raw = json.loads(data, object_pairs_hook=reject_duplicate_keys)
+    return AnswerPanel.model_validate(raw), hashlib.sha256(data).hexdigest()
 
 
 def _accuracy(correct: int, items: int) -> dict:
@@ -115,6 +156,37 @@ def summarize_answer_rows(rows):
         "length_limited": sum(row["finish_reason"] == "length" for row in rows),
         "completion_tokens": sum(row["completion_tokens"] for row in rows),
         "forward_input_positions": sum(row["forward_input_positions"] for row in rows),
+    }
+
+
+def _summarize_groups(groups: list[AnswerGroup], rows: list[dict]) -> dict:
+    correctness = {row["id"]: row["correct"] for row in rows}
+    scores = []
+    categories = defaultdict(list)
+    for group in groups:
+        failures = [member for member in group.members if not correctness[member]]
+        score = {
+            "id": group.id,
+            "category": group.category,
+            "members": group.members,
+            "incorrect_members": failures,
+            "correct": not failures,
+        }
+        scores.append(score)
+        categories[group.category].append(score)
+
+    def aggregate(group_scores: list[dict]) -> dict:
+        count = len(group_scores)
+        hits = sum(score["correct"] for score in group_scores)
+        return {"groups": count, "correct": hits, "accuracy": hits / count}
+
+    return {
+        "overall": aggregate(scores),
+        "categories": {
+            category: aggregate(subset)
+            for category, subset in sorted(categories.items())
+        },
+        "items": scores,
     }
 
 
@@ -309,6 +381,11 @@ def _score_answers(
             },
             "kinds": {key: summarize_answer_rows(rows) for key, rows in kinds.items()},
             "items": results,
+            **(
+                {"groups": _summarize_groups(panel.groups, results)}
+                if panel.groups
+                else {}
+            ),
             **capability_report,
         },
     }
