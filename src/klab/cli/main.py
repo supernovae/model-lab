@@ -1183,6 +1183,18 @@ def _train(args: argparse.Namespace) -> None:
         )
 
 
+def _answer_coherence(args: argparse.Namespace) -> None:
+    from klab.evaluation.coherence import score_answer_coherence
+
+    try:
+        report = score_answer_coherence(
+            args.receipts, args.category, args.strata, draws=args.draws, seed=args.seed
+        )
+        print(json.dumps(report, indent=2, allow_nan=False))
+    except (ValueError, OSError, TypeError) as error:
+        raise SystemExit(f"klab answer-coherence: {error}") from None
+
+
 def _eval_distribution(args: argparse.Namespace) -> None:
     from klab.evaluation.distribution import compare_distribution
 
@@ -3653,6 +3665,15 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     eval_runtime.add_argument("--runtime-profile", type=Path)
     eval_runtime.add_argument("--runtime", metavar="ID")
     evaluation.set_defaults(handler=_eval)
+    coherence = commands.add_parser(
+        "answer-coherence", help="Measure joint correctness on saved answer groups"
+    )
+    coherence.add_argument("receipts", nargs="+", type=Path)
+    coherence.add_argument("--category", required=True)
+    coherence.add_argument("--strata", type=Path)
+    coherence.add_argument("--draws", type=int, default=999)
+    coherence.add_argument("--seed", type=int, default=0)
+    coherence.set_defaults(handler=_answer_coherence)
     distribution = commands.add_parser(
         "eval-distribution", help="Compare cohorts of existing evaluation trajectories"
     )
@@ -4170,6 +4191,7 @@ def _read_only_command(args: argparse.Namespace) -> bool:
         "report",
         "compare",
         "eval-distribution",
+        "answer-coherence",
     }
 
 

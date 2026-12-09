@@ -203,6 +203,52 @@ components of the same generated answer or checkpoint-condition pairs
 (`klab answer-pairs`). The study supplies the semantic truth, the expected
 invariants, and the controls; a group name does not establish any of them.
 
+#### Audit within-world correctness on saved receipts
+
+```sh
+klab answer-coherence epoch0.json epoch1.json --category joint \
+  --strata difficulty.json --draws 1999 --seed 4351
+```
+
+This CPU-only command reads native grouped answer receipts. It does not
+re-run prompts or load weights. The selected category must describe
+disjoint worlds with a common number of ordered slots. All receipts in
+a call must have the same panel hash, member order, and scoring conditions.
+Each report retains native run, checkpoint, seed and exposure information.
+Compare distinct cue and sham panels in separate calls and verify their
+matched worlds in the study, not by rewriting hashes.
+
+A difficulty declaration binds source-defined labels to the original group IDs:
+
+```json
+{"schema_version":1,"panel_sha256":"<receipt answers.sha256>","category":"joint",
+ "world_strata":{"world-1":"propagates","world-2":"ordinary"}}
+```
+
+For observed complete-world rate Q and slot rates p, L is their product
+and U their minimum. The report includes the correct-member count
+histogram, all p values, Q, Q−L, and normalized excess (Q−L)/(U−L).
+Negative values are retained. If U equals L the result is null with
+`zero_headroom`, not evidence for or against coherence. A score of one
+means the observed hits reach the upper bound, not that the answers
+are correct on every world or that a model implemented the rule.
+
+With difficulty declared, the adjusted L and U are the world-count
+weighted sums of the within-stratum products and minima. The permutation
+null shuffles slot hits only inside the same stratum, preserving the
+counts in each slot. Its central interval is a **null interval**, not a
+confidence interval for model quality; the Monte Carlo standard error
+covers estimation of the null mean, not model uncertainty across seeds.
+Tail probabilities assume exchangeability inside the declared strata.
+Small strata or residual difficulty can limit interpretation. Without a
+stratum file, the null is explicitly unadjusted.
+
+Do not promote higher coherence to intended-effect, invariant or
+composition qualification. Compare fixed save grids, and predeclare
+accuracy/exposure/qualification matching rather than picking favorable
+checkpoints after scoring. Small or saturated panels can make normalized
+scores unstable or undefined.
+
 #### Capability answer panels
 
 Set `"capability_panel": true` to use the capability registry in
