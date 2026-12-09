@@ -136,6 +136,9 @@ def test_answer_coherence_cli_batches_existing_receipts_without_a_run_store(
         ("membership", "ordered group membership"),
         ("bad_void", "native group verdict"),
         ("bad_strata", "every selected world"),
+        ("padded_strata", "unpadded"),
+        ("plain", "no native groups"),
+        ("missing_category", "no worlds in category"),
     ],
 )
 def test_refuses_incompatible_coherence_inputs(tmp_path, mutator, message):
@@ -152,6 +155,11 @@ def test_refuses_incompatible_coherence_inputs(tmp_path, mutator, message):
         groups[0]["members"].reverse()
     elif mutator == "bad_void":
         groups[0]["correct"] = False
+    elif mutator == "plain":
+        receipt["answers"].pop("groups")
+    elif mutator == "missing_category":
+        for group in groups:
+            group["category"] = "other"
     else:
         strata.write_text(
             json.dumps(
@@ -159,7 +167,11 @@ def test_refuses_incompatible_coherence_inputs(tmp_path, mutator, message):
                     "schema_version": 1,
                     "category": "joint",
                     "panel_sha256": "a" * 64,
-                    "world_strata": {"w0": "same"},
+                    "world_strata": (
+                        {"w0": "same", "w1": "same "}
+                        if mutator == "padded_strata"
+                        else {"w0": "same"}
+                    ),
                 }
             )
         )

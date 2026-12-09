@@ -108,9 +108,13 @@ def summarize_coherence(
         raise ValueError("slot correctness must be boolean")
     if strata is not None and (
         set(strata) != set(worlds)
-        or any(not isinstance(s, str) or not s.strip() for s in strata.values())
+        or any(
+            not isinstance(s, str) or not s or s != s.strip() for s in strata.values()
+        )
     ):
-        raise ValueError("declare one nonblank source stratum for every selected world")
+        raise ValueError(
+            "declare one nonblank, unpadded source stratum for every selected world"
+        )
     cells = defaultdict(list)
     for name, row in sorted(worlds.items()):
         cells[strata[name] if strata is not None else "pooled"].append(row)
@@ -200,6 +204,8 @@ def score_answer_coherence(
             members_by_world = {}
             used = set()
             worlds = {}
+            if not isinstance(answers.get("groups"), dict):
+                raise TypeError("answer receipt has no native groups")
             for group in answers["groups"]["items"]:
                 if group["category"] != category:
                     continue
@@ -222,6 +228,11 @@ def score_answer_coherence(
                     )
                 worlds[world_id] = outcomes
                 members_by_world[world_id] = members
+
+            if not worlds:
+                raise ValueError(
+                    f"answer receipt has no worlds in category {category!r}"
+                )
 
             current = {
                 "panel_sha256": answers["sha256"],
