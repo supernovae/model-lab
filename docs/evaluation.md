@@ -667,10 +667,14 @@ between those observations; a pass at the first positive budget is bounded
 only above. A truncated trajectory is marked incomplete instead of being
 called acquired. This is not a guarantee about behavior between saves.
 
+Cohort labels must remain distinct after trimming whitespace. Use a JSON
+number for `threshold` and a JSON boolean for `paired_by_seed`; strings are
+not converted. Answer receipts must use weights-only evaluation.
+
 Model Lab rejects incompatible panel digests, protocols, evaluator runtimes,
-calibration conditions, duplicated runs/seeds or checkpoints, and
-tool-assisted answer receipts. The report is descriptive: matching the
-evaluation contract does not establish that training was randomized,
-independent, or compute-matched. Declare those controls in the study and
+calibration conditions, and duplicated runs/seeds or checkpoints. The report
+is descriptive: matching the evaluation contract does not establish that
+training was randomized, independent, or compute-matched. Declare those
+controls in the study and
 confirm on untouched seeds before inferring a population effect. A native
 single-item aggregate does not stand in for a stricter Workshop pair score.

@@ -153,6 +153,11 @@ def test_equal_marginals_can_hide_opposite_matched_flips(tmp_path):
             "coverage": dict(zip(seeds, [(0,), (1,), (0,), (1,)], strict=True)),
         },
     )
+    # JSON integer thresholds are valid, and distinct labels may still be trimmed.
+    study = json.loads(manifest.read_text())
+    study["threshold"] = 1
+    study["cohorts"]["coverage "] = study["cohorts"].pop("coverage")
+    manifest.write_text(json.dumps(study))
     result = compare_distribution(manifest)
     at_first, _, at_last = result["budgets"]
     assert at_first["cohorts"]["repeat"] == at_first["cohorts"]["coverage"]
@@ -167,3 +172,74 @@ def test_equal_marginals_can_hide_opposite_matched_flips(tmp_path):
     missing = at_last["paired_candidate_minus_baseline"]
     assert missing["missing_pairs"] == 4 and missing["n"] == 0
     assert sum(missing["threshold_transitions"].values()) == 0
+
+
+def test_eval_distribution_cli_refuses_cohort_collision(tmp_path, monkeypatch, capsys):
+    manifest = _study(tmp_path)
+    study = json.loads(manifest.read_text())
+    # In an unpaired comparison the old parser silently used the shorter list.
+    study["paired_by_seed"] = False
+    study["cohorts"]["repeat "] = [
+        name for name in study["cohorts"]["repeat"] if name.startswith("repeat-47-")
+    ]
+    manifest.write_text(json.dumps(study))
+
+    monkeypatch.setattr(sys, "argv", ["klab", "eval-distribution", str(manifest)])
+    with pytest.raises(
+        SystemExit, match="cohort labels collide after whitespace normalization"
+    ):
+        main()
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("threshold", True), ("threshold", "0.75"), ("paired_by_seed", "yes")],
+)
+def test_eval_distribution_refuses_manifest_type_coercion(tmp_path, field, value):
+    manifest = _study(tmp_path)
+    study = json.loads(manifest.read_text())
+    study[field] = value
+    manifest.write_text(json.dumps(study))
+    with pytest.raises(ValueError, match=field):
+        compare_distribution(manifest)
+
+
+@pytest.mark.parametrize(
+    ("answer_fields", "accepted"),
+    [
+        ({"evaluation_mode": "weights_only_answer"}, True),
+        ({}, True),  # Legacy native greedy receipt.
+        ({"tool_execution": None}, False),
+        ({"evaluation_mode": "tool_assisted"}, False),
+        ({"protocol": "unrecognized-answer-v1"}, False),
+    ],
+)
+def test_eval_distribution_uses_shared_weights_only_answer_contract(
+    tmp_path, answer_fields, accepted
+):
+    manifest = _study(tmp_path)
+    study = json.loads(manifest.read_text())
+    study["evaluation"] = "answers"
+    manifest.write_text(json.dumps(study))
+    for paths in study["cohorts"].values():
+        for name in paths:
+            path = tmp_path / name
+            receipt = json.loads(path.read_text())
+            decisions = receipt.pop("decisions")
+            receipt["source"] = "standalone_answers"
+            receipt["answers"] = {
+                "sha256": decisions["dataset_sha256"],
+                "protocol": "greedy_first_line_v1",
+                "max_new_tokens": 8,
+                "overall": decisions["overall"],
+                **answer_fields,
+            }
+            path.write_text(json.dumps(receipt))
+
+    if accepted:
+        result = compare_distribution(manifest)
+        assert result["budgets"][0]["cohorts"]["repeat"]["n"] == 2
+    else:
+        with pytest.raises(ValueError, match="expected a weights-only answer receipt"):
+            compare_distribution(manifest)

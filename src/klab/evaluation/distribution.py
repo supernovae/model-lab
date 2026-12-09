@@ -12,9 +12,18 @@ from pathlib import Path
 from statistics import median
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StringConstraints,
+)
 
 from klab.canonical import reject_duplicate_keys
+from klab.evaluation.capabilities import is_weights_only_answer
 
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Budget = Annotated[StrictInt, Field(ge=0)]
@@ -27,11 +36,11 @@ class DistributionSpec(BaseModel):
     evaluation: Literal["answers", "ranking", "decisions"]
     metric: list[Label] = Field(min_length=1)
     budgets: list[Budget] = Field(min_length=1)
-    threshold: float
+    threshold: StrictFloat
     direction: Literal["at_least", "at_most"]
     baseline: Label
     candidate: Label
-    paired_by_seed: bool = False
+    paired_by_seed: StrictBool = False
     cohorts: dict[Label, list[Path]]
 
 
@@ -91,8 +100,8 @@ def _receipt(path: Path, spec: DistributionSpec) -> tuple[str, int, dict, dict]:
         if not isinstance(contract["protocol"], str) or not contract["protocol"]:
             raise ValueError("expected a named evaluation protocol")
         if spec.evaluation == "answers":
-            if payload.get("tool_execution") is not None:
-                raise ValueError("tool-assisted answer receipts are not supported")
+            if not is_weights_only_answer(payload):
+                raise ValueError("expected a weights-only answer receipt")
             contract.update(
                 max_new_tokens=payload["max_new_tokens"],
                 evaluation_mode=payload.get("evaluation_mode"),
@@ -176,6 +185,8 @@ def compare_distribution(manifest: Path) -> dict:
     """Aggregate receipts at exact target budgets without loading runs or models."""
     raw, manifest_sha = _read(manifest)
     spec = DistributionSpec.model_validate(raw)
+    if len(raw["cohorts"]) != len(spec.cohorts):
+        raise ValueError("cohort labels collide after whitespace normalization")
     if sorted(set(spec.budgets)) != spec.budgets:
         raise ValueError("budgets must be strictly increasing")
     if spec.baseline == spec.candidate or set(spec.cohorts) != {
