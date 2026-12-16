@@ -841,3 +841,52 @@ def test_stage_status_reports_phase_progress_and_failure(
         raise RuntimeError("boom")
     assert json.loads(path.read_text())["state"] == "failed"
     assert "stage warmup running" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("storage", ["direct", "master"])
+def test_stage_cli_verifies_int8_pilots(
+    tmp_path: Path, storage: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from klab.cli.main import main
+    from klab.training.int8_state import Int8Layout
+
+    payload = _config(tmp_path).model_dump(mode="json")
+    payload["runtime"].update(
+        precision="bf16", int8_training={"storage": storage, "group_size": 8}
+    )
+    payload["checkpoint"]["background"] = False
+    payload["model"]["ffn_dim"] = 18
+    declaration = tmp_path / "run.yaml"
+    declaration.write_text(json.dumps(payload))
+    root = tmp_path / "stage"
+    monkeypatch.setenv("KLAB_WORK_DIR", str(tmp_path / "work"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "klab",
+            "stage",
+            str(declaration),
+            "--through",
+            "warmup",
+            "--output",
+            str(root),
+        ],
+    )
+    main()
+    bundle = _read_sealed(root / "bundle.json")
+    assert [row["purpose"] for row in bundle["pilot_reports"]] == ["smoke", "warmup"]
+    for purpose, expected_steps in (("smoke", 2), ("warmup", 3)):
+        pilot_dir = root / "pilots" / purpose
+        report = _read_sealed(pilot_dir / "report.json")
+        assert report["step"] == report["timed_updates"] == expected_steps
+        assert report["tokens_seen"] == expected_steps * 16
+        assert report["checkpoint_reload"] == "verified_full_state_and_finite_forward"
+        run = pilot_dir / report["run_id"]
+        manager = CheckpointManager(run)
+        snapshot = manager.load(run / "checkpoints/latest.json")
+        assert snapshot.checkpoint_sha256 == report["checkpoint_sha256"]
+        stored = Int8Layout(storage, 8).packed(snapshot.model)
+        assert tuple(stored["blocks.0.ffn.down.weight"][0].shape) == (16, 18)

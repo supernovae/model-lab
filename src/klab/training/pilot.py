@@ -27,6 +27,7 @@ from klab.resource_envelope import ResourceEnvelope
 from klab.runtime_profile import rederive_authorization, require_authorization
 from klab.staging import _read_sealed, _seal, pilot_config
 from klab.training.checkpoints import CheckpointManager
+from klab.training.int8_state import Int8Layout
 from klab.training.manifest import read_manifest, source_identity
 from klab.training.pilot_progress import (
     activate_pilot_progress,
@@ -106,18 +107,24 @@ def run_pilot(
     manager = CheckpointManager(run, manifest_sha256=manifest_digest)
     checkpoint = manager.root / "latest.json"
     with pilot_phase("checkpoint_verification"):
-        verification = manager.verify(checkpoint)
+        verification = manager.verify(checkpoint, expected_manifest=manifest_digest)
     if not verification.valid or verification.resume_level != "full":
         raise ValueError(f"pilot checkpoint failed verification: {verification.errors}")
     with pilot_phase("model_reload"):
-        snapshot = manager.load(checkpoint)
+        snapshot = manager.load(checkpoint, verified=verification)
         if (
             snapshot.step != config.training.max_steps
             or not 0 < snapshot.tokens_seen <= config.training.max_tokens
         ):
             raise ValueError("pilot did not complete its declared horizon")
         reloaded = DenseLM(config.model, config.attention).eval()
-        reloaded.load_state_dict(snapshot.model, strict=True)
+        weights = snapshot.model
+        if int8 := config.runtime.int8_training:
+            # The full native verification above binds codes/scales to the
+            # manifest and includes the optimizer. The finite-forward check
+            # uses the exact stored INT8 inference view, not master weights.
+            weights = Int8Layout(int8.storage, int8.group_size).materialize(weights)
+        reloaded.load_state_dict(weights, strict=True)
     with pilot_phase("data_open"):
         data = load_prepared_data(
             run / "data", byte_enabled=config.model.memory == "byte"
