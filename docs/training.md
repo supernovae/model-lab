@@ -56,6 +56,48 @@ klab train configs/smoke_muon_bf16sr_cpu.yaml --run-id muon-bf16sr-smoke
 A smoke run checks the path through training, checkpointing, evaluation and
 metrics. It says nothing about quality.
 
+## Numerical INT8 training reference
+
+Declare the weight representation explicitly:
+
+```yaml
+runtime:
+  engine: pytorch
+  backend: cpu  # or one supported accelerator, with its registered runtime
+  precision: bf16
+  int8_training:
+    storage: direct  # or master
+    group_size: 64
+checkpoint:
+  background: false
+optimizer:
+  name: adamw
+```
+
+The reference quantizes the dense decoder attention and feed-forward projection
+weights, not embeddings, normalization or output head. Each row has symmetric
+signed INT8 groups and one FP32 absmax scale per group, including a shorter
+final group. Both storage modes start on the same nearest-rounded view and use
+fresh scales and seeded stochastic writeback after each optimizer update.
+`direct` only retains codes, scales and ordinary FP32 optimizer moments for
+quantized parameters between updates. `master` also retains FP32 weights and
+applies the gradients from the INT8 view to those weights.
+
+Both modes materialize temporary FP32 projection inputs to the usual BF16
+autocast kernels and use the native AdamW optimizer. This controls the numerical
+comparison, not peak-memory optimization or native INT8 compute speed. Keep
+eager execution, one device, plain next-token loss, FP32 gradients/moments, and
+synchronous checkpointing. Other modes are rejected rather than silently
+degrading. Omit `int8_training` for a normal FP32-master BF16 baseline.
+
+Native checkpoints verify the packed projection inventory and retain codes and
+scales, not a dequantized duplicate. Weights-only evaluation loads the stored
+view in the original model. Normal same-runtime resume restores the original
+packed state, update count, and moment values before the next stochastic update.
+Intended subgrid updates, clipping, and changes due to codes, scales and both
+combined are recorded at the logging cadence; a stable code does not imply
+a stable real-valued weight when scales move.
+
 ## Keep accelerators busy
 
 An accelerator idles whenever the trainer waits on something other than an

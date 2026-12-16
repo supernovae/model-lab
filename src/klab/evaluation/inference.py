@@ -226,10 +226,13 @@ def _verified_checkpoint(
     metadata = json.loads((selected / "manifest.json").read_text())
     if expected_digest is not None and metadata["sha256"] != expected_digest:
         raise ValueError("checkpoint pointer digest does not match selected generation")
+    if ("int8_weight_grid" in metadata) != (config.runtime.int8_training is not None):
+        raise ValueError("checkpoint INT8 representation differs from the run")
     manager = CheckpointManager(run, manifest_sha256=manifest_digest)
     report = manager.verify(
         selected,
         expected_manifest=manifest_digest,
+        expected_config=config if config.runtime.int8_training is not None else None,
         require_training_state=False,
         proof_store=proof_store,
         verification_mode=verification_mode,
@@ -392,6 +395,8 @@ def load_run(
             )
         },
     }
+    if "int8_weight_grid" in metadata:
+        identity["training_int8_weight_grid"] = metadata["int8_weight_grid"]
     identity["training_state_hashed"] = hash_training_state
     identity["run_data_hashed"] = hash_run_data
     if quantized is not None and config.runtime.engine != "pytorch":

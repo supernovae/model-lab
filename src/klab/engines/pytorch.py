@@ -7,6 +7,7 @@ import random
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -65,6 +66,7 @@ from klab.runtime import (
     validate_runtime,
 )
 from klab.runtime_profile import RuntimeAuthorization, require_authorization
+from klab.training.int8_state import Int8Layout, Int8ProjectionState
 from klab.training.objectives import Batch as ObjectiveBatch
 from klab.training.objectives import Frozen, TrainingObjective, load_frozen_model
 from klab.training.offload import ActivationOffload
@@ -356,11 +358,17 @@ def _named_optimizer_state(
     return result
 
 
-def state_dict_aliases(model: torch.nn.Module) -> dict[str, str]:
+def state_dict_aliases(
+    model: torch.nn.Module,
+    *,
+    ignore: frozenset[str] = frozenset(),
+) -> dict[str, str]:
     """Each state-dict name that shares storage with an earlier one, mapped to it."""
     aliases: dict[str, str] = {}
     seen: dict[tuple[int, int, tuple[int, ...], torch.dtype], str] = {}
     for name, tensor in model.state_dict().items():
+        if name in ignore:
+            continue
         key = (
             tensor.data_ptr(),
             tensor.storage_offset(),
@@ -432,6 +440,22 @@ class _PyTorchWeights(WeightSource):
                 if name not in self._aliases
             ],
         )
+
+
+class _Int8Weights(WeightSource):
+    def __init__(self, model: DenseLM, state: Int8ProjectionState) -> None:
+        self.model = model
+        self.state = state
+        self._aliases = state_dict_aliases(model, ignore=frozenset(state.entries))
+
+    @property
+    def aliases(self) -> Mapping[str, str]:
+        return self._aliases
+
+    def tensors(self) -> Iterator[CanonicalTensor]:
+        for name, tensor, trainable in self.state.checkpoint_tensors(self.model):
+            if name not in self._aliases:
+                yield CanonicalTensor(name, _export_host_array(tensor), trainable)
 
 
 class _DetachedWeights(WeightSource):
@@ -698,10 +722,14 @@ class PyTorchEngine:
         self._replicas: ReplicaPool | None = None
         self._shard: ShardGroup | None = None
         self.gradient_buffers: Bf16GradientBuffers | None = None
+        self.int8: Int8ProjectionState | None = None
 
     def validate(
         self, config: RunConfig, *, authorization: RuntimeAuthorization | None = None
     ):
+        if config.runtime.int8_training is not None:
+            # Public Python callers can pass an unchecked model_copy.
+            RunConfig.model_validate(config.model_dump())
         self.runtime = validate_runtime(config, authorization=authorization)
         self.authorization = authorization
         return self.runtime
@@ -731,7 +759,14 @@ class PyTorchEngine:
                 model = DenseLM(config.model, config.attention).to(device)
             if config.runtime.master_weight_dtype == "bf16_sr":
                 cast_parameters_bf16(model)
-        if initial_weights is not None:
+        self.int8 = None
+        if int8 := config.runtime.int8_training:
+            self.int8 = Int8ProjectionState(
+                model,
+                Int8Layout(int8.storage, int8.group_size),
+                initial_weights,  # type: ignore[arg-type]
+            )
+        elif initial_weights is not None:
             model.load_state_dict(initial_weights)  # type: ignore[arg-type]
         trainable_parameters = apply_trainable_parameter_filter(model, config)
         apply_recomputation_strategy(model, config)
@@ -769,6 +804,8 @@ class PyTorchEngine:
                 raise RuntimeError(
                     "optimizer parameters differ from the explicit trainable inventory"
                 )
+        if self.int8 is not None:
+            self.int8.park()
         self.state_offload = (
             OptimizerStateOffload(optimizer, device)
             if config.optimizer.state_offload
@@ -901,7 +938,26 @@ class PyTorchEngine:
             if strict_compile
             else nullcontext(),
         ):
-            return self._train_update(microbatches, update_index, valid_targets)
+            if self.int8 is None:
+                return self._train_update(microbatches, update_index, valid_targets)
+            # Time the dequantization and lifecycle, rather than hiding them in
+            # setup. The CUDA/XPU boundary syncs belong to the elapsed window.
+            _, device, _, _, _ = self._ready()
+            synchronize(device)
+            started = time.perf_counter()
+            with self.int8.materialized():
+                result = self._train_update(microbatches, update_index, valid_targets)
+            synchronize(device)
+            elapsed = time.perf_counter() - started
+            return replace(
+                result,
+                elapsed_seconds=elapsed,
+                metrics={
+                    **result.metrics,
+                    "performance/step_seconds": elapsed,
+                    "performance/tokens_per_second": valid_targets / max(elapsed, 1e-9),
+                },
+            )
 
     def _train_update(
         self, microbatches: list[Microbatch], update_index: int, valid_targets: int
@@ -1526,6 +1582,7 @@ class PyTorchEngine:
                 if prefetcher is not None:
                     prefetcher.close()
         overflow = False
+        int8_metrics: dict[str, float] = {}
         if self._shard is not None:
             # The ranks already clipped, checked and applied the update.
             norm = torch.tensor(sharded_norm)
@@ -1579,7 +1636,16 @@ class PyTorchEngine:
                 raise EngineNonFiniteError("nonfinite unscaled gradients")
             set_optimizer_learning_rate(optimizer, lr)
             if self.scaler is None:
+                if self.int8 is not None:
+                    self.int8.prepare_optimizer()
                 optimizer.step()
+                if self.int8 is not None:
+                    int8_metrics = self.int8.commit(
+                        update_index,
+                        config.seed,
+                        update_index == 1
+                        or update_index % config.logging.every_steps == 0,
+                    )
                 step_sparse_row_adagrad(model, lr, update_index, config.seed)
             else:
                 old_scale = self.scaler.get_scale()
@@ -1649,6 +1715,7 @@ class PyTorchEngine:
                 for name, value in objective_sums.items()
             },
             **memory_metrics,
+            **int8_metrics,
         }
         if self.scaler is not None:
             metrics["optimizer/loss_scale"] = self.scaler.get_scale()
@@ -1678,7 +1745,10 @@ class PyTorchEngine:
         measurement); it needs the full logits, so the chunked head and custom
         objectives refuse it.
         """
-        with _translate_allocation_failures(self._allocator_cap):
+        with (
+            _translate_allocation_failures(self._allocator_cap),
+            self.int8.materialized() if self.int8 is not None else nullcontext(),
+        ):
             return self._evaluate(batches, positions, observer)
 
     def _evaluate(
@@ -1816,6 +1886,8 @@ class PyTorchEngine:
                     for name, tensor in self._shard.weights().items()
                 ],
             )
+        if self.int8 is not None:
+            return _Int8Weights(model, self.int8)
         return _PyTorchWeights(model)
 
     def export_training_state(self) -> EngineState:
@@ -1847,6 +1919,10 @@ class PyTorchEngine:
         )
 
     def restore_training_state(self, state: EngineState) -> None:
+        with self.int8.materialized() if self.int8 is not None else nullcontext():
+            self._restore_training_state(state)
+
+    def _restore_training_state(self, state: EngineState) -> None:
         _, device, model, optimizer, _ = self._ready()
         from klab.training.checkpoints import restore_optimizer_state
 

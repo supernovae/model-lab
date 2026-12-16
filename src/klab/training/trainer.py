@@ -655,6 +655,12 @@ def train(
     A fresh run on a token mixture is a pretraining run: it needs a current
     `klab preflight` report (or a recorded `waive:REASON`) in `preflight`.
     """
+    if config.runtime.int8_training is not None and (
+        promote is not None or allow_runtime_drift or allow_runtime_optimization
+    ):
+        raise ValueError(
+            "runtime.int8_training requires from-initialization or native same-runtime resume"
+        )
     if add_ngram_memory and promote is None:
         raise ValueError("--add-ngram-memory requires --promote")
     if extend_context and not add_ngram_memory:

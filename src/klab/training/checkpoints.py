@@ -12,7 +12,7 @@ import random
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -34,6 +34,7 @@ from klab.data.verification import verify_file
 from klab.engines.base import CanonicalTensor, WeightSource
 from klab.model.inspection import TensorSpec, named_tensor_inventory
 from klab.training import retention as retention_policy
+from klab.training.int8_state import CODE, SCALE, Int8Layout, is_projection
 from klab.training.manifest import architecture_sha256, config_sha256, sha256_file
 from klab.training.mlx_checkpoints import (
     CODEC as MLX_CODEC,
@@ -278,18 +279,51 @@ def _check_rng(rng: dict[str, Any], backend: str, device_index: int) -> None:
         raise ValueError("invalid accelerator RNG state")
 
 
+def _int8_layout(config: RunConfig) -> Int8Layout | None:
+    settings = config.runtime.int8_training
+    return (
+        None if settings is None else Int8Layout(settings.storage, settings.group_size)
+    )
+
+
+def _check_int8_layout(config: RunConfig, manifest: Mapping[str, Any]) -> None:
+    layout = _int8_layout(config)
+    declared = manifest.get("int8_weight_grid")
+    if (layout is None and "int8_weight_grid" in manifest) or (
+        layout is not None and Int8Layout.parse(declared) != layout
+    ):
+        raise ValueError("INT8 layout differs from the declared runtime")
+
+
 def _check_tensor_inventory(
     config: RunConfig, tensors: dict[str, Any], aliases: dict[str, str]
 ) -> Mapping[str, TensorSpec]:
-    expected = named_tensor_inventory(
-        config.model,
-        config.attention,
-        trainable_parameters=config.training.trainable_parameters,
-        weight_dtype="bfloat16"
-        if config.runtime.master_weight_dtype == "bf16_sr"
-        else "float32",
-        sparse_engram=config.uses_sparse_engram,
+    expected = dict(
+        named_tensor_inventory(
+            config.model,
+            config.attention,
+            trainable_parameters=config.training.trainable_parameters,
+            weight_dtype="bfloat16"
+            if config.runtime.master_weight_dtype == "bf16_sr"
+            else "float32",
+            sparse_engram=config.uses_sparse_engram,
+        )
     )
+    if layout := _int8_layout(config):
+        for name, spec in list(expected.items()):
+            if not is_projection(name):
+                continue
+            if len(spec.shape) != 2 or spec.alias_of is not None or not spec.trainable:
+                raise ValueError(f"unsupported INT8 projection inventory: {name}")
+            if layout.storage == "direct":
+                expected[name] = replace(spec, dtype="int8")
+            else:
+                expected[name + CODE] = TensorSpec(
+                    spec.shape, dtype="int8", trainable=False
+                )
+            expected[name + SCALE] = TensorSpec(
+                layout.scale_shape(spec.shape), trainable=False
+            )
     # Tiered NVMe Engram tables are checkpointed incrementally in engram_nvme_snapshot/
     # rather than materialized in safetensors host RAM.
     in_safetensors = {
@@ -355,6 +389,7 @@ def _check_common_native_state(
         or not native["run_id"]
     ):
         raise ValueError("native run or runtime identity mismatch")
+    _check_int8_layout(config, raw)
     expected = _check_tensor_inventory(config, tensors, aliases)
     step, tokens = native["step"], native["tokens_seen"]
     if (
@@ -1124,6 +1159,8 @@ class CheckpointManager:
                     else None
                 ),
             }
+            if layout := _int8_layout(resolved):
+                content["int8_weight_grid"] = layout.record()
             if nvme_manifest is not None:
                 content["engram_nvme"] = {
                     "directory": "engram_nvme_snapshot",
@@ -1747,7 +1784,16 @@ class CheckpointManager:
                             errors.append(
                                 {"field": "engram_nvme", "reason": str(error)}
                             )
+            if "int8_weight_grid" in raw:
+                if codec != "pytorch_native":
+                    raise ValueError(
+                        "INT8 training checkpoints require the PyTorch codec"
+                    )
+                Int8Layout.parse(raw["int8_weight_grid"]).packed(found)
+            elif any(name.endswith((SCALE, CODE)) for name in found):
+                raise ValueError("checkpoint has unbound INT8 projection tensors")
             if expected_config is not None:
+                _check_int8_layout(expected_config, raw)
                 if raw.get("architecture_sha256") != architecture_sha256(
                     expected_config.model_dump(mode="json")
                 ):
@@ -1913,6 +1959,8 @@ class CheckpointManager:
             else None
         )
         if mode == "promote":
+            if "int8_weight_grid" in raw:
+                weights = Int8Layout.parse(raw["int8_weight_grid"]).materialize(weights)
             return TrainingSnapshot(
                 model=weights,
                 optimizer={},

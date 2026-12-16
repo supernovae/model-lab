@@ -860,6 +860,13 @@ class ParallelConfig(StrictModel):
         return self.mode != "replicated"
 
 
+class Int8TrainingConfig(StrictModel):
+    """Fresh-absmax, symmetric decoder projection grids for eager AdamW."""
+
+    storage: Literal["direct", "master"]
+    group_size: int = Field(default=64, strict=True, gt=0, le=1024)
+
+
 class RuntimeConfig(StrictModel):
     engine: Literal["pytorch", "mlx"] = "pytorch"
     backend: Literal["auto", "cpu", "mps", "cuda", "rocm", "xpu", "metal"] = "auto"
@@ -876,6 +883,9 @@ class RuntimeConfig(StrictModel):
     # with seeded stochastic rounding so resumed runs remain bit-identical.
     master_weight_dtype: Literal["fp32", "bf16_sr"] = Field(
         default="fp32", exclude_if=lambda value: value == "fp32"
+    )
+    int8_training: Int8TrainingConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
     # Dtype gradients are held in between microbatches. bf16 keeps FP32 master
     # weights, accumulates with stochastic rounding and halves gradient memory.
@@ -1568,6 +1578,48 @@ class RunConfig(StrictModel):
         from klab.objectives import objective as registered_objective
 
         objective = registered_objective(self.training.objective.kind)
+        if self.runtime.int8_training is not None:
+            runtime = self.runtime
+            if (
+                runtime.engine != "pytorch"
+                or runtime.backend not in {"cpu", "cuda", "rocm", "xpu"}
+                or runtime.precision != "bf16"
+                or runtime.master_weight_dtype != "fp32"
+                or runtime.gradient_dtype != "fp32"
+                or runtime.secondary_device_indices
+                or runtime.parallel.sharded
+                or runtime.compile_transformer_blocks
+                or runtime.compile_output_head_loss
+                or runtime.compile_dynamic_shapes
+                or runtime.memory.activation_offload.enabled
+                or runtime.memory.activation_checkpointing.enabled
+                or self.checkpoint.background
+                or self.model.memory != "none"
+                or self.model.mtp_heads
+                or self.model.subspace_bus is not None
+                or self.model.trunk_loop is not None
+                or self.model.pointer_head is not None
+                or self.model.jepa_head is not None
+                or self.model.role_embeddings
+                or self.attention_kinds != {"dense"}
+                or self.ffn_kinds != {"dense"}
+                or any(attn.implementation == "flex" for _, attn in self.layer_specs)
+                or not isinstance(self.optimizer, AdamWConfig)
+                or self.optimizer.state_dtype != "fp32"
+                or self.optimizer.state_offload
+                or self.optimizer.fused
+                or objective.kind != DEFAULT_KIND
+                or self.training.trainable_parameters is not None
+                or self.training.parent_checkpoint is not None
+                or self.evaluation.grmc is not None
+                or self.evaluation.gradient_bottleneck
+            ):
+                raise ValueError(
+                    "runtime.int8_training requires single-device eager dense PyTorch "
+                    "BF16, plain next-token training, unfused FP32 AdamW state, no "
+                    "activation offload/recomputation, and synchronous checkpointing "
+                    "without GRMC or gradient-bottleneck evaluation"
+                )
         paired_data = self.dataset.source == "local_preference"
         if self.training.decision_brier_weight > 0 and (
             self.dataset.source != "local_chat" or self.runtime.engine != "pytorch"

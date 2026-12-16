@@ -1745,3 +1745,82 @@ def test_named_engram_streams_train_and_reach_dashboard(tmp_path: Path) -> None:
     assert all(row["Retrieved row norm (L2)"] != "Unavailable" for row in result)
     assert not any("/stream/" in key and "gate" in key for key in new)
     assert metric_spec("engram/stream/order_2/head_0/retrieved_value_norm").unit == "L2"
+
+
+@pytest.mark.parametrize("storage", ["direct", "master"])
+def test_native_int8_update_resume_and_weights_only_eval(
+    tmp_path: Path, storage: str
+) -> None:
+    from klab.evaluation.inference import load_run
+    from klab.training.int8_state import Int8Layout, is_projection
+
+    def experiment(root: Path) -> RunConfig:
+        payload = config(root).model_dump(mode="json")
+        payload["model"]["ffn_dim"] = 18  # 2-column final group on group size 8
+        payload["runtime"].update(
+            precision="bf16", int8_training={"storage": storage, "group_size": 8}
+        )
+        payload["training"].update(max_steps=4, max_tokens=128)
+        payload["checkpoint"].update(every_steps=2, background=False)
+        payload["evaluation"].update(every_steps=2, max_batches=1)
+        return RunConfig.model_validate(payload)
+
+    uninterrupted, interrupted = (
+        experiment(tmp_path / "full"),
+        experiment(tmp_path / "split"),
+    )
+    train(uninterrupted, run_id="full")
+    train(interrupted, run_id="stopped", stop_after_step=2)
+    parent = interrupted.logging.root_dir / "stopped/checkpoints/latest.json"
+    train(interrupted, run_id="resumed", resume=parent)
+    directory = uninterrupted.logging.root_dir / "full"
+    full_path = directory / "checkpoints/latest.json"
+    resumed_dir = interrupted.logging.root_dir / "resumed"
+    resumed_path = resumed_dir / "checkpoints/latest.json"
+    manager = CheckpointManager(directory)
+    end = manager.load(full_path)
+    resumed = CheckpointManager(resumed_dir).load(resumed_path)
+    assert end.step == resumed.step == 4
+    assert end.tokens_seen == resumed.tokens_seen == 128
+    assert end.cursor == resumed.cursor
+    equal(end.model, resumed.model)
+    equal(end.optimizer, resumed.optimizer)
+    equal(end.rng, resumed.rng)
+
+    layout = Int8Layout(storage, 8)
+    packed = layout.packed(end.model)
+    assert len(packed) == 7
+    assert packed["blocks.0.ffn.down.weight"][1].scales.shape == (16, 3, 1)
+    assert all(
+        value.dtype == (torch.int8 if storage == "direct" else torch.float32)
+        for name, value in end.model.items()
+        if is_projection(name)
+    )
+    with torch.no_grad():
+        loaded = load_run("full", uninterrupted.logging.root_dir, backend="cpu")
+        promoted = manager.load(full_path, mode="promote").model
+        equal(promoted, loaded.model.state_dict())
+        result = loaded.evaluate()
+        assert result["loss"] == pytest.approx(end.validation_loss, abs=1e-6)
+        assert loaded.identity["training_int8_weight_grid"] == layout.record()
+
+
+@pytest.mark.parametrize(
+    ("section", "change"),
+    [
+        ("runtime", {"gradient_dtype": "bf16"}),
+        ("runtime", {"compile_transformer_blocks": True}),
+        ("runtime", {"secondary_device_indices": [1]}),
+        ("optimizer", {"state_dtype": "bf16"}),
+        ("checkpoint", {"background": True}),
+    ],
+)
+def test_native_int8_fail_closed(
+    tmp_path: Path, section: str, change: dict[str, object]
+) -> None:
+    payload = config(tmp_path).model_dump(mode="json")
+    payload["runtime"].update(precision="bf16", int8_training={"storage": "direct"})
+    payload["checkpoint"]["background"] = False
+    payload[section].update(change)
+    with pytest.raises(ValueError, match="runtime.int8_training requires"):
+        RunConfig.model_validate(payload)
