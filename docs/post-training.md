@@ -675,8 +675,10 @@ scheme itself.
 
 `quantize` scores the source checkpoint and the quantized model on the run's
 validation split with the same evaluation settings (`evaluation.batch_size`,
-`evaluation.max_batches`, `training.seq_len`, on `--backend`, default `cpu`),
-and prints and records both losses, their difference (`loss_delta`, quantized
+`evaluation.max_batches`, `training.seq_len`, on `--backend`, default `cpu`).
+Accelerator scoring requires an explicit matching `--runtime ID` or
+`--runtime-profile PATH` alongside the selected `--backend`. The command
+prints and records both losses, their difference (`loss_delta`, quantized
 minus source) and the resident weight bytes. The output directory holds
 `quantized.safetensors` and a sealed `klab_quantized.json`: the source run,
 checkpoint and digest, the scheme, the quantized modules, the weight file's

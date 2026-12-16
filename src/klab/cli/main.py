@@ -1968,6 +1968,7 @@ def _weights_quantize(args: argparse.Namespace) -> None:
         group_size=args.group_size,
         checkpoint=args.checkpoint,
         backend=args.backend,
+        authorization=args.runtime_authorization,
     )
     print(json.dumps(result, indent=2, sort_keys=True))
 
@@ -3119,6 +3120,9 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         choices=("cpu", "auto", "mps", "cuda", "rocm", "xpu"),
         help="Device for both held-out evaluations (default cpu)",
     )
+    quantize_runtime = weight_quantize.add_mutually_exclusive_group()
+    quantize_runtime.add_argument("--runtime-profile", type=Path)
+    quantize_runtime.add_argument("--runtime", metavar="ID")
     weight_quantize.set_defaults(handler=_weights_quantize)
     config = commands.add_parser("config")
     config_commands = config.add_subparsers(dest="config_command", required=True)
@@ -4040,6 +4044,9 @@ def _prepare_runtime_command(args: argparse.Namespace) -> None:
     args.runtime_authorization = None
     args.runtime_profile_loaded = None
     is_submission = _is_config_submission(args)
+    is_weight_quantize = (
+        args.command == "weights" and args.weights_command == "quantize"
+    )
     is_legacy = args.command in {
         "try",
         "sweep",
@@ -4054,7 +4061,7 @@ def _prepare_runtime_command(args: argparse.Namespace) -> None:
         "chat",
         "serve",
     }
-    if not (is_legacy or is_submission):
+    if not (is_legacy or is_submission or is_weight_quantize):
         return
     from klab.runtime_environments import profile_for_id
 
@@ -4139,6 +4146,7 @@ def _prepare_runtime_command(args: argparse.Namespace) -> None:
             "chat",
             "serve",
         }
+        or is_weight_quantize
         else None
     )
     if backend_override is not None:

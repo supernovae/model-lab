@@ -501,3 +501,100 @@ def test_validate_runtime_reuses_sealed_bf16_tested_runtime_without_duplicate_pr
     mlx_bs_info = runtime.validate_runtime(mlx_bs_cfg, authorization=mlx_auth)
     assert probe_calls == 4
     assert "native_block_sparse_attention" in mlx_bs_info.tested_features
+
+
+def test_weights_quantize_xpu_requires_runtime_profile(tmp_path, monkeypatch):
+    import klab.device_visibility as devices
+
+    monkeypatch.setattr(devices, "confine", lambda *args: None)
+    config = training_config(tmp_path)
+    run = config.logging.root_dir / "source"
+    run.mkdir(parents=True)
+    (run / "resolved_config.yaml").write_text(config.model_dump_json())
+    output = tmp_path / "absent"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "klab",
+            "weights",
+            "quantize",
+            "source",
+            "--runs-dir",
+            str(config.logging.root_dir),
+            "--backend",
+            "xpu",
+            "--bits",
+            "8",
+            "--output",
+            str(output),
+        ],
+    )
+    with pytest.raises(SystemExit, match="runtime-profile|registered"):
+        main()
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("selection", ["--runtime", "--runtime-profile"])
+def test_weights_quantize_cli_passes_explicit_xpu_authorization(
+    tmp_path, monkeypatch, selection
+):
+    import importlib
+
+    import klab.device_visibility as devices
+    import klab.runtime_environments as environments
+    from klab.evaluation import quantization
+
+    cli = importlib.import_module("klab.cli.main")
+    config = training_config(tmp_path)
+    run = config.logging.root_dir / "source"
+    run.mkdir(parents=True)
+    (run / "resolved_config.yaml").write_text(config.model_dump_json())
+    profile = RuntimeProfile.model_validate(profile_value(id="gpu", backend="xpu"))
+    profile_path = tmp_path / "gpu.yaml"
+    profile_path.write_text(yaml.safe_dump(profile.model_dump(mode="json")))
+    monkeypatch.setattr(
+        environments, "profile_for_id", lambda name: {"gpu": profile}[name]
+    )
+    monkeypatch.setattr(cli, "_ensure_runtime_interpreter", lambda *args: None)
+    monkeypatch.setattr(devices, "confine", lambda *args: None)
+    approved = object()
+    calls = []
+
+    def authorize(selected, runtime_config):
+        assert selected == profile
+        assert runtime_config.runtime.backend == "xpu"
+        calls.append("authorize")
+        return approved
+
+    def convert(*args, backend, authorization, **kwargs):
+        assert backend == "xpu"
+        assert authorization is approved
+        calls.append("convert")
+        return {}
+
+    monkeypatch.setattr(cli, "authorize_profile", authorize)
+    monkeypatch.setattr(quantization, "quantize_run", convert)
+    output = tmp_path / "quantized"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "klab",
+            "weights",
+            "quantize",
+            "source",
+            "--runs-dir",
+            str(config.logging.root_dir),
+            "--backend",
+            "xpu",
+            "--bits",
+            "8",
+            "--output",
+            str(output),
+            selection,
+            "gpu" if selection == "--runtime" else str(profile_path),
+        ],
+    )
+    main()
+    assert calls == ["authorize", "convert"]

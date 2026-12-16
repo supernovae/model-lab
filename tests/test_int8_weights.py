@@ -121,7 +121,7 @@ class Int8WeightTests(unittest.TestCase):
             torch.equal(a, b) for a, b in zip(uninterrupted, resumed, strict=True)
         )
 
-    def test_tinystories_tail_contains_exactly_32_weights(self):
+    def test_group_tail_contains_exactly_32_weights(self):
         for rows in (1, 2):
             with self.subTest(rows=rows):
                 width = 1376
