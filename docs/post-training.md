@@ -657,6 +657,12 @@ uses the run's scoring precision for activations in both conditions:
 | `8` | int8, codes in [-127, 127] | one per output channel by default, or one per `--group-size` input columns, including a partial final group |
 | `4` | int4, codes in [-7, 7], two per byte | one per `--group-size` input columns (default 128; must divide every projection's input width) |
 
+Grouped INT8 starts from the BF16 forward weight view when the run scores in
+BF16: it rounds the saved weights to BF16 before deriving group scales and
+nearest-even codes. Its receipt names checkpoint projection storage,
+quantizer input dtype, and held-out scoring precision separately. Per-row
+INT8 and INT4 retain their original quantizer input behavior.
+
 Only the `nn.Linear` projections inside decoder blocks are quantized
 (attention and feed-forward, MoE experts included). Token embeddings, the output
 head (often tied to them), norms, MoE routers and memory modules keep their

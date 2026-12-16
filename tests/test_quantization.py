@@ -11,7 +11,7 @@ from test_training import config
 
 from klab.cli.main import main
 from klab.evaluation.inference import load_run
-from klab.evaluation.quantization import MANIFEST, QuantLinear
+from klab.evaluation.quantization import MANIFEST, QuantLinear, quantize_weight
 from klab.training.int8_weights import FixedInt8Grid
 from klab.training.trainer import train
 
@@ -89,11 +89,14 @@ def test_quantized_checkpoint_records_both_losses_and_generates(
     if bits == 8 and group:
         source = unquantized.model.blocks[0].ffn.down.weight
         layer = loaded.model.blocks[0].ffn.down
-        grid = FixedInt8Grid.from_initial_weights(source, group_size=8, headroom=1.0)
+        bf16_view = source.to(torch.bfloat16)
+        grid = FixedInt8Grid.from_initial_weights(bf16_view, group_size=8, headroom=1.0)
         assert layer.scale.shape == (16, 3, 1)
         assert layer.qweight.shape == (16, 18)
         assert torch.equal(layer.scale, grid.scales)
-        assert torch.equal(layer.qweight, grid.quantize(source))
+        assert torch.equal(layer.qweight, grid.quantize(bf16_view))
+        assert result["source"]["projection_storage_dtype"] == "float32"
+        assert result["source"]["quantizer_source_dtype"] == "bfloat16"
         receipt = _cli(
             monkeypatch,
             capsys,
@@ -117,6 +120,17 @@ def test_quantized_checkpoint_records_both_losses_and_generates(
     )
     assert generated["identity"]["quantization"]["scheme"]["bits"] == bits
     assert generated["text"].startswith("The")
+
+
+def test_bf16_source_cast_changes_grouped_int8_grid_at_the_rounding_boundary():
+    weight = torch.tensor([[1.003, 0.296]], dtype=torch.float32)
+    scheme = {"bits": 8, "granularity": "group", "group_size": 2}
+    fp32 = quantize_weight(weight, scheme)
+    bf16 = quantize_weight(weight, scheme, source_dtype=torch.bfloat16)
+    assert fp32["qweight"].tolist() == [[127, 37]]
+    assert bf16["qweight"].tolist() == [[127, 38]]
+    assert fp32["scale"].item() == pytest.approx(1.003 / 127)
+    assert bf16["scale"].item() == pytest.approx(1.0 / 127)
 
 
 def test_quantized_weights_refuse_another_checkpoint_or_an_edited_manifest(
