@@ -641,18 +641,20 @@ exported directory with the tools built for that format.
 
 ```sh
 klab weights quantize prefer --runs-dir work/runs --bits 8 --output work/quantized/prefer-int8
+klab weights quantize prefer --runs-dir work/runs --bits 8 --group-size 64 --output work/quantized/prefer-int8-g64
+klab eval prefer --runs-dir work/runs --quantized work/quantized/prefer-int8-g64
 klab weights quantize prefer --runs-dir work/runs --bits 4 --group-size 128 --output work/quantized/prefer-int4
 klab generate prefer --runs-dir work/runs --quantized work/quantized/prefer-int8 --prompt "Hello"
 klab chat prefer --runs-dir work/runs --quantized work/quantized/prefer-int8 --message "Hello"
 klab serve prefer --runs-dir work/runs --quantized work/quantized/prefer-int8
 ```
 
-Weight-only, symmetric quantization of a verified checkpoint (activations stay
-fp32):
+Weight-only, symmetric quantization of a verified checkpoint. Held-out scoring
+uses the run's scoring precision for activations in both conditions:
 
 | `--bits` | Scheme | Scale |
 | --- | --- | --- |
-| `8` | int8, codes in [-127, 127] | one per output channel |
+| `8` | int8, codes in [-127, 127] | one per output channel by default, or one per `--group-size` input columns, including a partial final group |
 | `4` | int4, codes in [-7, 7], two per byte | one per `--group-size` input columns (default 128; must divide every projection's input width) |
 
 Only the `nn.Linear` projections inside decoder blocks are quantized

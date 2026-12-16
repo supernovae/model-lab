@@ -1236,6 +1236,15 @@ def _eval(args: argparse.Namespace) -> None:
         raise ValueError("--gradient-against requires --panel")
     if args.gradient_max_bytes is not None and args.gradient_against is None:
         raise ValueError("--gradient-max-bytes requires --gradient-against")
+    if args.quantized is not None and (
+        args.panel is not None
+        or args.decision_rollouts is not None
+        or args.policy_synthesis is not None
+        or args.tool_use
+    ):
+        raise ValueError(
+            "--quantized supports held-out loss, answers, ranking and decisions"
+        )
     if args.panel is not None:
         if not args.checkpoint or args.output is None:
             raise ValueError(
@@ -1298,6 +1307,7 @@ def _eval(args: argparse.Namespace) -> None:
             args.checkpoint,
             args.backend,
             authorization=args.runtime_authorization,
+            quantized=args.quantized,
             hash_training_state=False,
             hash_run_data=False,
         )
@@ -1363,6 +1373,7 @@ def _eval(args: argparse.Namespace) -> None:
             args.checkpoint,
             args.backend,
             authorization=args.runtime_authorization,
+            quantized=args.quantized,
             hash_training_state=False,
             hash_run_data=False,
         )
@@ -1412,6 +1423,7 @@ def _eval(args: argparse.Namespace) -> None:
         args.checkpoint,
         args.backend,
         authorization=args.runtime_authorization,
+        quantized=args.quantized,
     )
     if ranking is not None:
         result = score_ranking(loaded, *ranking)
@@ -3082,18 +3094,20 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         "quantize",
         help="Weight-only int8/int4 quantization with held-out loss vs the source",
         description=(
-            "Quantize the block projections of a verified checkpoint (int8 per "
-            "output channel, or int4 in groups), write a sealed artifact and "
+            "Quantize block projections (int8 per output channel or in groups, "
+            "or int4 in groups), write a sealed artifact and "
             "score the source and the quantized model on the run's validation "
             "split with the same settings. Load it with --quantized DIR in "
-            "generate, chat and serve."
+            "eval, generate, chat and serve."
         ),
     )
     weight_quantize.add_argument("run_id")
     weight_quantize.add_argument("--output", required=True, help="new directory")
     weight_quantize.add_argument("--bits", type=int, required=True, choices=(8, 4))
     weight_quantize.add_argument(
-        "--group-size", type=int, help="int4 input columns per scale (default 128)"
+        "--group-size",
+        type=int,
+        help="Input columns per scale (default int8: whole row; int4: 128)",
     )
     weight_quantize.add_argument(
         "--checkpoint", help="latest.json, best.json, or a generation path"
@@ -3575,6 +3589,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         help="Run directory (default: selected persistent state root/runs)",
     )
     evaluation.add_argument("--checkpoint")
+    evaluation.add_argument(
+        "--quantized",
+        type=Path,
+        help="Verified weight-only artifact for this checkpoint",
+    )
     evaluation.add_argument(
         "--engram-off",
         action="store_true",

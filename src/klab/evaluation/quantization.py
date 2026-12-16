@@ -1,8 +1,8 @@
 """Weight-only quantization of a verified checkpoint: int8 and 4-bit.
 
-Schemes (both symmetric, no zero point, weights only; activations stay fp32):
+Schemes (symmetric, no zero point; activation precision is unchanged):
 
-* ``int8``: one scale per output channel, ``q = round(w / s)`` in [-127, 127];
+* ``int8``: per output channel or per group, ``q = round(w / s)`` in [-127, 127];
 * ``int4``: one scale per group of ``group_size`` input columns of each output
   row, ``q`` in [-7, 7], two values packed per byte.
 
@@ -41,6 +41,8 @@ import torch
 from torch import nn
 
 from klab.lab_records import is_sealed, seal
+from klab.runtime import scoring_precision
+from klab.training.int8_weights import FixedInt8Grid
 from klab.training.manifest import sha256_file
 
 QUANTIZED_FORMAT = "klab-quantized-v1"
@@ -54,9 +56,18 @@ SCOPE = (
 
 def _scheme(bits: int, group_size: int | None) -> dict[str, Any]:
     if bits == 8:
-        if group_size is not None:
-            raise ValueError("int8 uses one scale per output channel: no group size")
-        return {"name": "int8", "bits": 8, "granularity": "per_output_channel"}
+        if group_size is None:
+            return {"name": "int8", "bits": 8, "granularity": "per_output_channel"}
+        if type(group_size) is not int or not 1 <= group_size <= 1024:
+            raise ValueError("int8 group size must be an integer within [1, 1024]")
+        return {
+            "name": "int8",
+            "bits": 8,
+            "granularity": "group",
+            "group_size": group_size,
+            "scale_policy": "absmax",
+            "rounding": "nearest_even",
+        }
     if bits == 4:
         size = 128 if group_size is None else group_size
         if size < 2 or size % 2:
@@ -75,6 +86,18 @@ def quantize_weight(weight: torch.Tensor, scheme: Mapping[str, Any]) -> dict:
     w = weight.detach().to(torch.float32).cpu()
     out_features, in_features = w.shape
     if scheme["bits"] == 8:
+        if scheme["granularity"] == "group":
+            size = scheme["group_size"]
+            if not bool(torch.isfinite(w).all()):
+                raise ValueError("grouped int8 requires finite source weights")
+            if bool((w == 0).all()):
+                scale = torch.ones(out_features, (in_features + size - 1) // size, 1)
+                grid = FixedInt8Grid(scale, size, in_features)
+            else:
+                grid = FixedInt8Grid.from_initial_weights(
+                    w, group_size=size, headroom=1.0
+                )
+            return {"qweight": grid.quantize(w), "scale": grid.scales}
         scale = w.abs().amax(dim=1) / 127.0
         scale = torch.where(scale > 0, scale, torch.ones_like(scale))
         q = torch.round(w / scale[:, None]).clamp(-127, 127).to(torch.int8)
@@ -98,6 +121,10 @@ def dequantize(
     qweight: torch.Tensor, scale: torch.Tensor, scheme: Mapping[str, Any]
 ) -> torch.Tensor:
     if scheme["bits"] == 8:
+        if scheme["granularity"] == "group":
+            return FixedInt8Grid(
+                scale, scheme["group_size"], qweight.shape[1]
+            ).dequantize(qweight)
         return qweight.to(scale.dtype) * scale[:, None]
     low = (qweight & 0x0F).to(torch.int16) - 8
     high = (qweight >> 4).to(torch.int16) - 8
@@ -199,12 +226,32 @@ def apply_artifact(
             f"{source['checkpoint']}"
         )
     scheme = manifest["scheme"]
+    if not isinstance(scheme, dict) or scheme != _scheme(
+        scheme.get("bits"), scheme.get("group_size")
+    ):
+        raise ValueError("unknown quantized artifact scheme")
     tensors = load_file(str(Path(directory) / WEIGHTS))
     targets = quantizable(model)
     if sorted(targets) != manifest["modules"]:
         raise ValueError("quantized artifact modules differ from this model's")
+    expected_tensors = {
+        f"{name}.{kind}" for name in targets for kind in ("qweight", "scale")
+    }
+    if set(tensors) != expected_tensors:
+        raise ValueError("quantized artifact tensor inventory differs")
     for name, linear in targets.items():
         qweight, scale = tensors[f"{name}.qweight"], tensors[f"{name}.scale"]
+        if (
+            scheme["bits"] == 8
+            and scheme["granularity"] == "group"
+            and (
+                qweight.ndim != 2
+                or qweight.dtype != torch.int8
+                or bool((qweight == -128).any())
+                or not bool((torch.isfinite(scale) & (scale > 0)).all())
+            )
+        ):
+            raise ValueError(f"grouped int8 tensor values are invalid: {name}")
         restored = dequantize(qweight, scale, scheme)
         if restored.shape != linear.weight.shape:
             raise ValueError(f"quantized {name} has the wrong shape")
@@ -280,6 +327,7 @@ def quantize_run(
             or loaded.config.training.micro_batch_size,
             "max_batches": loaded.config.evaluation.max_batches,
             "runtime": identity["runtime"],
+            "scoring_precision": scoring_precision(loaded.config),
         }
         manifest: dict[str, Any] = {
             "format": QUANTIZED_FORMAT,
