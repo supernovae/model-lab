@@ -120,12 +120,14 @@ def build_concordance_items(
     domains = default_domains()
     count = _SPLIT_ITEM_COUNT[split]
     base_seed = _SPLIT_SEED_BASE[split] + int(eval_salt) * 100_003
+    split_offset = {"dev": 0, "heldout": 1, "final": 2}[split]
+    compiler_split = "train" if split == "dev" else "validation"
     items: list[ConcordanceItem] = []
 
     for idx in range(count):
         regime: RegimeName = REGIMES[idx % len(REGIMES)]
         domain = domains[(idx // len(REGIMES)) % len(domains)]
-        branch_idx = idx // (len(REGIMES) * len(domains))
+        branch_idx = split_offset * len(domains) + (idx // len(REGIMES))
 
         # Fresh counterfactual u64 seed guaranteed distinct from training seeds.
         seed_bytes = hashlib.sha256(
@@ -139,9 +141,13 @@ def build_concordance_items(
                 domain, world_seed, branch_idx, rng
             )
         elif regime == "underspecified":
-            prompt, prog, _ = _build_underspecified(domain, branch_idx, rng)
+            prompt, prog, _ = _build_underspecified(
+                domain, branch_idx, rng, split=compiler_split
+            )
         elif regime == "out_of_scope":
-            prompt, prog, _ = _build_out_of_scope(domain, branch_idx, rng)
+            prompt, prog, _ = _build_out_of_scope(
+                domain, branch_idx, rng, split=compiler_split
+            )
         else:
             prompt, prog, _ = _build_multi_row_compare(domain, branch_idx, rng)
 
@@ -202,6 +208,8 @@ def _greedy_generate(loaded: Any, prompt: str, *, max_new_tokens: int) -> str:
     from klab.evaluation.generation import generate_with_token_ids
 
     budget = max(1, min(max_new_tokens, loaded.config.model.max_seq_len // 2))
+    end_id = loaded.tokenizer.token_to_id("<|end|>")
+    stop_token_ids = (end_id,) if end_id is not None else ()
     text, _ = generate_with_token_ids(
         loaded.model,
         loaded.tokenizer,
@@ -210,6 +218,8 @@ def _greedy_generate(loaded: Any, prompt: str, *, max_new_tokens: int) -> str:
         budget,
         loaded.device,
         temperature=0.0,
+        stop_token_ids=stop_token_ids,
+        skip_special_tokens=False,
     )
     continuation = text.removeprefix(prompt)
     if "<|end|>" in continuation:
@@ -322,8 +332,15 @@ def evaluate_concordance_ir(
         if zi_ok:
             egress_pass += 1
 
-        # Per-item composite credit for paired SE computation in probes.
-        item_score = (float(provenance_ok) + float(exec_ok) + float(zi_ok)) / 3.0
+        # Per-item 4-component composite aligned with concordance_composite.
+        abstain_match = (
+            (pred_status == item.gold_trace.status)
+            if gold_abstain
+            else (not pred_abstain and pred_status is not None)
+        )
+        item_score = (
+            float(provenance_ok) + float(exec_ok) + float(abstain_match) + float(zi_ok)
+        ) / 4.0
         item_credits.append(item_score)
 
         item_rows.append(
@@ -422,13 +439,42 @@ def _binary_metrics(preds: list[float], golds: list[bool]) -> dict[str, float]:
     }
 
 
+def _byte_addresses_for_ids(
+    tokenizer: Any, ids: list[int], table_size: int, ngram_size: int
+) -> list[int]:
+    from klab.data.byte_hash import table_address, token_bytes
+
+    source = bytearray()
+    addresses: list[int] = []
+    for token_id in ids:
+        source.extend(token_bytes(tokenizer, token_id))
+        addresses.append(table_address(bytes(source[-ngram_size:]), table_size))
+    return addresses
+
+
 def evaluate_waymark_gate(
-    loaded: Any, gate_jsonl: Path, *, max_items: int | None = None
+    loaded: Any,
+    gate_jsonl: Path,
+    *,
+    max_items: int | None = None,
+    batch_size: int = 32,
 ) -> dict[str, Any]:
     """Score a Waymark-Seed checkpoint on ``[provenance_ok, sufficiency_ok, scope_ok]``."""
     import torch
 
     from klab.runtime import precision_context
+
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
+    config = loaded.config
+    if (
+        config.runtime.engine != "pytorch"
+        or config.model.role_embeddings
+        or getattr(loaded.model.output, "weight", None) is None
+    ):
+        raise ValueError(
+            "waymark gate evaluation requires a native PyTorch output head without role embeddings"
+        )
 
     template = resolve_chat_template("waymark_gate_v1")
     option_tokens = decision_option_tokens(loaded.tokenizer, template)[:8]
@@ -442,7 +488,29 @@ def evaluate_waymark_gate(
     if not rows:
         raise ValueError(f"empty waymark gate file: {gate_jsonl}")
 
+    max_seq_len = int(config.model.max_seq_len)
+    pad_id = loaded.tokenizer.token_to_id("<pad>")
+    if pad_id is None:
+        pad_id = 0
+    uses_byte_memory = config.model.memory == "byte"
+
+    encoded_rows: list[tuple[list[int], int, tuple[bool, bool, bool]]] = []
+    for row in rows:
+        prompt = str(row["prompt"])
+        gold_label = str(row["target"]).strip()
+        gold_idx = GATE_LABELS.index(gold_label)
+        gold_bits = gate_index_to_bits(gold_idx)
+        token_ids = loaded.tokenizer.encode(prompt, add_special_tokens=False).ids
+        if not token_ids:
+            raise ValueError("waymark gate prompt encoded to zero tokens")
+        if len(token_ids) > max_seq_len:
+            token_ids = token_ids[-max_seq_len:]
+        encoded_rows.append((token_ids, gold_idx, gold_bits))
+
     indices = torch.tensor(option_tokens, dtype=torch.long, device=loaded.device)
+    # Hoist constant option-projection weights outside the scoring loop.
+    weights = loaded.model.output.weight.index_select(0, indices).float()
+
     joint_correct = 0
     nll_sum = 0.0
     brier_sum = 0.0
@@ -457,48 +525,65 @@ def evaluate_waymark_gate(
     scope_g: list[bool] = []
 
     with torch.inference_mode():
-        for row in rows:
-            prompt = str(row["prompt"])
-            gold_label = str(row["target"]).strip()
-            gold_idx = GATE_LABELS.index(gold_label)
-            gold_bits = gate_index_to_bits(gold_idx)
+        for start in range(0, len(encoded_rows), batch_size):
+            chunk = encoded_rows[start : start + batch_size]
+            max_len = max(len(ids) for ids, _, _ in chunk)
+            padded = [ids + [pad_id] * (max_len - len(ids)) for ids, _, _ in chunk]
+            lengths = [len(ids) - 1 for ids, _, _ in chunk]
+            inputs = torch.tensor(padded, dtype=torch.long, device=loaded.device)
 
-            token_ids = loaded.tokenizer.encode(prompt, add_special_tokens=False).ids
-            if len(token_ids) > loaded.config.model.max_seq_len:
-                token_ids = token_ids[-loaded.config.model.max_seq_len :]
-            inputs = torch.tensor([token_ids], dtype=torch.long, device=loaded.device)
-            with precision_context(loaded.config, loaded.device):
-                hidden, _ = loaded.model.forward_with_aux(inputs, return_hidden=True)
-            weights = loaded.model.output.weight.index_select(0, indices).float()
-            logits = torch.nn.functional.linear(hidden[0, -1].float(), weights)
-            probs = torch.softmax(logits, dim=-1).tolist()
+            forward_kwargs: dict[str, Any] = {"return_hidden": True}
+            if uses_byte_memory:
+                byte_rows = [
+                    _byte_addresses_for_ids(
+                        loaded.tokenizer,
+                        ids,
+                        config.model.memory_table_size,
+                        config.model.memory_ngram_size,
+                    )
+                    + [0] * (max_len - len(ids))
+                    for ids, _, _ in chunk
+                ]
+                forward_kwargs["byte_addresses"] = torch.tensor(
+                    byte_rows, dtype=torch.long, device=loaded.device
+                )
 
-            pred_idx = max(range(8), key=probs.__getitem__)
-            if pred_idx == gold_idx:
-                joint_correct += 1
-            nll_sum += -math.log(max(probs[gold_idx], 1e-7))
-            brier_sum += sum(
-                (probs[i] - (1.0 if i == gold_idx else 0.0)) ** 2 for i in range(8)
-            )
+            with precision_context(config, loaded.device):
+                hidden, _ = loaded.model.forward_with_aux(inputs, **forward_kwargs)
 
-            p_prov = sum(probs[i] for i in range(8) if (i >> 2) & 1)
-            p_suff = sum(probs[i] for i in range(8) if (i >> 1) & 1)
-            p_scope = sum(probs[i] for i in range(8) if i & 1)
-            prov_p.append(p_prov)
-            prov_g.append(gold_bits[0])
-            suff_p.append(p_suff)
-            suff_g.append(gold_bits[1])
-            scope_p.append(p_scope)
-            scope_g.append(gold_bits[2])
+            row_idx = torch.arange(len(chunk), device=loaded.device)
+            pos_idx = torch.tensor(lengths, dtype=torch.long, device=loaded.device)
+            last_hidden = hidden[row_idx, pos_idx].float()
+            logits = torch.nn.functional.linear(last_hidden, weights)
+            batch_probs = torch.softmax(logits, dim=-1).cpu().tolist()
 
-            if gold_idx == 7:
-                pos_total += 1
-                if pred_idx == 7:
-                    pos_accepted += 1
-            else:
-                neg_total += 1
-                if pred_idx != 7:
-                    neg_rejected += 1
+            for probs, (_, gold_idx, gold_bits) in zip(batch_probs, chunk, strict=True):
+                pred_idx = max(range(8), key=probs.__getitem__)
+                if pred_idx == gold_idx:
+                    joint_correct += 1
+                nll_sum += -math.log(max(probs[gold_idx], 1e-7))
+                brier_sum += sum(
+                    (probs[i] - (1.0 if i == gold_idx else 0.0)) ** 2 for i in range(8)
+                )
+
+                p_prov = sum(probs[i] for i in range(8) if (i >> 2) & 1)
+                p_suff = sum(probs[i] for i in range(8) if (i >> 1) & 1)
+                p_scope = sum(probs[i] for i in range(8) if i & 1)
+                prov_p.append(p_prov)
+                prov_g.append(gold_bits[0])
+                suff_p.append(p_suff)
+                suff_g.append(gold_bits[1])
+                scope_p.append(p_scope)
+                scope_g.append(gold_bits[2])
+
+                if gold_idx == 7:
+                    pos_total += 1
+                    if pred_idx == 7:
+                        pos_accepted += 1
+                else:
+                    neg_total += 1
+                    if pred_idx != 7:
+                        neg_rejected += 1
 
     n = len(rows)
     return {

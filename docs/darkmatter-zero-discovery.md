@@ -15,9 +15,9 @@ Symbolic Transducer + Waymark-Seed Gate** seed fabric.
   (`module-name = "klab"`) and GitHub Actions (`ci.yml`, `kybern-workshop`
   `declarations.yml`) run `uv sync --locked` offline without a Rust compiler.
   Accordingly, `crates/klab-ir` provides the native Rust core + optional PyO3
-  extension (`klab_ir`) while `src/klab/ir/` provides a byte-identical,
-  zero-fallback, strictly typed Python parity kernel that delegates to `klab_ir`
-  when compiled.
+  extension (`_klab_ir_native`) while `src/klab/ir/` provides a byte-identical,
+  zero-fallback, strictly typed Python parity kernel that delegates to
+  `_klab_ir_native` when compiled.
 
 ## 2. `model-lab` Extension Seams
 
@@ -50,8 +50,8 @@ gating. Three options exist when designing a Waymark gate:
 3. **Zero-Identity `waymark_gate_v1` 8-State Joint `decision_kl + Brier` with
    Per-Bit BCE Readout (adopted for Waymark-Seed):** Encodes the 3-bit tuple
    `(provenance_ok, sufficiency_ok, scope_ok) ∈ {0, 1}^3` as 8 mutually exclusive
-   single-token gate states (`A=000` through `H=111`) directly after `<|gate|>\n`
-   with **zero** ChatML or assistant tokens. One forward pass yields:
+   single-token gate states (`A=000` through `H=111`) directly after `<|gate|>`
+   (no trailing newline) with **zero** ChatML or assistant tokens. One forward pass yields:
    - Exact joint acceptance probability `P(accept) = P(1, 1, 1)` capturing correlations
      (for example, out-of-scope hallucinations that also fabricate literals),
    - Exact calibrated marginal probabilities `[P(provenance_ok), P(sufficiency_ok), P(scope_ok)]`

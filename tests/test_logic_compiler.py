@@ -108,6 +108,15 @@ def test_compile_logic_corpus_ssa_sexpr_parity_and_zero_identity(
         assert len(conv.decision_target) == 8
         assert "<|im_start|>" not in conv.text
 
+    # Verify all 8 Waymark-Seed gate states (A..H) appear across the dataset.
+    gate_labels = {
+        json.loads(line)["target"]
+        for line in (out_dir / "waymark_gate.train.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    }
+    assert gate_labels == set("ABCDEFGH")
+
     # Verify strict train/validation split isolation across all 3 pairs.
     for prefix in ("corpus_ssa", "corpus_sexpr", "waymark_gate"):
         train_lines = set(

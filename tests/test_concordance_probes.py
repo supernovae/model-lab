@@ -2,13 +2,82 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
-from klab.ir import IrFormat, render_canonical_egress
+import pytest
+import torch
+from tokenizers import Tokenizer
+from tokenizers.decoders import ByteLevel as ByteLevelDecoder
+from tokenizers.models import BPE
+from tokenizers.pre_tokenizers import ByteLevel
+from tokenizers.trainers import BpeTrainer
+
+from klab.chat_template import resolve as resolve_chat_template
+from klab.config.models import AttentionConfig, ModelConfig, RuntimeConfig
+from klab.corpus.logic_compiler import compile_logic_corpus
+from klab.ir import (
+    Calc,
+    HaltClarify,
+    IrFormat,
+    OutOfScope,
+    check_zero_identity_lexicon,
+    render_canonical_egress,
+)
+from klab.model.transformer import DenseLM
 from klab.probes.concordance import (
+    _greedy_generate,
     build_concordance_items,
     evaluate_concordance_ir,
+    evaluate_waymark_gate,
 )
+
+
+def _tiny_transducer_tokenizer() -> Tokenizer:
+    tpl = resolve_chat_template("waymark_gate_v1")
+    tok = Tokenizer(BPE(unk_token="<unk>"))
+    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)
+    tok.decoder = ByteLevelDecoder()
+    trainer = BpeTrainer(
+        vocab_size=320,
+        min_frequency=1,
+        initial_alphabet=ByteLevel.alphabet(),
+        special_tokens=[
+            "<pad>",
+            "<unk>",
+            "<bos>",
+            "<eos>",
+            "<|im_start|>",
+            *tpl.special_tokens,
+        ],
+    )
+    tok.train_from_iterator(
+        [
+            'OUT_OF_SCOPE("weather_forecast") ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
+            "Result (thermal_telemetry): r0 = 12.5.",
+        ],
+        trainer=trainer,
+    )
+    return tok
+
+
+class _ScriptedTokenModel(torch.nn.Module):
+    """Deterministic stub emitting a scripted sequence of token IDs without <eos>."""
+
+    def __init__(self, vocab_size: int, emit_ids: list[int]) -> None:
+        super().__init__()
+        self.config = SimpleNamespace(memory="none")
+        self.vocab_size = vocab_size
+        self.emit_ids = list(emit_ids)
+        self.calls = 0
+
+    def forward(self, input_ids: torch.Tensor, **_kwargs) -> torch.Tensor:
+        bsz, seq_len = input_ids.shape
+        logits = torch.full((bsz, seq_len, self.vocab_size), -10.0)
+        token = self.emit_ids[min(self.calls, len(self.emit_ids) - 1)]
+        self.calls += 1
+        logits[:, -1, token] = 10.0
+        return logits
 
 
 def test_concordance_items_counterfactual_reseed_changes_gold_traces() -> None:
@@ -30,6 +99,142 @@ def test_concordance_items_counterfactual_reseed_changes_gold_traces() -> None:
         # Context-wiped egress prompt must never contain the raw prompt or sentinel.
         assert item.leak_sentinel not in item.egress_prompt
         assert "<|ingress|>" not in item.egress_prompt
+
+    # Verify splits cover multiple Calc funcs and reserved held-out abstention symbols/concepts.
+    heldout_funcs = {
+        op.func for it in items_a for op in it.gold_program.ops if isinstance(op, Calc)
+    }
+    assert len(heldout_funcs) >= 3
+    dev_oos = {
+        op.unknown_concept
+        for it in build_concordance_items("dev")
+        for op in it.gold_program.ops
+        if isinstance(op, OutOfScope)
+    }
+    heldout_oos = {
+        op.unknown_concept
+        for it in items_a
+        for op in it.gold_program.ops
+        if isinstance(op, OutOfScope)
+    }
+    assert dev_oos and heldout_oos and heldout_oos != dev_oos
+    heldout_missing = {
+        sym
+        for it in items_a
+        for op in it.gold_program.ops
+        if isinstance(op, HaltClarify)
+        for sym in op.missing
+    }
+    assert {
+        "coolant_delta_c",
+        "breaker_margin_a",
+        "customs_duty_pct",
+        "shutter_angle_deg",
+    } == heldout_missing
+
+
+def test_greedy_generate_stops_at_end_and_preserves_special_tokens() -> None:
+    tok = _tiny_transducer_tokenizer()
+    end_id = tok.token_to_id("<|end|>")
+    im_start_id = tok.token_to_id("<|im_start|>")
+    assert end_id is not None and im_start_id is not None
+
+    # 1. Emit valid IR + <|end|> followed by trailing garbage (never emitting <eos>):
+    # _greedy_generate must stop immediately on <|end|> without consuming trailing tokens.
+    ir_ids = tok.encode(
+        'OUT_OF_SCOPE("weather_forecast")', add_special_tokens=False
+    ).ids
+    garbage_ids = tok.encode("TRAILING_GARBAGE", add_special_tokens=False).ids
+    model_ir = _ScriptedTokenModel(
+        tok.get_vocab_size(), [*ir_ids, end_id, *garbage_ids]
+    )
+    loaded_ir = SimpleNamespace(
+        model=model_ir,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        config=SimpleNamespace(model=SimpleNamespace(max_seq_len=128)),
+    )
+    out_ir = _greedy_generate(loaded_ir, "<|ir|>\n", max_new_tokens=64)
+    assert out_ir == 'OUT_OF_SCOPE("weather_forecast")'
+    assert model_ir.calls == len(ir_ids) + 1
+
+    # 2. Emit <|im_start|> in [EGRESS]: skip_special_tokens=False must preserve it
+    # so the Zero-Identity Lexicon Filter catches the violation.
+    body_ids = tok.encode("Result: 12.5.", add_special_tokens=False).ids
+    model_eg = _ScriptedTokenModel(
+        tok.get_vocab_size(), [im_start_id, *body_ids, end_id]
+    )
+    loaded_eg = SimpleNamespace(
+        model=model_eg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        config=SimpleNamespace(model=SimpleNamespace(max_seq_len=128)),
+    )
+    out_eg = _greedy_generate(loaded_eg, "<|egress|>\n", max_new_tokens=64)
+    assert "<|im_start|>" in out_eg
+    assert check_zero_identity_lexicon(out_eg) != ()
+
+
+def test_evaluate_waymark_gate_batched_parity_and_byte_memory(tmp_path: Path) -> None:
+    tok = _tiny_transducer_tokenizer()
+    corpus_dir = tmp_path / "corpus"
+    compile_logic_corpus(corpus_dir, skeletons=32, seed=7)
+    gate_path = corpus_dir / "waymark_gate.validation.jsonl"
+
+    vocab = tok.get_vocab_size()
+    # 1. Standard dense model: batched (batch_size=4) must match batch_size=1 exactly.
+    dense_cfg = ModelConfig(
+        vocab_size=vocab,
+        hidden_dim=32,
+        num_layers=1,
+        num_heads=2,
+        ffn_dim=64,
+        max_seq_len=256,
+    )
+    torch.manual_seed(0)
+    dense_model = DenseLM(dense_cfg, AttentionConfig()).eval()
+    loaded_dense = SimpleNamespace(
+        model=dense_model,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        config=SimpleNamespace(
+            model=dense_cfg,
+            runtime=RuntimeConfig(engine="pytorch", backend="cpu", precision="fp32"),
+        ),
+    )
+    serial = evaluate_waymark_gate(loaded_dense, gate_path, batch_size=1)
+    batched = evaluate_waymark_gate(loaded_dense, gate_path, batch_size=4)
+    assert batched["joint_accuracy"] == serial["joint_accuracy"]
+    assert batched["joint_nll"] == pytest.approx(serial["joint_nll"], abs=1e-5)
+    assert batched["joint_brier"] == pytest.approx(serial["joint_brier"], abs=1e-5)
+
+    # 2. Byte-addressed memory checkpoint must succeed cleanly without crashing.
+    byte_cfg = ModelConfig(
+        vocab_size=vocab,
+        hidden_dim=32,
+        num_layers=1,
+        num_heads=2,
+        ffn_dim=64,
+        max_seq_len=256,
+        memory="byte",
+        memory_table_size=128,
+        memory_ngram_size=3,
+        memory_dim=16,
+    )
+    torch.manual_seed(0)
+    byte_model = DenseLM(byte_cfg, AttentionConfig()).eval()
+    loaded_byte = SimpleNamespace(
+        model=byte_model,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        config=SimpleNamespace(
+            model=byte_cfg,
+            runtime=RuntimeConfig(engine="pytorch", backend="cpu", precision="fp32"),
+        ),
+    )
+    byte_res = evaluate_waymark_gate(loaded_byte, gate_path, batch_size=4)
+    assert byte_res["items"] == serial["items"]
+    assert 0.0 <= byte_res["joint_accuracy"] <= 1.0
 
 
 def test_evaluate_concordance_ir_scores_oracle_and_rejects_broken_ir(

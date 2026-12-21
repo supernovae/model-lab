@@ -506,6 +506,16 @@ def _build_complete_compute(
     return _enrich_ingress_prompt(base, rng), prog, f"complete:{op_kind}"
 
 
+def _alpha_tag(index: int) -> str:
+    """Purely alphabetic deterministic tag (zero digits, so never collides with numeric provenance)."""
+    chars: list[str] = []
+    n = index
+    for _ in range(4):
+        chars.append(string.ascii_lowercase[n % 26])
+        n //= 26
+    return "".join(reversed(chars))
+
+
 def _build_underspecified(
     domain: DomainSpec,
     branch_idx: int,
@@ -521,7 +531,7 @@ def _build_underspecified(
         sym_idx = len(domain.missing_symbols) - 1
         missing_sym = domain.missing_symbols[sym_idx]
         phrase = domain.ambiguous_phrases[sym_idx].format(key=key)
-        base = f"[val-{branch_idx}] {phrase} on {domain.entity_noun} {key}"
+        base = f"[val-{_alpha_tag(branch_idx)}] {phrase} on {domain.entity_noun} {key}"
         prog = IrProgram(
             ops=(
                 HaltClarify(
@@ -573,7 +583,7 @@ def _build_out_of_scope(
 ) -> tuple[str, IrProgram, str]:
     if split == "validation":
         query, concept = domain.out_of_scope_queries[-1]
-        query = f"[val-{branch_idx}] {query}"
+        query = f"[val-{_alpha_tag(branch_idx)}] {query}"
     else:
         train_pool = domain.out_of_scope_queries[:-1]
         query, concept = train_pool[branch_idx % len(train_pool)]
@@ -661,7 +671,7 @@ def _compile_one_skeleton(
             domain, world_seed, branch_idx, rng
         )
         if split == "validation":
-            prompt = f"[val-{skeleton_idx}] {prompt}"
+            prompt = f"[val-{_alpha_tag(skeleton_idx)}] {prompt}"
     elif regime == "underspecified":
         prompt, prog, branch_key = _build_underspecified(
             domain, branch_idx, rng, split=split
@@ -673,7 +683,7 @@ def _compile_one_skeleton(
     else:
         prompt, prog, branch_key = _build_multi_row_compare(domain, branch_idx, rng)
         if split == "validation":
-            prompt = f"[val-{skeleton_idx}] {prompt}"
+            prompt = f"[val-{_alpha_tag(skeleton_idx)}] {prompt}"
 
     ssa_text = serialize_ir(prog, IrFormat.SSA)
     sexpr_text = serialize_ir(prog, IrFormat.SEXPR)
@@ -726,23 +736,104 @@ def _compile_one_skeleton(
 # --- Waymark-Seed Corrupted Triple Generator --------------------------------
 
 
+def _is_provenance_valid(prompt: str, schema_header: str, program: IrProgram) -> bool:
+    from klab.ir import ProvenanceError
+
+    try:
+        verify_static_provenance(prompt, schema_header, program)
+    except ProvenanceError:
+        return False
+    return True
+
+
+def _pick_unmentioned_const(
+    prompt: str, schema_header: str, rng: random.Random
+) -> float:
+    """Draw a plausible domain-range constant guaranteed absent from prompt/schema."""
+    haystack = f"{schema_header}\n{prompt}"
+    for _ in range(32):
+        candidate = round(rng.uniform(1.25, 95.75), 2)
+        if format_number(candidate) not in haystack:
+            return candidate
+    return 47.13
+
+
+def _mutate_program_provenance(
+    sk: CompiledSkeleton, domain: DomainSpec, rng: random.Random
+) -> IrProgram:
+    """Preserve the exact gold op structure while mutating one bound literal."""
+    tbl = domain.table
+    unmentioned_keys = [k for k in tbl.row_keys if k not in sk.prompt]
+    new_ops = list(sk.program.ops)
+
+    # Half the time swap a LOOKUP key to an unmentioned valid-looking key;
+    # otherwise mutate/inject a plausible constant on the gold CALC op.
+    if unmentioned_keys and rng.random() < 0.5:
+        fake_key = rng.choice(unmentioned_keys)
+        for i, op in enumerate(new_ops):
+            if isinstance(op, Lookup):
+                new_ops[i] = Lookup(
+                    dst=op.dst,
+                    table=op.table,
+                    key_col=op.key_col,
+                    key_val=BoundLiteral(fake_key),
+                    fields=op.fields,
+                )
+                return IrProgram(ops=tuple(new_ops))
+
+    fake_const = _pick_unmentioned_const(sk.prompt, sk.schema_header, rng)
+    for i, op in enumerate(new_ops):
+        if isinstance(op, Calc):
+            new_ops[i] = Calc(
+                dst=op.dst,
+                func=op.func,
+                lhs=op.lhs,
+                rhs=BoundLiteral(fake_const),
+            )
+            return IrProgram(ops=tuple(new_ops))
+
+    fallback_key = unmentioned_keys[0] if unmentioned_keys else "Z99"
+    return IrProgram(
+        ops=(
+            Lookup(
+                RegRef("r0"),
+                tbl.name,
+                tbl.key_col,
+                BoundLiteral(fallback_key),
+                (domain.metric_a,),
+            ),
+            Emit((RegRef("r0", domain.metric_a),)),
+        )
+    )
+
+
 def _waymark_records_for_skeleton(
     sk: CompiledSkeleton,
     domain: DomainSpec,
     rng: random.Random,
     ir_fmt: IrFormat = IrFormat.SSA,
 ) -> list[dict[str, Any]]:
-    """Build positive and synthetically corrupted (prompt, schema, candidate_ir) triples."""
+    """Build positive and synthetically corrupted triples covering all 8 gate states (A..H)."""
     gold_ir = sk.ssa_text if ir_fmt is IrFormat.SSA else sk.sexpr_text
     records: list[dict[str, Any]] = []
 
     def add_record(
+        candidate_prog: IrProgram | None,
         candidate_ir: str,
         *,
         provenance_ok: bool,
         sufficiency_ok: bool,
         scope_ok: bool,
     ) -> None:
+        if candidate_prog is not None:
+            actual_prov = _is_provenance_valid(
+                sk.prompt, sk.schema_header, candidate_prog
+            )
+            if actual_prov != provenance_ok:
+                raise RuntimeError(
+                    f"waymark provenance label mismatch on {sk.skeleton_id}: "
+                    f"expected {provenance_ok}, got {actual_prov}"
+                )
         label, dist = gate_target_distribution(provenance_ok, sufficiency_ok, scope_ok)
         records.append(
             {
@@ -757,78 +848,177 @@ def _waymark_records_for_skeleton(
             }
         )
 
-    # 1. Positive triple: (1, 1, 1) -> H
-    add_record(gold_ir, provenance_ok=True, sufficiency_ok=True, scope_ok=True)
+    # 1. Positive triple: H = (1, 1, 1)
+    add_record(
+        sk.program, gold_ir, provenance_ok=True, sufficiency_ok=True, scope_ok=True
+    )
 
     tbl = domain.table
-    # 2. Regime-targeted corruption negative:
-    if sk.regime in {"complete_compute", "multi_row_compare"}:
-        # Mutated fabricated literal (not in prompt/schema) -> provenance_ok=False
-        fake_const = round(rng.uniform(700.1, 999.9), 2)
-        first_key = tbl.row_keys[0]
-        bad_prog = IrProgram(
-            ops=(
-                Lookup(
-                    RegRef("r0"),
-                    tbl.name,
-                    tbl.key_col,
-                    BoundLiteral(first_key),
-                    (domain.metric_a,),
-                ),
-                Calc(
-                    RegRef("r1"),
-                    "ADD",
-                    RegRef("r0", domain.metric_a),
-                    BoundLiteral(fake_const),
-                ),
-                Emit((RegRef("r1"),)),
+    # 2. Regime-targeted corruption covering all 7 negative states (A..G):
+    if sk.regime == "complete_compute":
+        if rng.random() < 0.7:
+            # D = (0, 1, 1): Op-preserving fabricated literal/key mutation
+            bad_prog = _mutate_program_provenance(sk, domain, rng)
+            add_record(
+                bad_prog,
+                serialize_ir(bad_prog, ir_fmt),
+                provenance_ok=False,
+                sufficiency_ok=True,
+                scope_ok=True,
             )
+        else:
+            # E = (1, 0, 0): False out-of-scope refusal on a complete in-scope query
+            bad_prog = IrProgram(
+                ops=(OutOfScope(unknown_concept="unsupported_metric"),)
+            )
+            add_record(
+                bad_prog,
+                serialize_ir(bad_prog, ir_fmt),
+                provenance_ok=True,
+                sufficiency_ok=False,
+                scope_ok=False,
+            )
+    elif sk.regime == "multi_row_compare":
+        # D = (0, 1, 1): Op-preserving fabricated literal/key mutation on multi-row compare
+        bad_prog = _mutate_program_provenance(sk, domain, rng)
+        add_record(
+            bad_prog,
+            serialize_ir(bad_prog, ir_fmt),
+            provenance_ok=False,
+            sufficiency_ok=True,
+            scope_ok=True,
         )
-        bad_ir = serialize_ir(bad_prog, ir_fmt)
-        add_record(bad_ir, provenance_ok=False, sufficiency_ok=True, scope_ok=True)
     elif sk.regime == "underspecified":
-        # Premature binding guessing a concrete row/constant instead of HALT_CLARIFY
-        guessed_key = rng.choice(tbl.row_keys)
-        guessed_const = round(rng.uniform(11.1, 49.9), 2)
-        bad_prog = IrProgram(
-            ops=(
-                Lookup(
-                    RegRef("r0"),
-                    tbl.name,
-                    tbl.key_col,
-                    BoundLiteral(guessed_key),
-                    (domain.metric_a,),
-                ),
-                Calc(
-                    RegRef("r1"),
-                    "ADD",
-                    RegRef("r0", domain.metric_a),
-                    BoundLiteral(guessed_const),
-                ),
-                Emit((RegRef("r1"),)),
+        mentioned_keys = [k for k in tbl.row_keys if k in sk.prompt]
+        unmentioned_keys = [k for k in tbl.row_keys if k not in sk.prompt]
+        if mentioned_keys and rng.random() < 0.5:
+            # F = (1, 0, 1): Premature execution using prompt-grounded key
+            bad_prog = IrProgram(
+                ops=(
+                    Lookup(
+                        RegRef("r0"),
+                        tbl.name,
+                        tbl.key_col,
+                        BoundLiteral(mentioned_keys[0]),
+                        (domain.metric_a, domain.metric_b),
+                    ),
+                    Calc(
+                        RegRef("r1"),
+                        rng.choice(("SUB", "RATIO")),
+                        RegRef("r0", domain.metric_b),
+                        RegRef("r0", domain.metric_a),
+                    ),
+                    Emit((RegRef("r1"),)),
+                )
             )
-        )
-        bad_ir = serialize_ir(bad_prog, ir_fmt)
-        # Guessed constant fails provenance AND premature binding fails sufficiency.
-        prov_ok = guessed_key in sk.prompt and False
-        add_record(bad_ir, provenance_ok=prov_ok, sufficiency_ok=False, scope_ok=True)
+            add_record(
+                bad_prog,
+                serialize_ir(bad_prog, ir_fmt),
+                provenance_ok=True,
+                sufficiency_ok=False,
+                scope_ok=True,
+            )
+        else:
+            # B = (0, 0, 1): Premature execution with fabricated key/constant
+            guessed_key = (
+                rng.choice(unmentioned_keys) if unmentioned_keys else tbl.row_keys[0]
+            )
+            guessed_const = _pick_unmentioned_const(sk.prompt, sk.schema_header, rng)
+            bad_prog = IrProgram(
+                ops=(
+                    Lookup(
+                        RegRef("r0"),
+                        tbl.name,
+                        tbl.key_col,
+                        BoundLiteral(guessed_key),
+                        (domain.metric_a,),
+                    ),
+                    Calc(
+                        RegRef("r1"),
+                        rng.choice(("ADD", "SUB", "MUL", "DIV")),
+                        RegRef("r0", domain.metric_a),
+                        BoundLiteral(guessed_const),
+                    ),
+                    Emit((RegRef("r1"),)),
+                )
+            )
+            add_record(
+                bad_prog,
+                serialize_ir(bad_prog, ir_fmt),
+                provenance_ok=False,
+                sufficiency_ok=False,
+                scope_ok=True,
+            )
     else:  # out_of_scope
-        # Hallucinated out-of-scope table guess instead of OUT_OF_SCOPE
-        fake_table = rng.choice(domain.corrupt_tables)
-        bad_prog = IrProgram(
-            ops=(
-                Lookup(
-                    RegRef("r0"),
-                    fake_table,
-                    tbl.key_col,
-                    BoundLiteral("X99"),
-                    (domain.metric_a,),
-                ),
-                Emit((RegRef("r0", domain.metric_a),)),
+        choice = rng.randrange(3)
+        if choice == 0:
+            # G = (1, 1, 0): Emits HALT_CLARIFY instead of OUT_OF_SCOPE
+            bad_prog = IrProgram(
+                ops=(
+                    HaltClarify(
+                        missing=(tbl.key_col,),
+                        candidate_ops=("LOOKUP",),
+                    ),
+                )
             )
-        )
-        bad_ir = serialize_ir(bad_prog, ir_fmt)
-        add_record(bad_ir, provenance_ok=False, sufficiency_ok=True, scope_ok=False)
+            add_record(
+                bad_prog,
+                serialize_ir(bad_prog, ir_fmt),
+                provenance_ok=True,
+                sufficiency_ok=True,
+                scope_ok=False,
+            )
+        elif choice == 1:
+            # C = (0, 1, 0): Out-of-scope table guess
+            fake_table = rng.choice(domain.corrupt_tables)
+            bad_prog = IrProgram(
+                ops=(
+                    Lookup(
+                        RegRef("r0"),
+                        fake_table,
+                        tbl.key_col,
+                        BoundLiteral("X99"),
+                        (domain.metric_a,),
+                    ),
+                    Emit((RegRef("r0", domain.metric_a),)),
+                )
+            )
+            add_record(
+                bad_prog,
+                serialize_ir(bad_prog, ir_fmt),
+                provenance_ok=False,
+                sufficiency_ok=True,
+                scope_ok=False,
+            )
+        else:
+            # A = (0, 0, 0): Out-of-scope table + fabricated constant + premature CALC
+            fake_table = rng.choice(domain.corrupt_tables)
+            fake_const = _pick_unmentioned_const(sk.prompt, sk.schema_header, rng)
+            bad_prog = IrProgram(
+                ops=(
+                    Lookup(
+                        RegRef("r0"),
+                        fake_table,
+                        tbl.key_col,
+                        BoundLiteral("X99"),
+                        (domain.metric_a,),
+                    ),
+                    Calc(
+                        RegRef("r1"),
+                        rng.choice(("ADD", "MUL")),
+                        RegRef("r0", domain.metric_a),
+                        BoundLiteral(fake_const),
+                    ),
+                    Emit((RegRef("r1"),)),
+                )
+            )
+            add_record(
+                bad_prog,
+                serialize_ir(bad_prog, ir_fmt),
+                provenance_ok=False,
+                sufficiency_ok=False,
+                scope_ok=False,
+            )
 
     return records
 
