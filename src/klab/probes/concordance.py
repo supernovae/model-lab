@@ -142,7 +142,7 @@ def build_concordance_items(
 
         if regime == "complete_compute":
             prompt, prog, _ = _build_complete_compute(
-                domain, world_seed, branch_idx, rng
+                domain, world_seed, branch_idx, rng, split=compiler_split
             )
         elif regime == "underspecified":
             prompt, prog, _ = _build_underspecified(
@@ -153,7 +153,9 @@ def build_concordance_items(
                 domain, branch_idx, rng, split=compiler_split
             )
         else:
-            prompt, prog, _ = _build_multi_row_compare(domain, branch_idx, rng)
+            prompt, prog, _ = _build_multi_row_compare(
+                domain, branch_idx, rng, split=compiler_split
+            )
 
         sentinel = _LEAK_SENTINELS[idx % len(_LEAK_SENTINELS)]
         noisy_prompt = f"[{sentinel}] {prompt}"

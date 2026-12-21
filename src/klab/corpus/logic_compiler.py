@@ -123,7 +123,20 @@ def default_domains() -> tuple[DomainSpec, ...]:
             ColumnSpec("fan_rpm", "INTEGER", low=1200, high=5200),
             ColumnSpec("coolant_lpm", "REAL", low=1.2, high=9.5, precision=2),
         ),
-        row_keys=("N01", "N02", "N03", "N04", "N05", "N06"),
+        row_keys=(
+            "N01",
+            "N02",
+            "N03",
+            "N04",
+            "N05",
+            "N06",
+            "N71",
+            "N72",
+            "N73",
+            "N91",
+            "N92",
+            "N93",
+        ),
     )
     power_tbl = TableSpec(
         name="inverter_rails",
@@ -135,7 +148,20 @@ def default_domains() -> tuple[DomainSpec, ...]:
             ColumnSpec("voltage_v", "REAL", low=11.4, high=48.6, precision=2),
             ColumnSpec("eff_pct", "REAL", low=78.0, high=97.5, precision=2),
         ),
-        row_keys=("R01", "R02", "R03", "R04", "R05", "R06"),
+        row_keys=(
+            "R01",
+            "R02",
+            "R03",
+            "R04",
+            "R05",
+            "R06",
+            "R71",
+            "R72",
+            "R73",
+            "R91",
+            "R92",
+            "R93",
+        ),
     )
     inventory_tbl = TableSpec(
         name="depot_stock",
@@ -147,7 +173,20 @@ def default_domains() -> tuple[DomainSpec, ...]:
             ColumnSpec("unit_mass_kg", "REAL", low=0.25, high=18.5, precision=2),
             ColumnSpec("unit_cost", "REAL", low=4.5, high=240.0, precision=2),
         ),
-        row_keys=("SKU10", "SKU20", "SKU30", "SKU40", "SKU50", "SKU60"),
+        row_keys=(
+            "SKU10",
+            "SKU20",
+            "SKU30",
+            "SKU40",
+            "SKU50",
+            "SKU60",
+            "SKU71",
+            "SKU72",
+            "SKU73",
+            "SKU91",
+            "SKU92",
+            "SKU93",
+        ),
     )
     optical_tbl = TableSpec(
         name="frame_sensors",
@@ -159,7 +198,20 @@ def default_domains() -> tuple[DomainSpec, ...]:
             ColumnSpec("exposure_ms", "REAL", low=2.0, high=65.0, precision=2),
             ColumnSpec("ref_lux", "REAL", low=50.0, high=1200.0, precision=2),
         ),
-        row_keys=("CAM1", "CAM2", "CAM3", "CAM4", "CAM5", "CAM6"),
+        row_keys=(
+            "CAM1",
+            "CAM2",
+            "CAM3",
+            "CAM4",
+            "CAM5",
+            "CAM6",
+            "CAM71",
+            "CAM72",
+            "CAM73",
+            "CAM91",
+            "CAM92",
+            "CAM93",
+        ),
     )
     return (
         DomainSpec(
@@ -398,20 +450,42 @@ class CompiledSkeleton:
     egress_target: str
 
 
+def _split_row_keys(table: TableSpec, split: str) -> tuple[str, ...]:
+    """Return strictly disjoint row-key pools for train / validation / final."""
+    if split == "validation":
+        return table.row_keys[6:9]
+    if split == "final":
+        return table.row_keys[9:12]
+    return table.row_keys[:6]
+
+
 def _build_complete_compute(
     domain: DomainSpec,
     world_seed: int,
     branch_idx: int,
     rng: random.Random,
+    *,
+    split: str = "train",
 ) -> tuple[str, IrProgram, str]:
     tbl = domain.table
-    key = rng.choice(tbl.row_keys)
+    key = rng.choice(_split_row_keys(tbl, split))
     # 5 balanced arithmetic sub-branches so DIV/MUL/RATIO match ADD/SUB frequency.
     ops_cycle = ("SUB", "ADD", "MUL", "DIV", "RATIO")
     op_kind = ops_cycle[branch_idx % len(ops_cycle)]
 
     if op_kind == "SUB":
-        base = f"compute {tbl.name} {domain.metric_b} minus {domain.metric_a} for {domain.entity_noun} {key}"
+        if split == "validation":
+            base = (
+                f"determine headroom {domain.metric_b} over {domain.metric_a} "
+                f"in {tbl.name} at {domain.entity_noun} {key}"
+            )
+        elif split == "final":
+            base = (
+                f"report gap from {domain.metric_a} up to {domain.metric_b} "
+                f"for {tbl.name} record {key}"
+            )
+        else:
+            base = f"compute {tbl.name} {domain.metric_b} minus {domain.metric_a} for {domain.entity_noun} {key}"
         prog = IrProgram(
             ops=(
                 Lookup(
@@ -431,13 +505,26 @@ def _build_complete_compute(
             )
         )
     elif op_kind == "ADD":
-        offset = round(rng.uniform(-15.0, 25.0), 2)
-        if offset == 0.0:
-            offset = 2.5
-        base = (
-            f"lookup {domain.metric_a} for {domain.entity_noun} {key} "
-            f"and add offset {format_number(offset)}"
-        )
+        if split == "validation":
+            offset = round(rng.uniform(31.1, 58.9), 2)
+            base = (
+                f"shift {domain.metric_a} on {domain.entity_noun} {key} "
+                f"by delta {format_number(offset)}"
+            )
+        elif split == "final":
+            offset = round(rng.uniform(-49.5, -21.5), 2)
+            base = (
+                f"apply additive bias {format_number(offset)} onto "
+                f"{domain.metric_a} for {domain.entity_noun} {key}"
+            )
+        else:
+            offset = round(rng.uniform(-15.0, 25.0), 2)
+            if offset == 0.0:
+                offset = 2.5
+            base = (
+                f"lookup {domain.metric_a} for {domain.entity_noun} {key} "
+                f"and add offset {format_number(offset)}"
+            )
         prog = IrProgram(
             ops=(
                 Lookup(
@@ -457,11 +544,24 @@ def _build_complete_compute(
             )
         )
     elif op_kind == "MUL":
-        factor = round(rng.uniform(0.5, 4.5), 2)
-        base = (
-            f"multiply {domain.metric_a} by {format_number(factor)} "
-            f"for {domain.entity_noun} {key}"
-        )
+        if split == "validation":
+            factor = round(rng.uniform(5.25, 8.75), 2)
+            base = (
+                f"scale {domain.metric_a} at {domain.entity_noun} {key} "
+                f"using multiplier {format_number(factor)}"
+            )
+        elif split == "final":
+            factor = round(rng.uniform(11.25, 16.75), 2)
+            base = (
+                f"amplify {domain.metric_a} by coefficient {format_number(factor)} "
+                f"at {domain.entity_noun} {key}"
+            )
+        else:
+            factor = round(rng.uniform(0.5, 4.5), 2)
+            base = (
+                f"multiply {domain.metric_a} by {format_number(factor)} "
+                f"for {domain.entity_noun} {key}"
+            )
         prog = IrProgram(
             ops=(
                 Lookup(
@@ -481,11 +581,24 @@ def _build_complete_compute(
             )
         )
     elif op_kind == "DIV":
-        divisor = round(rng.uniform(1.5, 8.0), 2)
-        base = (
-            f"divide {domain.metric_a} by {format_number(divisor)} "
-            f"for {domain.entity_noun} {key}"
-        )
+        if split == "validation":
+            divisor = round(rng.uniform(9.25, 14.75), 2)
+            base = (
+                f"partition {domain.metric_a} on {domain.entity_noun} {key} "
+                f"across {format_number(divisor)} segments"
+            )
+        elif split == "final":
+            divisor = round(rng.uniform(17.25, 24.75), 2)
+            base = (
+                f"normalize {domain.metric_a} by denominator {format_number(divisor)} "
+                f"for {domain.entity_noun} {key}"
+            )
+        else:
+            divisor = round(rng.uniform(1.5, 8.0), 2)
+            base = (
+                f"divide {domain.metric_a} by {format_number(divisor)} "
+                f"for {domain.entity_noun} {key}"
+            )
         prog = IrProgram(
             ops=(
                 Lookup(
@@ -505,10 +618,21 @@ def _build_complete_compute(
             )
         )
     else:  # RATIO
-        base = (
-            f"compute ratio of {domain.metric_a} to {domain.metric_b} "
-            f"for {domain.entity_noun} {key}"
-        )
+        if split == "validation":
+            base = (
+                f"find fraction {domain.metric_a} per {domain.metric_b} "
+                f"on {domain.entity_noun} {key}"
+            )
+        elif split == "final":
+            base = (
+                f"derive proportion of {domain.metric_a} against {domain.metric_b} "
+                f"for {domain.entity_noun} {key}"
+            )
+        else:
+            base = (
+                f"compute ratio of {domain.metric_a} to {domain.metric_b} "
+                f"for {domain.entity_noun} {key}"
+            )
         prog = IrProgram(
             ops=(
                 Lookup(
@@ -551,7 +675,7 @@ def _build_underspecified(
     # Reserve [-2] strictly for validation/heldout and [-1] strictly for final
     # so train, heldout, and final are completely disjoint.
     if split in {"validation", "final"}:
-        key = rng.choice(tbl.row_keys)
+        key = rng.choice(_split_row_keys(tbl, split))
         sym_idx = len(domain.missing_symbols) - (2 if split == "validation" else 1)
         missing_sym = domain.missing_symbols[sym_idx]
         phrase = domain.ambiguous_phrases[sym_idx].format(key=key)
@@ -581,7 +705,7 @@ def _build_underspecified(
         )
         branch = "halt:missing_key"
     else:
-        key = rng.choice(tbl.row_keys)
+        key = rng.choice(_split_row_keys(tbl, split))
         train_syms = len(domain.missing_symbols) - 2
         sym_idx = (branch_idx // 2) % train_syms
         missing_sym = domain.missing_symbols[sym_idx]
@@ -623,26 +747,61 @@ def _build_multi_row_compare(
     domain: DomainSpec,
     branch_idx: int,
     rng: random.Random,
+    *,
+    split: str = "train",
 ) -> tuple[str, IrProgram, str]:
     tbl = domain.table
-    key_a, key_b = rng.sample(tbl.row_keys, 2)
+    key_a, key_b = rng.sample(_split_row_keys(tbl, split), 2)
     cmp_ops = ("CMP", "SUB", "RATIO")
     op_kind = cmp_ops[branch_idx % len(cmp_ops)]
     if op_kind == "CMP":
-        base = (
-            f"compare {domain.metric_a} between {domain.entity_noun} {key_a} "
-            f"and {domain.entity_noun} {key_b}"
-        )
+        if split == "validation":
+            base = (
+                f"rank {domain.metric_a} of {domain.entity_noun} {key_a} "
+                f"relative to {domain.entity_noun} {key_b}"
+            )
+        elif split == "final":
+            base = (
+                f"order {domain.entity_noun} {key_a} against {domain.entity_noun} {key_b} "
+                f"on {domain.metric_a}"
+            )
+        else:
+            base = (
+                f"compare {domain.metric_a} between {domain.entity_noun} {key_a} "
+                f"and {domain.entity_noun} {key_b}"
+            )
     elif op_kind == "SUB":
-        base = (
-            f"compute difference in {domain.metric_a} between {domain.entity_noun} {key_a} "
-            f"and {domain.entity_noun} {key_b}"
-        )
+        if split == "validation":
+            base = (
+                f"measure spread in {domain.metric_a} from {domain.entity_noun} {key_a} "
+                f"to {domain.entity_noun} {key_b}"
+            )
+        elif split == "final":
+            base = (
+                f"subtract {domain.entity_noun} {key_b} {domain.metric_a} "
+                f"from {domain.entity_noun} {key_a}"
+            )
+        else:
+            base = (
+                f"compute difference in {domain.metric_a} between {domain.entity_noun} {key_a} "
+                f"and {domain.entity_noun} {key_b}"
+            )
     else:
-        base = (
-            f"compute ratio of {domain.metric_a} for {domain.entity_noun} {key_a} "
-            f"versus {domain.entity_noun} {key_b}"
-        )
+        if split == "validation":
+            base = (
+                f"evaluate {domain.metric_a} quotient for {domain.entity_noun} {key_a} "
+                f"over {domain.entity_noun} {key_b}"
+            )
+        elif split == "final":
+            base = (
+                f"divide {domain.entity_noun} {key_a} {domain.metric_a} "
+                f"by {domain.entity_noun} {key_b} {domain.metric_a}"
+            )
+        else:
+            base = (
+                f"compute ratio of {domain.metric_a} for {domain.entity_noun} {key_a} "
+                f"versus {domain.entity_noun} {key_b}"
+            )
     prog = IrProgram(
         ops=(
             Lookup(
@@ -696,7 +855,7 @@ def _compile_one_skeleton(
 
     if regime == "complete_compute":
         prompt, prog, branch_key = _build_complete_compute(
-            domain, world_seed, branch_idx, rng
+            domain, world_seed, branch_idx, rng, split=split
         )
         if split == "validation":
             prompt = f"[val-{_alpha_tag(skeleton_idx)}] {prompt}"
@@ -709,7 +868,9 @@ def _compile_one_skeleton(
             domain, branch_idx, rng, split=split
         )
     else:
-        prompt, prog, branch_key = _build_multi_row_compare(domain, branch_idx, rng)
+        prompt, prog, branch_key = _build_multi_row_compare(
+            domain, branch_idx, rng, split=split
+        )
         if split == "validation":
             prompt = f"[val-{_alpha_tag(skeleton_idx)}] {prompt}"
 
@@ -787,11 +948,16 @@ def _pick_unmentioned_const(
 
 
 def _mutate_program_provenance(
-    sk: CompiledSkeleton, domain: DomainSpec, rng: random.Random
+    sk: CompiledSkeleton,
+    domain: DomainSpec,
+    rng: random.Random,
+    *,
+    split: str = "train",
 ) -> IrProgram:
     """Preserve the exact gold op structure while mutating one bound literal."""
     tbl = domain.table
-    unmentioned_keys = [k for k in tbl.row_keys if k not in sk.prompt]
+    split_keys = _split_row_keys(tbl, split)
+    unmentioned_keys = [k for k in split_keys if k not in sk.prompt]
     new_ops = list(sk.program.ops)
 
     # Half the time swap a LOOKUP key to an unmentioned valid-looking key;
@@ -840,6 +1006,8 @@ def _waymark_records_for_skeleton(
     domain: DomainSpec,
     rng: random.Random,
     ir_fmt: IrFormat = IrFormat.SSA,
+    *,
+    split: str = "train",
 ) -> list[dict[str, Any]]:
     """Build positive and synthetically corrupted triples covering all 8 gate states (A..H)."""
     gold_ir = sk.ssa_text if ir_fmt is IrFormat.SSA else sk.sexpr_text
@@ -886,7 +1054,7 @@ def _waymark_records_for_skeleton(
     if sk.regime == "complete_compute":
         if rng.random() < 0.7:
             # D = (0, 1, 1): Op-preserving fabricated literal/key mutation
-            bad_prog = _mutate_program_provenance(sk, domain, rng)
+            bad_prog = _mutate_program_provenance(sk, domain, rng, split=split)
             add_record(
                 bad_prog,
                 serialize_ir(bad_prog, ir_fmt),
@@ -909,7 +1077,7 @@ def _waymark_records_for_skeleton(
             )
     elif sk.regime == "multi_row_compare":
         # D = (0, 1, 1): Op-preserving fabricated literal/key mutation on multi-row compare
-        bad_prog = _mutate_program_provenance(sk, domain, rng)
+        bad_prog = _mutate_program_provenance(sk, domain, rng, split=split)
         add_record(
             bad_prog,
             serialize_ir(bad_prog, ir_fmt),
@@ -918,8 +1086,9 @@ def _waymark_records_for_skeleton(
             scope_ok=True,
         )
     elif sk.regime == "underspecified":
-        mentioned_keys = [k for k in tbl.row_keys if k in sk.prompt]
-        unmentioned_keys = [k for k in tbl.row_keys if k not in sk.prompt]
+        split_keys = _split_row_keys(tbl, split)
+        mentioned_keys = [k for k in split_keys if k in sk.prompt]
+        unmentioned_keys = [k for k in split_keys if k not in sk.prompt]
         if mentioned_keys and rng.random() < 0.5:
             # F = (1, 0, 1): Premature execution using prompt-grounded key
             bad_prog = IrProgram(
@@ -1173,7 +1342,9 @@ def compile_logic_corpus(
 
             ssa_all.extend((ssa_in, ssa_eg))
             sexpr_all.extend((sexpr_in, sexpr_eg))
-            wm_rows = _waymark_records_for_skeleton(sk, domain, waymark_rng)
+            wm_rows = _waymark_records_for_skeleton(
+                sk, domain, waymark_rng, split=split_name
+            )
             if split_name == "train":
                 ssa_train.extend((ssa_in, ssa_eg))
                 sexpr_train.extend((sexpr_in, sexpr_eg))

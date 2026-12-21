@@ -160,6 +160,85 @@ def test_concordance_items_counterfactual_reseed_changes_gold_traces() -> None:
     assert heldout_abstain_progs.isdisjoint(final_abstain_progs)
 
 
+def test_heldout_and_final_concordance_zero_leakage_from_train_corpus(
+    tmp_path: Path,
+) -> None:
+    """Assert 0/16 heldout and final items match train even up to key/constant substitution."""
+    import json
+    import re
+
+    from klab.corpus.logic_compiler import _NOISE_PREFIXES, _NOISE_SUFFIXES, _TYPO_SWAPS
+
+    corpus_dir = tmp_path / "corpus"
+    compile_logic_corpus(corpus_dir, skeletons=400, seed=42)
+
+    key_re = re.compile(r"\b(?:N\d+|R\d+|SKU\d+|CAM\d+)\b")
+    num_re = re.compile(
+        r"(?<![A-Za-z0-9_])[+-]?(?:[0-9]+\.[0-9]+|[0-9]+)(?![A-Za-z0-9_])"
+    )
+
+    def normalize_body(raw_prompt: str) -> str:
+        s = re.sub(r"^\[[A-Z0-9_]+\]\s*", "", raw_prompt).strip()
+        for pref in sorted((p for p in _NOISE_PREFIXES if p), key=len, reverse=True):
+            if s.startswith(pref.strip()):
+                s = s[len(pref.strip()) :].strip()
+                break
+        for suf in sorted((x for x in _NOISE_SUFFIXES if x), key=len, reverse=True):
+            if s.endswith(suf.strip()):
+                s = s[: -len(suf.strip())].strip()
+                break
+        s = re.sub(r"^\[(val|fin)-[a-z]{4}\]\s*", "", s).strip()
+        s = s.replace(" & ", " and ")
+        for clean, typo in _TYPO_SWAPS:
+            s = s.replace(typo, clean)
+        return s
+
+    def normalize_template(raw_prompt: str, ir_text: str) -> tuple[str, str]:
+        body = normalize_body(raw_prompt)
+        body_norm = num_re.sub("<NUM>", key_re.sub("<KEY>", body))
+        ir_norm = num_re.sub("<NUM>", key_re.sub("<KEY>", ir_text))
+        return body_norm, ir_norm
+
+    train_exact: set[tuple[str, str]] = set()
+    train_norm: set[tuple[str, str]] = set()
+    for line in (
+        (corpus_dir / "corpus_ssa.train.jsonl").read_text(encoding="utf-8").splitlines()
+    ):
+        row = json.loads(line)
+        if not row["prompt"].startswith("<|schema|>\n"):
+            continue
+        user_prompt = (
+            row["prompt"].split("\n<|ingress|>\n", 1)[1].removesuffix("\n<|ir|>\n")
+        )
+        ir_text = row["target"].removesuffix("<|end|>\n")
+        train_exact.add((normalize_body(user_prompt), ir_text))
+        train_norm.add(normalize_template(user_prompt, ir_text))
+
+    heldout = build_concordance_items("heldout")
+    final = build_concordance_items("final")
+
+    heldout_norm: set[tuple[str, str]] = set()
+    final_norm: set[tuple[str, str]] = set()
+    for split_name, items, bucket in (
+        ("heldout", heldout, heldout_norm),
+        ("final", final, final_norm),
+    ):
+        for it in items:
+            exact_pair = (normalize_body(it.prompt), it.gold_ssa)
+            norm_pair = normalize_template(it.prompt, it.gold_ssa)
+            assert exact_pair not in train_exact, (
+                f"{split_name} exact overlap: {exact_pair}"
+            )
+            assert norm_pair not in train_norm, (
+                f"{split_name} template overlap: {norm_pair}"
+            )
+            bucket.add(norm_pair)
+
+    assert heldout_norm.isdisjoint(final_norm), (
+        "heldout and final share normalized templates"
+    )
+
+
 def test_greedy_generate_stops_at_end_and_preserves_special_tokens() -> None:
     tok = _tiny_transducer_tokenizer()
     end_id = tok.token_to_id("<|end|>")
