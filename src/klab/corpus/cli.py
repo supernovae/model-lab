@@ -239,6 +239,19 @@ def _run(args: argparse.Namespace) -> None:
             skeletons=args.skeletons,
             seed=args.seed,
             validation_fraction=args.validation_fraction,
+            oov_byte_symbol_fraction=args.oov_byte_symbol_fraction,
+        )
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return
+    if command == "filter-zero-identity":
+        from klab.corpus.logic_compiler import filter_zero_identity_lexical_corpus
+
+        manifest = filter_zero_identity_lexical_corpus(
+            args.sources,
+            args.output,
+            max_bytes=args.max_bytes,
+            validation_fraction=args.validation_fraction,
+            seed=args.seed,
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return
@@ -1937,6 +1950,17 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     command.add_argument("--skeletons", type=int, default=4000)
     command.add_argument("--seed", type=int, default=42)
     command.add_argument("--validation-fraction", type=float, default=0.1)
+    command.add_argument("--oov-byte-symbol-fraction", type=float, default=0.0)
+    command.set_defaults(handler=_handle)
+    command = sub.add_parser(
+        "filter-zero-identity",
+        help="Filter local JSONL sources through the hard Zero-Identity Lexicon Filter for persona-free lexical pretraining",
+    )
+    command.add_argument("--sources", type=Path, nargs="+", required=True)
+    command.add_argument("--output", type=Path, required=True)
+    command.add_argument("--max-bytes", type=int, default=80_000_000)
+    command.add_argument("--validation-fraction", type=float, default=0.02)
+    command.add_argument("--seed", type=int, default=42)
     command.set_defaults(handler=_handle)
     command = sub.add_parser("tokenizer-bakeoff")
     command.add_argument("declaration")

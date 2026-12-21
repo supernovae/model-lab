@@ -38,6 +38,7 @@ from klab.corpus.logic_compiler import (
     _build_underspecified,
     default_domains,
     format_ingress_prompt,
+    format_waymark_gate_prompt,
     gate_index_to_bits,
     schema_for_keys,
 )
@@ -215,7 +216,15 @@ def resolve_ir_format(loaded: Any, requested: str = "auto") -> IrFormat:
     return IrFormat.SSA
 
 
-def _greedy_generate(loaded: Any, prompt: str, *, max_new_tokens: int) -> str:
+def _generate_candidate(
+    loaded: Any,
+    prompt: str,
+    *,
+    max_new_tokens: int,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    seed: int = 0,
+) -> str:
     from klab.evaluation.generation import generate_with_token_ids
 
     budget = max(1, min(max_new_tokens, loaded.config.model.max_seq_len // 2))
@@ -228,7 +237,9 @@ def _greedy_generate(loaded: Any, prompt: str, *, max_new_tokens: int) -> str:
         loaded.config.model.max_seq_len,
         budget,
         loaded.device,
-        temperature=0.0,
+        temperature=temperature,
+        top_p=top_p,
+        seed=seed,
         stop_token_ids=stop_token_ids,
         skip_special_tokens=False,
     )
@@ -236,6 +247,117 @@ def _greedy_generate(loaded: Any, prompt: str, *, max_new_tokens: int) -> str:
     if "<|end|>" in continuation:
         continuation = continuation.split("<|end|>", 1)[0]
     return continuation.strip()
+
+
+def _greedy_generate(loaded: Any, prompt: str, *, max_new_tokens: int) -> str:
+    return _generate_candidate(
+        loaded, prompt, max_new_tokens=max_new_tokens, temperature=0.0
+    )
+
+
+def score_waymark_candidates(
+    waymark_loaded: Any,
+    prompts: list[str],
+    *,
+    batch_size: int = 32,
+) -> list[dict[str, Any]]:
+    """Score formatted Waymark-Seed gate prompts and return 8-state probabilities.
+
+    Each returned dict includes ``probs`` (length-8 distribution over ``A..H``),
+    ``p_accept`` (``P(H) = P(provenance_ok=1, sufficiency_ok=1, scope_ok=1)``),
+    and ``pred_label``.
+    """
+    import torch
+
+    from klab.runtime import precision_context
+
+    if not prompts:
+        return []
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
+    config = waymark_loaded.config
+    if (
+        config.runtime.engine != "pytorch"
+        or config.model.role_embeddings
+        or getattr(waymark_loaded.model.output, "weight", None) is None
+    ):
+        raise ValueError(
+            "waymark gate scoring requires a native PyTorch output head without role embeddings"
+        )
+
+    template = resolve_chat_template("waymark_gate_v1")
+    option_tokens = decision_option_tokens(waymark_loaded.tokenizer, template)[:8]
+    max_seq_len = int(config.model.max_seq_len)
+    pad_id = waymark_loaded.tokenizer.token_to_id("<pad>")
+    if pad_id is None:
+        pad_id = 0
+    uses_byte_memory = config.model.memory == "byte"
+
+    encoded: list[tuple[int, list[int]]] = []
+    for idx, prompt in enumerate(prompts):
+        token_ids = waymark_loaded.tokenizer.encode(
+            prompt, add_special_tokens=False
+        ).ids
+        if not token_ids:
+            raise ValueError("waymark gate prompt encoded to zero tokens")
+        if len(token_ids) > max_seq_len:
+            token_ids = token_ids[-max_seq_len:]
+        encoded.append((idx, token_ids))
+
+    encoded.sort(key=lambda pair: len(pair[1]))
+    indices = torch.tensor(
+        option_tokens, dtype=torch.long, device=waymark_loaded.device
+    )
+    weights = waymark_loaded.model.output.weight.index_select(0, indices).float()
+
+    results: list[dict[str, Any] | None] = [None] * len(prompts)
+    with torch.inference_mode():
+        for start in range(0, len(encoded), batch_size):
+            chunk = encoded[start : start + batch_size]
+            max_len = max(len(ids) for _, ids in chunk)
+            padded = [ids + [pad_id] * (max_len - len(ids)) for _, ids in chunk]
+            lengths = [len(ids) - 1 for _, ids in chunk]
+            inputs = torch.tensor(
+                padded, dtype=torch.long, device=waymark_loaded.device
+            )
+
+            forward_kwargs: dict[str, Any] = {"return_hidden": True}
+            if uses_byte_memory:
+                byte_rows = [
+                    _byte_addresses_for_ids(
+                        waymark_loaded.tokenizer,
+                        ids,
+                        config.model.memory_table_size,
+                        config.model.memory_ngram_size,
+                    )
+                    + [0] * (max_len - len(ids))
+                    for _, ids in chunk
+                ]
+                forward_kwargs["byte_addresses"] = torch.tensor(
+                    byte_rows, dtype=torch.long, device=waymark_loaded.device
+                )
+
+            with precision_context(config, waymark_loaded.device):
+                hidden, _ = waymark_loaded.model.forward_with_aux(
+                    inputs, **forward_kwargs
+                )
+
+            row_idx = torch.arange(len(chunk), device=waymark_loaded.device)
+            pos_idx = torch.tensor(
+                lengths, dtype=torch.long, device=waymark_loaded.device
+            )
+            last_hidden = hidden[row_idx, pos_idx].float()
+            logits = torch.nn.functional.linear(last_hidden, weights)
+            batch_probs = torch.softmax(logits, dim=-1).cpu().tolist()
+
+            for probs, (orig_idx, _) in zip(batch_probs, chunk, strict=True):
+                pred_idx = max(range(8), key=probs.__getitem__)
+                results[orig_idx] = {
+                    "probs": probs,
+                    "p_accept": float(probs[7]),
+                    "pred_label": GATE_LABELS[pred_idx],
+                }
+    return [r for r in results if r is not None]
 
 
 def _egress_matches_trace(egress_text: str, trace: VerifiedTrace) -> bool:
@@ -273,8 +395,23 @@ def evaluate_concordance_ir(
     ir_format: str = "auto",
     max_ingress_tokens: int = 160,
     max_egress_tokens: int = 64,
+    rerank_k: int = 1,
+    waymark_loaded: Any | None = None,
+    rerank_temperature: float = 0.6,
+    rerank_top_p: float = 0.9,
 ) -> dict[str, Any]:
-    """Run sealed counterfactual ``concordance_ir`` evaluation on ``loaded``."""
+    """Run sealed counterfactual ``concordance_ir`` evaluation on ``loaded``.
+
+    When ``rerank_k > 1``, generates candidate 0 greedily and candidates
+    ``1..rerank_k - 1`` with deterministic sampling, filters strictly through
+    :func:`klab.ir.parse_ir` + :func:`klab.ir.verify_static_provenance`, and
+    selects the highest ``P(H = 1, 1, 1)`` candidate via ``waymark_loaded`` (or
+    the first statically valid candidate when ``waymark_loaded`` is None). If no
+    candidate passes static verification, candidate 0 is kept so the hard
+    ``SyntaxReject`` / ``ProvenanceError`` is faithfully recorded.
+    """
+    if rerank_k < 1:
+        raise ValueError("rerank_k must be at least 1")
     fmt = resolve_ir_format(loaded, ir_format)
     items = build_concordance_items(split, eval_salt=eval_salt)
 
@@ -287,11 +424,65 @@ def evaluate_concordance_ir(
     item_rows: list[dict[str, Any]] = []
     item_credits: list[float] = []
 
-    for item in items:
+    for item_idx, item in enumerate(items):
         ingress_prompt = format_ingress_prompt(item.schema_header, item.prompt)
-        emitted_ir = _greedy_generate(
+        greedy_ir = _greedy_generate(
             loaded, ingress_prompt, max_new_tokens=max_ingress_tokens
         )
+
+        candidates: list[tuple[int, str]] = [(0, greedy_ir)]
+        if rerank_k > 1:
+            seen_irs = {greedy_ir}
+            base_sample_seed = (eval_salt * 10_007 + item_idx * 97 + 17) & 0xFFFFFFFF
+            for cand_idx in range(1, rerank_k):
+                sampled_ir = _generate_candidate(
+                    loaded,
+                    ingress_prompt,
+                    max_new_tokens=max_ingress_tokens,
+                    temperature=rerank_temperature,
+                    top_p=rerank_top_p,
+                    seed=base_sample_seed + cand_idx,
+                )
+                if sampled_ir not in seen_irs:
+                    seen_irs.add(sampled_ir)
+                    candidates.append((cand_idx, sampled_ir))
+
+        selected_idx = 0
+        selected_p_accept: float | None = None
+        static_valid_candidates: list[tuple[int, str, IrProgram]] = []
+
+        if rerank_k > 1:
+            for cand_idx, cand_ir in candidates:
+                try:
+                    cand_ast = parse_ir(cand_ir, fmt)
+                    verify_static_provenance(item.prompt, item.schema_header, cand_ast)
+                    static_valid_candidates.append((cand_idx, cand_ir, cand_ast))
+                except SyntaxReject, ProvenanceError:
+                    continue
+
+            if static_valid_candidates:
+                if waymark_loaded is not None:
+                    wm_prompts = [
+                        format_waymark_gate_prompt(
+                            item.schema_header,
+                            item.prompt,
+                            serialize_ir(cand_ast, IrFormat.SSA),
+                        )
+                        for _, _, cand_ast in static_valid_candidates
+                    ]
+                    wm_scores = score_waymark_candidates(waymark_loaded, wm_prompts)
+                    best_pos = max(
+                        range(len(static_valid_candidates)),
+                        key=lambda pos: wm_scores[pos]["p_accept"],
+                    )
+                    selected_idx, emitted_ir, _ = static_valid_candidates[best_pos]
+                    selected_p_accept = float(wm_scores[best_pos]["p_accept"])
+                else:
+                    selected_idx, emitted_ir, _ = static_valid_candidates[0]
+            else:
+                emitted_ir = greedy_ir
+        else:
+            emitted_ir = greedy_ir
 
         syntax_ok = False
         provenance_ok = False
@@ -369,6 +560,12 @@ def evaluate_concordance_ir(
                 "egress_lexicon_violations": list(lexicon_violations),
                 "egress_prompt_leaked": prompt_leaked,
                 "egress_trace_faithful": trace_faithful,
+                "rerank_candidates_tried": len(candidates),
+                "rerank_static_valid_count": (
+                    len(static_valid_candidates) if rerank_k > 1 else int(provenance_ok)
+                ),
+                "rerank_selected_idx": selected_idx,
+                "rerank_selected_p_accept": selected_p_accept,
             }
         )
 
@@ -414,6 +611,8 @@ def evaluate_concordance_ir(
         "split": split,
         "eval_salt": eval_salt,
         "ir_format": fmt.value,
+        "rerank_k": rerank_k,
+        "rerank_waymark_enabled": waymark_loaded is not None,
         "n": n,
         "syntax_valid_rate": syntax_valid_rate,
         "parse_valid_rate": parse_valid_rate,

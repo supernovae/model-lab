@@ -408,3 +408,85 @@ def test_evaluate_concordance_ir_scores_oracle_and_rejects_broken_ir(
         and row["reject_reason"].startswith("SyntaxReject")
         for row in rejected["items"]
     )
+
+
+def test_evaluate_concordance_ir_best_of_k_waymark_reranking(monkeypatch) -> None:
+    """Best-of-K reranking must filter through klab.ir and pick highest Waymark P(H)."""
+    items = build_concordance_items("dev", eval_salt=0)
+    by_ingress = {
+        f"<|schema|>\n{it.schema_header}\n<|ingress|>\n{it.prompt}\n<|ir|>\n": it
+        for it in items
+    }
+    by_egress = {it.egress_prompt: it for it in items}
+    fake_loaded = SimpleNamespace(
+        config=SimpleNamespace(
+            name="darkmatter-rung2a-15m-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+            model=SimpleNamespace(max_seq_len=512),
+        )
+    )
+
+    # Candidate 0 (greedy) emits invalid syntax; candidate 1 emits valid false-OOS;
+    # candidate 2 emits exact gold SSA. Waymark scores gold highest -> exec reaches 1.0.
+    def scripted_candidate(
+        _loaded,
+        prompt: str,
+        *,
+        max_new_tokens: int,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        seed: int = 0,
+    ) -> str:
+        del max_new_tokens, top_p
+        if prompt in by_egress:
+            return render_canonical_egress(by_egress[prompt].gold_trace)
+        it = by_ingress[prompt]
+        if temperature == 0.0:
+            return "INVALID SYNTAX"
+        if seed % 2 == 0:
+            return 'OUT_OF_SCOPE("SOCIAL_OR_OPINION")'
+        return it.gold_ssa
+
+    gold_by_prompt = {it.prompt: it.gold_ssa for it in items}
+
+    def fake_score_waymark(
+        _wm, prompts: list[str], **_kwargs
+    ) -> list[dict[str, object]]:
+        out = []
+        for p in prompts:
+            user_p = p.split("\n<|ingress|>\n", 1)[1].split("\n<|ir|>\n", 1)[0]
+            cand_ir = p.split("\n<|ir|>\n", 1)[1].removesuffix("\n<|gate|>")
+            is_gold = cand_ir == gold_by_prompt[user_p]
+            p_acc = 0.95 if is_gold else 0.10
+            out.append(
+                {
+                    "probs": [0.0] * 7 + [p_acc],
+                    "p_accept": p_acc,
+                    "pred_label": "H" if is_gold else "E",
+                }
+            )
+        return out
+
+    monkeypatch.setattr(
+        "klab.probes.concordance._generate_candidate", scripted_candidate
+    )
+    monkeypatch.setattr(
+        "klab.probes.concordance.score_waymark_candidates", fake_score_waymark
+    )
+
+    k1 = evaluate_concordance_ir(fake_loaded, split="dev", ir_format="ssa", rerank_k=1)
+    assert k1["parse_valid_rate"] == 0.0
+    assert k1["counterfactual_exec_acc"] == 0.0
+
+    k4 = evaluate_concordance_ir(
+        fake_loaded,
+        split="dev",
+        ir_format="ssa",
+        rerank_k=4,
+        waymark_loaded=SimpleNamespace(),
+    )
+    assert k4["rerank_k"] == 4
+    assert k4["rerank_waymark_enabled"] is True
+    assert k4["parse_valid_rate"] == 1.0
+    assert k4["counterfactual_exec_acc"] == 1.0
+    assert all(row["rerank_selected_p_accept"] == 0.95 for row in k4["items"])

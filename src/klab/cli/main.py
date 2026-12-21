@@ -1303,11 +1303,30 @@ def _eval(args: argparse.Namespace) -> None:
             hash_training_state=False,
             hash_run_data=False,
         )
+        waymark_loaded = None
+        if args.waymark_rerank is not None:
+            wm_runs_dir = (
+                Path(args.waymark_runs_dir)
+                if args.waymark_runs_dir is not None
+                else Path(args.runs_dir)
+            )
+            waymark_loaded = load_run(
+                args.waymark_rerank,
+                wm_runs_dir,
+                args.waymark_checkpoint,
+                args.backend,
+                authorization=args.runtime_authorization,
+                quantized=False,
+                hash_training_state=False,
+                hash_run_data=False,
+            )
         result = evaluate_concordance_ir(
             loaded,
             split=args.concordance_split,
             eval_salt=args.concordance_salt,
             ir_format=args.ir_format,
+            rerank_k=args.rerank_k,
+            waymark_loaded=waymark_loaded,
         )
         path = write_inference_result(loaded.run, "concordance_ir", result)
         print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
@@ -3712,6 +3731,30 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         choices=("auto", "ssa", "sexpr"),
         default="auto",
         help="IR format for --concordance-ir (default auto)",
+    )
+    evaluation.add_argument(
+        "--rerank-k",
+        type=int,
+        default=1,
+        help="Number of candidate IR samples for best-of-K reranking (default 1 = greedy)",
+    )
+    evaluation.add_argument(
+        "--waymark-rerank",
+        type=str,
+        default=None,
+        help="Waymark-Seed run ID used to score statically valid IR candidates when --rerank-k > 1",
+    )
+    evaluation.add_argument(
+        "--waymark-runs-dir",
+        type=Path,
+        default=None,
+        help="Runs directory containing --waymark-rerank (defaults to --runs-dir)",
+    )
+    evaluation.add_argument(
+        "--waymark-checkpoint",
+        type=str,
+        default=None,
+        help="Checkpoint path for --waymark-rerank",
     )
     evaluation.add_argument(
         "--decision-calibration",

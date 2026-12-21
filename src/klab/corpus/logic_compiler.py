@@ -40,6 +40,7 @@ import random
 import re
 import string
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -710,6 +711,31 @@ def sample_split_keys(
     return tuple(picked)
 
 
+def sample_oov_byte_symbol(domain: DomainSpec, rng: random.Random) -> str:
+    """Draw a high-entropy lowercase snake_case identifier that fragments to byte tokens.
+
+    Forces ByteLevel BPE + CPLMPointerHead to learn arbitrary byte-level
+    multi-token copying in both ``[INGRESS]`` and ``[EGRESS]`` rather than
+    relying on high-frequency merged vocabulary words.
+    """
+    reserved = (
+        set(domain.val_missing_symbols)
+        | set(domain.final_missing_symbols)
+        | {c.name for c in domain.table.columns}
+    )
+    alphabet = string.ascii_lowercase
+    for _ in range(32):
+        num_parts = rng.choice((2, 3, 4))
+        parts = [
+            "".join(rng.choice(alphabet) for _ in range(rng.randint(3, 5)))
+            for _ in range(num_parts)
+        ]
+        sym = "_".join(parts)
+        if sym not in reserved and not check_zero_identity_lexicon(sym):
+            return sym
+    return "qzv_xkm_btr"
+
+
 def sample_train_missing_symbol(domain: DomainSpec, rng: random.Random) -> str:
     """Draw a variable-length compositional snake_case missing symbol for ``train``.
 
@@ -1265,6 +1291,7 @@ def _build_underspecified(
     rng: random.Random,
     *,
     split: str = "train",
+    oov_byte_symbol_fraction: float = 0.0,
 ) -> tuple[str, IrProgram, str, tuple[str, ...]]:
     tbl = domain.table
     if split in {"validation", "final"}:
@@ -1326,7 +1353,14 @@ def _build_underspecified(
         )
 
     (key,) = sample_split_keys(domain, split, rng, k=1)
-    missing_sym = sample_train_missing_symbol(domain, rng)
+    use_oov_byte = oov_byte_symbol_fraction > 0.0 and (
+        rng.random() < oov_byte_symbol_fraction
+    )
+    missing_sym = (
+        sample_oov_byte_symbol(domain, rng)
+        if use_oov_byte
+        else sample_train_missing_symbol(domain, rng)
+    )
     tpls = _MISSING_SYM_TEMPLATES["train"]
     base = tpls[branch_idx % len(tpls)].format(
         tbl=tbl.name,
@@ -1346,7 +1380,7 @@ def _build_underspecified(
     return (
         _enrich_ingress_prompt(base, rng, split=split),
         prog,
-        "halt:missing_symbol",
+        "halt:missing_oov_byte" if use_oov_byte else "halt:missing_symbol",
         (key,),
     )
 
@@ -1447,6 +1481,7 @@ def _compile_one_skeleton(
     seed: int,
     *,
     split: str = "train",
+    oov_byte_symbol_fraction: float = 0.0,
 ) -> CompiledSkeleton:
     item_seed = int.from_bytes(
         hashlib.sha256(f"{seed}:{split}:{skeleton_idx}:{regime}".encode()).digest()[:8],
@@ -1463,7 +1498,11 @@ def _compile_one_skeleton(
             prompt = f"[val-{_alpha_tag(skeleton_idx)}] {prompt}"
     elif regime == "underspecified":
         prompt, prog, branch_key, active_keys = _build_underspecified(
-            domain, branch_idx, rng, split=split
+            domain,
+            branch_idx,
+            rng,
+            split=split,
+            oov_byte_symbol_fraction=oov_byte_symbol_fraction,
         )
     elif regime == "out_of_scope":
         prompt, prog, branch_key, active_keys = _build_out_of_scope(
@@ -1859,12 +1898,15 @@ def compile_logic_corpus(
     skeletons: int = 4000,
     seed: int = 42,
     validation_fraction: float = 0.1,
+    oov_byte_symbol_fraction: float = 0.0,
 ) -> dict[str, Any]:
     """Compile paired SSA/SExpr transducer corpora and Waymark-Seed gate data."""
     if skeletons < 16 or skeletons % 4 != 0:
         raise ValueError("skeletons must be a multiple of 4 and at least 16")
     if not 0.05 <= validation_fraction <= 0.5:
         raise ValueError("validation_fraction must be in [0.05, 0.5]")
+    if not 0.0 <= oov_byte_symbol_fraction <= 1.0:
+        raise ValueError("oov_byte_symbol_fraction must be in [0.0, 1.0]")
 
     domains = default_domains()
     per_regime = skeletons // 4
@@ -1886,6 +1928,7 @@ def compile_logic_corpus(
                 branch_idx=branch_idx // len(domains),
                 seed=seed,
                 split="train",
+                oov_byte_symbol_fraction=oov_byte_symbol_fraction,
             )
             train_items.append((sk, domain))
             idx += 1
@@ -1995,6 +2038,7 @@ def compile_logic_corpus(
         "format": "klab-logic-corpus-v1",
         "seed": seed,
         "skeletons": skeletons,
+        "oov_byte_symbol_fraction": oov_byte_symbol_fraction,
         "train_skeletons": len(train_items),
         "validation_skeletons": len(val_items),
         "records": {
@@ -2017,6 +2061,175 @@ def compile_logic_corpus(
     }
     manifest_path = output_dir / "manifest.json"
     manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return manifest
+
+
+def _iter_jsonl_texts(source: Path):
+    """Yield raw ``text`` strings from a JSONL file or directory of JSONL files."""
+    files = [source] if source.is_file() else sorted(source.rglob("*.jsonl"))
+    for file_path in files:
+        with file_path.open("r", encoding="utf-8", errors="ignore") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                text = obj.get("text") if isinstance(obj, dict) else None
+                if isinstance(text, str) and text.strip():
+                    yield text
+
+
+def _chunk_zero_identity_text(
+    text: str, *, min_chars: int, max_chars: int
+) -> list[str]:
+    """Split ``text`` on paragraph breaks and keep strictly zero-identity chunks."""
+    chunks: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+
+    def flush() -> None:
+        nonlocal buf, buf_len
+        if not buf:
+            return
+        candidate = "\n\n".join(buf).strip()
+        buf = []
+        buf_len = 0
+        if len(candidate) < min_chars:
+            return
+        if "<|" in candidate or "|>" in candidate:
+            return
+        if check_zero_identity_lexicon(candidate):
+            return
+        chunks.append(candidate)
+
+    for para in text.split("\n\n"):
+        para = para.strip()
+        if not para:
+            continue
+        if len(para) > max_chars:
+            flush()
+            for start in range(0, len(para), max_chars):
+                piece = para[start : start + max_chars].strip()
+                if (
+                    len(piece) >= min_chars
+                    and "<|" not in piece
+                    and "|>" not in piece
+                    and not check_zero_identity_lexicon(piece)
+                ):
+                    chunks.append(piece)
+            continue
+        if buf_len + len(para) + 2 > max_chars:
+            flush()
+        buf.append(para)
+        buf_len += len(para) + 2
+    flush()
+    return chunks
+
+
+def filter_zero_identity_lexical_corpus(
+    sources: Sequence[Path],
+    output_dir: Path,
+    *,
+    max_bytes: int = 80_000_000,
+    validation_fraction: float = 0.02,
+    seed: int = 42,
+    min_chunk_chars: int = 120,
+    max_chunk_chars: int = 1800,
+) -> dict[str, Any]:
+    """Build a strictly persona-free lexical pretraining corpus from local JSONL sources.
+
+    Streams input sources round-robin, splits paragraphs into bounded chunks,
+    rejects every chunk failing :func:`klab.ir.check_zero_identity_lexicon` or
+    containing ``<|`` / ``|>`` markers, deduplicates by SHA-256, and emits
+    disjoint ``lexical_zero_id.train.jsonl`` and ``lexical_zero_id.validation.jsonl``.
+    """
+    if not sources:
+        raise ValueError("sources must contain at least one path")
+    if max_bytes < 1024:
+        raise ValueError("max_bytes must be at least 1024")
+    if not 0.005 <= validation_fraction <= 0.5:
+        raise ValueError("validation_fraction must be in [0.005, 0.5]")
+
+    source_paths = [Path(p) for p in sources]
+    per_source_target = max(1024, max_bytes // len(source_paths))
+    seen_digests: set[str] = set()
+    kept_chunks: list[str] = []
+    source_stats: dict[str, dict[str, int]] = {}
+    total_rejected_lexicon = 0
+
+    for src in source_paths:
+        src_bytes = 0
+        src_docs = 0
+        src_chunks = 0
+        for raw_text in _iter_jsonl_texts(src):
+            src_docs += 1
+            for chunk in _chunk_zero_identity_text(
+                raw_text, min_chars=min_chunk_chars, max_chars=max_chunk_chars
+            ):
+                digest = hashlib.sha256(chunk.encode("utf-8")).hexdigest()
+                if digest in seen_digests:
+                    continue
+                seen_digests.add(digest)
+                kept_chunks.append(chunk)
+                chunk_bytes = len(chunk.encode("utf-8"))
+                src_bytes += chunk_bytes
+                src_chunks += 1
+                if src_bytes >= per_source_target:
+                    break
+            if src_bytes >= per_source_target:
+                break
+        source_stats[src.name] = {
+            "docs_scanned": src_docs,
+            "chunks_kept": src_chunks,
+            "utf8_bytes": src_bytes,
+        }
+
+    if len(kept_chunks) < 2:
+        raise ValueError(
+            "filter_zero_identity_lexical_corpus retained fewer than 2 clean chunks"
+        )
+
+    rng = random.Random(seed)
+    rng.shuffle(kept_chunks)
+    val_count = max(1, round(len(kept_chunks) * validation_fraction))
+    if val_count >= len(kept_chunks):
+        val_count = 1
+    val_rows = [{"text": c} for c in kept_chunks[:val_count]]
+    train_rows = [{"text": c} for c in kept_chunks[val_count:]]
+
+    # Final safety verification over every emitted row.
+    for row in (*train_rows, *val_rows):
+        if check_zero_identity_lexicon(row["text"]):
+            total_rejected_lexicon += 1
+            raise ValueError("Zero-Identity Lexicon Filter violated in lexical corpus")
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    files = {
+        "lexical_zero_id.train.jsonl": _write_jsonl(
+            output_dir / "lexical_zero_id.train.jsonl", train_rows
+        ),
+        "lexical_zero_id.validation.jsonl": _write_jsonl(
+            output_dir / "lexical_zero_id.validation.jsonl", val_rows
+        ),
+    }
+    manifest = {
+        "format": "klab-zero-identity-lexical-v1",
+        "seed": seed,
+        "max_bytes": max_bytes,
+        "train_chunks": len(train_rows),
+        "validation_chunks": len(val_rows),
+        "total_utf8_bytes": sum(s["utf8_bytes"] for s in source_stats.values()),
+        "lexicon_violations": total_rejected_lexicon,
+        "sources": source_stats,
+        "files": files,
+    }
+    (output_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     return manifest

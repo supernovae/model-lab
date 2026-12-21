@@ -201,3 +201,55 @@ def test_compile_logic_corpus_ssa_sexpr_parity_and_zero_identity(
 def test_zero_identity_lexicon_refusal() -> None:
     with pytest.raises(ValueError, match="Zero-Identity Lexicon Filter"):
         require_zero_identity("Sorry, I cannot compute that for you.")
+
+
+def test_oov_byte_symbol_augmentation_and_zero_identity_lexical_filter(
+    tmp_path: Path,
+) -> None:
+    from klab.corpus.logic_compiler import filter_zero_identity_lexical_corpus
+
+    out_dir = tmp_path / "logic-oov"
+    manifest = compile_logic_corpus(
+        out_dir, skeletons=200, seed=42, oov_byte_symbol_fraction=0.25
+    )
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    assert manifest["oov_byte_symbol_fraction"] == 0.25
+    assert manifest["branch_counts"].get("halt:missing_oov_byte", 0) > 0
+
+    raw_src = tmp_path / "raw.jsonl"
+    clean_a = (
+        "Thermodynamic equilibrium occurs when net macroscopic flows of matter and "
+        "energy cease between two coupled subsystems separated by a rigid boundary "
+        "in classical mechanics and statistical physics."
+    )
+    clean_b = (
+        "The Euclidean algorithm computes the greatest common divisor of two "
+        "integers by repeated remainder reduction until the residual term equals "
+        "zero, terminating in logarithmic steps."
+    )
+    dirty_persona = (
+        "Sorry, I think you should check your server logs today! As an AI assistant, "
+        "I am happy to help you debug that right now."
+    )
+    dirty_chatml = "<|im_start|>assistant\nResult: 42.<|im_end|>"
+    raw_src.write_text(
+        "\n".join(
+            json.dumps({"text": t})
+            for t in (clean_a, clean_b, dirty_persona, dirty_chatml)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    lex_dir = tmp_path / "lexical"
+    lex_manifest = filter_zero_identity_lexical_corpus(
+        [raw_src], lex_dir, max_bytes=100_000, validation_fraction=0.5, seed=7
+    )
+    assert lex_manifest["lexicon_violations"] == 0
+    assert lex_manifest["train_chunks"] == 1
+    assert lex_manifest["validation_chunks"] == 1
+    for fname in ("lexical_zero_id.train.jsonl", "lexical_zero_id.validation.jsonl"):
+        for line in (lex_dir / fname).read_text(encoding="utf-8").splitlines():
+            text = json.loads(line)["text"]
+            assert check_zero_identity_lexicon(text) == ()
+            assert "<|" not in text
