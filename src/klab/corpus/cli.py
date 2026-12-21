@@ -240,6 +240,9 @@ def _run(args: argparse.Namespace) -> None:
             seed=args.seed,
             validation_fraction=args.validation_fraction,
             oov_byte_symbol_fraction=args.oov_byte_symbol_fraction,
+            waymark_gate_bits=args.waymark_gate_bits,
+            lexical_replay_path=args.lexical_replay_path,
+            lexical_replay_fraction=args.lexical_replay_fraction,
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return
@@ -1951,6 +1954,25 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     command.add_argument("--seed", type=int, default=42)
     command.add_argument("--validation-fraction", type=float, default=0.1)
     command.add_argument("--oov-byte-symbol-fraction", type=float, default=0.0)
+    command.add_argument(
+        "--waymark-gate-bits",
+        type=int,
+        choices=(3, 4),
+        default=3,
+        help="Waymark gate state space: 3 (8 states A..H) or 4 (16 states A..P adding op_entailment_ok)",
+    )
+    command.add_argument(
+        "--lexical-replay-path",
+        type=Path,
+        default=None,
+        help="Optional verified zero-identity JSONL file for train-only all_tokens lexical replay",
+    )
+    command.add_argument(
+        "--lexical-replay-fraction",
+        type=float,
+        default=0.0,
+        help="Fraction of train records drawn from --lexical-replay-path (default 0.0)",
+    )
     command.set_defaults(handler=_handle)
     command = sub.add_parser(
         "filter-zero-identity",

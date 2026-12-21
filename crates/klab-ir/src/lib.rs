@@ -95,4 +95,14 @@ mod tests {
         assert!(parse_ir("Sure! The answer is 42.", IrFormat::Ssa).is_err());
         assert!(parse_ir("(program (emit r0) trailing)", IrFormat::SExpr).is_err());
     }
+
+    #[test]
+    fn halt_clarify_accepts_compact_and_spaced_missing_and_serializes_spaced() {
+        let compact = "HALT_CLARIFY(missing=[customs_duty_pct], candidate_ops=[LOOKUP, CALC])";
+        let spaced = "HALT_CLARIFY(missing=[ customs_duty_pct ], candidate_ops=[LOOKUP, CALC])";
+        let ast_compact = parse_ir(compact, IrFormat::Ssa).expect("compact parse");
+        let ast_spaced = parse_ir(spaced, IrFormat::Ssa).expect("spaced parse");
+        assert_eq!(ast_compact, ast_spaced);
+        assert_eq!(serialize_ir(&ast_compact, IrFormat::Ssa).expect("serialize"), spaced);
+    }
 }

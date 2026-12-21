@@ -266,3 +266,21 @@ def test_egress_interface_signature_and_zero_identity_lexicon() -> None:
     assert check_zero_identity_lexicon(canonical) == ()
     assert check_zero_identity_lexicon("Sorry, I think you need node N04.") != ()
     assert check_zero_identity_lexicon("<|im_start|>assistant\nResult: 1.") != ()
+
+
+def test_halt_clarify_byte_level_space_alignment_roundtrip() -> None:
+    compact = "HALT_CLARIFY(missing=[customs_duty_pct], candidate_ops=[LOOKUP, CALC])"
+    spaced = "HALT_CLARIFY(missing=[ customs_duty_pct ], candidate_ops=[LOOKUP, CALC])"
+    ast_compact = parse_ir(compact, IrFormat.SSA)
+    ast_spaced = parse_ir(spaced, IrFormat.SSA)
+    assert ast_compact == ast_spaced
+    assert serialize_ir(ast_compact, IrFormat.SSA) == spaced
+    # Multi-symbol list also keeps leading space before every symbol.
+    multi = parse_ir(
+        "HALT_CLARIFY(missing=[alpha_c, beta_v], candidate_ops=[CALC])",
+        IrFormat.SSA,
+    )
+    assert (
+        serialize_ir(multi, IrFormat.SSA)
+        == "HALT_CLARIFY(missing=[ alpha_c, beta_v ], candidate_ops=[CALC])"
+    )

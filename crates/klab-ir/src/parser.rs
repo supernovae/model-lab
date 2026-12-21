@@ -614,7 +614,7 @@ pub fn serialize_ir(program: &IrProgram, fmt: IrFormat) -> Result<String, Syntax
                         serialize_slot_ssa(rhs)?
                     ),
                     Op::HaltClarify { missing, candidate_ops } => format!(
-                        "HALT_CLARIFY(missing=[{}], candidate_ops=[{}])",
+                        "HALT_CLARIFY(missing=[ {} ], candidate_ops=[{}])",
                         missing.join(", "),
                         candidate_ops.join(", ")
                     ),

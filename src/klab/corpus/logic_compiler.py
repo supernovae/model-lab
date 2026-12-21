@@ -202,6 +202,12 @@ _TRAIN_TAG_PREFIXES: tuple[str, ...] = (
 # Bit layout: bit2=provenance_ok, bit1=sufficiency_ok, bit0=scope_ok.
 GATE_LABELS: tuple[str, ...] = tuple(string.ascii_uppercase[:8])
 
+# 16 joint states for (provenance_ok, sufficiency_ok, scope_ok, op_entailment_ok)
+# -> labels A..P.
+# Bit layout: bit3=provenance_ok, bit2=sufficiency_ok, bit1=scope_ok,
+# bit0=op_entailment_ok. Positive all-valid state is P (index 15 = 1,1,1,1).
+GATE4_LABELS: tuple[str, ...] = tuple(string.ascii_uppercase[:16])
+
 
 def gate_bits_to_index(
     provenance_ok: bool, sufficiency_ok: bool, scope_ok: bool
@@ -222,6 +228,43 @@ def gate_target_distribution(
     dist = [0.0] * 8
     dist[idx] = 1.0
     return GATE_LABELS[idx], dist
+
+
+def gate4_bits_to_index(
+    provenance_ok: bool,
+    sufficiency_ok: bool,
+    scope_ok: bool,
+    op_entailment_ok: bool,
+) -> int:
+    return (
+        (int(provenance_ok) << 3)
+        | (int(sufficiency_ok) << 2)
+        | (int(scope_ok) << 1)
+        | int(op_entailment_ok)
+    )
+
+
+def gate4_index_to_bits(index: int) -> tuple[bool, bool, bool, bool]:
+    if not 0 <= index < 16:
+        raise ValueError(f"4-bit gate state index out of range: {index}")
+    return (
+        bool((index >> 3) & 1),
+        bool((index >> 2) & 1),
+        bool((index >> 1) & 1),
+        bool(index & 1),
+    )
+
+
+def gate4_target_distribution(
+    provenance_ok: bool,
+    sufficiency_ok: bool,
+    scope_ok: bool,
+    op_entailment_ok: bool,
+) -> tuple[str, list[float]]:
+    idx = gate4_bits_to_index(provenance_ok, sufficiency_ok, scope_ok, op_entailment_ok)
+    dist = [0.0] * 16
+    dist[idx] = 1.0
+    return GATE4_LABELS[idx], dist
 
 
 # --- Micro-World Domain Definitions -----------------------------------------
@@ -1644,6 +1687,90 @@ def _mutate_program_provenance(
     )
 
 
+def _mutate_program_op_entailment(
+    sk: CompiledSkeleton,
+    domain: DomainSpec,
+    rng: random.Random,
+) -> IrProgram:
+    """Preserve 100% static provenance, sufficiency, and scope while breaking op entailment."""
+    if sk.regime in {"complete_compute", "multi_row_compare"}:
+        new_ops = list(sk.program.ops)
+        for i, op in enumerate(new_ops):
+            if isinstance(op, Calc):
+                if sk.regime == "multi_row_compare":
+                    alt_funcs = [f for f in ("CMP", "SUB", "RATIO") if f != op.func]
+                    if rng.random() < 0.25:
+                        # Operand-order inversion on non-commutative compare op.
+                        new_ops[i] = Calc(
+                            dst=op.dst, func=op.func, lhs=op.rhs, rhs=op.lhs
+                        )
+                    else:
+                        new_ops[i] = Calc(
+                            dst=op.dst,
+                            func=rng.choice(alt_funcs),
+                            lhs=op.lhs,
+                            rhs=op.rhs,
+                        )
+                    return IrProgram(ops=tuple(new_ops))
+                # complete_compute: swap CALC operator or invert operand order
+                # while keeping all prompt-grounded literals/columns intact.
+                if isinstance(op.rhs, BoundLiteral):
+                    alt_funcs = [
+                        f for f in ("ADD", "SUB", "MUL", "DIV") if f != op.func
+                    ]
+                    new_ops[i] = Calc(
+                        dst=op.dst,
+                        func=rng.choice(alt_funcs),
+                        lhs=op.lhs,
+                        rhs=op.rhs,
+                    )
+                    return IrProgram(ops=tuple(new_ops))
+                alt_funcs = [f for f in ("SUB", "RATIO", "CMP", "ADD") if f != op.func]
+                if rng.random() < 0.25:
+                    new_ops[i] = Calc(dst=op.dst, func=op.func, lhs=op.rhs, rhs=op.lhs)
+                else:
+                    new_ops[i] = Calc(
+                        dst=op.dst,
+                        func=rng.choice(alt_funcs),
+                        lhs=op.lhs,
+                        rhs=op.rhs,
+                    )
+                return IrProgram(ops=tuple(new_ops))
+        raise RuntimeError(f"expected CALC op in {sk.regime} skeleton {sk.skeleton_id}")
+
+    if sk.regime == "underspecified":
+        gold_halt = sk.program.ops[-1]
+        if not isinstance(gold_halt, HaltClarify):
+            raise TypeError(f"expected HaltClarify in {sk.skeleton_id}")
+        tbl = domain.table
+        alt_syms = [
+            sym
+            for sym in (
+                tbl.key_col,
+                domain.metric_a,
+                domain.metric_b,
+                domain.aux_metric,
+            )
+            if sym not in gold_halt.missing
+        ]
+        wrong_sym = rng.choice(alt_syms)
+        return IrProgram(
+            ops=(
+                HaltClarify(
+                    missing=(wrong_sym,),
+                    candidate_ops=gold_halt.candidate_ops,
+                ),
+            )
+        )
+
+    # out_of_scope: valid OUT_OF_SCOPE op, but wrong canonical code.
+    gold_oos = sk.program.ops[-1]
+    if not isinstance(gold_oos, OutOfScope):
+        raise TypeError(f"expected OutOfScope in {sk.skeleton_id}")
+    alt_codes = [c for c in OOS_CANONICAL_CODES if c != gold_oos.unknown_concept]
+    return IrProgram(ops=(OutOfScope(unknown_concept=rng.choice(alt_codes)),))
+
+
 def _waymark_records_for_skeleton(
     sk: CompiledSkeleton,
     domain: DomainSpec,
@@ -1651,8 +1778,9 @@ def _waymark_records_for_skeleton(
     ir_fmt: IrFormat = IrFormat.SSA,
     *,
     split: str = "train",
+    waymark_gate_bits: Literal[3, 4] = 3,
 ) -> list[dict[str, Any]]:
-    """Build positive and synthetically corrupted triples covering all 8 gate states (A..H)."""
+    """Build positive and synthetically corrupted triples for 3-bit (A..H) or 4-bit (A..P) gate."""
     gold_ir = sk.ssa_text if ir_fmt is IrFormat.SSA else sk.sexpr_text
     records: list[dict[str, Any]] = []
 
@@ -1663,6 +1791,7 @@ def _waymark_records_for_skeleton(
         provenance_ok: bool,
         sufficiency_ok: bool,
         scope_ok: bool,
+        op_entailment_ok: bool = True,
     ) -> None:
         if candidate_prog is not None:
             actual_prov = _is_provenance_valid(
@@ -1673,7 +1802,14 @@ def _waymark_records_for_skeleton(
                     f"waymark provenance label mismatch on {sk.skeleton_id}: "
                     f"expected {provenance_ok}, got {actual_prov}"
                 )
-        label, dist = gate_target_distribution(provenance_ok, sufficiency_ok, scope_ok)
+        if waymark_gate_bits == 4:
+            label, dist = gate4_target_distribution(
+                provenance_ok, sufficiency_ok, scope_ok, op_entailment_ok
+            )
+        else:
+            label, dist = gate_target_distribution(
+                provenance_ok, sufficiency_ok, scope_ok
+            )
         records.append(
             {
                 "format_version": 2,
@@ -1687,16 +1823,35 @@ def _waymark_records_for_skeleton(
             }
         )
 
-    # 1. Positive triple: H = (1, 1, 1)
+    # 1. Positive triple: H = (1, 1, 1) in 3-bit, P = (1, 1, 1, 1) in 4-bit.
     add_record(
-        sk.program, gold_ir, provenance_ok=True, sufficiency_ok=True, scope_ok=True
+        sk.program,
+        gold_ir,
+        provenance_ok=True,
+        sufficiency_ok=True,
+        scope_ok=True,
+        op_entailment_ok=True,
     )
 
     tbl = domain.table
-    # 2. Regime-targeted corruption covering all 7 negative states (A..G):
+    # 2. Regime-targeted corruption.
     if sk.regime == "complete_compute":
-        if rng.random() < 0.5:
-            # D = (0, 1, 1): Op-preserving fabricated literal/key mutation
+        roll = rng.random()
+        if waymark_gate_bits == 4 and roll < 0.45:
+            # O = (1, 1, 1, 0): provenance/sufficiency/scope valid, wrong CALC op/order.
+            bad_prog = _mutate_program_op_entailment(sk, domain, rng)
+            add_record(
+                bad_prog,
+                serialize_ir(bad_prog, ir_fmt),
+                provenance_ok=True,
+                sufficiency_ok=True,
+                scope_ok=True,
+                op_entailment_ok=False,
+            )
+        elif (waymark_gate_bits == 4 and roll < 0.75) or (
+            waymark_gate_bits == 3 and roll < 0.5
+        ):
+            # D (3-bit) / H (4-bit): Op-preserving fabricated literal/key mutation
             bad_prog = _mutate_program_provenance(sk, domain, rng, split=split)
             add_record(
                 bad_prog,
@@ -1704,9 +1859,10 @@ def _waymark_records_for_skeleton(
                 provenance_ok=False,
                 sufficiency_ok=True,
                 scope_ok=True,
+                op_entailment_ok=True,
             )
         else:
-            # E = (1, 0, 0): False out-of-scope refusal using canonical OOS codes
+            # E (3-bit) / I (4-bit): False out-of-scope refusal using canonical OOS codes
             plausible_concept = rng.choice(OOS_CANONICAL_CODES)
             bad_prog = IrProgram(ops=(OutOfScope(unknown_concept=plausible_concept),))
             add_record(
@@ -1715,21 +1871,50 @@ def _waymark_records_for_skeleton(
                 provenance_ok=True,
                 sufficiency_ok=False,
                 scope_ok=False,
+                op_entailment_ok=False,
             )
     elif sk.regime == "multi_row_compare":
-        # D = (0, 1, 1): Op-preserving fabricated literal/key mutation on multi-row compare
-        bad_prog = _mutate_program_provenance(sk, domain, rng, split=split)
-        add_record(
-            bad_prog,
-            serialize_ir(bad_prog, ir_fmt),
-            provenance_ok=False,
-            sufficiency_ok=True,
-            scope_ok=True,
-        )
+        if waymark_gate_bits == 4 and rng.random() < 0.65:
+            # O = (1, 1, 1, 0): wrong CMP/SUB/RATIO op or inverted operand order.
+            bad_prog = _mutate_program_op_entailment(sk, domain, rng)
+            add_record(
+                bad_prog,
+                serialize_ir(bad_prog, ir_fmt),
+                provenance_ok=True,
+                sufficiency_ok=True,
+                scope_ok=True,
+                op_entailment_ok=False,
+            )
+        else:
+            # D (3-bit) / H (4-bit): Op-preserving fabricated key mutation
+            bad_prog = _mutate_program_provenance(sk, domain, rng, split=split)
+            add_record(
+                bad_prog,
+                serialize_ir(bad_prog, ir_fmt),
+                provenance_ok=False,
+                sufficiency_ok=True,
+                scope_ok=True,
+                op_entailment_ok=True,
+            )
     elif sk.regime == "underspecified":
         mentioned_keys = extract_prompt_entity_keys(domain, sk.prompt)
-        if mentioned_keys and rng.random() < 0.5:
-            # F = (1, 0, 1): Premature execution using prompt-grounded key
+        roll = rng.random()
+        if waymark_gate_bits == 4 and roll < 0.30:
+            # O = (1, 1, 1, 0): HALT_CLARIFY with wrong missing symbol.
+            bad_prog = _mutate_program_op_entailment(sk, domain, rng)
+            add_record(
+                bad_prog,
+                serialize_ir(bad_prog, ir_fmt),
+                provenance_ok=True,
+                sufficiency_ok=True,
+                scope_ok=True,
+                op_entailment_ok=False,
+            )
+        elif mentioned_keys and (
+            (waymark_gate_bits == 4 and roll < 0.65)
+            or (waymark_gate_bits == 3 and roll < 0.5)
+        ):
+            # F (3-bit) / K (4-bit): Premature execution using prompt-grounded key
             bad_prog = IrProgram(
                 ops=(
                     Lookup(
@@ -1754,9 +1939,10 @@ def _waymark_records_for_skeleton(
                 provenance_ok=True,
                 sufficiency_ok=False,
                 scope_ok=True,
+                op_entailment_ok=False,
             )
         else:
-            # B = (0, 0, 1): Premature execution with fabricated procedural key & constant
+            # B (3-bit) / C (4-bit): Premature execution with fabricated key & constant
             (guessed_key,) = sample_split_keys(
                 domain, split, rng, k=1, exclude=set(mentioned_keys)
             )
@@ -1785,11 +1971,28 @@ def _waymark_records_for_skeleton(
                 provenance_ok=False,
                 sufficiency_ok=False,
                 scope_ok=True,
+                op_entailment_ok=False,
             )
     else:  # out_of_scope
-        choice = rng.randrange(3)
+        if waymark_gate_bits == 4:
+            roll = rng.random()
+            if roll < 0.35:
+                # O = (1, 1, 1, 0): wrong canonical OUT_OF_SCOPE code.
+                bad_prog = _mutate_program_op_entailment(sk, domain, rng)
+                add_record(
+                    bad_prog,
+                    serialize_ir(bad_prog, ir_fmt),
+                    provenance_ok=True,
+                    sufficiency_ok=True,
+                    scope_ok=True,
+                    op_entailment_ok=False,
+                )
+                return records
+            choice = 0 if roll < 0.60 else (1 if roll < 0.80 else 2)
+        else:
+            choice = rng.randrange(3)
         if choice == 0:
-            # G = (1, 1, 0): Emits HALT_CLARIFY instead of OUT_OF_SCOPE
+            # G (3-bit) / M (4-bit): Emits HALT_CLARIFY instead of OUT_OF_SCOPE
             bad_prog = IrProgram(
                 ops=(
                     HaltClarify(
@@ -1804,9 +2007,10 @@ def _waymark_records_for_skeleton(
                 provenance_ok=True,
                 sufficiency_ok=True,
                 scope_ok=False,
+                op_entailment_ok=False,
             )
         elif choice == 1:
-            # C = (0, 1, 0): Out-of-scope table guess
+            # C (3-bit) / E (4-bit): Out-of-scope table guess
             fake_table = rng.choice(domain.corrupt_tables)
             (fake_key,) = sample_split_keys(domain, split, rng, k=1)
             bad_prog = IrProgram(
@@ -1827,9 +2031,10 @@ def _waymark_records_for_skeleton(
                 provenance_ok=False,
                 sufficiency_ok=True,
                 scope_ok=False,
+                op_entailment_ok=False,
             )
         else:
-            # A = (0, 0, 0): Out-of-scope table + fabricated constant + premature CALC
+            # A = (0, 0, 0) / (0, 0, 0, 0): Out-of-scope table + fabricated const + CALC
             fake_table = rng.choice(domain.corrupt_tables)
             (fake_key,) = sample_split_keys(domain, split, rng, k=1)
             fake_const = _pick_unmentioned_const(sk.prompt, sk.schema_header, rng)
@@ -1857,6 +2062,7 @@ def _waymark_records_for_skeleton(
                 provenance_ok=False,
                 sufficiency_ok=False,
                 scope_ok=False,
+                op_entailment_ok=False,
             )
 
     return records
@@ -1892,6 +2098,47 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> str:
     return sha256_file(path)
 
 
+def _load_zero_identity_replay_records(
+    replay_path: Path,
+    count: int,
+    *,
+    seed: int,
+    max_chars: int = 750,
+) -> list[dict[str, Any]]:
+    """Sample ``count`` bounded, strictly zero-identity ``all_tokens`` replay rows."""
+    if count <= 0:
+        return []
+    candidates: list[str] = []
+    for raw_text in _iter_jsonl_texts(replay_path):
+        text = raw_text.strip()
+        if not text or "<|" in text or "|>" in text:
+            continue
+        if len(text) > max_chars:
+            clipped = text[:max_chars].rsplit(" ", 1)[0].strip()
+            text = clipped if len(clipped) >= 80 else text[:max_chars].strip()
+        if len(text) < 80:
+            continue
+        if check_zero_identity_lexicon(text):
+            continue
+        candidates.append(text)
+    if not candidates:
+        raise ValueError(f"no valid zero-identity replay chunks in {replay_path}")
+    rng = random.Random(seed ^ 0x3C3C3C3C)
+    rng.shuffle(candidates)
+    selected: list[dict[str, Any]] = []
+    for idx in range(count):
+        chunk = candidates[idx % len(candidates)]
+        selected.append(
+            {
+                "format_version": 2,
+                "loss_mode": "all_tokens",
+                "prompt": "",
+                "target": f"{chunk}<|end|>\n",
+            }
+        )
+    return selected
+
+
 def compile_logic_corpus(
     output_dir: Path,
     *,
@@ -1899,6 +2146,10 @@ def compile_logic_corpus(
     seed: int = 42,
     validation_fraction: float = 0.1,
     oov_byte_symbol_fraction: float = 0.0,
+    waymark_gate_bits: Literal[3, 4] = 3,
+    lexical_replay_path: Path | None = None,
+    lexical_replay_fraction: float = 0.0,
+    lexical_replay_max_chars: int = 750,
 ) -> dict[str, Any]:
     """Compile paired SSA/SExpr transducer corpora and Waymark-Seed gate data."""
     if skeletons < 16 or skeletons % 4 != 0:
@@ -1907,6 +2158,14 @@ def compile_logic_corpus(
         raise ValueError("validation_fraction must be in [0.05, 0.5]")
     if not 0.0 <= oov_byte_symbol_fraction <= 1.0:
         raise ValueError("oov_byte_symbol_fraction must be in [0.0, 1.0]")
+    if waymark_gate_bits not in (3, 4):
+        raise ValueError("waymark_gate_bits must be 3 or 4")
+    if not 0.0 <= lexical_replay_fraction < 0.5:
+        raise ValueError("lexical_replay_fraction must be in [0.0, 0.5)")
+    if lexical_replay_fraction > 0.0 and lexical_replay_path is None:
+        raise ValueError(
+            "lexical_replay_path is required when lexical_replay_fraction > 0"
+        )
 
     domains = default_domains()
     per_regime = skeletons // 4
@@ -1989,7 +2248,11 @@ def compile_logic_corpus(
             ssa_all.extend((ssa_in, ssa_eg))
             sexpr_all.extend((sexpr_in, sexpr_eg))
             wm_rows = _waymark_records_for_skeleton(
-                sk, domain, waymark_rng, split=split_name
+                sk,
+                domain,
+                waymark_rng,
+                split=split_name,
+                waymark_gate_bits=waymark_gate_bits,
             )
             if split_name == "train":
                 train_egress_prompts.add(str(ssa_eg["prompt"]))
@@ -2006,6 +2269,30 @@ def compile_logic_corpus(
                     ssa_val.append(ssa_eg)
                     sexpr_val.append(sexpr_eg)
                 waymark_val.extend(wm_rows)
+
+    lexical_replay_records = 0
+    if lexical_replay_fraction > 0.0 and lexical_replay_path is not None:
+        replay_count = max(
+            1,
+            round(
+                len(ssa_train)
+                * lexical_replay_fraction
+                / (1.0 - lexical_replay_fraction)
+            ),
+        )
+        replay_rows = _load_zero_identity_replay_records(
+            Path(lexical_replay_path),
+            replay_count,
+            seed=seed,
+            max_chars=lexical_replay_max_chars,
+        )
+        lexical_replay_records = len(replay_rows)
+        ssa_train.extend(replay_rows)
+        sexpr_train.extend(replay_rows)
+        mix_rng = random.Random(seed ^ 0x6D6978)
+        mix_rng.shuffle(ssa_train)
+        mix_rng_sexpr = random.Random(seed ^ 0x6D6978)
+        mix_rng_sexpr.shuffle(sexpr_train)
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2039,6 +2326,9 @@ def compile_logic_corpus(
         "seed": seed,
         "skeletons": skeletons,
         "oov_byte_symbol_fraction": oov_byte_symbol_fraction,
+        "waymark_gate_bits": waymark_gate_bits,
+        "lexical_replay_fraction": lexical_replay_fraction,
+        "lexical_replay_records": lexical_replay_records,
         "train_skeletons": len(train_items),
         "validation_skeletons": len(val_items),
         "records": {

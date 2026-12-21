@@ -28,6 +28,7 @@ from typing import Any
 
 from klab.chat_template import resolve as resolve_chat_template
 from klab.corpus.logic_compiler import (
+    GATE4_LABELS,
     GATE_LABELS,
     REGIMES,
     DomainSpec,
@@ -39,6 +40,7 @@ from klab.corpus.logic_compiler import (
     default_domains,
     format_ingress_prompt,
     format_waymark_gate_prompt,
+    gate4_index_to_bits,
     gate_index_to_bits,
     schema_for_keys,
 )
@@ -255,17 +257,54 @@ def _greedy_generate(loaded: Any, prompt: str, *, max_new_tokens: int) -> str:
     )
 
 
+def _resolve_waymark_gate_bits(waymark_loaded: Any, gate_bits: int | None) -> int:
+    """Resolve 3-bit (A..H) vs 4-bit (A..P) gate layout for a Waymark checkpoint."""
+    if gate_bits is not None:
+        if gate_bits not in (3, 4):
+            raise ValueError(f"unsupported waymark gate_bits: {gate_bits}")
+        return gate_bits
+    config = getattr(waymark_loaded, "config", None)
+    dataset = getattr(config, "dataset", None)
+    for attr in ("validation_path", "train_path"):
+        raw_path = getattr(dataset, attr, None)
+        if not raw_path:
+            continue
+        path = Path(raw_path)
+        if path.is_file():
+            try:
+                with path.open("r", encoding="utf-8") as handle:
+                    for line in handle:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        row = json.loads(line)
+                        dist = row.get("decision_target")
+                        if isinstance(dist, list):
+                            if len(dist) == 16:
+                                return 4
+                            if len(dist) == 8:
+                                return 3
+                        break
+            except OSError, json.JSONDecodeError, AttributeError:
+                pass
+    name = str(getattr(config, "name", "") or "").lower()
+    if "4bit" in name or "rung2b" in name:
+        return 4
+    return 3
+
+
 def score_waymark_candidates(
     waymark_loaded: Any,
     prompts: list[str],
     *,
     batch_size: int = 32,
+    gate_bits: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Score formatted Waymark-Seed gate prompts and return 8-state probabilities.
+    """Score formatted Waymark-Seed gate prompts and return 8-state or 16-state probabilities.
 
-    Each returned dict includes ``probs`` (length-8 distribution over ``A..H``),
-    ``p_accept`` (``P(H) = P(provenance_ok=1, sufficiency_ok=1, scope_ok=1)``),
-    and ``pred_label``.
+    For 3-bit checkpoints (``A..H``), ``p_accept = P(H) = P(1, 1, 1)``.
+    For 4-bit checkpoints (``A..P``), ``p_accept = P(P) = P(1, 1, 1, 1)`` adding
+    ``op_entailment_ok``.
     """
     import torch
 
@@ -285,8 +324,15 @@ def score_waymark_candidates(
             "waymark gate scoring requires a native PyTorch output head without role embeddings"
         )
 
+    resolved_bits = _resolve_waymark_gate_bits(waymark_loaded, gate_bits)
+    num_states = 1 << resolved_bits
+    labels = GATE4_LABELS if resolved_bits == 4 else GATE_LABELS
+    accept_idx = num_states - 1
+
     template = resolve_chat_template("waymark_gate_v1")
-    option_tokens = decision_option_tokens(waymark_loaded.tokenizer, template)[:8]
+    option_tokens = decision_option_tokens(waymark_loaded.tokenizer, template)[
+        :num_states
+    ]
     max_seq_len = int(config.model.max_seq_len)
     pad_id = waymark_loaded.tokenizer.token_to_id("<pad>")
     if pad_id is None:
@@ -351,12 +397,18 @@ def score_waymark_candidates(
             batch_probs = torch.softmax(logits, dim=-1).cpu().tolist()
 
             for probs, (orig_idx, _) in zip(batch_probs, chunk, strict=True):
-                pred_idx = max(range(8), key=probs.__getitem__)
-                results[orig_idx] = {
+                pred_idx = max(range(num_states), key=probs.__getitem__)
+                entry: dict[str, Any] = {
+                    "gate_bits": resolved_bits,
                     "probs": probs,
-                    "p_accept": float(probs[7]),
-                    "pred_label": GATE_LABELS[pred_idx],
+                    "p_accept": float(probs[accept_idx]),
+                    "pred_label": labels[pred_idx],
                 }
+                if resolved_bits == 4:
+                    entry["p_op_entailment"] = float(
+                        sum(probs[i] for i in range(16) if i & 1)
+                    )
+                results[orig_idx] = entry
     return [r for r in results if r is not None]
 
 
@@ -397,6 +449,7 @@ def evaluate_concordance_ir(
     max_egress_tokens: int = 64,
     rerank_k: int = 1,
     waymark_loaded: Any | None = None,
+    waymark_gate_bits: int | None = None,
     rerank_temperature: float = 0.6,
     rerank_top_p: float = 0.9,
 ) -> dict[str, Any]:
@@ -470,7 +523,9 @@ def evaluate_concordance_ir(
                         )
                         for _, _, cand_ast in static_valid_candidates
                     ]
-                    wm_scores = score_waymark_candidates(waymark_loaded, wm_prompts)
+                    wm_scores = score_waymark_candidates(
+                        waymark_loaded, wm_prompts, gate_bits=waymark_gate_bits
+                    )
                     best_pos = max(
                         range(len(static_valid_candidates)),
                         key=lambda pos: wm_scores[pos]["p_accept"],
@@ -613,6 +668,11 @@ def evaluate_concordance_ir(
         "ir_format": fmt.value,
         "rerank_k": rerank_k,
         "rerank_waymark_enabled": waymark_loaded is not None,
+        "rerank_waymark_gate_bits": (
+            _resolve_waymark_gate_bits(waymark_loaded, waymark_gate_bits)
+            if waymark_loaded is not None
+            else None
+        ),
         "n": n,
         "syntax_valid_rate": syntax_valid_rate,
         "parse_valid_rate": parse_valid_rate,
@@ -685,7 +745,7 @@ def evaluate_waymark_gate(
     max_items: int | None = None,
     batch_size: int = 32,
 ) -> dict[str, Any]:
-    """Score a Waymark-Seed checkpoint on ``[provenance_ok, sufficiency_ok, scope_ok]``."""
+    """Score a Waymark-Seed checkpoint on 3-bit (A..H) or 4-bit (A..P) gate labels."""
     import torch
 
     from klab.runtime import precision_context
@@ -702,8 +762,6 @@ def evaluate_waymark_gate(
             "waymark gate evaluation requires a native PyTorch output head without role embeddings"
         )
 
-    template = resolve_chat_template("waymark_gate_v1")
-    option_tokens = decision_option_tokens(loaded.tokenizer, template)[:8]
     rows = [
         json.loads(line)
         for line in Path(gate_jsonl).read_text(encoding="utf-8").splitlines()
@@ -714,18 +772,33 @@ def evaluate_waymark_gate(
     if not rows:
         raise ValueError(f"empty waymark gate file: {gate_jsonl}")
 
+    is_4bit = any(
+        len(row.get("decision_target") or ()) == 16
+        or str(row.get("target", "")).strip() in GATE4_LABELS[8:]
+        for row in rows
+    )
+    gate_bits = 4 if is_4bit else 3
+    num_states = 1 << gate_bits
+    labels = GATE4_LABELS if is_4bit else GATE_LABELS
+    accept_idx = num_states - 1
+
+    template = resolve_chat_template("waymark_gate_v1")
+    option_tokens = decision_option_tokens(loaded.tokenizer, template)[:num_states]
+
     max_seq_len = int(config.model.max_seq_len)
     pad_id = loaded.tokenizer.token_to_id("<pad>")
     if pad_id is None:
         pad_id = 0
     uses_byte_memory = config.model.memory == "byte"
 
-    encoded_rows: list[tuple[list[int], int, tuple[bool, bool, bool]]] = []
+    encoded_rows: list[tuple[list[int], int, tuple[bool, ...]]] = []
     for row in rows:
         prompt = str(row["prompt"])
         gold_label = str(row["target"]).strip()
-        gold_idx = GATE_LABELS.index(gold_label)
-        gold_bits = gate_index_to_bits(gold_idx)
+        gold_idx = labels.index(gold_label)
+        gold_bits: tuple[bool, ...] = (
+            gate4_index_to_bits(gold_idx) if is_4bit else gate_index_to_bits(gold_idx)
+        )
         token_ids = loaded.tokenizer.encode(prompt, add_special_tokens=False).ids
         if not token_ids:
             raise ValueError("waymark gate prompt encoded to zero tokens")
@@ -752,6 +825,8 @@ def evaluate_waymark_gate(
     suff_g: list[bool] = []
     scope_p: list[float] = []
     scope_g: list[bool] = []
+    op_p: list[float] = []
+    op_g: list[bool] = []
 
     with torch.inference_mode():
         for start in range(0, len(encoded_rows), batch_size):
@@ -787,17 +862,27 @@ def evaluate_waymark_gate(
             batch_probs = torch.softmax(logits, dim=-1).cpu().tolist()
 
             for probs, (_, gold_idx, gold_bits) in zip(batch_probs, chunk, strict=True):
-                pred_idx = max(range(8), key=probs.__getitem__)
+                pred_idx = max(range(num_states), key=probs.__getitem__)
                 if pred_idx == gold_idx:
                     joint_correct += 1
                 nll_sum += -math.log(max(probs[gold_idx], 1e-7))
                 brier_sum += sum(
-                    (probs[i] - (1.0 if i == gold_idx else 0.0)) ** 2 for i in range(8)
+                    (probs[i] - (1.0 if i == gold_idx else 0.0)) ** 2
+                    for i in range(num_states)
                 )
 
-                p_prov = sum(probs[i] for i in range(8) if (i >> 2) & 1)
-                p_suff = sum(probs[i] for i in range(8) if (i >> 1) & 1)
-                p_scope = sum(probs[i] for i in range(8) if i & 1)
+                if is_4bit:
+                    p_prov = sum(probs[i] for i in range(16) if (i >> 3) & 1)
+                    p_suff = sum(probs[i] for i in range(16) if (i >> 2) & 1)
+                    p_scope = sum(probs[i] for i in range(16) if (i >> 1) & 1)
+                    p_op = sum(probs[i] for i in range(16) if i & 1)
+                    op_p.append(p_op)
+                    op_g.append(gold_bits[3])
+                else:
+                    p_prov = sum(probs[i] for i in range(8) if (i >> 2) & 1)
+                    p_suff = sum(probs[i] for i in range(8) if (i >> 1) & 1)
+                    p_scope = sum(probs[i] for i in range(8) if i & 1)
+
                 prov_p.append(p_prov)
                 prov_g.append(gold_bits[0])
                 suff_p.append(p_suff)
@@ -805,18 +890,19 @@ def evaluate_waymark_gate(
                 scope_p.append(p_scope)
                 scope_g.append(gold_bits[2])
 
-                if gold_idx == 7:
+                if gold_idx == accept_idx:
                     pos_total += 1
-                    if pred_idx == 7:
+                    if pred_idx == accept_idx:
                         pos_accepted += 1
                 else:
                     neg_total += 1
-                    if pred_idx != 7:
+                    if pred_idx != accept_idx:
                         neg_rejected += 1
 
     n = len(rows)
-    return {
+    report: dict[str, Any] = {
         "format": "klab-waymark-gate-eval-v1",
+        "gate_bits": gate_bits,
         "items": n,
         "joint_accuracy": joint_correct / n,
         "joint_nll": nll_sum / n,
@@ -827,3 +913,6 @@ def evaluate_waymark_gate(
         "sufficiency_ok": _binary_metrics(suff_p, suff_g),
         "scope_ok": _binary_metrics(scope_p, scope_g),
     }
+    if is_4bit:
+        report["op_entailment_ok"] = _binary_metrics(op_p, op_g)
+    return report

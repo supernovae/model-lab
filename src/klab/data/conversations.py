@@ -611,20 +611,23 @@ def _transducer_v2_document(
     loss_mode = record["loss_mode"]
     if not isinstance(loss_mode, str) or loss_mode not in {
         "target_only",
+        "all_tokens",
         "decision_kl",
     }:
         raise _error(
             path,
             line_number,
-            "transducer v2 loss_mode must be target_only or decision_kl",
+            "transducer v2 loss_mode must be target_only, all_tokens, or decision_kl",
         )
     prompt = record["prompt"]
     target = record["target"]
-    if not isinstance(prompt, str) or not prompt.strip():
+    if not isinstance(prompt, str) or (
+        loss_mode != "all_tokens" and not prompt.strip()
+    ):
         raise _error(path, line_number, "transducer prompt must be a nonblank string")
     if not isinstance(target, str) or not target.strip():
         raise _error(path, line_number, "transducer target must be a nonblank string")
-    if loss_mode == "target_only":
+    if loss_mode in {"target_only", "all_tokens"}:
         if "decision_target" in record or "decision_weight" in record:
             raise _error(
                 path,
@@ -632,10 +635,15 @@ def _transducer_v2_document(
                 "decision_target and decision_weight require loss_mode=decision_kl",
             )
         rendered = f"{prompt}{target}"
+        spans = (
+            ((0, len(rendered)),)
+            if loss_mode == "all_tokens"
+            else ((len(prompt), len(rendered)),)
+        )
         return RenderedConversation(
             rendered,
-            ((len(prompt), len(rendered)),),
-            "target_only",
+            spans,
+            loss_mode,
         )
     if template.name != "waymark_gate_v1":
         raise _error(

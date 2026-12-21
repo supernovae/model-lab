@@ -490,3 +490,49 @@ def test_evaluate_concordance_ir_best_of_k_waymark_reranking(monkeypatch) -> Non
     assert k4["parse_valid_rate"] == 1.0
     assert k4["counterfactual_exec_acc"] == 1.0
     assert all(row["rerank_selected_p_accept"] == 0.95 for row in k4["items"])
+
+
+def test_evaluate_waymark_gate_4bit_and_score_candidates(tmp_path: Path) -> None:
+    import json
+
+    from klab.probes.concordance import score_waymark_candidates
+
+    tok = _tiny_transducer_tokenizer()
+    corpus_dir = tmp_path / "corpus-4bit"
+    compile_logic_corpus(corpus_dir, skeletons=32, seed=11, waymark_gate_bits=4)
+    gate_path = corpus_dir / "waymark_gate.validation.jsonl"
+
+    vocab = tok.get_vocab_size()
+    dense_cfg = ModelConfig(
+        vocab_size=vocab,
+        hidden_dim=32,
+        num_layers=1,
+        num_heads=2,
+        ffn_dim=64,
+        max_seq_len=256,
+    )
+    torch.manual_seed(0)
+    dense_model = DenseLM(dense_cfg, AttentionConfig()).eval()
+    loaded = SimpleNamespace(
+        model=dense_model,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        config=SimpleNamespace(
+            name="waymark-rung2b-4m",
+            dataset=SimpleNamespace(validation_path=str(gate_path)),
+            model=dense_cfg,
+            runtime=RuntimeConfig(engine="pytorch", backend="cpu", precision="fp32"),
+        ),
+    )
+    report = evaluate_waymark_gate(loaded, gate_path, batch_size=4)
+    assert report["gate_bits"] == 4
+    assert "op_entailment_ok" in report
+    assert 0.0 <= report["op_entailment_ok"]["accuracy"] <= 1.0
+
+    first_row = json.loads(gate_path.read_text(encoding="utf-8").splitlines()[0])
+    scored = score_waymark_candidates(loaded, [first_row["prompt"]])
+    assert len(scored) == 1
+    assert scored[0]["gate_bits"] == 4
+    assert len(scored[0]["probs"]) == 16
+    assert abs(sum(scored[0]["probs"]) - 1.0) < 1e-5
+    assert "p_op_entailment" in scored[0]

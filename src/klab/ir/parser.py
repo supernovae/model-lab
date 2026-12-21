@@ -58,7 +58,7 @@ def _serialize_op_ssa(op: Op) -> str:
             )
         case HaltClarify(missing=missing, candidate_ops=candidate_ops):
             return (
-                f"HALT_CLARIFY(missing=[{', '.join(missing)}], "
+                f"HALT_CLARIFY(missing=[ {', '.join(missing)} ], "
                 f"candidate_ops=[{', '.join(candidate_ops)}])"
             )
         case OutOfScope(unknown_concept=concept):

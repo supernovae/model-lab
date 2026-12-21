@@ -253,3 +253,64 @@ def test_oov_byte_symbol_augmentation_and_zero_identity_lexical_filter(
             text = json.loads(line)["text"]
             assert check_zero_identity_lexicon(text) == ()
             assert "<|" not in text
+
+
+def test_waymark_4bit_op_entailment_and_lexical_replay(tmp_path: Path) -> None:
+    from klab.chat_template import resolve as resolve_chat_template
+    from klab.corpus.logic_compiler import GATE4_LABELS
+    from klab.data.conversations import iter_rendered_conversations
+
+    replay_file = tmp_path / "lexical_replay.jsonl"
+    replay_chunks = [
+        "Thermodynamic equilibrium occurs when net macroscopic flows of matter and energy cease between coupled subsystems separated by a rigid boundary.",
+        "The Euclidean algorithm computes the greatest common divisor of two positive integers via repeated Euclidean remainder reduction.",
+        "Sorry, I think you should check this for me!",
+    ]
+    replay_file.write_text(
+        "\n".join(json.dumps({"text": t}) for t in replay_chunks) + "\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "logic-2b"
+    manifest = compile_logic_corpus(
+        out_dir,
+        skeletons=200,
+        seed=42,
+        oov_byte_symbol_fraction=0.15,
+        waymark_gate_bits=4,
+        lexical_replay_path=replay_file,
+        lexical_replay_fraction=0.10,
+    )
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    assert manifest["waymark_gate_bits"] == 4
+    assert manifest["lexical_replay_fraction"] == 0.10
+    assert manifest["lexical_replay_records"] > 0
+
+    # Verify 4-bit Waymark targets use 16 states (A..P) and include O=(1,1,1,0) op-entailment negatives.
+    gate_tpl = resolve_chat_template("waymark_gate_v1")
+    wm_train = out_dir / "waymark_gate.train.jsonl"
+    seen_targets: set[str] = set()
+    for line in wm_train.read_text(encoding="utf-8").splitlines():
+        row = json.loads(line)
+        assert len(row["decision_target"]) == 16
+        assert row["target"] in GATE4_LABELS
+        seen_targets.add(row["target"])
+    assert "P" in seen_targets  # all-valid (1,1,1,1)
+    assert "O" in seen_targets  # provenance/sufficiency/scope ok, op_entailment_ok=0
+    assert (
+        len(list(iter_rendered_conversations(wm_train, gate_tpl)))
+        == manifest["records"]["waymark_train"]
+    )
+
+    # Verify train mixes all_tokens zero-identity replay rows, while validation stays pure target_only.
+    tr_tpl = resolve_chat_template("zero_transducer_v1")
+    ssa_train = out_dir / "corpus_ssa.train.jsonl"
+    ssa_val = out_dir / "corpus_ssa.validation.jsonl"
+    train_rendered = list(iter_rendered_conversations(ssa_train, tr_tpl))
+    val_rendered = list(iter_rendered_conversations(ssa_val, tr_tpl))
+    replay_rendered = [doc for doc in train_rendered if doc.loss_mode == "all_tokens"]
+    assert len(replay_rendered) == manifest["lexical_replay_records"]
+    for doc in replay_rendered:
+        assert check_zero_identity_lexicon(doc.text.replace("<|end|>", "")) == ()
+    assert all(doc.loss_mode == "target_only" for doc in val_rendered)
