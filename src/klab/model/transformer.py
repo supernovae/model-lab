@@ -876,6 +876,12 @@ class DenseLM(nn.Module):
     @property
     def incremental_cache_capability(self) -> IncrementalCacheCapability:
         """Describe whether this architecture can decode from projected K/V state."""
+        if self.pointer_head is not None:
+            return IncrementalCacheCapability(
+                False,
+                "CPLMPointerHead requires full-prefix hidden states for causal "
+                "pointer-copy mixing; generation recomputes the active prefix",
+            )
         backends: list[str] = []
         for block in self.blocks:
             backend = block.cache_backend

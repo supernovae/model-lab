@@ -127,15 +127,17 @@ def test_concordance_items_counterfactual_reseed_changes_gold_traces() -> None:
             for sym in op.missing
         }
 
+    from klab.corpus.logic_compiler import OOS_CANONICAL_CODES
+
     dev_oos, heldout_oos, final_oos = (
         oos_concepts(dev_items),
         oos_concepts(items_a),
         oos_concepts(final_items),
     )
     assert dev_oos and heldout_oos and final_oos
-    assert dev_oos.isdisjoint(heldout_oos)
-    assert dev_oos.isdisjoint(final_oos)
-    assert heldout_oos.isdisjoint(final_oos)
+    assert dev_oos <= set(OOS_CANONICAL_CODES)
+    assert heldout_oos <= set(OOS_CANONICAL_CODES)
+    assert final_oos <= set(OOS_CANONICAL_CODES)
 
     dev_missing, heldout_missing, final_missing = (
         missing_syms(dev_items),
@@ -146,18 +148,23 @@ def test_concordance_items_counterfactual_reseed_changes_gold_traces() -> None:
     assert dev_missing.isdisjoint(final_missing)
     assert heldout_missing.isdisjoint(final_missing)
 
-    # Verify zero overlap of gold programs on abstention items between heldout and final.
-    heldout_abstain_progs = {
-        it.gold_program
-        for it in items_a
-        if it.regime in {"underspecified", "out_of_scope"}
+    # Every non-key missing symbol in heldout & final must be grounded verbatim in prompt.
+    key_cols = {"node_id", "rail_id", "sku_id", "sensor_id"}
+    for it in (*items_a, *final_items):
+        for op in it.gold_program.ops:
+            if isinstance(op, HaltClarify):
+                for sym in op.missing:
+                    if sym not in key_cols:
+                        assert sym in it.prompt
+
+    # Verify zero overlap of gold programs on underspecified items between heldout and final.
+    heldout_halt_progs = {
+        it.gold_program for it in items_a if it.regime == "underspecified"
     }
-    final_abstain_progs = {
-        it.gold_program
-        for it in final_items
-        if it.regime in {"underspecified", "out_of_scope"}
+    final_halt_progs = {
+        it.gold_program for it in final_items if it.regime == "underspecified"
     }
-    assert heldout_abstain_progs.isdisjoint(final_abstain_progs)
+    assert heldout_halt_progs.isdisjoint(final_halt_progs)
 
 
 def test_heldout_and_final_concordance_zero_leakage_from_train_corpus(

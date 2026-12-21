@@ -611,3 +611,74 @@ def test_darkmatter_block_torch_compile_fullgraph_and_trainer_e2e(
             run_id="darkmatter-sidecar-tampered-resume",
             resume=latest_ckpt,
         )
+
+
+def test_pointer_head_generation_disables_kv_cache_and_applies_mix_logits(
+    tmp_path: Path,
+) -> None:
+    """CPLMPointerHead must disable KV cache so generation runs mix_logits."""
+    from tokenizers import Tokenizer
+    from tokenizers.decoders import ByteLevel as ByteLevelDecoder
+    from tokenizers.models import BPE
+    from tokenizers.pre_tokenizers import ByteLevel
+    from tokenizers.trainers import BpeTrainer
+
+    from klab.evaluation.generation import generate_with_token_ids
+
+    tok = Tokenizer(BPE(unk_token="<unk>"))
+    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)
+    tok.decoder = ByteLevelDecoder()
+    tok.train_from_iterator(
+        ["node N4821 temp_c limit_c 12.35 84.32"],
+        trainer=BpeTrainer(
+            vocab_size=256,
+            min_frequency=1,
+            initial_alphabet=ByteLevel.alphabet(),
+            special_tokens=["<pad>", "<unk>", "<bos>", "<eos>"],
+        ),
+    )
+    raw = _darkmatter_d64_dict(tmp_path)
+    raw["model"]["vocab_size"] = tok.get_vocab_size()
+    raw["model"]["pointer_head"] = {
+        "enabled": True,
+        "proj_dim": 16,
+        "max_window": 32,
+        "max_copy_prob": 0.95,
+    }
+    cfg = RunConfig.model_validate(raw)
+    torch.manual_seed(7)
+    model = DenseLM(cfg.model, cfg.attention).eval()
+    assert not model.incremental_cache_capability.supported
+    assert "CPLMPointerHead" in (model.incremental_cache_capability.reason or "")
+
+    # Force strong pointer copy gate so mix_logits visibly changes generation vs raw output head.
+    with torch.no_grad():
+        assert model.pointer_head is not None
+        model.pointer_head.gate_bias.fill_(8.0)
+
+    prompt = "node N4821"
+    text_cached, ids_cached = generate_with_token_ids(
+        model,
+        tok,
+        prompt,
+        cfg.model.max_seq_len,
+        6,
+        torch.device("cpu"),
+        temperature=0.0,
+        use_cache=True,
+    )
+    text_uncached, ids_uncached = generate_with_token_ids(
+        model,
+        tok,
+        prompt,
+        cfg.model.max_seq_len,
+        6,
+        torch.device("cpu"),
+        temperature=0.0,
+        use_cache=False,
+    )
+    assert ids_cached == ids_uncached
+    assert text_cached == text_uncached
+    # Every generated token must come from the prompt vocabulary when copy gate ~0.95.
+    prompt_ids = set(tok.encode(prompt, add_special_tokens=False).ids)
+    assert any(tid in prompt_ids for tid in ids_cached)

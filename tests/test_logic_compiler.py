@@ -109,7 +109,13 @@ def test_compile_logic_corpus_ssa_sexpr_parity_and_zero_identity(
         assert "<|im_start|>" not in conv.text
 
     # Verify all 8 Waymark-Seed gate states (A..H) appear across the dataset,
-    # and E false-refusal negatives draw from realistic OOS concepts (not a single sentinel).
+    # and E false-refusal negatives cover the closed canonical OOS taxonomy.
+    from klab.corpus.logic_compiler import (
+        OOS_CANONICAL_CODES,
+        default_domains,
+        extract_prompt_entity_keys,
+    )
+
     wm_train_rows = [
         json.loads(line)
         for line in (out_dir / "waymark_gate.train.jsonl")
@@ -123,19 +129,46 @@ def test_compile_logic_corpus_ssa_sexpr_parity_and_zero_identity(
         for row in wm_train_rows
         if row["target"] == "E"
     }
-    assert len(e_irs) >= 4
-    assert all("unsupported_metric" not in ir for ir in e_irs)
+    assert e_irs == {f'OUT_OF_SCOPE("{code}")' for code in OOS_CANONICAL_CODES}
 
-    # Verify reserved heldout/final OOS concepts never appear in any domain's train pool.
-    from klab.corpus.logic_compiler import default_domains
-
+    # Verify OOS query texts and missing symbols are strictly disjoint across
+    # train, validation, and final while all OOS labels use OOS_CANONICAL_CODES.
     domains = default_domains()
-    all_train_oos = {c for d in domains for _, c in d.out_of_scope_queries[:-2]}
-    all_val_oos = {d.out_of_scope_queries[-2][1] for d in domains}
-    all_final_oos = {d.out_of_scope_queries[-1][1] for d in domains}
-    assert all_train_oos.isdisjoint(all_val_oos)
-    assert all_train_oos.isdisjoint(all_final_oos)
-    assert all_val_oos.isdisjoint(all_final_oos)
+    all_train_oos_q = {q for d in domains for q, _ in d.train_oos_queries}
+    all_val_oos_q = {q for d in domains for q, _ in d.val_oos_queries}
+    all_final_oos_q = {q for d in domains for q, _ in d.final_oos_queries}
+    assert all_train_oos_q.isdisjoint(all_val_oos_q)
+    assert all_train_oos_q.isdisjoint(all_final_oos_q)
+    assert all_val_oos_q.isdisjoint(all_final_oos_q)
+    for d in domains:
+        assert {c for _, c in d.train_oos_queries} == set(OOS_CANONICAL_CODES)
+        assert {c for _, c in d.val_oos_queries} == set(OOS_CANONICAL_CODES)
+        assert {c for _, c in d.final_oos_queries} == set(OOS_CANONICAL_CODES)
+        assert set(d.train_missing_symbols).isdisjoint(d.val_missing_symbols)
+        assert set(d.train_missing_symbols).isdisjoint(d.final_missing_symbols)
+        assert set(d.val_missing_symbols).isdisjoint(d.final_missing_symbols)
+
+    # Verify high-cardinality procedural entity keys are strictly disjoint across train & val.
+    train_keys: set[str] = set()
+    val_keys: set[str] = set()
+    for split_name, bucket in (
+        ("train", train_keys),
+        ("validation", val_keys),
+    ):
+        for line in (
+            (out_dir / f"corpus_ssa.{split_name}.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        ):
+            row = json.loads(line)
+            if not row["prompt"].startswith("<|schema|>\n"):
+                continue
+            _, user_p = _split_ingress_prompt(row["prompt"])
+            for d in domains:
+                bucket.update(extract_prompt_entity_keys(d, user_p))
+    assert len(train_keys) >= 50
+    assert val_keys
+    assert train_keys.isdisjoint(val_keys)
 
     # Verify strict train/validation split isolation across all 3 pairs.
     for prefix in ("corpus_ssa", "corpus_sexpr", "waymark_gate"):

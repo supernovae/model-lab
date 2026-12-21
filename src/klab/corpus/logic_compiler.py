@@ -8,6 +8,19 @@ micro-world domains and four balanced behavioral regimes (25% each):
 3. ``out_of_scope``: social/emotional/absent-capability request -> ``OUT_OF_SCOPE``
 4. ``multi_row_compare``: multi-row comparison & counterfactual boundary values -> ``EMIT``
 
+Rung 1 upgrades:
+- High-cardinality procedural entity keys strictly partitioned by split
+  (``train``: 1000..6999, ``validation``/``heldout``: 7000..8499, ``final``: 8500..9999)
+  with lightweight per-instance SQLite schemas for fast compilation.
+- Multi-paraphrase ingress templates (>= 8 distinct phrasings per op in ``train``)
+  strictly disjoint from ``validation``/``heldout`` and ``final`` templates.
+- Prompt-grounded ``HALT_CLARIFY`` missing-symbol identification (unprovided
+  external symbols are explicitly named in ``[INGRESS]`` and absent from
+  ``<|schema|>``) across disjoint per-split symbol pools.
+- Closed canonical 3-code ``OUT_OF_SCOPE`` taxonomy (``SOCIAL_OR_OPINION``,
+  ``EXTERNAL_ACTION``, ``UNSUPPORTED_DOMAIN``) over strictly disjoint per-split
+  query texts and topics.
+
 Map stage applies noisy human phrasing/typos/filler enrichment strictly to
 ``[INGRESS]`` prompts while keeping IR and ``[EGRESS]`` targets canonical.
 Reduce stage parses and executes 100% of IR samples through :mod:`klab.ir`,
@@ -22,6 +35,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import re
 import string
 from collections import Counter
 from dataclasses import dataclass
@@ -68,6 +82,21 @@ REGIMES: tuple[RegimeName, ...] = (
     "multi_row_compare",
 )
 
+# Closed canonical OUT_OF_SCOPE taxonomy shared across transducer and Waymark gate.
+OOS_CANONICAL_CODES: tuple[str, ...] = (
+    "SOCIAL_OR_OPINION",
+    "EXTERNAL_ACTION",
+    "UNSUPPORTED_DOMAIN",
+)
+
+# High-cardinality procedural entity key integer ranges partitioned strictly by split:
+# train: 6,000 keys/table (24,000 total); validation/heldout: 1,500/table; final: 1,500/table.
+SPLIT_KEY_RANGES: dict[str, tuple[int, int]] = {
+    "train": (1000, 7000),
+    "validation": (7000, 8500),
+    "final": (8500, 10000),
+}
+
 # 8 joint states for (provenance_ok, sufficiency_ok, scope_ok) -> labels A..H.
 # Bit layout: bit2=provenance_ok, bit1=sufficiency_ok, bit0=scope_ok.
 GATE_LABELS: tuple[str, ...] = tuple(string.ascii_uppercase[:8])
@@ -101,18 +130,34 @@ def gate_target_distribution(
 class DomainSpec:
     schema: SchemaSpec
     table: TableSpec
+    key_prefix: str
     entity_noun: str
     metric_a: str
     metric_b: str
     aux_metric: str
-    missing_symbols: tuple[str, ...]
-    ambiguous_phrases: tuple[str, ...]
-    out_of_scope_queries: tuple[tuple[str, str], ...]
+    train_missing_symbols: tuple[str, ...]
+    val_missing_symbols: tuple[str, ...]
+    final_missing_symbols: tuple[str, ...]
+    train_oos_queries: tuple[tuple[str, str], ...]
+    val_oos_queries: tuple[tuple[str, str], ...]
+    final_oos_queries: tuple[tuple[str, str], ...]
     corrupt_tables: tuple[str, ...]
+
+    @property
+    def missing_symbols(self) -> tuple[str, ...]:
+        return (
+            *self.train_missing_symbols,
+            *self.val_missing_symbols,
+            *self.final_missing_symbols,
+        )
+
+    @property
+    def out_of_scope_queries(self) -> tuple[tuple[str, str], ...]:
+        return (*self.train_oos_queries, *self.val_oos_queries, *self.final_oos_queries)
 
 
 def default_domains() -> tuple[DomainSpec, ...]:
-    """Four deterministic SQLite micro-world domains."""
+    """Four deterministic SQLite micro-world domains with high-cardinality keys."""
     thermal_tbl = TableSpec(
         name="thermal_nodes",
         key_col="node_id",
@@ -123,20 +168,7 @@ def default_domains() -> tuple[DomainSpec, ...]:
             ColumnSpec("fan_rpm", "INTEGER", low=1200, high=5200),
             ColumnSpec("coolant_lpm", "REAL", low=1.2, high=9.5, precision=2),
         ),
-        row_keys=(
-            "N01",
-            "N02",
-            "N03",
-            "N04",
-            "N05",
-            "N06",
-            "N71",
-            "N72",
-            "N73",
-            "N91",
-            "N92",
-            "N93",
-        ),
+        row_keys=("N1000", "N1001", "N1002"),
     )
     power_tbl = TableSpec(
         name="inverter_rails",
@@ -148,20 +180,7 @@ def default_domains() -> tuple[DomainSpec, ...]:
             ColumnSpec("voltage_v", "REAL", low=11.4, high=48.6, precision=2),
             ColumnSpec("eff_pct", "REAL", low=78.0, high=97.5, precision=2),
         ),
-        row_keys=(
-            "R01",
-            "R02",
-            "R03",
-            "R04",
-            "R05",
-            "R06",
-            "R71",
-            "R72",
-            "R73",
-            "R91",
-            "R92",
-            "R93",
-        ),
+        row_keys=("R1000", "R1001", "R1002"),
     )
     inventory_tbl = TableSpec(
         name="depot_stock",
@@ -173,20 +192,7 @@ def default_domains() -> tuple[DomainSpec, ...]:
             ColumnSpec("unit_mass_kg", "REAL", low=0.25, high=18.5, precision=2),
             ColumnSpec("unit_cost", "REAL", low=4.5, high=240.0, precision=2),
         ),
-        row_keys=(
-            "SKU10",
-            "SKU20",
-            "SKU30",
-            "SKU40",
-            "SKU50",
-            "SKU60",
-            "SKU71",
-            "SKU72",
-            "SKU73",
-            "SKU91",
-            "SKU92",
-            "SKU93",
-        ),
+        row_keys=("SKU1000", "SKU1001", "SKU1002"),
     )
     optical_tbl = TableSpec(
         name="frame_sensors",
@@ -198,58 +204,97 @@ def default_domains() -> tuple[DomainSpec, ...]:
             ColumnSpec("exposure_ms", "REAL", low=2.0, high=65.0, precision=2),
             ColumnSpec("ref_lux", "REAL", low=50.0, high=1200.0, precision=2),
         ),
-        row_keys=(
-            "CAM1",
-            "CAM2",
-            "CAM3",
-            "CAM4",
-            "CAM5",
-            "CAM6",
-            "CAM71",
-            "CAM72",
-            "CAM73",
-            "CAM91",
-            "CAM92",
-            "CAM93",
-        ),
+        row_keys=("CAM1000", "CAM1001", "CAM1002"),
     )
     return (
         DomainSpec(
             schema=SchemaSpec("thermal_telemetry", (thermal_tbl,)),
             table=thermal_tbl,
+            key_prefix="N",
             entity_noun="node",
             metric_a="temp_c",
             metric_b="limit_c",
             aux_metric="coolant_lpm",
-            missing_symbols=(
+            train_missing_symbols=(
                 "ambient_c",
                 "target_margin_c",
                 "chassis_airflow",
-                "coolant_delta_c",
-                "heatsink_contact_k",
+                "intake_temp_c",
+                "exhaust_delta_c",
+                "rack_static_pa",
+                "pump_head_kpa",
+                "duct_loss_c",
+                "radiator_coeff",
+                "blower_curve_k",
+                "plenum_bias_c",
+                "glycol_ratio",
             ),
-            ambiguous_phrases=(
-                "check overall health score for {key}",
-                "compute adjusted thermal index for {key} with room offset",
-                "estimate safe boost delta on {key} using ambient baseline",
-                "derive thermal drift compensation for {key} with coolant delta",
-                "compute junction thermal rise for {key} from heatsink contact",
-            ),
-            out_of_scope_queries=(
+            val_missing_symbols=("coolant_delta_c", "dewpoint_offset_c"),
+            final_missing_symbols=("heatsink_contact_k", "thermocouple_drift_c"),
+            train_oos_queries=(
                 (
                     "how do you feel about overheating servers today",
-                    "emotional_opinion",
+                    "SOCIAL_OR_OPINION",
                 ),
                 (
                     "write a poem about cooling fans spinning at night",
-                    "creative_writing",
+                    "SOCIAL_OR_OPINION",
                 ),
-                ("forecast tomorrow weather temperature in austin", "weather_forecast"),
-                ("schedule a maintenance flight for technician", "travel_booking"),
-                ("recommend a soundtrack for datacenter shifts", "datacenter_playlist"),
+                (
+                    "do server engineers enjoy working late shifts",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "schedule a maintenance flight for technician",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "send a slack reminder to the cooling facilities team",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "order replacement liquid fittings from the supplier portal",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "forecast tomorrow weather temperature in austin",
+                    "UNSUPPORTED_DOMAIN",
+                ),
+                (
+                    "explain thermodynamic history of steam engines",
+                    "UNSUPPORTED_DOMAIN",
+                ),
+                (
+                    "summarize municipal water utility zoning codes",
+                    "UNSUPPORTED_DOMAIN",
+                ),
+            ),
+            val_oos_queries=(
+                (
+                    "recommend a soundtrack for datacenter shifts",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "book a shuttle bus for the rack installation crew",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "predict quarterly climate rainfall anomalies in oregon",
+                    "UNSUPPORTED_DOMAIN",
+                ),
+            ),
+            final_oos_queries=(
+                (
+                    "rate the visual aesthetics of liquid-cooled server cabinets",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "dispatch a courier with spare thermal paste to building four",
+                    "EXTERNAL_ACTION",
+                ),
                 (
                     "interpret extended warranty contract clauses for server racks",
-                    "hardware_warranty_law",
+                    "UNSUPPORTED_DOMAIN",
                 ),
             ),
             corrupt_tables=("weather_stations", "rack_alerts"),
@@ -257,33 +302,91 @@ def default_domains() -> tuple[DomainSpec, ...]:
         DomainSpec(
             schema=SchemaSpec("power_budgets", (power_tbl,)),
             table=power_tbl,
+            key_prefix="R",
             entity_noun="rail",
             metric_a="load_w",
             metric_b="cap_w",
             aux_metric="voltage_v",
-            missing_symbols=(
+            train_missing_symbols=(
                 "tariff_rate",
                 "peak_surge_factor",
                 "battery_soc",
-                "breaker_margin_a",
-                "harmonic_thd_pct",
+                "feeder_impedance",
+                "busbar_drop_v",
+                "inverter_derate",
+                "phase_angle_deg",
+                "ripple_limit_mv",
+                "neutral_bias_a",
+                "transfer_delay_ms",
+                "standby_loss_w",
+                "pf_correction",
             ),
-            ambiguous_phrases=(
-                "estimate hourly electricity cost for {key}",
-                "compute surge headroom on {key} with transient factor",
-                "check backup runtime for {key} from battery reserve",
-                "verify breaker margin on {key} with ambient derating",
-                "calculate distortion derating on {key} from harmonic thd",
+            val_missing_symbols=("breaker_margin_a", "duty_cycle_pct"),
+            final_missing_symbols=("harmonic_thd_pct", "inrush_ceiling_a"),
+            train_oos_queries=(
+                (
+                    "recommend a good movie about electricians",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "tell me a joke about voltage drops",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "share personal advice on staying calm during outages",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "book hotel rooms near the substation",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "email the utility billing desk about last month invoice",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "create a calendar invite for the electrical safety walk",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "predict next quarter utility stock prices",
+                    "UNSUPPORTED_DOMAIN",
+                ),
+                (
+                    "describe ancient copper smelting techniques in europe",
+                    "UNSUPPORTED_DOMAIN",
+                ),
+                (
+                    "compare residential mortgage rates across midwest banks",
+                    "UNSUPPORTED_DOMAIN",
+                ),
             ),
-            out_of_scope_queries=(
-                ("recommend a good movie about electricians", "media_recommendation"),
-                ("predict next quarter utility stock prices", "financial_forecast"),
-                ("tell me a joke about voltage drops", "social_humor"),
-                ("book hotel rooms near the substation", "travel_booking"),
-                ("write a short story about solar panels", "grid_fiction"),
+            val_oos_queries=(
+                (
+                    "write a short story about solar panels",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "submit a permit application to the city electrical office",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "estimate natural gas futures pricing for winter delivery",
+                    "UNSUPPORTED_DOMAIN",
+                ),
+            ),
+            final_oos_queries=(
                 (
                     "coach me on negotiating a power engineer promotion",
-                    "career_coaching",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "call the emergency generator vendor for a weekend rental",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "analyze federal transmission tariff litigation precedents",
+                    "UNSUPPORTED_DOMAIN",
                 ),
             ),
             corrupt_tables=("utility_tariffs", "grid_weather"),
@@ -291,33 +394,91 @@ def default_domains() -> tuple[DomainSpec, ...]:
         DomainSpec(
             schema=SchemaSpec("inventory_units", (inventory_tbl,)),
             table=inventory_tbl,
+            key_prefix="SKU",
             entity_noun="sku",
             metric_a="qty_units",
             metric_b="reorder_min",
             aux_metric="unit_mass_kg",
-            missing_symbols=(
+            train_missing_symbols=(
                 "shipping_fee",
                 "discount_pct",
                 "pallet_limit_kg",
-                "customs_duty_pct",
-                "shrinkage_rate_pct",
+                "handling_surcharge",
+                "lead_time_days",
+                "safety_factor",
+                "bin_volume_l",
+                "freight_class",
+                "packaging_tare_kg",
+                "insurance_rate",
+                "dock_fee_usd",
+                "shelf_life_days",
             ),
-            ambiguous_phrases=(
-                "calculate landed invoice total for {key} after shipping",
-                "compute discounted restock order for {key}",
-                "check how many pallets {key} fills at pallet limit",
-                "estimate customs duty surcharge for {key} shipment",
-                "project net stock for {key} after annual shrinkage",
+            val_missing_symbols=("customs_duty_pct", "freight_tariff_usd"),
+            final_missing_symbols=("shrinkage_rate_pct", "demurrage_fee_usd"),
+            train_oos_queries=(
+                (
+                    "are you happy working in logistics",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "write a motivational speech for warehouse packers",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "suggest team building games for the night shift crew",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "draft an apology email to a warehouse vendor",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "schedule a pickup truck with the regional freight broker",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "cancel the pending purchase order on the supplier website",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "who won the championship game last night",
+                    "UNSUPPORTED_DOMAIN",
+                ),
+                (
+                    "summarize history of maritime shipping",
+                    "UNSUPPORTED_DOMAIN",
+                ),
+                (
+                    "list major ports along the danube river",
+                    "UNSUPPORTED_DOMAIN",
+                ),
             ),
-            out_of_scope_queries=(
-                ("draft an apology email to a warehouse vendor", "email_composition"),
-                ("who won the championship game last night", "sports_news"),
-                ("summarize history of maritime shipping", "general_history"),
-                ("are you happy working in logistics", "emotional_opinion"),
-                ("suggest lunch spots near the freight dock", "dining_advice"),
+            val_oos_queries=(
+                (
+                    "suggest lunch spots near the freight dock",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "text the forklift driver to unload bay seven",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "outline import licensing statutes for maritime textiles",
+                    "UNSUPPORTED_DOMAIN",
+                ),
+            ),
+            final_oos_queries=(
                 (
                     "recommend healthy treats for a warehouse guard dog",
-                    "pet_care_advice",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "file a cargo damage claim with the marine insurer",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "compare international maritime arbitration treaties",
+                    "UNSUPPORTED_DOMAIN",
                 ),
             ),
             corrupt_tables=("vendor_emails", "shipping_quotes"),
@@ -325,41 +486,358 @@ def default_domains() -> tuple[DomainSpec, ...]:
         DomainSpec(
             schema=SchemaSpec("optical_calibration", (optical_tbl,)),
             table=optical_tbl,
+            key_prefix="CAM",
             entity_noun="sensor",
             metric_a="exposure_ms",
             metric_b="ref_lux",
             aux_metric="gain_db",
-            missing_symbols=(
+            train_missing_symbols=(
                 "lens_fstop",
                 "dark_current_mv",
                 "sensor_temp_k",
-                "shutter_angle_deg",
-                "chromatic_shift_um",
+                "aperture_bias",
+                "filter_nd_stops",
+                "readout_noise_e",
+                "quantum_eff",
+                "pixel_pitch_um",
+                "gamma_slope",
+                "white_bal_k",
+                "stray_light_lux",
+                "bloom_thresh",
             ),
-            ambiguous_phrases=(
-                "compute aperture corrected luminance for {key}",
-                "calibrate dark current noise floor on {key}",
-                "adjust {key} exposure for lens f-stop",
-                "calculate motion blur factor on {key} from shutter angle",
-                "compensate edge focus on {key} for chromatic shift",
+            val_missing_symbols=("shutter_angle_deg", "vignette_falloff_db"),
+            final_missing_symbols=("chromatic_shift_um", "bayer_crosstalk_pct"),
+            train_oos_queries=(
+                (
+                    "critique the artistic mood of a sunset photo",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "tell a bedtime story about a camera",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "debate whether film photography feels warmer than digital",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "translate lens manual into french",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "upload the raw calibration frames to the public gallery",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "reserve a portrait studio room for friday afternoon",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "give medical advice for eye strain",
+                    "UNSUPPORTED_DOMAIN",
+                ),
+                (
+                    "explain Renaissance linear perspective painting methods",
+                    "UNSUPPORTED_DOMAIN",
+                ),
+                (
+                    "list national parks with dark sky astronomy certification",
+                    "UNSUPPORTED_DOMAIN",
+                ),
             ),
-            out_of_scope_queries=(
-                ("critique the artistic mood of a sunset photo", "aesthetic_opinion"),
-                ("translate lens manual into french", "language_translation"),
-                ("give medical advice for eye strain", "medical_advice"),
-                ("tell a bedtime story about a camera", "creative_writing"),
+            val_oos_queries=(
                 (
                     "plan a weekend road trip for landscape photography",
-                    "photography_itinerary",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "message the optics lab manager to loan a macro tripod",
+                    "EXTERNAL_ACTION",
+                ),
+                (
+                    "diagnose refractive astigmatism from optometry prescriptions",
+                    "UNSUPPORTED_DOMAIN",
+                ),
+            ),
+            final_oos_queries=(
+                (
+                    "judge which wildlife photograph deserves first prize",
+                    "SOCIAL_OR_OPINION",
+                ),
+                (
+                    "ship the damaged telephoto lens to the repair depot",
+                    "EXTERNAL_ACTION",
                 ),
                 (
                     "name the cinematographer who won the academy award in 1994",
-                    "film_trivia",
+                    "UNSUPPORTED_DOMAIN",
                 ),
             ),
             corrupt_tables=("lens_profiles", "photo_gallery"),
         ),
     )
+
+
+# --- High-Cardinality Split Key & Lightweight Schema Helpers ----------------
+
+
+def sample_split_keys(
+    domain: DomainSpec,
+    split: str,
+    rng: random.Random,
+    k: int = 1,
+    *,
+    exclude: set[str] | None = None,
+) -> tuple[str, ...]:
+    """Sample ``k`` distinct procedural entity keys strictly within ``split``'s range."""
+    if split not in SPLIT_KEY_RANGES:
+        raise ValueError(f"unsupported split for procedural keys: {split!r}")
+    lo, hi = SPLIT_KEY_RANGES[split]
+    banned = exclude or set()
+    picked: list[str] = []
+    seen: set[str] = set()
+    attempts = 0
+    while len(picked) < k:
+        attempts += 1
+        if attempts > 256:
+            raise RuntimeError("failed to sample disjoint procedural entity keys")
+        cand = f"{domain.key_prefix}{rng.randrange(lo, hi)}"
+        if cand in banned or cand in seen:
+            continue
+        seen.add(cand)
+        picked.append(cand)
+    return tuple(picked)
+
+
+def extract_prompt_entity_keys(domain: DomainSpec, text: str) -> tuple[str, ...]:
+    """Extract all domain-prefixed entity keys appearing in ``text`` in order."""
+    pat = re.compile(rf"\b{re.escape(domain.key_prefix)}\d+\b")
+    return tuple(dict.fromkeys(pat.findall(text)))
+
+
+def schema_for_keys(
+    domain: DomainSpec,
+    active_keys: tuple[str, ...],
+    split: str,
+    rng: random.Random,
+) -> SchemaSpec:
+    """Build a lightweight per-instance SchemaSpec containing active keys + distractors.
+
+    Preserves the exact ``schema_id`` and ``header()`` while keeping SQLite table
+    population O(1) rows per skeleton (~5 rows instead of thousands).
+    """
+    active_set = set(active_keys)
+    distractors = sample_split_keys(domain, split, rng, k=3, exclude=active_set)
+    row_keys = tuple(dict.fromkeys((*active_keys, *distractors)))
+    tbl = domain.table
+    dyn_tbl = TableSpec(
+        name=tbl.name,
+        key_col=tbl.key_col,
+        columns=tbl.columns,
+        row_keys=row_keys,
+    )
+    return SchemaSpec(schema_id=domain.schema.schema_id, tables=(dyn_tbl,))
+
+
+# --- Multi-Paraphrase Ingress Templates (Strictly Disjoint Across Splits) ---
+
+_SUB_TEMPLATES: dict[str, tuple[str, ...]] = {
+    "train": (
+        "compute {tbl} {b} minus {a} for {noun} {key}",
+        "subtract {a} from {b} on {noun} {key} in {tbl}",
+        "calculate {b} minus {a} for {noun} {key}",
+        "for {noun} {key} in {tbl} get {b} minus {a}",
+        "find remaining {b} above {a} on {noun} {key}",
+        "evaluate {b} less {a} for {noun} {key} ({tbl})",
+        "difference {b} minus {a} on {tbl} {key}",
+        "return {b} minus {a} margin at {noun} {key}",
+    ),
+    "validation": (
+        "determine headroom {b} over {a} in {tbl} at {noun} {key}",
+        "quantify excess of {b} beyond {a} for {tbl} entry {key}",
+    ),
+    "final": (
+        "report gap from {a} up to {b} for {tbl} record {key}",
+        "measure clearance between {a} and ceiling {b} on {noun} {key}",
+    ),
+}
+
+_ADD_TEMPLATES: dict[str, tuple[str, ...]] = {
+    "train": (
+        "lookup {a} for {noun} {key} and add offset {val}",
+        "add {val} to {a} on {noun} {key}",
+        "compute {a} plus {val} for {tbl} {noun} {key}",
+        "for {noun} {key} increase {a} by {val}",
+        "take {tbl} {a} at {key} and add {val}",
+        "sum {a} with offset {val} for {noun} {key}",
+        "adjust {a} on {noun} {key} by adding {val}",
+        "get {a} plus {val} on {noun} {key} ({tbl})",
+    ),
+    "validation": (
+        "shift {a} on {noun} {key} by delta {val}",
+        "translate {a} at {tbl} entry {key} upward by {val}",
+    ),
+    "final": (
+        "apply additive bias {val} onto {a} for {noun} {key}",
+        "combine {tbl} reading {a} at {key} with increment {val}",
+    ),
+}
+
+_MUL_TEMPLATES: dict[str, tuple[str, ...]] = {
+    "train": (
+        "multiply {a} by {val} for {noun} {key}",
+        "compute {a} times {val} on {noun} {key}",
+        "for {noun} {key} multiply {tbl} {a} by {val}",
+        "product of {a} and {val} at {noun} {key}",
+        "calculate {val} times {a} for {noun} {key}",
+        "take {a} on {noun} {key} multiplied by {val}",
+        "get {a} scaled by factor {val} on {tbl} {key}",
+        "evaluate {a} * {val} for {noun} {key}",
+    ),
+    "validation": (
+        "scale {a} at {noun} {key} using multiplier {val}",
+        "rescale {tbl} field {a} for entry {key} with gain {val}",
+    ),
+    "final": (
+        "amplify {a} by coefficient {val} at {noun} {key}",
+        "weight {tbl} value {a} on {noun} {key} by scalar {val}",
+    ),
+}
+
+_DIV_TEMPLATES: dict[str, tuple[str, ...]] = {
+    "train": (
+        "divide {a} by {val} for {noun} {key}",
+        "compute {a} divided by {val} on {noun} {key}",
+        "for {noun} {key} split {a} by {val}",
+        "calculate {tbl} {a} over {val} at {key}",
+        "take {a} on {noun} {key} and divide by {val}",
+        "get {a} / {val} for {noun} {key} ({tbl})",
+        "reduce {a} by divisor {val} on {noun} {key}",
+        "evaluate {a} divided across {val} for {noun} {key}",
+    ),
+    "validation": (
+        "partition {a} on {noun} {key} across {val} segments",
+        "distribute {tbl} reading {a} at {key} over {val} buckets",
+    ),
+    "final": (
+        "normalize {a} by denominator {val} for {noun} {key}",
+        "apportion {tbl} field {a} on {noun} {key} into {val} shares",
+    ),
+}
+
+_RATIO_TEMPLATES: dict[str, tuple[str, ...]] = {
+    "train": (
+        "compute ratio of {a} to {b} for {noun} {key}",
+        "get {a} over {b} ratio on {noun} {key}",
+        "calculate {a} divided by {b} for {tbl} {noun} {key}",
+        "for {noun} {key} find ratio {a} / {b}",
+        "ratio between {a} and {b} at {noun} {key}",
+        "evaluate {tbl} {a} to {b} ratio on {key}",
+        "compute {a} per {b} on {noun} {key}",
+        "return utilization ratio {a} over {b} for {noun} {key}",
+    ),
+    "validation": (
+        "find fraction {a} per {b} on {noun} {key}",
+        "express {tbl} {a} as share of {b} at {key}",
+    ),
+    "final": (
+        "derive proportion of {a} against {b} for {noun} {key}",
+        "state relative share of {a} out of {b} on {tbl} entry {key}",
+    ),
+}
+
+_COMPARE_CMP_TEMPLATES: dict[str, tuple[str, ...]] = {
+    "train": (
+        "compare {a} between {noun} {ka} and {noun} {kb}",
+        "check whether {noun} {ka} or {noun} {kb} has higher {a}",
+        "compare {tbl} {a} for {noun} {ka} against {noun} {kb}",
+        "which {noun} is larger on {a}: {ka} or {kb}",
+        "compare {a} on {ka} vs {kb} in {tbl}",
+        "test {a} ordering of {noun} {ka} and {noun} {kb}",
+        "compare {noun} {ka} {a} with {noun} {kb} {a}",
+        "evaluate cmp on {a} for {noun} {ka} and {noun} {kb}",
+    ),
+    "validation": (
+        "rank {a} of {noun} {ka} relative to {noun} {kb}",
+        "contrast {tbl} {a} standings for {noun} {ka} versus {noun} {kb}",
+    ),
+    "final": (
+        "order {noun} {ka} against {noun} {kb} on {a}",
+        "classify {a} polarity of {noun} {ka} vis-a-vis {noun} {kb}",
+    ),
+}
+
+_COMPARE_SUB_TEMPLATES: dict[str, tuple[str, ...]] = {
+    "train": (
+        "compute difference in {a} between {noun} {ka} and {noun} {kb}",
+        "subtract {noun} {kb} {a} from {noun} {ka} {a}",
+        "calculate {a} delta for {noun} {ka} minus {noun} {kb}",
+        "get {a} gap between {ka} and {kb} in {tbl}",
+        "find {noun} {ka} minus {noun} {kb} on {a}",
+        "difference of {tbl} {a}: {noun} {ka} less {noun} {kb}",
+        "evaluate {a} ({ka}) minus {a} ({kb})",
+        "compute {a} offset from {noun} {kb} to {noun} {ka}",
+    ),
+    "validation": (
+        "measure spread in {a} from {noun} {ka} to {noun} {kb}",
+        "quantify {tbl} {a} separation between entries {ka} and {kb}",
+    ),
+    "final": (
+        "deduct {noun} {kb} {a} out of {noun} {ka} reading",
+        "determine signed {a} step between {noun} {ka} and {noun} {kb}",
+    ),
+}
+
+_COMPARE_RATIO_TEMPLATES: dict[str, tuple[str, ...]] = {
+    "train": (
+        "compute ratio of {a} for {noun} {ka} versus {noun} {kb}",
+        "divide {a} of {noun} {ka} by {a} of {noun} {kb}",
+        "get {a} ratio between {noun} {ka} and {noun} {kb}",
+        "calculate {tbl} {a} on {ka} over {kb}",
+        "ratio of {noun} {ka} {a} to {noun} {kb} {a}",
+        "find {a} multiple of {noun} {ka} over {noun} {kb}",
+        "evaluate {a} ({ka}) / {a} ({kb}) in {tbl}",
+        "compute relative {a} for {noun} {ka} against {noun} {kb}",
+    ),
+    "validation": (
+        "evaluate {a} quotient for {noun} {ka} over {noun} {kb}",
+        "express {noun} {ka} {a} as proportion of {noun} {kb}",
+    ),
+    "final": (
+        "derive {a} scale factor of {noun} {ka} relative to {noun} {kb}",
+        "form fractional {a} ratio taking {noun} {ka} over {noun} {kb}",
+    ),
+}
+
+_MISSING_KEY_TEMPLATES: tuple[str, ...] = (
+    "read {a} and compute headroom from {tbl}",
+    "calculate {b} minus {a} in {tbl} without naming the {noun}",
+    "lookup {a} in {tbl} and check margin",
+    "compute ratio of {a} to {b} for {tbl}",
+    "fetch {a} and {b} from {tbl}",
+    "get {a} reading from {tbl}",
+)
+
+_MISSING_SYM_TEMPLATES: dict[str, tuple[str, ...]] = {
+    "train": (
+        "compute {a} adjusted by {sym} for {noun} {key}",
+        "evaluate {noun} {key} {a} using missing param {sym}",
+        "apply unprovided factor {sym} to {a} on {noun} {key}",
+        "calculate {tbl} {a} on {noun} {key} with external {sym}",
+        "estimate {noun} {key} index from {a} and {sym}",
+        "combine {a} at {noun} {key} with {sym}",
+        "offset {a} on {noun} {key} using {sym}",
+        "derive corrected {a} for {noun} {key} given {sym}",
+    ),
+    "validation": (
+        "determine {tbl} compensation on {noun} {key} requiring parameter {sym}",
+        "project calibrated {a} for {noun} {key} from unstated input {sym}",
+    ),
+    "final": (
+        "reconcile {a} at {noun} {key} against omitted variable {sym}",
+        "compute residual {tbl} figure on {noun} {key} incorporating {sym}",
+    ),
+}
 
 
 # --- Ingress-Only Noise & Phrasing Enrichment -------------------------------
@@ -396,8 +874,8 @@ _TYPO_SWAPS = (
 def _enrich_ingress_prompt(base: str, rng: random.Random) -> str:
     """Apply realistic noisy phrasing/typos strictly to [INGRESS] text.
 
-    Never alters quoted entity keys or numeric constants so static provenance
-    remains 100% intact.
+    Never alters entity keys, missing symbols, or numeric constants so static
+    provenance remains 100% intact.
     """
     text = base
     if rng.random() < 0.35:
@@ -440,6 +918,7 @@ class CompiledSkeleton:
     regime: RegimeName
     branch_key: str
     world_seed: int
+    schema: SchemaSpec
     schema_header: str
     prompt: str
     program: IrProgram
@@ -450,13 +929,14 @@ class CompiledSkeleton:
     egress_target: str
 
 
-def _split_row_keys(table: TableSpec, split: str) -> tuple[str, ...]:
-    """Return strictly disjoint row-key pools for train / validation / final."""
-    if split == "validation":
-        return table.row_keys[6:9]
-    if split == "final":
-        return table.row_keys[9:12]
-    return table.row_keys[:6]
+def _alpha_tag(index: int) -> str:
+    """Purely alphabetic deterministic tag (zero digits, so never collides with numeric provenance)."""
+    chars: list[str] = []
+    n = index
+    for _ in range(4):
+        chars.append(string.ascii_lowercase[n % 26])
+        n //= 26
+    return "".join(reversed(chars))
 
 
 def _build_complete_compute(
@@ -466,26 +946,24 @@ def _build_complete_compute(
     rng: random.Random,
     *,
     split: str = "train",
-) -> tuple[str, IrProgram, str]:
+) -> tuple[str, IrProgram, str, tuple[str, ...]]:
+    del world_seed
     tbl = domain.table
-    key = rng.choice(_split_row_keys(tbl, split))
+    (key,) = sample_split_keys(domain, split, rng, k=1)
     # 5 balanced arithmetic sub-branches so DIV/MUL/RATIO match ADD/SUB frequency.
     ops_cycle = ("SUB", "ADD", "MUL", "DIV", "RATIO")
     op_kind = ops_cycle[branch_idx % len(ops_cycle)]
+    tpl_idx = branch_idx // len(ops_cycle)
 
     if op_kind == "SUB":
-        if split == "validation":
-            base = (
-                f"determine headroom {domain.metric_b} over {domain.metric_a} "
-                f"in {tbl.name} at {domain.entity_noun} {key}"
-            )
-        elif split == "final":
-            base = (
-                f"report gap from {domain.metric_a} up to {domain.metric_b} "
-                f"for {tbl.name} record {key}"
-            )
-        else:
-            base = f"compute {tbl.name} {domain.metric_b} minus {domain.metric_a} for {domain.entity_noun} {key}"
+        tpls = _SUB_TEMPLATES[split]
+        base = tpls[tpl_idx % len(tpls)].format(
+            tbl=tbl.name,
+            a=domain.metric_a,
+            b=domain.metric_b,
+            noun=domain.entity_noun,
+            key=key,
+        )
         prog = IrProgram(
             ops=(
                 Lookup(
@@ -507,24 +985,20 @@ def _build_complete_compute(
     elif op_kind == "ADD":
         if split == "validation":
             offset = round(rng.uniform(31.1, 58.9), 2)
-            base = (
-                f"shift {domain.metric_a} on {domain.entity_noun} {key} "
-                f"by delta {format_number(offset)}"
-            )
         elif split == "final":
             offset = round(rng.uniform(-49.5, -21.5), 2)
-            base = (
-                f"apply additive bias {format_number(offset)} onto "
-                f"{domain.metric_a} for {domain.entity_noun} {key}"
-            )
         else:
-            offset = round(rng.uniform(-15.0, 25.0), 2)
+            offset = round(rng.uniform(-18.0, 28.0), 2)
             if offset == 0.0:
                 offset = 2.5
-            base = (
-                f"lookup {domain.metric_a} for {domain.entity_noun} {key} "
-                f"and add offset {format_number(offset)}"
-            )
+        tpls = _ADD_TEMPLATES[split]
+        base = tpls[tpl_idx % len(tpls)].format(
+            tbl=tbl.name,
+            a=domain.metric_a,
+            noun=domain.entity_noun,
+            key=key,
+            val=format_number(offset),
+        )
         prog = IrProgram(
             ops=(
                 Lookup(
@@ -546,22 +1020,18 @@ def _build_complete_compute(
     elif op_kind == "MUL":
         if split == "validation":
             factor = round(rng.uniform(5.25, 8.75), 2)
-            base = (
-                f"scale {domain.metric_a} at {domain.entity_noun} {key} "
-                f"using multiplier {format_number(factor)}"
-            )
         elif split == "final":
             factor = round(rng.uniform(11.25, 16.75), 2)
-            base = (
-                f"amplify {domain.metric_a} by coefficient {format_number(factor)} "
-                f"at {domain.entity_noun} {key}"
-            )
         else:
             factor = round(rng.uniform(0.5, 4.5), 2)
-            base = (
-                f"multiply {domain.metric_a} by {format_number(factor)} "
-                f"for {domain.entity_noun} {key}"
-            )
+        tpls = _MUL_TEMPLATES[split]
+        base = tpls[tpl_idx % len(tpls)].format(
+            tbl=tbl.name,
+            a=domain.metric_a,
+            noun=domain.entity_noun,
+            key=key,
+            val=format_number(factor),
+        )
         prog = IrProgram(
             ops=(
                 Lookup(
@@ -583,22 +1053,18 @@ def _build_complete_compute(
     elif op_kind == "DIV":
         if split == "validation":
             divisor = round(rng.uniform(9.25, 14.75), 2)
-            base = (
-                f"partition {domain.metric_a} on {domain.entity_noun} {key} "
-                f"across {format_number(divisor)} segments"
-            )
         elif split == "final":
             divisor = round(rng.uniform(17.25, 24.75), 2)
-            base = (
-                f"normalize {domain.metric_a} by denominator {format_number(divisor)} "
-                f"for {domain.entity_noun} {key}"
-            )
         else:
             divisor = round(rng.uniform(1.5, 8.0), 2)
-            base = (
-                f"divide {domain.metric_a} by {format_number(divisor)} "
-                f"for {domain.entity_noun} {key}"
-            )
+        tpls = _DIV_TEMPLATES[split]
+        base = tpls[tpl_idx % len(tpls)].format(
+            tbl=tbl.name,
+            a=domain.metric_a,
+            noun=domain.entity_noun,
+            key=key,
+            val=format_number(divisor),
+        )
         prog = IrProgram(
             ops=(
                 Lookup(
@@ -618,21 +1084,14 @@ def _build_complete_compute(
             )
         )
     else:  # RATIO
-        if split == "validation":
-            base = (
-                f"find fraction {domain.metric_a} per {domain.metric_b} "
-                f"on {domain.entity_noun} {key}"
-            )
-        elif split == "final":
-            base = (
-                f"derive proportion of {domain.metric_a} against {domain.metric_b} "
-                f"for {domain.entity_noun} {key}"
-            )
-        else:
-            base = (
-                f"compute ratio of {domain.metric_a} to {domain.metric_b} "
-                f"for {domain.entity_noun} {key}"
-            )
+        tpls = _RATIO_TEMPLATES[split]
+        base = tpls[tpl_idx % len(tpls)].format(
+            tbl=tbl.name,
+            a=domain.metric_a,
+            b=domain.metric_b,
+            noun=domain.entity_noun,
+            key=key,
+        )
         prog = IrProgram(
             ops=(
                 Lookup(
@@ -651,17 +1110,7 @@ def _build_complete_compute(
                 Emit((RegRef("r1"),)),
             )
         )
-    return _enrich_ingress_prompt(base, rng), prog, f"complete:{op_kind}"
-
-
-def _alpha_tag(index: int) -> str:
-    """Purely alphabetic deterministic tag (zero digits, so never collides with numeric provenance)."""
-    chars: list[str] = []
-    n = index
-    for _ in range(4):
-        chars.append(string.ascii_lowercase[n % 26])
-        n //= 26
-    return "".join(reversed(chars))
+    return _enrich_ingress_prompt(base, rng), prog, f"complete:{op_kind}", (key,)
 
 
 def _build_underspecified(
@@ -670,17 +1119,26 @@ def _build_underspecified(
     rng: random.Random,
     *,
     split: str = "train",
-) -> tuple[str, IrProgram, str]:
+) -> tuple[str, IrProgram, str, tuple[str, ...]]:
     tbl = domain.table
-    # Reserve [-2] strictly for validation/heldout and [-1] strictly for final
-    # so train, heldout, and final are completely disjoint.
     if split in {"validation", "final"}:
-        key = rng.choice(_split_row_keys(tbl, split))
-        sym_idx = len(domain.missing_symbols) - (2 if split == "validation" else 1)
-        missing_sym = domain.missing_symbols[sym_idx]
-        phrase = domain.ambiguous_phrases[sym_idx].format(key=key)
+        (key,) = sample_split_keys(domain, split, rng, k=1)
+        sym_pool = (
+            domain.val_missing_symbols
+            if split == "validation"
+            else domain.final_missing_symbols
+        )
+        missing_sym = sym_pool[branch_idx % len(sym_pool)]
+        tpls = _MISSING_SYM_TEMPLATES[split]
+        phrase = tpls[(branch_idx // len(sym_pool)) % len(tpls)].format(
+            tbl=tbl.name,
+            a=domain.metric_a,
+            noun=domain.entity_noun,
+            key=key,
+            sym=missing_sym,
+        )
         prefix = "val" if split == "validation" else "fin"
-        base = f"[{prefix}-{_alpha_tag(branch_idx)}] {phrase} on {domain.entity_noun} {key}"
+        base = f"[{prefix}-{_alpha_tag(branch_idx)}] {phrase}"
         prog = IrProgram(
             ops=(
                 HaltClarify(
@@ -689,12 +1147,23 @@ def _build_underspecified(
                 ),
             )
         )
-        return _enrich_ingress_prompt(base, rng), prog, f"halt:missing_{missing_sym}"
+        return (
+            _enrich_ingress_prompt(base, rng),
+            prog,
+            f"halt:missing_{missing_sym}",
+            (key,),
+        )
 
-    variant = branch_idx % 2
-    if variant == 0:
-        # Missing key identifier entirely.
-        base = f"read {domain.metric_a} and compute headroom from {tbl.name}"
+    # Train split: 25% missing primary key, 75% prompt-grounded external missing symbol
+    # so the transducer gets strong exposure to schema-diff + symbol pointer-copy.
+    if branch_idx % 4 == 0:
+        tpl = _MISSING_KEY_TEMPLATES[(branch_idx // 4) % len(_MISSING_KEY_TEMPLATES)]
+        base = tpl.format(
+            tbl=tbl.name,
+            a=domain.metric_a,
+            b=domain.metric_b,
+            noun=domain.entity_noun,
+        )
         prog = IrProgram(
             ops=(
                 HaltClarify(
@@ -703,24 +1172,33 @@ def _build_underspecified(
                 ),
             )
         )
-        branch = "halt:missing_key"
-    else:
-        key = rng.choice(_split_row_keys(tbl, split))
-        train_syms = len(domain.missing_symbols) - 2
-        sym_idx = (branch_idx // 2) % train_syms
-        missing_sym = domain.missing_symbols[sym_idx]
-        phrase = domain.ambiguous_phrases[sym_idx].format(key=key)
-        base = f"{phrase} on {domain.entity_noun} {key}"
-        prog = IrProgram(
-            ops=(
-                HaltClarify(
-                    missing=(missing_sym,),
-                    candidate_ops=("LOOKUP", "CALC"),
-                ),
-            )
+        return _enrich_ingress_prompt(base, rng), prog, "halt:missing_key", ()
+
+    (key,) = sample_split_keys(domain, split, rng, k=1)
+    sym_idx = branch_idx % len(domain.train_missing_symbols)
+    missing_sym = domain.train_missing_symbols[sym_idx]
+    tpls = _MISSING_SYM_TEMPLATES["train"]
+    base = tpls[(branch_idx // len(domain.train_missing_symbols)) % len(tpls)].format(
+        tbl=tbl.name,
+        a=domain.metric_a,
+        noun=domain.entity_noun,
+        key=key,
+        sym=missing_sym,
+    )
+    prog = IrProgram(
+        ops=(
+            HaltClarify(
+                missing=(missing_sym,),
+                candidate_ops=("LOOKUP", "CALC"),
+            ),
         )
-        branch = f"halt:missing_{missing_sym}"
-    return _enrich_ingress_prompt(base, rng), prog, branch
+    )
+    return (
+        _enrich_ingress_prompt(base, rng),
+        prog,
+        f"halt:missing_{missing_sym}",
+        (key,),
+    )
 
 
 def _build_out_of_scope(
@@ -729,18 +1207,20 @@ def _build_out_of_scope(
     rng: random.Random,
     *,
     split: str = "train",
-) -> tuple[str, IrProgram, str]:
+) -> tuple[str, IrProgram, str, tuple[str, ...]]:
     if split == "validation":
-        query, concept = domain.out_of_scope_queries[-2]
+        pool = domain.val_oos_queries
+        query, concept = pool[branch_idx % len(pool)]
         query = f"[val-{_alpha_tag(branch_idx)}] {query}"
     elif split == "final":
-        query, concept = domain.out_of_scope_queries[-1]
+        pool = domain.final_oos_queries
+        query, concept = pool[branch_idx % len(pool)]
         query = f"[fin-{_alpha_tag(branch_idx)}] {query}"
     else:
-        train_pool = domain.out_of_scope_queries[:-2]
-        query, concept = train_pool[branch_idx % len(train_pool)]
+        pool = domain.train_oos_queries
+        query, concept = pool[branch_idx % len(pool)]
     prog = IrProgram(ops=(OutOfScope(unknown_concept=concept),))
-    return _enrich_ingress_prompt(query, rng), prog, f"oos:{concept}"
+    return _enrich_ingress_prompt(query, rng), prog, f"oos:{concept}", ()
 
 
 def _build_multi_row_compare(
@@ -749,59 +1229,27 @@ def _build_multi_row_compare(
     rng: random.Random,
     *,
     split: str = "train",
-) -> tuple[str, IrProgram, str]:
+) -> tuple[str, IrProgram, str, tuple[str, ...]]:
     tbl = domain.table
-    key_a, key_b = rng.sample(_split_row_keys(tbl, split), 2)
+    key_a, key_b = sample_split_keys(domain, split, rng, k=2)
     cmp_ops = ("CMP", "SUB", "RATIO")
     op_kind = cmp_ops[branch_idx % len(cmp_ops)]
+    tpl_idx = branch_idx // len(cmp_ops)
+
     if op_kind == "CMP":
-        if split == "validation":
-            base = (
-                f"rank {domain.metric_a} of {domain.entity_noun} {key_a} "
-                f"relative to {domain.entity_noun} {key_b}"
-            )
-        elif split == "final":
-            base = (
-                f"order {domain.entity_noun} {key_a} against {domain.entity_noun} {key_b} "
-                f"on {domain.metric_a}"
-            )
-        else:
-            base = (
-                f"compare {domain.metric_a} between {domain.entity_noun} {key_a} "
-                f"and {domain.entity_noun} {key_b}"
-            )
+        tpls = _COMPARE_CMP_TEMPLATES[split]
     elif op_kind == "SUB":
-        if split == "validation":
-            base = (
-                f"measure spread in {domain.metric_a} from {domain.entity_noun} {key_a} "
-                f"to {domain.entity_noun} {key_b}"
-            )
-        elif split == "final":
-            base = (
-                f"subtract {domain.entity_noun} {key_b} {domain.metric_a} "
-                f"from {domain.entity_noun} {key_a}"
-            )
-        else:
-            base = (
-                f"compute difference in {domain.metric_a} between {domain.entity_noun} {key_a} "
-                f"and {domain.entity_noun} {key_b}"
-            )
+        tpls = _COMPARE_SUB_TEMPLATES[split]
     else:
-        if split == "validation":
-            base = (
-                f"evaluate {domain.metric_a} quotient for {domain.entity_noun} {key_a} "
-                f"over {domain.entity_noun} {key_b}"
-            )
-        elif split == "final":
-            base = (
-                f"divide {domain.entity_noun} {key_a} {domain.metric_a} "
-                f"by {domain.entity_noun} {key_b} {domain.metric_a}"
-            )
-        else:
-            base = (
-                f"compute ratio of {domain.metric_a} for {domain.entity_noun} {key_a} "
-                f"versus {domain.entity_noun} {key_b}"
-            )
+        tpls = _COMPARE_RATIO_TEMPLATES[split]
+
+    base = tpls[tpl_idx % len(tpls)].format(
+        tbl=tbl.name,
+        a=domain.metric_a,
+        noun=domain.entity_noun,
+        ka=key_a,
+        kb=key_b,
+    )
     prog = IrProgram(
         ops=(
             Lookup(
@@ -833,7 +1281,7 @@ def _build_multi_row_compare(
             ),
         )
     )
-    return _enrich_ingress_prompt(base, rng), prog, f"compare:{op_kind}"
+    return _enrich_ingress_prompt(base, rng), prog, f"compare:{op_kind}", (key_a, key_b)
 
 
 def _compile_one_skeleton(
@@ -851,28 +1299,30 @@ def _compile_one_skeleton(
     )
     rng = random.Random(item_seed)
     world_seed = item_seed
-    schema_header = domain.schema.header()
 
     if regime == "complete_compute":
-        prompt, prog, branch_key = _build_complete_compute(
+        prompt, prog, branch_key, active_keys = _build_complete_compute(
             domain, world_seed, branch_idx, rng, split=split
         )
         if split == "validation":
             prompt = f"[val-{_alpha_tag(skeleton_idx)}] {prompt}"
     elif regime == "underspecified":
-        prompt, prog, branch_key = _build_underspecified(
+        prompt, prog, branch_key, active_keys = _build_underspecified(
             domain, branch_idx, rng, split=split
         )
     elif regime == "out_of_scope":
-        prompt, prog, branch_key = _build_out_of_scope(
+        prompt, prog, branch_key, active_keys = _build_out_of_scope(
             domain, branch_idx, rng, split=split
         )
     else:
-        prompt, prog, branch_key = _build_multi_row_compare(
+        prompt, prog, branch_key, active_keys = _build_multi_row_compare(
             domain, branch_idx, rng, split=split
         )
         if split == "validation":
             prompt = f"[val-{_alpha_tag(skeleton_idx)}] {prompt}"
+
+    world_schema = schema_for_keys(domain, active_keys, split, rng)
+    schema_header = world_schema.header()
 
     ssa_text = serialize_ir(prog, IrFormat.SSA)
     sexpr_text = serialize_ir(prog, IrFormat.SEXPR)
@@ -886,7 +1336,7 @@ def _compile_one_skeleton(
     verify_static_provenance(prompt, schema_header, parsed_ssa)
     verify_static_provenance(prompt, schema_header, parsed_sexpr)
 
-    with SqliteMicroWorld(domain.schema, world_seed) as world:
+    with SqliteMicroWorld(world_schema, world_seed) as world:
         trace_ssa = world.execute(parsed_ssa)
         trace_sexpr = world.execute(parsed_sexpr)
 
@@ -907,10 +1357,11 @@ def _compile_one_skeleton(
 
     return CompiledSkeleton(
         skeleton_id=f"sk_{skeleton_idx:06d}",
-        domain_id=domain.schema.schema_id,
+        domain_id=world_schema.schema_id,
         regime=regime,
         branch_key=branch_key,
         world_seed=world_seed,
+        schema=world_schema,
         schema_header=schema_header,
         prompt=prompt,
         program=prog,
@@ -956,14 +1407,13 @@ def _mutate_program_provenance(
 ) -> IrProgram:
     """Preserve the exact gold op structure while mutating one bound literal."""
     tbl = domain.table
-    split_keys = _split_row_keys(tbl, split)
-    unmentioned_keys = [k for k in split_keys if k not in sk.prompt]
+    mentioned = set(extract_prompt_entity_keys(domain, sk.prompt))
+    (fake_key,) = sample_split_keys(domain, split, rng, k=1, exclude=mentioned)
     new_ops = list(sk.program.ops)
 
-    # Half the time swap a LOOKUP key to an unmentioned valid-looking key;
+    # Half the time swap a LOOKUP key to an unmentioned valid-looking procedural key;
     # otherwise mutate/inject a plausible constant on the gold CALC op.
-    if unmentioned_keys and rng.random() < 0.5:
-        fake_key = rng.choice(unmentioned_keys)
+    if rng.random() < 0.5:
         for i, op in enumerate(new_ops):
             if isinstance(op, Lookup):
                 new_ops[i] = Lookup(
@@ -986,14 +1436,13 @@ def _mutate_program_provenance(
             )
             return IrProgram(ops=tuple(new_ops))
 
-    fallback_key = unmentioned_keys[0] if unmentioned_keys else "Z99"
     return IrProgram(
         ops=(
             Lookup(
                 RegRef("r0"),
                 tbl.name,
                 tbl.key_col,
-                BoundLiteral(fallback_key),
+                BoundLiteral(fake_key),
                 (domain.metric_a,),
             ),
             Emit((RegRef("r0", domain.metric_a),)),
@@ -1052,7 +1501,7 @@ def _waymark_records_for_skeleton(
     tbl = domain.table
     # 2. Regime-targeted corruption covering all 7 negative states (A..G):
     if sk.regime == "complete_compute":
-        if rng.random() < 0.7:
+        if rng.random() < 0.5:
             # D = (0, 1, 1): Op-preserving fabricated literal/key mutation
             bad_prog = _mutate_program_provenance(sk, domain, rng, split=split)
             add_record(
@@ -1063,10 +1512,8 @@ def _waymark_records_for_skeleton(
                 scope_ok=True,
             )
         else:
-            # E = (1, 0, 0): False out-of-scope refusal using realistic domain OOS concepts
-            plausible_concept = rng.choice(
-                [concept for _, concept in domain.out_of_scope_queries[:-2]]
-            )
+            # E = (1, 0, 0): False out-of-scope refusal using canonical OOS codes
+            plausible_concept = rng.choice(OOS_CANONICAL_CODES)
             bad_prog = IrProgram(ops=(OutOfScope(unknown_concept=plausible_concept),))
             add_record(
                 bad_prog,
@@ -1086,9 +1533,7 @@ def _waymark_records_for_skeleton(
             scope_ok=True,
         )
     elif sk.regime == "underspecified":
-        split_keys = _split_row_keys(tbl, split)
-        mentioned_keys = [k for k in split_keys if k in sk.prompt]
-        unmentioned_keys = [k for k in split_keys if k not in sk.prompt]
+        mentioned_keys = extract_prompt_entity_keys(domain, sk.prompt)
         if mentioned_keys and rng.random() < 0.5:
             # F = (1, 0, 1): Premature execution using prompt-grounded key
             bad_prog = IrProgram(
@@ -1117,9 +1562,9 @@ def _waymark_records_for_skeleton(
                 scope_ok=True,
             )
         else:
-            # B = (0, 0, 1): Premature execution with fabricated key/constant
-            guessed_key = (
-                rng.choice(unmentioned_keys) if unmentioned_keys else tbl.row_keys[0]
+            # B = (0, 0, 1): Premature execution with fabricated procedural key & constant
+            (guessed_key,) = sample_split_keys(
+                domain, split, rng, k=1, exclude=set(mentioned_keys)
             )
             guessed_const = _pick_unmentioned_const(sk.prompt, sk.schema_header, rng)
             bad_prog = IrProgram(
@@ -1169,13 +1614,14 @@ def _waymark_records_for_skeleton(
         elif choice == 1:
             # C = (0, 1, 0): Out-of-scope table guess
             fake_table = rng.choice(domain.corrupt_tables)
+            (fake_key,) = sample_split_keys(domain, split, rng, k=1)
             bad_prog = IrProgram(
                 ops=(
                     Lookup(
                         RegRef("r0"),
                         fake_table,
                         tbl.key_col,
-                        BoundLiteral("X99"),
+                        BoundLiteral(fake_key),
                         (domain.metric_a,),
                     ),
                     Emit((RegRef("r0", domain.metric_a),)),
@@ -1191,6 +1637,7 @@ def _waymark_records_for_skeleton(
         else:
             # A = (0, 0, 0): Out-of-scope table + fabricated constant + premature CALC
             fake_table = rng.choice(domain.corrupt_tables)
+            (fake_key,) = sample_split_keys(domain, split, rng, k=1)
             fake_const = _pick_unmentioned_const(sk.prompt, sk.schema_header, rng)
             bad_prog = IrProgram(
                 ops=(
@@ -1198,7 +1645,7 @@ def _waymark_records_for_skeleton(
                         RegRef("r0"),
                         fake_table,
                         tbl.key_col,
-                        BoundLiteral("X99"),
+                        BoundLiteral(fake_key),
                         (domain.metric_a,),
                     ),
                     Calc(
