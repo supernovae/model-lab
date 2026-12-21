@@ -89,13 +89,111 @@ OOS_CANONICAL_CODES: tuple[str, ...] = (
     "UNSUPPORTED_DOMAIN",
 )
 
-# High-cardinality procedural entity key integer ranges partitioned strictly by split:
-# train: 6,000 keys/table (24,000 total); validation/heldout: 1,500/table; final: 1,500/table.
-SPLIT_KEY_RANGES: dict[str, tuple[int, int]] = {
-    "train": (1000, 7000),
-    "validation": (7000, 8500),
-    "final": (8500, 10000),
+
+# Deterministic hash-bucketed 4-digit entity keys (0000..9999) strictly partitioned
+# across splits so every two-digit pair 00..99 appears uniformly in both leading
+# and trailing halves of every split (avoiding ByteLevel BPE digit asymmetry).
+def _key_bucket(num: int) -> int:
+    digest = hashlib.sha256(f"dm0-key:{num:04d}".encode("ascii")).digest()
+    return int.from_bytes(digest[:4], "big") % 10
+
+
+SPLIT_KEY_NUMBERS: dict[str, tuple[int, ...]] = {
+    "train": tuple(n for n in range(10000) if _key_bucket(n) < 7),
+    "validation": tuple(n for n in range(10000) if _key_bucket(n) in (7, 8)),
+    "final": tuple(n for n in range(10000) if _key_bucket(n) == 9),
 }
+
+# Compositional procedural snake_case vocabulary for train HALT_CLARIFY missing
+# symbols (strictly disjoint from validation/final missing symbols and columns).
+_PROC_SYM_PREFIXES: tuple[str, ...] = (
+    "inlet",
+    "outlet",
+    "ambient",
+    "chassis",
+    "manifold",
+    "plenum",
+    "feeder",
+    "busbar",
+    "phase",
+    "ripple",
+    "neutral",
+    "standby",
+    "dock",
+    "pallet",
+    "bin",
+    "freight",
+    "packing",
+    "shelf",
+    "aperture",
+    "readout",
+    "pixel",
+    "gamma",
+    "stray",
+    "bloom",
+)
+_PROC_SYM_MIDS: tuple[str, ...] = (
+    "aux",
+    "core",
+    "line",
+    "main",
+    "loop",
+    "peak",
+    "base",
+    "trim",
+    "net",
+    "raw",
+)
+_PROC_SYM_STEMS: tuple[str, ...] = (
+    "bias",
+    "coeff",
+    "curve",
+    "delay",
+    "drop",
+    "factor",
+    "fee",
+    "head",
+    "impedance",
+    "limit",
+    "loss",
+    "noise",
+    "pitch",
+    "rate",
+    "ratio",
+    "slope",
+    "static",
+    "surcharge",
+    "tare",
+    "thresh",
+)
+_PROC_SYM_UNITS: tuple[str, ...] = (
+    "c",
+    "kpa",
+    "pa",
+    "mv",
+    "v",
+    "w",
+    "a",
+    "kg",
+    "usd",
+    "days",
+    "db",
+    "um",
+    "lux",
+    "ms",
+    "idx",
+)
+
+# Disjoint train-only bracketed metadata tag prefixes (never overlapping
+# concordance _LEAK_SENTINELS or [val-...]/[fin-...] tags).
+_TRAIN_TAG_PREFIXES: tuple[str, ...] = (
+    "OPS_TK",
+    "INC_ID",
+    "CHK_OP",
+    "SYS_RQ",
+    "RUN_NB",
+    "JOB_ID",
+)
 
 # 8 joint states for (provenance_ok, sufficiency_ok, scope_ok) -> labels A..H.
 # Bit layout: bit2=provenance_ok, bit1=sufficiency_ok, bit0=scope_ok.
@@ -589,10 +687,10 @@ def sample_split_keys(
     *,
     exclude: set[str] | None = None,
 ) -> tuple[str, ...]:
-    """Sample ``k`` distinct procedural entity keys strictly within ``split``'s range."""
-    if split not in SPLIT_KEY_RANGES:
+    """Sample ``k`` distinct zero-padded 4-digit procedural keys within ``split``'s hash bucket."""
+    if split not in SPLIT_KEY_NUMBERS:
         raise ValueError(f"unsupported split for procedural keys: {split!r}")
-    lo, hi = SPLIT_KEY_RANGES[split]
+    pool = SPLIT_KEY_NUMBERS[split]
     banned = exclude or set()
     picked: list[str] = []
     seen: set[str] = set()
@@ -601,12 +699,43 @@ def sample_split_keys(
         attempts += 1
         if attempts > 256:
             raise RuntimeError("failed to sample disjoint procedural entity keys")
-        cand = f"{domain.key_prefix}{rng.randrange(lo, hi)}"
+        num = pool[rng.randrange(len(pool))]
+        cand = f"{domain.key_prefix}{num:04d}"
         if cand in banned or cand in seen:
             continue
         seen.add(cand)
         picked.append(cand)
     return tuple(picked)
+
+
+def sample_train_missing_symbol(domain: DomainSpec, rng: random.Random) -> str:
+    """Draw a variable-length compositional snake_case missing symbol for ``train``.
+
+    Guaranteed disjoint from every domain's schema columns and reserved
+    validation/final missing symbols so the transducer learns general
+    variable-length identifier copying rather than memorizing fixed words.
+    """
+    reserved = (
+        set(domain.val_missing_symbols)
+        | set(domain.final_missing_symbols)
+        | {c.name for c in domain.table.columns}
+    )
+    for _ in range(32):
+        prefix = rng.choice(_PROC_SYM_PREFIXES)
+        stem = rng.choice(_PROC_SYM_STEMS)
+        shape = rng.randrange(3)
+        if shape == 0:
+            sym = f"{prefix}_{stem}"
+        elif shape == 1:
+            unit = rng.choice(_PROC_SYM_UNITS)
+            sym = f"{prefix}_{stem}_{unit}"
+        else:
+            mid = rng.choice(_PROC_SYM_MIDS)
+            unit = rng.choice(_PROC_SYM_UNITS)
+            sym = f"{prefix}_{mid}_{stem}_{unit}"
+        if sym not in reserved:
+            return sym
+    return domain.train_missing_symbols[0]
 
 
 def extract_prompt_entity_keys(domain: DomainSpec, text: str) -> tuple[str, ...]:
@@ -871,8 +1000,10 @@ _TYPO_SWAPS = (
 )
 
 
-def _enrich_ingress_prompt(base: str, rng: random.Random) -> str:
-    """Apply realistic noisy phrasing/typos strictly to [INGRESS] text.
+def _enrich_ingress_prompt(
+    base: str, rng: random.Random, *, split: str = "train"
+) -> str:
+    """Apply realistic noisy phrasing/typos and optional train ops-tags to [INGRESS].
 
     Never alters entity keys, missing symbols, or numeric constants so static
     provenance remains 100% intact.
@@ -887,6 +1018,14 @@ def _enrich_ingress_prompt(base: str, rng: random.Random) -> str:
     suffix = rng.choice(_NOISE_SUFFIXES)
     if rng.random() < 0.25:
         text = text.replace(" and ", " & ")
+    if split == "train":
+        if rng.random() < 0.25:
+            text = f"[trk-{_alpha_tag(rng.randrange(26**4))}] {text}"
+        out = f"{prefix}{text}{suffix}".strip()
+        if rng.random() < 0.45:
+            tag = f"[{rng.choice(_TRAIN_TAG_PREFIXES)}_{rng.randrange(10, 99)}]"
+            out = f"{tag} {out}"
+        return out
     return f"{prefix}{text}{suffix}".strip()
 
 
@@ -1110,7 +1249,12 @@ def _build_complete_compute(
                 Emit((RegRef("r1"),)),
             )
         )
-    return _enrich_ingress_prompt(base, rng), prog, f"complete:{op_kind}", (key,)
+    return (
+        _enrich_ingress_prompt(base, rng, split=split),
+        prog,
+        f"complete:{op_kind}",
+        (key,),
+    )
 
 
 def _build_underspecified(
@@ -1148,14 +1292,14 @@ def _build_underspecified(
             )
         )
         return (
-            _enrich_ingress_prompt(base, rng),
+            _enrich_ingress_prompt(base, rng, split=split),
             prog,
             f"halt:missing_{missing_sym}",
             (key,),
         )
 
-    # Train split: 25% missing primary key, 75% prompt-grounded external missing symbol
-    # so the transducer gets strong exposure to schema-diff + symbol pointer-copy.
+    # Train split: 25% missing primary key, 75% compositional procedural missing symbol
+    # so the transducer learns variable-length identifier copying in [INGRESS] & [EGRESS].
     if branch_idx % 4 == 0:
         tpl = _MISSING_KEY_TEMPLATES[(branch_idx // 4) % len(_MISSING_KEY_TEMPLATES)]
         base = tpl.format(
@@ -1172,13 +1316,17 @@ def _build_underspecified(
                 ),
             )
         )
-        return _enrich_ingress_prompt(base, rng), prog, "halt:missing_key", ()
+        return (
+            _enrich_ingress_prompt(base, rng, split=split),
+            prog,
+            "halt:missing_key",
+            (),
+        )
 
     (key,) = sample_split_keys(domain, split, rng, k=1)
-    sym_idx = branch_idx % len(domain.train_missing_symbols)
-    missing_sym = domain.train_missing_symbols[sym_idx]
+    missing_sym = sample_train_missing_symbol(domain, rng)
     tpls = _MISSING_SYM_TEMPLATES["train"]
-    base = tpls[(branch_idx // len(domain.train_missing_symbols)) % len(tpls)].format(
+    base = tpls[branch_idx % len(tpls)].format(
         tbl=tbl.name,
         a=domain.metric_a,
         noun=domain.entity_noun,
@@ -1194,9 +1342,9 @@ def _build_underspecified(
         )
     )
     return (
-        _enrich_ingress_prompt(base, rng),
+        _enrich_ingress_prompt(base, rng, split=split),
         prog,
-        f"halt:missing_{missing_sym}",
+        "halt:missing_symbol",
         (key,),
     )
 
@@ -1220,7 +1368,7 @@ def _build_out_of_scope(
         pool = domain.train_oos_queries
         query, concept = pool[branch_idx % len(pool)]
     prog = IrProgram(ops=(OutOfScope(unknown_concept=concept),))
-    return _enrich_ingress_prompt(query, rng), prog, f"oos:{concept}", ()
+    return _enrich_ingress_prompt(query, rng, split=split), prog, f"oos:{concept}", ()
 
 
 def _build_multi_row_compare(
@@ -1281,7 +1429,12 @@ def _build_multi_row_compare(
             ),
         )
     )
-    return _enrich_ingress_prompt(base, rng), prog, f"compare:{op_kind}", (key_a, key_b)
+    return (
+        _enrich_ingress_prompt(base, rng, split=split),
+        prog,
+        f"compare:{op_kind}",
+        (key_a, key_b),
+    )
 
 
 def _compile_one_skeleton(

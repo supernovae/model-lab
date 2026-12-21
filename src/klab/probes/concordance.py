@@ -271,8 +271,8 @@ def evaluate_concordance_ir(
     split: str = "heldout",
     eval_salt: int = 0,
     ir_format: str = "auto",
-    max_ingress_tokens: int = 96,
-    max_egress_tokens: int = 48,
+    max_ingress_tokens: int = 160,
+    max_egress_tokens: int = 64,
 ) -> dict[str, Any]:
     """Run sealed counterfactual ``concordance_ir`` evaluation on ``loaded``."""
     fmt = resolve_ir_format(loaded, ir_format)

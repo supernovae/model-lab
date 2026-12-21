@@ -149,6 +149,20 @@ def test_compile_logic_corpus_ssa_sexpr_parity_and_zero_identity(
         assert set(d.train_missing_symbols).isdisjoint(d.final_missing_symbols)
         assert set(d.val_missing_symbols).isdisjoint(d.final_missing_symbols)
 
+    # Verify hash-bucketed 4-digit procedural keys cover all 100 two-digit pairs
+    # 00..99 in both leading and trailing halves of train while staying 100% disjoint.
+    from klab.corpus.logic_compiler import SPLIT_KEY_NUMBERS
+
+    train_nums = set(SPLIT_KEY_NUMBERS["train"])
+    val_nums = set(SPLIT_KEY_NUMBERS["validation"])
+    final_nums = set(SPLIT_KEY_NUMBERS["final"])
+    assert train_nums.isdisjoint(val_nums)
+    assert train_nums.isdisjoint(final_nums)
+    assert val_nums.isdisjoint(final_nums)
+    assert len(train_nums) + len(val_nums) + len(final_nums) == 10000
+    assert {n // 100 for n in train_nums} == set(range(100))
+    assert {n % 100 for n in train_nums} == set(range(100))
+
     # Verify high-cardinality procedural entity keys are strictly disjoint across train & val.
     train_keys: set[str] = set()
     val_keys: set[str] = set()

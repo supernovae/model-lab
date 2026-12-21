@@ -185,7 +185,7 @@ def test_heldout_and_final_concordance_zero_leakage_from_train_corpus(
     )
 
     def normalize_body(raw_prompt: str) -> str:
-        s = re.sub(r"^\[[A-Z0-9_]+\]\s*", "", raw_prompt).strip()
+        s = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", raw_prompt).strip()
         for pref in sorted((p for p in _NOISE_PREFIXES if p), key=len, reverse=True):
             if s.startswith(pref.strip()):
                 s = s[len(pref.strip()) :].strip()
@@ -194,7 +194,7 @@ def test_heldout_and_final_concordance_zero_leakage_from_train_corpus(
             if s.endswith(suf.strip()):
                 s = s[: -len(suf.strip())].strip()
                 break
-        s = re.sub(r"^\[(val|fin)-[a-z]{4}\]\s*", "", s).strip()
+        s = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", s).strip()
         s = s.replace(" & ", " and ")
         for clean, typo in _TYPO_SWAPS:
             s = s.replace(typo, clean)
