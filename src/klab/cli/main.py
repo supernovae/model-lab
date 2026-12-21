@@ -1316,7 +1316,7 @@ def _eval(args: argparse.Namespace) -> None:
                 args.waymark_checkpoint,
                 args.backend,
                 authorization=args.runtime_authorization,
-                quantized=False,
+                quantized=None,
                 hash_training_state=False,
                 hash_run_data=False,
             )
