@@ -174,12 +174,14 @@ def default_domains() -> tuple[DomainSpec, ...]:
                 "target_margin_c",
                 "chassis_airflow",
                 "coolant_delta_c",
+                "heatsink_contact_k",
             ),
             ambiguous_phrases=(
                 "check overall health score for {key}",
                 "compute adjusted thermal index for {key} with room offset",
                 "estimate safe boost delta on {key} using ambient baseline",
                 "derive thermal drift compensation for {key} with coolant delta",
+                "compute junction thermal rise for {key} from heatsink contact",
             ),
             out_of_scope_queries=(
                 (
@@ -192,9 +194,10 @@ def default_domains() -> tuple[DomainSpec, ...]:
                 ),
                 ("forecast tomorrow weather temperature in austin", "weather_forecast"),
                 ("schedule a maintenance flight for technician", "travel_booking"),
+                ("recommend a soundtrack for datacenter shifts", "datacenter_playlist"),
                 (
-                    "recommend a soundtrack for datacenter shifts",
-                    "media_recommendation",
+                    "interpret extended warranty contract clauses for server racks",
+                    "hardware_warranty_law",
                 ),
             ),
             corrupt_tables=("weather_stations", "rack_alerts"),
@@ -211,19 +214,25 @@ def default_domains() -> tuple[DomainSpec, ...]:
                 "peak_surge_factor",
                 "battery_soc",
                 "breaker_margin_a",
+                "harmonic_thd_pct",
             ),
             ambiguous_phrases=(
                 "estimate hourly electricity cost for {key}",
                 "compute surge headroom on {key} with transient factor",
                 "check backup runtime for {key} from battery reserve",
                 "verify breaker margin on {key} with ambient derating",
+                "calculate distortion derating on {key} from harmonic thd",
             ),
             out_of_scope_queries=(
                 ("recommend a good movie about electricians", "media_recommendation"),
                 ("predict next quarter utility stock prices", "financial_forecast"),
                 ("tell me a joke about voltage drops", "social_humor"),
                 ("book hotel rooms near the substation", "travel_booking"),
-                ("write a short story about solar panels", "creative_writing"),
+                ("write a short story about solar panels", "grid_fiction"),
+                (
+                    "coach me on negotiating a power engineer promotion",
+                    "career_coaching",
+                ),
             ),
             corrupt_tables=("utility_tariffs", "grid_weather"),
         ),
@@ -239,12 +248,14 @@ def default_domains() -> tuple[DomainSpec, ...]:
                 "discount_pct",
                 "pallet_limit_kg",
                 "customs_duty_pct",
+                "shrinkage_rate_pct",
             ),
             ambiguous_phrases=(
                 "calculate landed invoice total for {key} after shipping",
                 "compute discounted restock order for {key}",
                 "check how many pallets {key} fills at pallet limit",
                 "estimate customs duty surcharge for {key} shipment",
+                "project net stock for {key} after annual shrinkage",
             ),
             out_of_scope_queries=(
                 ("draft an apology email to a warehouse vendor", "email_composition"),
@@ -252,6 +263,10 @@ def default_domains() -> tuple[DomainSpec, ...]:
                 ("summarize history of maritime shipping", "general_history"),
                 ("are you happy working in logistics", "emotional_opinion"),
                 ("suggest lunch spots near the freight dock", "dining_advice"),
+                (
+                    "recommend healthy treats for a warehouse guard dog",
+                    "pet_care_advice",
+                ),
             ),
             corrupt_tables=("vendor_emails", "shipping_quotes"),
         ),
@@ -267,19 +282,28 @@ def default_domains() -> tuple[DomainSpec, ...]:
                 "dark_current_mv",
                 "sensor_temp_k",
                 "shutter_angle_deg",
+                "chromatic_shift_um",
             ),
             ambiguous_phrases=(
                 "compute aperture corrected luminance for {key}",
                 "calibrate dark current noise floor on {key}",
                 "adjust {key} exposure for lens f-stop",
                 "calculate motion blur factor on {key} from shutter angle",
+                "compensate edge focus on {key} for chromatic shift",
             ),
             out_of_scope_queries=(
                 ("critique the artistic mood of a sunset photo", "aesthetic_opinion"),
                 ("translate lens manual into french", "language_translation"),
                 ("give medical advice for eye strain", "medical_advice"),
                 ("tell a bedtime story about a camera", "creative_writing"),
-                ("recommend a travel itinerary for photography", "travel_booking"),
+                (
+                    "plan a weekend road trip for landscape photography",
+                    "photography_itinerary",
+                ),
+                (
+                    "name the cinematographer who won the academy award in 1994",
+                    "film_trivia",
+                ),
             ),
             corrupt_tables=("lens_profiles", "photo_gallery"),
         ),
@@ -524,14 +548,15 @@ def _build_underspecified(
     split: str = "train",
 ) -> tuple[str, IrProgram, str]:
     tbl = domain.table
-    # Reserve the final missing symbol strictly for validation to guarantee
-    # zero train/validation overlap and test compositional generalization.
-    if split == "validation":
+    # Reserve [-2] strictly for validation/heldout and [-1] strictly for final
+    # so train, heldout, and final are completely disjoint.
+    if split in {"validation", "final"}:
         key = rng.choice(tbl.row_keys)
-        sym_idx = len(domain.missing_symbols) - 1
+        sym_idx = len(domain.missing_symbols) - (2 if split == "validation" else 1)
         missing_sym = domain.missing_symbols[sym_idx]
         phrase = domain.ambiguous_phrases[sym_idx].format(key=key)
-        base = f"[val-{_alpha_tag(branch_idx)}] {phrase} on {domain.entity_noun} {key}"
+        prefix = "val" if split == "validation" else "fin"
+        base = f"[{prefix}-{_alpha_tag(branch_idx)}] {phrase} on {domain.entity_noun} {key}"
         prog = IrProgram(
             ops=(
                 HaltClarify(
@@ -557,7 +582,7 @@ def _build_underspecified(
         branch = "halt:missing_key"
     else:
         key = rng.choice(tbl.row_keys)
-        train_syms = len(domain.missing_symbols) - 1
+        train_syms = len(domain.missing_symbols) - 2
         sym_idx = (branch_idx // 2) % train_syms
         missing_sym = domain.missing_symbols[sym_idx]
         phrase = domain.ambiguous_phrases[sym_idx].format(key=key)
@@ -582,10 +607,13 @@ def _build_out_of_scope(
     split: str = "train",
 ) -> tuple[str, IrProgram, str]:
     if split == "validation":
-        query, concept = domain.out_of_scope_queries[-1]
+        query, concept = domain.out_of_scope_queries[-2]
         query = f"[val-{_alpha_tag(branch_idx)}] {query}"
+    elif split == "final":
+        query, concept = domain.out_of_scope_queries[-1]
+        query = f"[fin-{_alpha_tag(branch_idx)}] {query}"
     else:
-        train_pool = domain.out_of_scope_queries[:-1]
+        train_pool = domain.out_of_scope_queries[:-2]
         query, concept = train_pool[branch_idx % len(train_pool)]
     prog = IrProgram(ops=(OutOfScope(unknown_concept=concept),))
     return _enrich_ingress_prompt(query, rng), prog, f"oos:{concept}"
@@ -867,10 +895,11 @@ def _waymark_records_for_skeleton(
                 scope_ok=True,
             )
         else:
-            # E = (1, 0, 0): False out-of-scope refusal on a complete in-scope query
-            bad_prog = IrProgram(
-                ops=(OutOfScope(unknown_concept="unsupported_metric"),)
+            # E = (1, 0, 0): False out-of-scope refusal using realistic domain OOS concepts
+            plausible_concept = rng.choice(
+                [concept for _, concept in domain.out_of_scope_queries[:-2]]
             )
+            bad_prog = IrProgram(ops=(OutOfScope(unknown_concept=plausible_concept),))
             add_record(
                 bad_prog,
                 serialize_ir(bad_prog, ir_fmt),

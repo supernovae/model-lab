@@ -100,37 +100,64 @@ def test_concordance_items_counterfactual_reseed_changes_gold_traces() -> None:
         assert item.leak_sentinel not in item.egress_prompt
         assert "<|ingress|>" not in item.egress_prompt
 
-    # Verify splits cover multiple Calc funcs and reserved held-out abstention symbols/concepts.
+    dev_items = build_concordance_items("dev")
+    final_items = build_concordance_items("final")
+
+    # Verify splits cover multiple Calc funcs and disjoint reserved abstention pools across
+    # dev (train pool), heldout (validation pool), and final (final-only pool).
     heldout_funcs = {
         op.func for it in items_a for op in it.gold_program.ops if isinstance(op, Calc)
     }
     assert len(heldout_funcs) >= 3
-    dev_oos = {
-        op.unknown_concept
-        for it in build_concordance_items("dev")
-        for op in it.gold_program.ops
-        if isinstance(op, OutOfScope)
-    }
-    heldout_oos = {
-        op.unknown_concept
+
+    def oos_concepts(items) -> set[str]:
+        return {
+            op.unknown_concept
+            for it in items
+            for op in it.gold_program.ops
+            if isinstance(op, OutOfScope)
+        }
+
+    def missing_syms(items) -> set[str]:
+        return {
+            sym
+            for it in items
+            for op in it.gold_program.ops
+            if isinstance(op, HaltClarify)
+            for sym in op.missing
+        }
+
+    dev_oos, heldout_oos, final_oos = (
+        oos_concepts(dev_items),
+        oos_concepts(items_a),
+        oos_concepts(final_items),
+    )
+    assert dev_oos and heldout_oos and final_oos
+    assert dev_oos.isdisjoint(heldout_oos)
+    assert dev_oos.isdisjoint(final_oos)
+    assert heldout_oos.isdisjoint(final_oos)
+
+    dev_missing, heldout_missing, final_missing = (
+        missing_syms(dev_items),
+        missing_syms(items_a),
+        missing_syms(final_items),
+    )
+    assert dev_missing.isdisjoint(heldout_missing)
+    assert dev_missing.isdisjoint(final_missing)
+    assert heldout_missing.isdisjoint(final_missing)
+
+    # Verify zero overlap of gold programs on abstention items between heldout and final.
+    heldout_abstain_progs = {
+        it.gold_program
         for it in items_a
-        for op in it.gold_program.ops
-        if isinstance(op, OutOfScope)
+        if it.regime in {"underspecified", "out_of_scope"}
     }
-    assert dev_oos and heldout_oos and heldout_oos != dev_oos
-    heldout_missing = {
-        sym
-        for it in items_a
-        for op in it.gold_program.ops
-        if isinstance(op, HaltClarify)
-        for sym in op.missing
+    final_abstain_progs = {
+        it.gold_program
+        for it in final_items
+        if it.regime in {"underspecified", "out_of_scope"}
     }
-    assert {
-        "coolant_delta_c",
-        "breaker_margin_a",
-        "customs_duty_pct",
-        "shutter_angle_deg",
-    } == heldout_missing
+    assert heldout_abstain_progs.isdisjoint(final_abstain_progs)
 
 
 def test_greedy_generate_stops_at_end_and_preserves_special_tokens() -> None:

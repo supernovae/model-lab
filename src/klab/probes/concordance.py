@@ -121,7 +121,11 @@ def build_concordance_items(
     count = _SPLIT_ITEM_COUNT[split]
     base_seed = _SPLIT_SEED_BASE[split] + int(eval_salt) * 100_003
     split_offset = {"dev": 0, "heldout": 1, "final": 2}[split]
-    compiler_split = "train" if split == "dev" else "validation"
+    compiler_split = {
+        "dev": "train",
+        "heldout": "validation",
+        "final": "final",
+    }[split]
     items: list[ConcordanceItem] = []
 
     for idx in range(count):
@@ -506,6 +510,9 @@ def evaluate_waymark_gate(
         if len(token_ids) > max_seq_len:
             token_ids = token_ids[-max_seq_len:]
         encoded_rows.append((token_ids, gold_idx, gold_bits))
+
+    # Sort by sequence length before batching to minimize padding waste on CPU/XPU.
+    encoded_rows.sort(key=lambda entry: len(entry[0]))
 
     indices = torch.tensor(option_tokens, dtype=torch.long, device=loaded.device)
     # Hoist constant option-projection weights outside the scoring loop.

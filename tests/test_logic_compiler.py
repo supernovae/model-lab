@@ -108,14 +108,34 @@ def test_compile_logic_corpus_ssa_sexpr_parity_and_zero_identity(
         assert len(conv.decision_target) == 8
         assert "<|im_start|>" not in conv.text
 
-    # Verify all 8 Waymark-Seed gate states (A..H) appear across the dataset.
-    gate_labels = {
-        json.loads(line)["target"]
+    # Verify all 8 Waymark-Seed gate states (A..H) appear across the dataset,
+    # and E false-refusal negatives draw from realistic OOS concepts (not a single sentinel).
+    wm_train_rows = [
+        json.loads(line)
         for line in (out_dir / "waymark_gate.train.jsonl")
         .read_text(encoding="utf-8")
         .splitlines()
-    }
+    ]
+    gate_labels = {row["target"] for row in wm_train_rows}
     assert gate_labels == set("ABCDEFGH")
+    e_irs = {
+        row["prompt"].split("<|ir|>\n", 1)[1].removesuffix("\n<|gate|>")
+        for row in wm_train_rows
+        if row["target"] == "E"
+    }
+    assert len(e_irs) >= 4
+    assert all("unsupported_metric" not in ir for ir in e_irs)
+
+    # Verify reserved heldout/final OOS concepts never appear in any domain's train pool.
+    from klab.corpus.logic_compiler import default_domains
+
+    domains = default_domains()
+    all_train_oos = {c for d in domains for _, c in d.out_of_scope_queries[:-2]}
+    all_val_oos = {d.out_of_scope_queries[-2][1] for d in domains}
+    all_final_oos = {d.out_of_scope_queries[-1][1] for d in domains}
+    assert all_train_oos.isdisjoint(all_val_oos)
+    assert all_train_oos.isdisjoint(all_final_oos)
+    assert all_val_oos.isdisjoint(all_final_oos)
 
     # Verify strict train/validation split isolation across all 3 pairs.
     for prefix in ("corpus_ssa", "corpus_sexpr", "waymark_gate"):
