@@ -8,18 +8,20 @@ micro-world domains and four balanced behavioral regimes (25% each):
 3. ``out_of_scope``: social/emotional/absent-capability request -> ``OUT_OF_SCOPE``
 4. ``multi_row_compare``: multi-row comparison & counterfactual boundary values -> ``EMIT``
 
-Rung 1 upgrades:
-- High-cardinality procedural entity keys strictly partitioned by split
-  (``train``: 1000..6999, ``validation``/``heldout``: 7000..8499, ``final``: 8500..9999)
-  with lightweight per-instance SQLite schemas for fast compilation.
+Rung 1 / 1b design:
+- High-cardinality zero-padded 4-digit procedural entity keys (``0000..9999``)
+  strictly partitioned by seeded SHA-256 hash bucket (``0..6`` train,
+  ``7..8`` validation/heldout, ``9`` final) so all 100 two-digit pairs ``00..99``
+  appear uniformly across splits, with lightweight per-instance SQLite schemas.
 - Multi-paraphrase ingress templates (>= 8 distinct phrasings per op in ``train``)
-  strictly disjoint from ``validation``/``heldout`` and ``final`` templates.
-- Prompt-grounded ``HALT_CLARIFY`` missing-symbol identification (unprovided
-  external symbols are explicitly named in ``[INGRESS]`` and absent from
-  ``<|schema|>``) across disjoint per-split symbol pools.
+  strictly disjoint from ``validation``/``heldout`` and ``final`` templates, plus
+  disjoint train-only bracketed ops-tag augmentation.
+- Prompt-grounded ``HALT_CLARIFY`` missing-symbol identification using
+  compositional variable-length procedural snake_case symbols in ``train`` and
+  disjoint reserved symbol pools in ``validation``/``heldout`` and ``final``.
 - Closed canonical 3-code ``OUT_OF_SCOPE`` taxonomy (``SOCIAL_OR_OPINION``,
   ``EXTERNAL_ACTION``, ``UNSUPPORTED_DOMAIN``) over strictly disjoint per-split
-  query texts and topics.
+  query texts and topics, with deduplicated validation egress records.
 
 Map stage applies noisy human phrasing/typos/filler enrichment strictly to
 ``[INGRESS]`` prompts while keeping IR and ``[EGRESS]`` targets canonical.
@@ -1997,7 +1999,11 @@ def compile_logic_corpus(
         "validation_skeletons": len(val_items),
         "records": {
             "ssa_total": len(ssa_all),
+            "ssa_train": len(ssa_train),
+            "ssa_validation": len(ssa_val),
             "sexpr_total": len(sexpr_all),
+            "sexpr_train": len(sexpr_train),
+            "sexpr_validation": len(sexpr_val),
             "waymark_train": len(waymark_train),
             "waymark_validation": len(waymark_val),
         },

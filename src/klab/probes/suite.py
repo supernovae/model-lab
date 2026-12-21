@@ -37,7 +37,7 @@ from typing import Any, Literal
 from klab.data.withheld_facts import _FACTS, diagnostic_manifest, split_facts
 
 SUITE_NAME = "klab-probe-battery"
-SUITE_VERSION = 8
+SUITE_VERSION = 9
 SPLITS = ("dev", "heldout", "final")
 # Splits a selection loop (``try``, ``probe`` without a final declaration) may read.
 SELECTION_SPLITS = ("dev", "heldout")
@@ -175,7 +175,7 @@ PROBES: tuple[ProbeSpec, ...] = (
         "structural tokens; other models are marked inapplicable.",
         reference="klab.ir strict parser + counterfactual SqliteMicroWorld",
         uncertainty="paired_items",
-        params={"max_ingress_tokens": 96, "max_egress_tokens": 48},
+        params={"max_ingress_tokens": 160, "max_egress_tokens": 64},
     ),
     ProbeSpec(
         id="fact_recall",

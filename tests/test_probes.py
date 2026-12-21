@@ -63,6 +63,7 @@ PINNED_SUITE = {
     # v8: concordance_ir counterfactual zero-identity symbolic IR probe in fast tier
     # (inapplicable/skipped for checkpoints without zero-identity structural tokens).
     8: "beecae25726574bd460fe053dea865d5d59eee7807d7f86746f1f469fc8ae02c",
+    9: "5a302b8d56c099df69b37c33cf4e4812f479eb90a169e8f3d2c57e75419e02d4",
 }
 
 RESULT_KEYS = {
