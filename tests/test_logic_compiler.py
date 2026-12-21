@@ -303,14 +303,21 @@ def test_waymark_4bit_op_entailment_and_lexical_replay(tmp_path: Path) -> None:
         == manifest["records"]["waymark_train"]
     )
 
-    # Verify train mixes all_tokens zero-identity replay rows, while validation stays pure target_only.
+    # Verify train mixes zero-identity lexical replay rows under matching target_only
+    # supervision (passing require_isolated_splits), while validation stays pure logic.
     tr_tpl = resolve_chat_template("zero_transducer_v1")
     ssa_train = out_dir / "corpus_ssa.train.jsonl"
     ssa_val = out_dir / "corpus_ssa.validation.jsonl"
     train_rendered = list(iter_rendered_conversations(ssa_train, tr_tpl))
     val_rendered = list(iter_rendered_conversations(ssa_val, tr_tpl))
-    replay_rendered = [doc for doc in train_rendered if doc.loss_mode == "all_tokens"]
+    assert all(doc.loss_mode == "target_only" for doc in train_rendered)
+    assert all(doc.loss_mode == "target_only" for doc in val_rendered)
+    replay_rendered = [
+        doc
+        for doc in train_rendered
+        if not doc.text.startswith(("<|schema|>", "<|trace|>"))
+    ]
     assert len(replay_rendered) == manifest["lexical_replay_records"]
     for doc in replay_rendered:
         assert check_zero_identity_lexicon(doc.text.replace("<|end|>", "")) == ()
-    assert all(doc.loss_mode == "target_only" for doc in val_rendered)
+    assert all(doc.text.startswith(("<|schema|>", "<|trace|>")) for doc in val_rendered)

@@ -2105,10 +2105,16 @@ def _load_zero_identity_replay_records(
     seed: int,
     max_chars: int = 750,
 ) -> list[dict[str, Any]]:
-    """Sample ``count`` bounded, strictly zero-identity ``all_tokens`` replay rows."""
+    """Sample ``count`` bounded, strictly zero-identity ``target_only`` replay rows.
+
+    Splits each verified zero-identity prose/math/code chunk into a short nonblank
+    lead-in ``prompt`` and remaining ``target`` under ``loss_mode="target_only"``
+    so train and validation splits share one supervision mode without injecting
+    any transducer control tags (``<|ingress|>``/``<|egress|>``) or persona text.
+    """
     if count <= 0:
         return []
-    candidates: list[str] = []
+    candidates: list[tuple[str, str]] = []
     for raw_text in _iter_jsonl_texts(replay_path):
         text = raw_text.strip()
         if not text or "<|" in text or "|>" in text:
@@ -2120,20 +2126,29 @@ def _load_zero_identity_replay_records(
             continue
         if check_zero_identity_lexicon(text):
             continue
-        candidates.append(text)
+        # Split on the first whitespace boundary after >= 16 chars so prompt is
+        # nonblank and >85% of the chunk's tokens receive direct LM supervision.
+        split_at = text.find(" ", 16)
+        if split_at <= 0 or split_at >= len(text) - 24:
+            continue
+        prompt_part = text[: split_at + 1]
+        target_part = text[split_at + 1 :]
+        if not prompt_part.strip() or not target_part.strip():
+            continue
+        candidates.append((prompt_part, target_part))
     if not candidates:
         raise ValueError(f"no valid zero-identity replay chunks in {replay_path}")
     rng = random.Random(seed ^ 0x3C3C3C3C)
     rng.shuffle(candidates)
     selected: list[dict[str, Any]] = []
     for idx in range(count):
-        chunk = candidates[idx % len(candidates)]
+        prompt_part, target_part = candidates[idx % len(candidates)]
         selected.append(
             {
                 "format_version": 2,
-                "loss_mode": "all_tokens",
-                "prompt": "",
-                "target": f"{chunk}<|end|>\n",
+                "loss_mode": "target_only",
+                "prompt": prompt_part,
+                "target": f"{target_part}<|end|>\n",
             }
         )
     return selected
