@@ -638,7 +638,32 @@ def test_pointer_head_generation_disables_kv_cache_and_applies_mix_logits(
         ),
     )
     raw = _darkmatter_d64_dict(tmp_path)
+    # Use plain cache-capable dense blocks (supported=True, backend='dense' without
+    # pointer_head) so this regression test directly exercises the pointer_head guard.
+    for key in ("subspace_bus", "trunk_loop", "jepa_head", "layers"):
+        raw["model"].pop(key, None)
+    raw["model"]["ffn"] = "dense"
+    raw["model"]["memory"] = "none"
+    for key in (
+        "memory_storage",
+        "memory_injection",
+        "memory_block_index",
+        "memory_ngram_size",
+        "memory_ngram_orders",
+        "memory_hash_heads",
+        "memory_dim",
+        "memory_conv_kernel_size",
+        "memory_hash_seed",
+        "memory_table_size",
+        "memory_independent_init",
+    ):
+        raw["model"].pop(key, None)
     raw["model"]["vocab_size"] = tok.get_vocab_size()
+    raw["model"].pop("pointer_head", None)
+    base_cfg = RunConfig.model_validate(raw)
+    base_model = DenseLM(base_cfg.model, base_cfg.attention).eval()
+    assert base_model.incremental_cache_capability.supported
+
     raw["model"]["pointer_head"] = {
         "enabled": True,
         "proj_dim": 16,

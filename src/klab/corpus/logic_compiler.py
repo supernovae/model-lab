@@ -1767,6 +1767,7 @@ def compile_logic_corpus(
     trace_hashes: list[str] = []
 
     waymark_rng = random.Random(seed ^ 0x5A5A5A5A)
+    train_egress_prompts: set[str] = set()
 
     for split_name, bucket in (("train", train_items), ("validation", val_items)):
         for sk, domain in bucket:
@@ -1793,12 +1794,19 @@ def compile_logic_corpus(
                 sk, domain, waymark_rng, split=split_name
             )
             if split_name == "train":
+                train_egress_prompts.add(str(ssa_eg["prompt"]))
                 ssa_train.extend((ssa_in, ssa_eg))
                 sexpr_train.extend((sexpr_in, sexpr_eg))
                 waymark_train.extend(wm_rows)
             else:
-                ssa_val.extend((ssa_in, ssa_eg))
-                sexpr_val.extend((sexpr_in, sexpr_eg))
+                ssa_val.append(ssa_in)
+                sexpr_val.append(sexpr_in)
+                # Omit validation egress records whose exact trace input already
+                # appeared in train (e.g. closed 3-code OUT_OF_SCOPE egress) so
+                # validation never duplicates memorized egress prompts.
+                if str(ssa_eg["prompt"]) not in train_egress_prompts:
+                    ssa_val.append(ssa_eg)
+                    sexpr_val.append(sexpr_eg)
                 waymark_val.extend(wm_rows)
 
     output_dir = Path(output_dir)

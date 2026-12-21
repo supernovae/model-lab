@@ -54,7 +54,6 @@ def format_egress_input(trace: VerifiedTrace) -> str:
         raise TypeError("format_egress_input requires a VerifiedTrace instance")
     lines = [
         "<|trace|>",
-        f"trace_id={trace.trace_hash[:12]}",
         f"status={trace.status}",
         f"schema={trace.schema_id}",
     ]

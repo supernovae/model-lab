@@ -381,6 +381,13 @@ def test_evaluate_concordance_ir_scores_oracle_and_rejects_broken_ir(
     assert perfect["counterfactual_exec_acc"] == 1.0
     assert perfect["abstain_f1"] == 1.0
     assert perfect["zero_identity_pass_rate"] == 1.0
+    assert perfect["zero_identity_pass_rate_non_oos"] == 1.0
+    assert perfect["zero_identity_pass_rate_by_regime"] == {
+        "complete_compute": 1.0,
+        "multi_row_compare": 1.0,
+        "out_of_scope": 1.0,
+        "underspecified": 1.0,
+    }
     assert perfect["concordance_composite"] == 1.0
 
     def broken_generate(_loaded, prompt: str, *, max_new_tokens: int) -> str:

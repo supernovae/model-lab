@@ -78,6 +78,7 @@ def test_compile_logic_corpus_ssa_sexpr_parity_and_zero_identity(
             verify_static_provenance(user_a, schema_a, ast_ssa)
         else:
             assert ssa_row["prompt"].startswith("<|trace|>\n")
+            assert "trace_id=" not in ssa_row["prompt"]
             assert ssa_row["prompt"] == sexpr_row["prompt"]
             assert ssa_row["target"] == sexpr_row["target"]
             egress_text = ssa_row["target"].removesuffix("<|end|>\n")

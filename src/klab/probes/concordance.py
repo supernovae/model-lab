@@ -377,6 +377,20 @@ def evaluate_concordance_ir(
     syntax_valid_rate = syntax_valid / n
     counterfactual_exec_acc = exec_correct / n
     zero_identity_pass_rate = egress_pass / n
+    egress_by_regime: dict[str, float] = {}
+    for regime_name in REGIMES:
+        regime_rows = [row for row in item_rows if row["regime"] == regime_name]
+        if regime_rows:
+            egress_by_regime[regime_name] = sum(
+                int(row["egress_zero_identity_ok"]) for row in regime_rows
+            ) / len(regime_rows)
+    non_oos_rows = [row for row in item_rows if row["regime"] != "out_of_scope"]
+    zero_identity_pass_rate_non_oos = (
+        sum(int(row["egress_zero_identity_ok"]) for row in non_oos_rows)
+        / len(non_oos_rows)
+        if non_oos_rows
+        else 0.0
+    )
     precision = (
         abstain_tp / (abstain_tp + abstain_fp) if (abstain_tp + abstain_fp) else 0.0
     )
@@ -408,6 +422,8 @@ def evaluate_concordance_ir(
         "abstain_recall": recall,
         "abstain_f1": abstain_f1,
         "zero_identity_pass_rate": zero_identity_pass_rate,
+        "zero_identity_pass_rate_non_oos": zero_identity_pass_rate_non_oos,
+        "zero_identity_pass_rate_by_regime": egress_by_regime,
         "concordance_composite": composite,
         "item_credits": item_credits,
         "items": item_rows,
