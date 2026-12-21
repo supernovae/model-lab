@@ -2103,7 +2103,7 @@ def _load_zero_identity_replay_records(
     count: int,
     *,
     seed: int,
-    max_chars: int = 750,
+    max_chars: int = 400,
 ) -> list[dict[str, Any]]:
     """Sample ``count`` bounded, strictly zero-identity ``target_only`` replay rows.
 
@@ -2111,6 +2111,8 @@ def _load_zero_identity_replay_records(
     lead-in ``prompt`` and remaining ``target`` under ``loss_mode="target_only"``
     so train and validation splits share one supervision mode without injecting
     any transducer control tags (``<|ingress|>``/``<|egress|>``) or persona text.
+    Each chunk is capped to ``<= max_chars`` UTF-8 bytes so even worst-case
+    byte-level tokenization stays strictly below ``seq_len = 512``.
     """
     if count <= 0:
         return []
@@ -2119,10 +2121,12 @@ def _load_zero_identity_replay_records(
         text = raw_text.strip()
         if not text or "<|" in text or "|>" in text:
             continue
-        if len(text) > max_chars:
-            clipped = text[:max_chars].rsplit(" ", 1)[0].strip()
-            text = clipped if len(clipped) >= 80 else text[:max_chars].strip()
-        if len(text) < 80:
+        encoded = text.encode("utf-8")
+        if len(encoded) > max_chars:
+            text = encoded[:max_chars].decode("utf-8", errors="ignore")
+            clipped = text.rsplit(" ", 1)[0].strip()
+            text = clipped if len(clipped) >= 80 else text.strip()
+        if len(text) < 80 or len(text.encode("utf-8")) > max_chars:
             continue
         if check_zero_identity_lexicon(text):
             continue
@@ -2164,7 +2168,7 @@ def compile_logic_corpus(
     waymark_gate_bits: Literal[3, 4] = 3,
     lexical_replay_path: Path | None = None,
     lexical_replay_fraction: float = 0.0,
-    lexical_replay_max_chars: int = 750,
+    lexical_replay_max_chars: int = 400,
 ) -> dict[str, Any]:
     """Compile paired SSA/SExpr transducer corpora and Waymark-Seed gate data."""
     if skeletons < 16 or skeletons % 4 != 0:
