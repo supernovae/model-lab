@@ -757,3 +757,20 @@ training was randomized, independent, or compute-matched. Declare those
 controls in the study and
 confirm on untouched seeds before inferring a population effect. A native
 single-item aggregate does not stand in for a stricter Workshop pair score.
+
+## Counterfactual Symbolic IR Concordance & Waymark Gate
+
+Checkpoints trained with zero-identity structural tokens (`zero_transducer_v1`
+or `waymark_gate_v1`) can be scored directly on counterfactually re-seeded
+SQLite micro-worlds or discriminative gate triples:
+
+```sh
+klab eval RUN_ID --checkpoint latest.json --concordance-ir --concordance-split heldout --ir-format auto
+klab eval RUN_ID --checkpoint latest.json --waymark-gate waymark_gate.validation.jsonl
+```
+
+`--concordance-ir` reports `parse_valid_rate`, `counterfactual_exec_acc`,
+`abstain_f1`, and `zero_identity_pass_rate` without soft regex repair or
+prompt leakage into `[EGRESS]`. `--waymark-gate` scores `[provenance_ok,
+sufficiency_ok, scope_ok]` marginals (per-bit accuracy, BCE, F1) and
+corruption rejection accuracy over the 8-state joint gate output.

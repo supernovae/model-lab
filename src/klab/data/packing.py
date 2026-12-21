@@ -899,7 +899,7 @@ def _collect(
                         )
                     )
                     supervise_eos = rendered.loss_mode == "all_tokens" or (
-                        rendered.loss_mode == "assistant_only"
+                        rendered.loss_mode in {"assistant_only", "target_only"}
                         and bool(rendered.supervision_spans)
                     )
                     selected = [*raw_ids_for_bytes, eos, *([pad] * padding)]
@@ -924,7 +924,7 @@ def _collect(
                         )
                     )
                     supervise_eos = rendered.loss_mode == "all_tokens" or (
-                        rendered.loss_mode == "assistant_only"
+                        rendered.loss_mode in {"assistant_only", "target_only"}
                         and selected_count == len(raw_ids_for_bytes)
                         and bool(rendered.supervision_spans)
                     )

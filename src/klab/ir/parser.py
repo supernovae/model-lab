@@ -1,0 +1,499 @@
+"""Zero-fallback lossless serializers and LL(1) parsers for SSA and SExpr IR."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+
+from klab.ir.ast import (
+    VALID_CALC_FUNCS,
+    BoundLiteral,
+    Calc,
+    ColumnRef,
+    Emit,
+    HaltClarify,
+    IrFormat,
+    IrProgram,
+    Lookup,
+    Op,
+    OutOfScope,
+    RegRef,
+    Slot,
+    SyntaxReject,
+    UnboundVar,
+    format_number,
+    format_string,
+)
+
+# --- Serializers ------------------------------------------------------------
+
+
+def _serialize_slot_ssa(slot: Slot) -> str:
+    match slot:
+        case BoundLiteral(value=val):
+            return format_string(val) if isinstance(val, str) else format_number(val)
+        case ColumnRef(table=table, column=column):
+            return f"col({table}.{column})"
+        case RegRef():
+            return slot.canonical()
+        case UnboundVar(symbol=sym, reason=reason):
+            return f"?{sym}({format_string(reason)})"
+
+
+def _serialize_op_ssa(op: Op) -> str:
+    match op:
+        case Lookup(
+            dst=dst, table=table, key_col=key_col, key_val=key_val, fields=fields
+        ):
+            field_list = ", ".join(fields)
+            return (
+                f"{dst.name} = LOOKUP(table={table}, key_col={key_col}, "
+                f"key_val={_serialize_slot_ssa(key_val)}, fields=[{field_list}])"
+            )
+        case Calc(dst=dst, func=func, lhs=lhs, rhs=rhs):
+            return (
+                f"{dst.name} = CALC({func}, "
+                f"{_serialize_slot_ssa(lhs)}, {_serialize_slot_ssa(rhs)})"
+            )
+        case HaltClarify(missing=missing, candidate_ops=candidate_ops):
+            return (
+                f"HALT_CLARIFY(missing=[{', '.join(missing)}], "
+                f"candidate_ops=[{', '.join(candidate_ops)}])"
+            )
+        case OutOfScope(unknown_concept=concept):
+            return f"OUT_OF_SCOPE({format_string(concept)})"
+        case Emit(fields=fields):
+            return f"EMIT({', '.join(ref.canonical() for ref in fields)})"
+
+
+def _serialize_slot_sexpr(slot: Slot) -> str:
+    match slot:
+        case BoundLiteral(value=val):
+            return format_string(val) if isinstance(val, str) else format_number(val)
+        case ColumnRef(table=table, column=column):
+            return f"(col {table} {column})"
+        case RegRef():
+            return slot.canonical()
+        case UnboundVar(symbol=sym, reason=reason):
+            return f"(unbound {sym} {format_string(reason)})"
+
+
+def _serialize_op_sexpr(op: Op) -> str:
+    match op:
+        case Lookup(
+            dst=dst, table=table, key_col=key_col, key_val=key_val, fields=fields
+        ):
+            field_list = " ".join(fields)
+            return (
+                f"(lookup {dst.name} {table} {key_col} "
+                f"{_serialize_slot_sexpr(key_val)} ({field_list}))"
+            )
+        case Calc(dst=dst, func=func, lhs=lhs, rhs=rhs):
+            return (
+                f"(calc {dst.name} {func} "
+                f"{_serialize_slot_sexpr(lhs)} {_serialize_slot_sexpr(rhs)})"
+            )
+        case HaltClarify(missing=missing, candidate_ops=candidate_ops):
+            return (
+                f"(halt-clarify (missing {' '.join(missing)}) "
+                f"(candidate-ops {' '.join(candidate_ops)}))"
+            )
+        case OutOfScope(unknown_concept=concept):
+            return f"(out-of-scope {format_string(concept)})"
+        case Emit(fields=fields):
+            return f"(emit {' '.join(ref.canonical() for ref in fields)})"
+
+
+def serialize_ir(program: IrProgram, fmt: IrFormat | str) -> str:
+    """Losslessly serialize a validated IrProgram into SSA or SExpr."""
+    resolved = IrFormat(fmt)
+    if resolved is IrFormat.SSA:
+        return "\n".join(_serialize_op_ssa(op) for op in program.ops)
+    body = "\n".join(f"  {_serialize_op_sexpr(op)}" for op in program.ops)
+    return f"(program\n{body})"
+
+
+# --- Strict Lexer -----------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _Tok:
+    kind: str
+    text: str
+    pos: int
+
+
+_NUM_RE = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+_IDENT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+
+
+def _lex(source: str, *, allow_hyphen_ident: bool) -> list[_Tok]:
+    tokens: list[_Tok] = []
+    i = 0
+    n = len(source)
+    punct = {"(", ")", "[", "]", ",", "=", ".", "?"}
+    while i < n:
+        ch = source[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if ch == '"':
+            j = i + 1
+            escaped = False
+            while j < n:
+                c = source[j]
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    break
+                j += 1
+            if j >= n or source[j] != '"':
+                raise SyntaxReject(f"unterminated string literal at offset {i}")
+            raw = source[i : j + 1]
+            try:
+                decoded = json.loads(raw)
+            except json.JSONDecodeError as err:
+                raise SyntaxReject(
+                    f"invalid string escape at offset {i}: {err}"
+                ) from None
+            if not isinstance(decoded, str):
+                raise SyntaxReject(f"expected string literal at offset {i}")
+            tokens.append(_Tok("STRING", raw, i))
+            i = j + 1
+            continue
+        if ch in punct:
+            tokens.append(_Tok(ch, ch, i))
+            i += 1
+            continue
+        if ch.isdigit() or (ch == "-" and i + 1 < n and source[i + 1].isdigit()):
+            match = _NUM_RE.match(source, i)
+            if match is None:
+                raise SyntaxReject(f"malformed number at offset {i}")
+            end = match.end()
+            if end < n and (source[end].isalnum() or source[end] in "._"):
+                raise SyntaxReject(
+                    f"invalid trailing characters on number at offset {i}"
+                )
+            tokens.append(_Tok("NUMBER", match.group(0), i))
+            i = end
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (
+                source[j].isalnum()
+                or source[j] == "_"
+                or (allow_hyphen_ident and source[j] == "-")
+            ):
+                j += 1
+            tokens.append(_Tok("IDENT", source[i:j], i))
+            i = j
+            continue
+        raise SyntaxReject(f"unexpected character {ch!r} at offset {i}")
+    tokens.append(_Tok("EOF", "", n))
+    return tokens
+
+
+class _Cursor:
+    def __init__(self, tokens: list[_Tok]) -> None:
+        self._tokens = tokens
+        self._idx = 0
+
+    def peek(self, offset: int = 0) -> _Tok:
+        pos = self._idx + offset
+        if pos >= len(self._tokens):
+            return self._tokens[-1]
+        return self._tokens[pos]
+
+    def next(self) -> _Tok:
+        tok = self.peek()
+        if tok.kind != "EOF":
+            self._idx += 1
+        return tok
+
+    def expect(self, kind: str, text: str | None = None) -> _Tok:
+        tok = self.peek()
+        if tok.kind != kind or (text is not None and tok.text != text):
+            want = f"{kind}({text!r})" if text is not None else kind
+            raise SyntaxReject(
+                f"expected {want}, got {tok.kind}({tok.text!r}) at offset {tok.pos}"
+            )
+        self._idx += 1
+        return tok
+
+
+def _parse_number(tok: _Tok) -> int | float:
+    if "." in tok.text:
+        return float(tok.text)
+    return int(tok.text)
+
+
+def _parse_string(tok: _Tok) -> str:
+    return str(json.loads(tok.text))
+
+
+def _parse_regref(cur: _Cursor) -> RegRef:
+    name_tok = cur.expect("IDENT")
+    field: str | None = None
+    if cur.peek().kind == ".":
+        cur.next()
+        field = cur.expect("IDENT").text
+    return RegRef(name=name_tok.text, field=field)
+
+
+# --- SSA Parser -------------------------------------------------------------
+
+
+def _parse_slot_ssa(cur: _Cursor) -> Slot:
+    tok = cur.peek()
+    if tok.kind == "STRING":
+        cur.next()
+        return BoundLiteral(_parse_string(tok))
+    if tok.kind == "NUMBER":
+        cur.next()
+        return BoundLiteral(_parse_number(tok))
+    if tok.kind == "?":
+        cur.next()
+        sym = cur.expect("IDENT").text
+        cur.expect("(")
+        reason = _parse_string(cur.expect("STRING"))
+        cur.expect(")")
+        return UnboundVar(symbol=sym, reason=reason)
+    if tok.kind == "IDENT":
+        if tok.text == "col" and cur.peek(1).kind == "(":
+            cur.next()
+            cur.expect("(")
+            table = cur.expect("IDENT").text
+            cur.expect(".")
+            column = cur.expect("IDENT").text
+            cur.expect(")")
+            return ColumnRef(table=table, column=column)
+        return _parse_regref(cur)
+    raise SyntaxReject(
+        f"unexpected token {tok.kind}({tok.text!r}) for SSA slot at offset {tok.pos}"
+    )
+
+
+def _parse_ident_list_ssa(cur: _Cursor) -> tuple[str, ...]:
+    cur.expect("[")
+    items: list[str] = []
+    if cur.peek().kind != "]":
+        items.append(cur.expect("IDENT").text)
+        while cur.peek().kind == ",":
+            cur.next()
+            items.append(cur.expect("IDENT").text)
+    cur.expect("]")
+    return tuple(items)
+
+
+def _parse_ssa(text: str) -> IrProgram:
+    if not isinstance(text, str) or not text.strip():
+        raise SyntaxReject("empty SSA IR input")
+    lines = [line.strip() for line in text.strip().splitlines()]
+    if any(not line for line in lines):
+        raise SyntaxReject("blank lines are not permitted inside SSA IR programs")
+    ops: list[Op] = []
+    for line in lines:
+        cur = _Cursor(_lex(line, allow_hyphen_ident=False))
+        head = cur.peek()
+        if head.kind != "IDENT":
+            raise SyntaxReject(
+                f"expected op or register at start of SSA line: {line!r}"
+            )
+        if head.text == "HALT_CLARIFY":
+            cur.next()
+            cur.expect("(")
+            cur.expect("IDENT", "missing")
+            cur.expect("=")
+            missing = _parse_ident_list_ssa(cur)
+            cur.expect(",")
+            cur.expect("IDENT", "candidate_ops")
+            cur.expect("=")
+            candidate_ops = _parse_ident_list_ssa(cur)
+            cur.expect(")")
+            cur.expect("EOF")
+            ops.append(HaltClarify(missing=missing, candidate_ops=candidate_ops))
+        elif head.text == "OUT_OF_SCOPE":
+            cur.next()
+            cur.expect("(")
+            concept = _parse_string(cur.expect("STRING"))
+            cur.expect(")")
+            cur.expect("EOF")
+            ops.append(OutOfScope(unknown_concept=concept))
+        elif head.text == "EMIT":
+            cur.next()
+            cur.expect("(")
+            refs: list[RegRef] = [_parse_regref(cur)]
+            while cur.peek().kind == ",":
+                cur.next()
+                refs.append(_parse_regref(cur))
+            cur.expect(")")
+            cur.expect("EOF")
+            ops.append(Emit(fields=tuple(refs)))
+        else:
+            dst = RegRef(name=cur.expect("IDENT").text)
+            cur.expect("=")
+            op_tok = cur.expect("IDENT")
+            if op_tok.text == "LOOKUP":
+                cur.expect("(")
+                cur.expect("IDENT", "table")
+                cur.expect("=")
+                table = cur.expect("IDENT").text
+                cur.expect(",")
+                cur.expect("IDENT", "key_col")
+                cur.expect("=")
+                key_col = cur.expect("IDENT").text
+                cur.expect(",")
+                cur.expect("IDENT", "key_val")
+                cur.expect("=")
+                key_val = _parse_slot_ssa(cur)
+                cur.expect(",")
+                cur.expect("IDENT", "fields")
+                cur.expect("=")
+                fields = _parse_ident_list_ssa(cur)
+                cur.expect(")")
+                cur.expect("EOF")
+                ops.append(
+                    Lookup(
+                        dst=dst,
+                        table=table,
+                        key_col=key_col,
+                        key_val=key_val,
+                        fields=fields,
+                    )
+                )
+            elif op_tok.text == "CALC":
+                cur.expect("(")
+                func_tok = cur.expect("IDENT")
+                if func_tok.text not in VALID_CALC_FUNCS:
+                    raise SyntaxReject(f"unsupported CALC func {func_tok.text!r}")
+                cur.expect(",")
+                lhs = _parse_slot_ssa(cur)
+                cur.expect(",")
+                rhs = _parse_slot_ssa(cur)
+                cur.expect(")")
+                cur.expect("EOF")
+                ops.append(Calc(dst=dst, func=func_tok.text, lhs=lhs, rhs=rhs))  # type: ignore[arg-type]
+            else:
+                raise SyntaxReject(f"unsupported SSA op {op_tok.text!r}")
+    return IrProgram(ops=tuple(ops))
+
+
+# --- SExpr Parser -----------------------------------------------------------
+
+
+def _parse_slot_sexpr(cur: _Cursor) -> Slot:
+    tok = cur.peek()
+    if tok.kind == "STRING":
+        cur.next()
+        return BoundLiteral(_parse_string(tok))
+    if tok.kind == "NUMBER":
+        cur.next()
+        return BoundLiteral(_parse_number(tok))
+    if tok.kind == "IDENT":
+        return _parse_regref(cur)
+    if tok.kind == "(":
+        cur.next()
+        head = cur.expect("IDENT")
+        if head.text == "col":
+            table = cur.expect("IDENT").text
+            column = cur.expect("IDENT").text
+            cur.expect(")")
+            return ColumnRef(table=table, column=column)
+        if head.text == "unbound":
+            sym = cur.expect("IDENT").text
+            reason = _parse_string(cur.expect("STRING"))
+            cur.expect(")")
+            return UnboundVar(symbol=sym, reason=reason)
+        raise SyntaxReject(
+            f"unsupported SExpr slot form {head.text!r} at offset {head.pos}"
+        )
+    raise SyntaxReject(
+        f"unexpected token {tok.kind}({tok.text!r}) for SExpr slot at offset {tok.pos}"
+    )
+
+
+def _parse_op_sexpr(cur: _Cursor) -> Op:
+    cur.expect("(")
+    head = cur.expect("IDENT")
+    if head.text == "lookup":
+        dst = RegRef(name=cur.expect("IDENT").text)
+        table = cur.expect("IDENT").text
+        key_col = cur.expect("IDENT").text
+        key_val = _parse_slot_sexpr(cur)
+        cur.expect("(")
+        fields: list[str] = []
+        while cur.peek().kind != ")":
+            fields.append(cur.expect("IDENT").text)
+        cur.expect(")")
+        cur.expect(")")
+        return Lookup(
+            dst=dst,
+            table=table,
+            key_col=key_col,
+            key_val=key_val,
+            fields=tuple(fields),
+        )
+    if head.text == "calc":
+        dst = RegRef(name=cur.expect("IDENT").text)
+        func_tok = cur.expect("IDENT")
+        if func_tok.text not in VALID_CALC_FUNCS:
+            raise SyntaxReject(f"unsupported SExpr calc func {func_tok.text!r}")
+        lhs = _parse_slot_sexpr(cur)
+        rhs = _parse_slot_sexpr(cur)
+        cur.expect(")")
+        return Calc(dst=dst, func=func_tok.text, lhs=lhs, rhs=rhs)  # type: ignore[arg-type]
+    if head.text == "halt-clarify":
+        cur.expect("(")
+        cur.expect("IDENT", "missing")
+        missing: list[str] = []
+        while cur.peek().kind != ")":
+            missing.append(cur.expect("IDENT").text)
+        cur.expect(")")
+        cur.expect("(")
+        cur.expect("IDENT", "candidate-ops")
+        candidate_ops: list[str] = []
+        while cur.peek().kind != ")":
+            candidate_ops.append(cur.expect("IDENT").text)
+        cur.expect(")")
+        cur.expect(")")
+        return HaltClarify(missing=tuple(missing), candidate_ops=tuple(candidate_ops))
+    if head.text == "out-of-scope":
+        concept = _parse_string(cur.expect("STRING"))
+        cur.expect(")")
+        return OutOfScope(unknown_concept=concept)
+    if head.text == "emit":
+        refs: list[RegRef] = []
+        while cur.peek().kind != ")":
+            refs.append(_parse_regref(cur))
+        cur.expect(")")
+        return Emit(fields=tuple(refs))
+    raise SyntaxReject(f"unsupported SExpr op {head.text!r} at offset {head.pos}")
+
+
+def _parse_sexpr(text: str) -> IrProgram:
+    if not isinstance(text, str) or not text.strip():
+        raise SyntaxReject("empty SExpr IR input")
+    cur = _Cursor(_lex(text, allow_hyphen_ident=True))
+    cur.expect("(")
+    cur.expect("IDENT", "program")
+    ops: list[Op] = []
+    while cur.peek().kind != ")":
+        ops.append(_parse_op_sexpr(cur))
+    cur.expect(")")
+    cur.expect("EOF")
+    return IrProgram(ops=tuple(ops))
+
+
+def parse_ir(text: str, fmt: IrFormat | str) -> IrProgram:
+    """Strictly parse SSA or SExpr IR into an immutable IrProgram ADT.
+
+    Never performs regex extraction or soft fallbacks; any syntax defect raises
+    :class:`SyntaxReject`.
+    """
+    resolved = IrFormat(fmt)
+    if resolved is IrFormat.SSA:
+        return _parse_ssa(text)
+    return _parse_sexpr(text)

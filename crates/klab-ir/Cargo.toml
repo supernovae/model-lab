@@ -1,0 +1,17 @@
+[package]
+name = "klab-ir"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-fallback strongly typed IR kernel and static provenance checker for DarkMatter-Zero"
+license = "Apache-2.0"
+
+[lib]
+name = "_klab_ir_native"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module"], optional = true }

@@ -6438,3 +6438,19 @@ checkpoints share the staged token and record files through authenticated
 prefixes. Watch free space on the corpus filesystem throughout. Reuse of completed work
 depends on a private verification key under `XDG_CONFIG_HOME`; keep it, the work
 root and the service user the same across restarts.
+
+## Zero-Identity Logic Corpus Compiler
+
+To synthesize deterministic paired `SSA` and `SExpr` zero-identity transducer
+corpora plus Waymark-Seed corrupted gate triples across the four SQLite
+micro-world domains:
+
+```sh
+klab corpus compile-logic --output "$KLAB_WORK_DIR/darkmatter-zero/corpus" --skeletons 4000 --seed 42
+```
+
+Every emitted IR sample is parsed and statically provenance-checked through
+`klab.ir`, balanced across the four behavioral regimes (`complete_compute`,
+`underspecified`, `out_of_scope`, `multi_row_compare`), verified for identical
+`SSA`/`SExpr` semantic `VerifiedTrace.trace_hash`, and filtered by the hard
+Zero-Identity Lexicon Filter on all `[EGRESS]` targets.

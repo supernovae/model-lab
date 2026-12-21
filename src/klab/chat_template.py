@@ -337,6 +337,45 @@ BUILTIN: dict[str, ChatTemplate] = {
                 "<|reserved_agent_5|>",
             ),
         ),
+        # Zero-identity symbolic transducer protocol (no persona/assistant tokens).
+        ChatTemplate(
+            name="zero_transducer_v1",
+            system="<|schema|>\n{content}\n",
+            user="<|ingress|>\n{content}\n",
+            assistant="<|ir|>\n{content}<|end|>\n",
+            generation_prompt="<|ir|>\n",
+            stop=("<|end|>",),
+            special_tokens=(
+                "<|schema|>",
+                "<|ingress|>",
+                "<|ir|>",
+                "<|trace|>",
+                "<|egress|>",
+                "<|halt_clarify|>",
+                "<|out_of_scope|>",
+                "<|end|>",
+            ),
+        ),
+        # Zero-identity Waymark-Seed discriminative gate protocol (no ChatML).
+        ChatTemplate(
+            name="waymark_gate_v1",
+            system="<|schema|>\n{content}\n",
+            user="<|ingress|>\n{content}\n",
+            assistant="<|gate|>{content}<|end|>\n",
+            generation_prompt="<|gate|>",
+            stop=("<|end|>",),
+            special_tokens=(
+                "<|schema|>",
+                "<|ingress|>",
+                "<|ir|>",
+                "<|trace|>",
+                "<|egress|>",
+                "<|halt_clarify|>",
+                "<|out_of_scope|>",
+                "<|gate|>",
+                "<|end|>",
+            ),
+        ),
     )
 }
 PLAIN = BUILTIN["plain"]

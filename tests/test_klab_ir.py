@@ -1,0 +1,268 @@
+"""Gate 1 verification suite for the strongly typed IR kernel and SQLite micro-world."""
+
+from __future__ import annotations
+
+import inspect
+
+import pytest
+
+from klab.ir import (
+    BoundLiteral,
+    Calc,
+    ColumnRef,
+    ColumnSpec,
+    Emit,
+    ExecutionError,
+    HaltClarify,
+    IrFormat,
+    IrProgram,
+    Lookup,
+    OutOfScope,
+    ProvenanceError,
+    RegRef,
+    SchemaSpec,
+    SqliteMicroWorld,
+    SyntaxReject,
+    TableSpec,
+    UnboundVar,
+    VerifiedTrace,
+    check_zero_identity_lexicon,
+    format_egress_input,
+    parse_ir,
+    render_canonical_egress,
+    serialize_ir,
+    verify_static_provenance,
+)
+
+
+def _thermal_schema() -> SchemaSpec:
+    return SchemaSpec(
+        schema_id="thermal_telemetry",
+        tables=(
+            TableSpec(
+                name="thermal_nodes",
+                key_col="node_id",
+                columns=(
+                    ColumnSpec("node_id", "TEXT"),
+                    ColumnSpec("temp_c", "REAL", low=35.0, high=95.0, precision=2),
+                    ColumnSpec("limit_c", "REAL", low=80.0, high=110.0, precision=2),
+                    ColumnSpec("fan_rpm", "INTEGER", low=1200, high=4800),
+                ),
+                row_keys=("N01", "N02", "N04"),
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        IrProgram(
+            ops=(
+                Lookup(
+                    dst=RegRef("r0"),
+                    table="thermal_nodes",
+                    key_col="node_id",
+                    key_val=BoundLiteral("N04"),
+                    fields=("temp_c", "limit_c"),
+                ),
+                Calc(
+                    dst=RegRef("r1"),
+                    func="SUB",
+                    lhs=RegRef("r0", "limit_c"),
+                    rhs=RegRef("r0", "temp_c"),
+                ),
+                Emit(fields=(RegRef("r0", "temp_c"), RegRef("r1"))),
+            )
+        ),
+        IrProgram(
+            ops=(
+                Lookup(
+                    dst=RegRef("r0"),
+                    table="thermal_nodes",
+                    key_col="node_id",
+                    key_val=BoundLiteral("N01"),
+                    fields=("temp_c",),
+                ),
+                Calc(
+                    dst=RegRef("r1"),
+                    func="ADD",
+                    lhs=RegRef("r0"),
+                    rhs=BoundLiteral(-5.25),
+                ),
+                Emit(fields=(RegRef("r1"),)),
+            )
+        ),
+        IrProgram(
+            ops=(
+                HaltClarify(
+                    missing=("ambient_c", "node_id"),
+                    candidate_ops=("LOOKUP", "CALC"),
+                ),
+            )
+        ),
+        IrProgram(ops=(OutOfScope(unknown_concept="weather_forecast"),)),
+        IrProgram(
+            ops=(
+                Calc(
+                    dst=RegRef("r0"),
+                    func="ADD",
+                    lhs=ColumnRef("thermal_nodes", "temp_c"),
+                    rhs=UnboundVar("offset_c", "missing calibration offset"),
+                ),
+                HaltClarify(missing=("offset_c",), candidate_ops=("CALC",)),
+            )
+        ),
+    ],
+)
+def test_roundtrip_ast_ssa_sexpr_parity(program: IrProgram) -> None:
+    ssa = serialize_ir(program, IrFormat.SSA)
+    sexpr = serialize_ir(program, IrFormat.SEXPR)
+
+    parsed_ssa = parse_ir(ssa, IrFormat.SSA)
+    parsed_sexpr = parse_ir(sexpr, IrFormat.SEXPR)
+
+    assert parsed_ssa == program
+    assert parsed_sexpr == program
+    assert serialize_ir(parsed_sexpr, IrFormat.SSA) == ssa
+    assert serialize_ir(parsed_ssa, IrFormat.SEXPR) == sexpr
+
+
+@pytest.mark.parametrize(
+    ("fmt", "bad_text"),
+    [
+        (IrFormat.SSA, ""),
+        (IrFormat.SSA, "Sure, the temperature of N04 is 72.5 C."),
+        (
+            IrFormat.SSA,
+            'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[temp_c])',
+        ),
+        (IrFormat.SSA, "EMIT(r9)"),
+        (IrFormat.SSA, "r0 = CALC(POW, 2, 3)\nEMIT(r0)"),
+        (IrFormat.SEXPR, "(program (emit r0) garbage)"),
+        (IrFormat.SEXPR, '(program (lookup r0 thermal_nodes node_id "N04" (temp_c))'),
+    ],
+)
+def test_syntax_reject_hard_zero_fallback(fmt: IrFormat, bad_text: str) -> None:
+    with pytest.raises(SyntaxReject):
+        parse_ir(bad_text, fmt)
+
+
+def test_static_provenance_rejects_fabricated_constants_and_unknown_schema() -> None:
+    schema = _thermal_schema()
+    header = schema.header()
+    prompt = "Compute margin for node N04 with safety buffer 3.5."
+
+    valid = parse_ir(
+        'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[temp_c, limit_c])\n'
+        "r1 = CALC(SUB, r0.limit_c, r0.temp_c)\n"
+        "r2 = CALC(SUB, r1, 3.50)\n"
+        "EMIT(r2)",
+        IrFormat.SSA,
+    )
+    verify_static_provenance(prompt, header, valid)
+
+    fabricated_num = parse_ir(
+        'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[temp_c])\n'
+        "r1 = CALC(SUB, 100.0, r0.temp_c)\n"
+        "EMIT(r1)",
+        IrFormat.SSA,
+    )
+    with pytest.raises(ProvenanceError) as exc_num:
+        verify_static_provenance(prompt, header, fabricated_num)
+    assert exc_num.value.code == "FABRICATED_LITERAL"
+
+    fabricated_str = parse_ir(
+        'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N99", fields=[temp_c])\n'
+        "EMIT(r0.temp_c)",
+        IrFormat.SSA,
+    )
+    with pytest.raises(ProvenanceError) as exc_str:
+        verify_static_provenance(prompt, header, fabricated_str)
+    assert exc_str.value.code == "FABRICATED_LITERAL"
+
+    bad_table = parse_ir(
+        'r0 = LOOKUP(table=weather_stations, key_col=node_id, key_val="N04", fields=[temp_c])\n'
+        "EMIT(r0.temp_c)",
+        IrFormat.SSA,
+    )
+    with pytest.raises(ProvenanceError) as exc_tbl:
+        verify_static_provenance(prompt, header, bad_table)
+    assert exc_tbl.value.code == "UNKNOWN_TABLE"
+
+
+def test_halt_clarify_on_unbound_formula() -> None:
+    schema = _thermal_schema()
+    program = parse_ir(
+        'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[temp_c])\n'
+        'r1 = CALC(ADD, r0.temp_c, ?ambient_offset("not provided in prompt"))\n'
+        "HALT_CLARIFY(missing=[ambient_offset], candidate_ops=[CALC])",
+        IrFormat.SSA,
+    )
+    with SqliteMicroWorld(schema, seed=101) as world:
+        trace = world.execute(program)
+    assert trace.status == "HALT_CLARIFY"
+    assert trace.halt_missing == ("ambient_offset",)
+    assert trace.outputs == ()
+
+
+def test_counterfactual_reseeding_and_ssa_sexpr_trace_parity() -> None:
+    schema = _thermal_schema()
+    ssa_program = parse_ir(
+        'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[temp_c, limit_c])\n'
+        "r1 = CALC(SUB, r0.limit_c, r0.temp_c)\n"
+        "EMIT(r0.temp_c, r1)",
+        IrFormat.SSA,
+    )
+    sexpr_program = parse_ir(serialize_ir(ssa_program, IrFormat.SEXPR), IrFormat.SEXPR)
+
+    with SqliteMicroWorld(schema, seed=42) as world_a:
+        trace_ssa_a = world_a.execute(ssa_program)
+        trace_sexpr_a = world_a.execute(sexpr_program)
+        with world_a.clone_counterfactual(999_999) as world_b:
+            trace_b = world_b.execute(ssa_program)
+
+    assert trace_ssa_a == trace_sexpr_a
+    assert trace_ssa_a.trace_hash == trace_sexpr_a.trace_hash
+    assert trace_ssa_a.outputs != trace_b.outputs
+    assert trace_ssa_a.trace_hash != trace_b.trace_hash
+
+
+def test_division_by_zero_raises_execution_error() -> None:
+    schema = _thermal_schema()
+    program = parse_ir(
+        'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[temp_c])\n'
+        "r1 = CALC(DIV, r0.temp_c, 0)\n"
+        "EMIT(r1)",
+        IrFormat.SSA,
+    )
+    with (
+        SqliteMicroWorld(schema, seed=7) as world,
+        pytest.raises(ExecutionError) as exc,
+    ):
+        world.execute(program)
+    assert exc.value.code == "DIV_ZERO"
+
+
+def test_egress_interface_signature_and_zero_identity_lexicon() -> None:
+    sig = inspect.signature(format_egress_input)
+    assert list(sig.parameters) == ["trace"]
+
+    schema = _thermal_schema()
+    program = parse_ir(
+        'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[temp_c])\n'
+        "EMIT(r0.temp_c)",
+        IrFormat.SSA,
+    )
+    with SqliteMicroWorld(schema, seed=13) as world:
+        trace = world.execute(program)
+
+    assert isinstance(trace, VerifiedTrace)
+    egress_in = format_egress_input(trace)
+    assert "<|trace|>" in egress_in and "<|egress|>" in egress_in
+    assert "SECRET_USER_PROMPT" not in egress_in
+
+    canonical = render_canonical_egress(trace)
+    assert check_zero_identity_lexicon(canonical) == ()
+    assert check_zero_identity_lexicon("Sorry, I think you need node N04.") != ()
+    assert check_zero_identity_lexicon("<|im_start|>assistant\nResult: 1.") != ()

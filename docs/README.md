@@ -36,6 +36,7 @@ only read records. A run ID names weights; a try or probe ID names a result. Use
 | Page | Covers |
 | --- | --- |
 | [Architecture](architecture.md) | The decoder and each shipped mechanism |
+| [DarkMatter-Zero discovery](darkmatter-zero-discovery.md) | Extension map for the Zero-Identity Symbolic Transducer and Waymark-Seed gate |
 | [Components](components.md) | The component registry, per-layer schedules, presets and kinds from other packages |
 | [Sparse attention](sparse-attention.md) | Block-sparse and local-plus-selected attention |
 | [Engram memory](engram.md) | Hashed n-gram memory and byte addressing |

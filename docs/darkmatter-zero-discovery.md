@@ -1,0 +1,74 @@
+# DarkMatter-Zero Discovery & Extension Map
+
+This note records the Gate 0 repository discovery across `model-lab` (`klab`) and
+`kybern-workshop`, summarizing the exact extension hooks for the **Zero-Identity
+Symbolic Transducer + Waymark-Seed Gate** seed fabric.
+
+## 1. Host Environment & Toolchain
+
+- **Python / Package Manager:** Python `3.14.8`, `uv 0.13.6`, `torch 2.15.0+cpu` in
+  the local dev environment (`model-lab/.venv`), `torch 2.15.0+xpu` in registered
+  Intel Arc Pro B70 runtimes (`4 × Intel(R) Arc(TM) Pro B70 Graphics`).
+- **Rust Toolchain:** `rustc 1.99.1`, `cargo 1.99.1`; `uvx` available for `maturin`
+  extension builds when crates.io is reachable.
+- **CI Packaging Contract:** `model-lab/pyproject.toml` builds with `uv_build`
+  (`module-name = "klab"`) and GitHub Actions (`ci.yml`, `kybern-workshop`
+  `declarations.yml`) run `uv sync --locked` offline without a Rust compiler.
+  Accordingly, `crates/klab-ir` provides the native Rust core + optional PyO3
+  extension (`klab_ir`) while `src/klab/ir/` provides a byte-identical,
+  zero-fallback, strictly typed Python parity kernel that delegates to `klab_ir`
+  when compiled.
+
+## 2. `model-lab` Extension Seams
+
+| Subsystem | Module Paths | Role in DarkMatter-Zero |
+| --- | --- | --- |
+| Strict IR Kernel & SQLite Micro-World | `crates/klab-ir/`, `src/klab/ir/` | Exhaustive `Slot`/`Op` ADTs, lossless `SSA` & `SExpr` parsers/serializers, hard `SyntaxReject`, `verify_static_provenance`, counterfactual `SqliteMicroWorld`, context-wiped `format_egress_input(trace: VerifiedTrace) -> str`, and Zero-Identity Lexicon Filter. |
+| Zero-Identity Structural Templates & Loss Masking | `src/klab/chat_template.py`, `src/klab/data/conversations.py`, `src/klab/data/packing.py`, `src/klab/decisions.py` | Built-in `zero_transducer_v1` and `waymark_gate_v1` structural templates (`<\|schema\|>`, `<\|ingress\|>`, `<\|ir\|>`, `<\|trace\|>`, `<\|egress\|>`, `<\|halt_clarify\|>`, `<\|out_of_scope\|>`, `<\|gate\|>`, `<\|end\|>`), `loss_mode: "target_only"` (strict target-token masking with zero persona/assistant wrappers), and ChatML-free `decision_kl` support for `waymark_gate_v1`. |
+| Worldview MapReduce Logic Compiler | `src/klab/corpus/logic_compiler.py`, `src/klab/corpus/cli.py` | Deterministic 4-domain, 4-regime (25% each) synthetic corpus compiler emitting paired `corpus_ssa.jsonl` / `corpus_sexpr.jsonl` (ingress + isolated egress) and `waymark_gate` corrupted triples via `klab corpus compile-logic`. |
+| Hybrid DarkMatter & GRMC Configs | `src/klab/config/darkmatter.py`, `src/klab/config/models.py`, `src/klab/config/grmc.py`, `src/klab/ultramem_v2.py` | Native support for `subspace_bus`, `ultramem_v2` fast-weight PKM (`shared_pool_group`, `abstain_gate`), RAM-resident `device` n-gram Engram, `RankMe`, and `SSI` (`evaluation.grmc.enabled: true`). |
+| Sealed Concordance Probes & Evaluation | `src/klab/probes/concordance.py`, `src/klab/probes/suite.py`, `src/klab/probes/runner.py`, `src/klab/cli/main.py` | `concordance_ir` probe (`SUITE_VERSION = 8`) measuring `parse_valid_rate`, `counterfactual_exec_acc`, `abstain_f1`, and `zero_identity_pass_rate` on counterfactually re-seeded SQLite worlds during `klab try`, `klab probe`, and `klab eval --concordance-ir`. |
+
+## 3. Waymark-Seed Gate Design: Zero-Identity Joint/BCE vs ChatML Decisions
+
+Existing `kybern-workshop/experiments/waymark/` declarations train typed System-One
+decision models using `chat_template: chatml` (`<|im_start|>assistant\n`),
+`chat_packing: isolated`, and `loss_mode: decision_kl` with `decision_brier_weight: 0.25`.
+
+For DarkMatter-Zero, ChatML introduces persona/assistant delimiters that violate
+the Zero-Identity contract and can leak conversational priors into discriminative
+gating. Three options exist when designing a Waymark gate:
+
+1. **ChatML `decision_kl` (existing Waymark v1):** Appropriate when a model serves
+   general ChatML human-facing decision APIs (`experiments/waymark/`). Unsuitable
+   for Zero-Identity transducers because `<|im_start|>assistant` embeds assistant
+   role framing.
+2. **Independent 3-Logit BCE Head:** Adds a separate binary classification head
+   for `[provenance_ok, sufficiency_ok, scope_ok]`. Simple per-bit loss, but treats
+   the three failure modes as conditionally independent and adds custom non-LM head
+   plumbing outside Lab's unified checkpoint/readout stack.
+3. **Zero-Identity `waymark_gate_v1` 8-State Joint `decision_kl + Brier` with
+   Per-Bit BCE Readout (adopted for Waymark-Seed):** Encodes the 3-bit tuple
+   `(provenance_ok, sufficiency_ok, scope_ok) ∈ {0, 1}^3` as 8 mutually exclusive
+   single-token gate states (`A=000` through `H=111`) directly after `<|gate|>\n`
+   with **zero** ChatML or assistant tokens. One forward pass yields:
+   - Exact joint acceptance probability `P(accept) = P(1, 1, 1)` capturing correlations
+     (for example, out-of-scope hallucinations that also fabricate literals),
+   - Exact calibrated marginal probabilities `[P(provenance_ok), P(sufficiency_ok), P(scope_ok)]`
+     by summing the four states where each bit is `1`,
+   - Direct per-bit BCE loss, per-bit F1, and corruption rejection accuracy in
+     `klab eval --waymark-gate`, while keeping 100% compatibility with Lab's
+     native `decision_kl + Brier` training and calibration machinery.
+
+## 4. `kybern-workshop` Recipe & Campaign Paths
+
+- Existing DarkMatter pretraining/ablation recipes: `experiments/darkmatter/`
+  (e.g., `ablations/A4_darkmatter_full.yaml`, `AGENTS.md`).
+- Existing Waymark v1 decision recipes: `experiments/waymark/` (left untouched).
+- New isolated seed campaign: `campaigns/darkmatter-zero/`:
+  - `tokenizer.yaml` (`<= 4096` vocab with zero-identity structural tokens)
+  - `darkmatter-seed-15m-ssa.yaml` (~15M hybrid: `SubspaceBus` + shared fast-weight PKM + RAM-resident Engram, `ssa` corpus)
+  - `darkmatter-seed-15m-sexpr.yaml` (matched FLOPs/hyperparameters, `sexpr` corpus)
+  - `waymark-seed-4m.yaml` (~4M zero-identity discriminative gate)
+  - `try-sexpr-vs-ssa.yaml` (`kind: run_config` candidate for `klab try`)
+  - `xpu-b70.overlay.yaml` (Intel Arc Pro B70 BF16 + FlexAttention execution overlay)

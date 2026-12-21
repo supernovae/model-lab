@@ -1,0 +1,127 @@
+"""Strongly typed IR kernel, static provenance checker, and SQLite micro-world.
+
+Delegates to the compiled Rust PyO3 extension ``klab_ir`` when installed, and
+uses the byte-identical zero-fallback Python kernel otherwise.
+"""
+
+from __future__ import annotations
+
+from klab.ir.ast import (
+    VALID_CALC_FUNCS,
+    VALID_OP_NAMES,
+    BoundLiteral,
+    Calc,
+    CalcFuncName,
+    ColumnRef,
+    Emit,
+    ExecutionError,
+    HaltClarify,
+    IrFormat,
+    IrProgram,
+    Lookup,
+    Op,
+    OutOfScope,
+    ProvenanceError,
+    RegRef,
+    Slot,
+    SyntaxReject,
+    TraceStep,
+    UnboundVar,
+    VerifiedTrace,
+    format_number,
+    format_string,
+)
+from klab.ir.egress import (
+    check_zero_identity_lexicon,
+    format_egress_input,
+    render_canonical_egress,
+    require_zero_identity,
+)
+from klab.ir.parser import parse_ir as _py_parse_ir
+from klab.ir.parser import serialize_ir as _py_serialize_ir
+from klab.ir.provenance import (
+    parse_schema_header,
+)
+from klab.ir.provenance import (
+    verify_static_provenance as _py_verify_static_provenance,
+)
+from klab.ir.world import ColumnSpec, SchemaSpec, SqliteMicroWorld, TableSpec
+
+try:
+    import _klab_ir_native as _native_backend  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - optional native accelerator
+    _native_backend = None
+
+
+def native_backend_available() -> bool:
+    """Return True when the compiled Rust PyO3 ``_klab_ir_native`` extension is loaded."""
+    return _native_backend is not None
+
+
+def parse_ir(text: str, fmt: IrFormat | str) -> IrProgram:
+    """Strictly parse SSA or SExpr IR into an immutable ``IrProgram`` ADT."""
+    resolved = IrFormat(fmt)
+    if _native_backend is not None:
+        try:
+            _native_backend.validate_ir_syntax(text, resolved.value)
+        except ValueError as err:
+            raise SyntaxReject(str(err)) from None
+    return _py_parse_ir(text, resolved)
+
+
+def serialize_ir(program: IrProgram, fmt: IrFormat | str) -> str:
+    """Losslessly serialize ``program`` into SSA or SExpr."""
+    return _py_serialize_ir(program, fmt)
+
+
+def verify_static_provenance(prompt: str, schema_header: str, ast: IrProgram) -> None:
+    """Verify static provenance of every literal and schema identifier in ``ast``."""
+    if _native_backend is not None:
+        ssa_text = _py_serialize_ir(ast, IrFormat.SSA)
+        try:
+            _native_backend.verify_static_provenance_ssa(
+                prompt, schema_header, ssa_text
+            )
+        except ValueError as err:
+            raise ProvenanceError(str(err)) from None
+    _py_verify_static_provenance(prompt, schema_header, ast)
+
+
+__all__ = [
+    "VALID_CALC_FUNCS",
+    "VALID_OP_NAMES",
+    "BoundLiteral",
+    "Calc",
+    "CalcFuncName",
+    "ColumnRef",
+    "ColumnSpec",
+    "Emit",
+    "ExecutionError",
+    "HaltClarify",
+    "IrFormat",
+    "IrProgram",
+    "Lookup",
+    "Op",
+    "OutOfScope",
+    "ProvenanceError",
+    "RegRef",
+    "SchemaSpec",
+    "Slot",
+    "SqliteMicroWorld",
+    "SyntaxReject",
+    "TableSpec",
+    "TraceStep",
+    "UnboundVar",
+    "VerifiedTrace",
+    "check_zero_identity_lexicon",
+    "format_egress_input",
+    "format_number",
+    "format_string",
+    "native_backend_available",
+    "parse_ir",
+    "parse_schema_header",
+    "render_canonical_egress",
+    "require_zero_identity",
+    "serialize_ir",
+    "verify_static_provenance",
+]

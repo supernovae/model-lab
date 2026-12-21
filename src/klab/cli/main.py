@@ -1290,6 +1290,45 @@ def _eval(args: argparse.Namespace) -> None:
         return
     if args.output is not None:
         raise ValueError("--output requires --panel")
+    if args.concordance_ir:
+        from klab.probes.concordance import evaluate_concordance_ir
+
+        loaded = load_run(
+            args.run_id,
+            Path(args.runs_dir),
+            args.checkpoint,
+            args.backend,
+            authorization=args.runtime_authorization,
+            quantized=args.quantized,
+            hash_training_state=False,
+            hash_run_data=False,
+        )
+        result = evaluate_concordance_ir(
+            loaded,
+            split=args.concordance_split,
+            eval_salt=args.concordance_salt,
+            ir_format=args.ir_format,
+        )
+        path = write_inference_result(loaded.run, "concordance_ir", result)
+        print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
+        return
+    if args.waymark_gate is not None:
+        from klab.probes.concordance import evaluate_waymark_gate
+
+        loaded = load_run(
+            args.run_id,
+            Path(args.runs_dir),
+            args.checkpoint,
+            args.backend,
+            authorization=args.runtime_authorization,
+            quantized=args.quantized,
+            hash_training_state=False,
+            hash_run_data=False,
+        )
+        result = evaluate_waymark_gate(loaded, args.waymark_gate)
+        path = write_inference_result(loaded.run, "waymark_gate", result)
+        print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
+        return
     if args.decisions is not None:
         from klab.data.decisions import require_disjoint
         from klab.decisions import fit_temperature, read_decisions, score_decisions
@@ -3645,6 +3684,34 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         "--tool-use",
         action="store_true",
         help="Run the offline tool_use_and_injection schema and indirect-injection suite",
+    )
+    evaluation_kind.add_argument(
+        "--concordance-ir",
+        action="store_true",
+        help="Run the counterfactual zero-identity symbolic IR concordance probe suite",
+    )
+    evaluation_kind.add_argument(
+        "--waymark-gate",
+        type=Path,
+        help="Score a Waymark-Seed discriminative gate checkpoint on gate JSONL triples",
+    )
+    evaluation.add_argument(
+        "--concordance-split",
+        choices=("dev", "heldout"),
+        default="heldout",
+        help="Split for --concordance-ir (default heldout)",
+    )
+    evaluation.add_argument(
+        "--concordance-salt",
+        type=int,
+        default=0,
+        help="Counterfactual world re-seeding salt for --concordance-ir",
+    )
+    evaluation.add_argument(
+        "--ir-format",
+        choices=("auto", "ssa", "sexpr"),
+        default="auto",
+        help="IR format for --concordance-ir (default auto)",
     )
     evaluation.add_argument(
         "--decision-calibration",

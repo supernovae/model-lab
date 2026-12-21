@@ -580,6 +580,23 @@ def _measure(
             out["manifest_sha256"] = binding["manifest_sha256"]
             out["manifest_seed"] = binding["seed"]
         return out
+    if spec.id == "concordance_ir":
+        from klab.probes.concordance import (
+            evaluate_concordance_ir,
+            has_transducer_tokens,
+        )
+
+        if arm.reference or not has_transducer_tokens(loaded.tokenizer):
+            raise ProbeInapplicable(
+                "inapplicable: checkpoint tokenizer lacks zero-identity transducer tokens"
+            )
+        out = evaluate_concordance_ir(
+            loaded,
+            split=verdict_split(),
+            max_ingress_tokens=int(spec.params.get("max_ingress_tokens", 96)),
+            max_egress_tokens=int(spec.params.get("max_egress_tokens", 48)),
+        )
+        return {"value": out["concordance_composite"], **out}
     if spec.id == "lm_eval":
         from klab.probes.lm_eval_adapter import LmEvalUnavailable, run_lm_eval
 
@@ -899,6 +916,27 @@ def _judge(
                 "baseline_value": details["baseline_dev_accuracy"],
                 "se": _paired(t["dev_credits"], b["dev_credits"]),
             }
+        return row
+    if spec.id == "concordance_ir":
+        se = _paired(t["item_credits"], b["item_credits"]) if b is not None else None
+        row.update(judge(spec, t["value"], b["value"] if b else None, se=se))
+        metric_keys = (
+            "parse_valid_rate",
+            "syntax_valid_rate",
+            "counterfactual_exec_acc",
+            "abstain_precision",
+            "abstain_recall",
+            "abstain_f1",
+            "zero_identity_pass_rate",
+            "concordance_composite",
+            "ir_format",
+            "n",
+        )
+        row["details"] = {
+            **{k: t[k] for k in metric_keys},
+            "baseline": {k: b[k] for k in metric_keys} if b else None,
+            "items": t["items"],
+        }
         return row
     if spec.id == "lm_eval":
         if "controlled" in t:

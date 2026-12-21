@@ -506,9 +506,9 @@ def _agentic_v2_document(
     )
 
 
-def _validate_decision_v2(
+def _validate_decision_target_values(
     record: dict[str, object],
-    messages: list[object],
+    reply: str,
     path: Path,
     line_number: int,
 ) -> tuple[tuple[float, ...], float]:
@@ -550,6 +550,21 @@ def _validate_decision_v2(
         raise _error(
             path, line_number, "decision_weight must be a finite number in (0, 100]"
         )
+    if reply not in set(string.ascii_uppercase[: len(target)]):
+        raise _error(
+            path,
+            line_number,
+            "decision_kl target must be a legal option label A..Z",
+        )
+    return tuple(target), float(raw_weight)
+
+
+def _validate_decision_v2(
+    record: dict[str, object],
+    messages: list[object],
+    path: Path,
+    line_number: int,
+) -> tuple[tuple[float, ...], float]:
     assistant_turns = [
         m for m in messages if isinstance(m, dict) and m.get("role") == "assistant"
     ]
@@ -564,13 +579,88 @@ def _validate_decision_v2(
             "decision_kl requires a single terminal assistant label turn",
         )
     reply = str(assistant_turns[0].get("content", "")).strip()
-    if reply not in set(string.ascii_uppercase[: len(target)]):
+    return _validate_decision_target_values(record, reply, path, line_number)
+
+
+def _transducer_v2_document(
+    record: dict[str, object],
+    path: Path,
+    line_number: int,
+    template: ChatTemplate,
+) -> RenderedConversation:
+    """Render a zero-identity ``prompt``/``target`` v2 record without persona roles."""
+    allowed = {
+        "format_version",
+        "loss_mode",
+        "prompt",
+        "target",
+        "decision_target",
+        "decision_weight",
+    }
+    if (
+        not {"format_version", "loss_mode", "prompt", "target"}.issubset(record)
+        or not set(record).issubset(allowed)
+        or type(record["format_version"]) is not int
+        or record["format_version"] != 2
+    ):
         raise _error(
             path,
             line_number,
-            "decision_kl assistant content must be a legal option label A..Z",
+            "transducer v2 record must contain format_version=2, loss_mode, prompt, and target",
         )
-    return tuple(target), float(raw_weight)
+    loss_mode = record["loss_mode"]
+    if not isinstance(loss_mode, str) or loss_mode not in {
+        "target_only",
+        "decision_kl",
+    }:
+        raise _error(
+            path,
+            line_number,
+            "transducer v2 loss_mode must be target_only or decision_kl",
+        )
+    prompt = record["prompt"]
+    target = record["target"]
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise _error(path, line_number, "transducer prompt must be a nonblank string")
+    if not isinstance(target, str) or not target.strip():
+        raise _error(path, line_number, "transducer target must be a nonblank string")
+    if loss_mode == "target_only":
+        if "decision_target" in record or "decision_weight" in record:
+            raise _error(
+                path,
+                line_number,
+                "decision_target and decision_weight require loss_mode=decision_kl",
+            )
+        rendered = f"{prompt}{target}"
+        return RenderedConversation(
+            rendered,
+            ((len(prompt), len(rendered)),),
+            "target_only",
+        )
+    if template.name != "waymark_gate_v1":
+        raise _error(
+            path,
+            line_number,
+            "transducer decision_kl requires chat_template=waymark_gate_v1",
+        )
+    if not prompt.endswith(template.generation_prompt):
+        raise _error(
+            path,
+            line_number,
+            f"waymark_gate_v1 prompt must end with {template.generation_prompt!r}",
+        )
+    label = target.strip()
+    decision_target, decision_weight = _validate_decision_target_values(
+        record, label, path, line_number
+    )
+    rendered = f"{prompt}{label}{template.answer_tail}"
+    return RenderedConversation(
+        rendered,
+        ((len(prompt), len(prompt) + len(label)),),
+        "decision_kl",
+        decision_target=decision_target,
+        decision_weight=decision_weight,
+    )
 
 
 def _v2_document(
@@ -579,6 +669,8 @@ def _v2_document(
     line_number: int,
     template: ChatTemplate = PLAIN,
 ) -> RenderedConversation:
+    if "prompt" in record or "target" in record:
+        return _transducer_v2_document(record, path, line_number, template)
     allowed_top = {
         "format_version",
         "loss_mode",

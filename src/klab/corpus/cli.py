@@ -231,6 +231,17 @@ def _run(args: argparse.Namespace) -> None:
 
     root = resolve_work_dir(args.work_dir)
     command = args.corpus_command
+    if command == "compile-logic":
+        from klab.corpus.logic_compiler import compile_logic_corpus
+
+        manifest = compile_logic_corpus(
+            args.output,
+            skeletons=args.skeletons,
+            seed=args.seed,
+            validation_fraction=args.validation_fraction,
+        )
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return
     if command == "study":
         from klab.corpus.study_evidence import study_page
         from klab.lab_mode import lab_root
@@ -1917,6 +1928,15 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     )
     command.add_argument("config")
     _verification_flags(command)
+    command.set_defaults(handler=_handle)
+    command = sub.add_parser(
+        "compile-logic",
+        help="Compile deterministic paired SSA/SExpr zero-identity logic corpora and Waymark-Seed gate triples",
+    )
+    command.add_argument("--output", type=Path, required=True)
+    command.add_argument("--skeletons", type=int, default=4000)
+    command.add_argument("--seed", type=int, default=42)
+    command.add_argument("--validation-fraction", type=float, default=0.1)
     command.set_defaults(handler=_handle)
     command = sub.add_parser("tokenizer-bakeoff")
     command.add_argument("declaration")

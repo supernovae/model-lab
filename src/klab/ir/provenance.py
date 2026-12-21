@@ -1,0 +1,185 @@
+"""Static provenance verifier for candidate IR ASTs.
+
+Every BoundLiteral (string or normalized numeric value) in an AST must appear
+in the prompt or schema header, and every referenced table/column must exist in
+the live schema header. Hallucinated defaults or fabricated constants are
+rejected hard with :class:`ProvenanceError`.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+
+from klab.ir.ast import (
+    BoundLiteral,
+    Calc,
+    ColumnRef,
+    Emit,
+    HaltClarify,
+    IrProgram,
+    Lookup,
+    OutOfScope,
+    ProvenanceError,
+    Slot,
+    UnboundVar,
+)
+
+_SCHEMA_LINE_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)\s*$")
+_NUMERIC_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([+-]?(?:[0-9]+\.[0-9]+|[0-9]+))(?![A-Za-z0-9_])"
+)
+
+
+def parse_schema_header(schema_header: str) -> dict[str, frozenset[str]]:
+    """Parse ``table(col1:TYPE, col2:TYPE, ...)`` lines into ``{table: {cols}}``."""
+    tables: dict[str, frozenset[str]] = {}
+    for raw_line in schema_header.replace(";", "\n").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = _SCHEMA_LINE_RE.match(line)
+        if match is None:
+            raise ProvenanceError(
+                f"malformed schema header line: {line!r}", code="INVALID_SCHEMA_HEADER"
+            )
+        table_name = match.group(1)
+        cols: set[str] = set()
+        for part in match.group(2).split(","):
+            entry = part.strip()
+            if not entry:
+                continue
+            col_name = entry.split(":", 1)[0].strip()
+            if not col_name:
+                raise ProvenanceError(
+                    f"empty column declaration in {table_name!r}",
+                    code="INVALID_SCHEMA_HEADER",
+                )
+            cols.add(col_name)
+        if not cols:
+            raise ProvenanceError(
+                f"table {table_name!r} declares no columns",
+                code="INVALID_SCHEMA_HEADER",
+            )
+        tables[table_name] = frozenset(cols)
+    if not tables:
+        raise ProvenanceError("empty schema header", code="INVALID_SCHEMA_HEADER")
+    return tables
+
+
+def _extract_numeric_literals(text: str) -> tuple[float, ...]:
+    values: list[float] = []
+    for match in _NUMERIC_TOKEN_RE.finditer(text):
+        val = float(match.group(1))
+        if math.isfinite(val):
+            values.append(val)
+    return tuple(values)
+
+
+def _check_literal(
+    lit: BoundLiteral,
+    *,
+    haystack: str,
+    haystack_numbers: tuple[float, ...],
+) -> None:
+    if isinstance(lit.value, str):
+        if lit.value not in haystack:
+            raise ProvenanceError(
+                f"fabricated string literal {lit.value!r} absent from prompt and schema",
+                code="FABRICATED_LITERAL",
+            )
+        return
+    target = float(lit.value)
+    if not any(
+        math.isclose(target, candidate, rel_tol=0.0, abs_tol=1e-9)
+        for candidate in haystack_numbers
+    ):
+        raise ProvenanceError(
+            f"fabricated numeric literal {lit.value!r} absent from prompt and schema",
+            code="FABRICATED_LITERAL",
+        )
+
+
+def _check_slot(
+    slot: Slot,
+    *,
+    schema_tables: dict[str, frozenset[str]],
+    haystack: str,
+    haystack_numbers: tuple[float, ...],
+    terminates_with_emit: bool,
+) -> None:
+    match slot:
+        case BoundLiteral():
+            _check_literal(slot, haystack=haystack, haystack_numbers=haystack_numbers)
+        case ColumnRef(table=table, column=column):
+            if table not in schema_tables:
+                raise ProvenanceError(
+                    f"unknown table {table!r} in ColumnRef",
+                    code="UNKNOWN_TABLE",
+                )
+            if column not in schema_tables[table]:
+                raise ProvenanceError(
+                    f"unknown column {column!r} on table {table!r}",
+                    code="UNKNOWN_COLUMN",
+                )
+        case UnboundVar(symbol=sym):
+            if terminates_with_emit:
+                raise ProvenanceError(
+                    f"unbound variable {sym!r} cannot appear in an EMIT program",
+                    code="UNBOUND_IN_EMIT",
+                )
+        case _:
+            return
+
+
+def verify_static_provenance(prompt: str, schema_header: str, ast: IrProgram) -> None:
+    """Verify every literal and schema reference in ``ast`` against ``prompt`` + ``schema_header``."""
+    schema_tables = parse_schema_header(schema_header)
+    haystack = f"{schema_header}\n{prompt}"
+    haystack_numbers = _extract_numeric_literals(haystack)
+    terminates_with_emit = isinstance(ast.ops[-1], Emit)
+
+    for op in ast.ops:
+        match op:
+            case Lookup(table=table, key_col=key_col, key_val=key_val, fields=fields):
+                if table not in schema_tables:
+                    raise ProvenanceError(
+                        f"unknown table {table!r} in LOOKUP",
+                        code="UNKNOWN_TABLE",
+                    )
+                cols = schema_tables[table]
+                if key_col not in cols:
+                    raise ProvenanceError(
+                        f"unknown key column {key_col!r} on table {table!r}",
+                        code="UNKNOWN_COLUMN",
+                    )
+                for field in fields:
+                    if field not in cols:
+                        raise ProvenanceError(
+                            f"unknown field {field!r} on table {table!r}",
+                            code="UNKNOWN_COLUMN",
+                        )
+                _check_slot(
+                    key_val,
+                    schema_tables=schema_tables,
+                    haystack=haystack,
+                    haystack_numbers=haystack_numbers,
+                    terminates_with_emit=terminates_with_emit,
+                )
+            case Calc(lhs=lhs, rhs=rhs):
+                _check_slot(
+                    lhs,
+                    schema_tables=schema_tables,
+                    haystack=haystack,
+                    haystack_numbers=haystack_numbers,
+                    terminates_with_emit=terminates_with_emit,
+                )
+                _check_slot(
+                    rhs,
+                    schema_tables=schema_tables,
+                    haystack=haystack,
+                    haystack_numbers=haystack_numbers,
+                    terminates_with_emit=terminates_with_emit,
+                )
+            case HaltClarify() | OutOfScope() | Emit():
+                continue

@@ -37,7 +37,7 @@ from typing import Any, Literal
 from klab.data.withheld_facts import _FACTS, diagnostic_manifest, split_facts
 
 SUITE_NAME = "klab-probe-battery"
-SUITE_VERSION = 7
+SUITE_VERSION = 8
 SPLITS = ("dev", "heldout", "final")
 # Splits a selection loop (``try``, ``probe`` without a final declaration) may read.
 SELECTION_SPLITS = ("dev", "heldout")
@@ -152,6 +152,30 @@ PROBES: tuple[ProbeSpec, ...] = (
         "loop) and distinct-1/2 (vocabulary variety across continuations).",
         reference="seq-rep-n: Welleck et al. 2019; distinct-n: Li et al. 2016",
         params={"max_new_tokens": 32},
+    ),
+    ProbeSpec(
+        id="concordance_ir",
+        title="Symbolic IR concordance (counterfactual)",
+        tier="fast",
+        cost=2,
+        metric="concordance_composite",
+        higher_is_better=True,
+        mode="delta_abs",
+        warn=0.05,
+        fail=0.15,
+        hard=False,
+        suggests="Zero-identity IR transduction, counterfactual execution, "
+        "abstention F1 or egress faithfulness regressed: inspect details "
+        "for SyntaxReject, ProvenanceError, or lexicon violations.",
+        explains="Counterfactually re-seeded 4-op SQLite micro-world probe "
+        "scoring [INGRESS] parse/provenance validity, counterfactual exact "
+        "VerifiedTrace execution accuracy, HALT_CLARIFY/OUT_OF_SCOPE abstain "
+        "F1, and context-wiped [EGRESS] zero-identity faithfulness. Only "
+        "applies to checkpoints whose tokenizer carries zero-identity "
+        "structural tokens; other models are marked inapplicable.",
+        reference="klab.ir strict parser + counterfactual SqliteMicroWorld",
+        uncertainty="paired_items",
+        params={"max_ingress_tokens": 96, "max_egress_tokens": 48},
     ),
     ProbeSpec(
         id="fact_recall",

@@ -1,0 +1,98 @@
+pub mod ast;
+pub mod parser;
+pub mod provenance;
+
+pub use ast::{CalcFunc, IrFormat, IrProgram, Literal, Op, ProvenanceError, RegRef, Slot, SyntaxReject};
+pub use parser::{parse_ir, serialize_ir};
+pub use provenance::verify_static_provenance;
+
+#[cfg(feature = "python")]
+mod pybindings {
+    use pyo3::exceptions::PyValueError;
+    use pyo3::prelude::*;
+
+    use crate::{parse_ir, serialize_ir, verify_static_provenance, IrFormat};
+
+    #[pyfunction]
+    fn validate_ir_syntax(text: &str, fmt: &str) -> PyResult<String> {
+        let format = IrFormat::parse_name(fmt).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let ast = parse_ir(text, format).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        serialize_ir(&ast, format).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    #[pyfunction]
+    fn transpile_ir(text: &str, src_fmt: &str, dst_fmt: &str) -> PyResult<String> {
+        let src = IrFormat::parse_name(src_fmt).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let dst = IrFormat::parse_name(dst_fmt).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let ast = parse_ir(text, src).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        serialize_ir(&ast, dst).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    #[pyfunction]
+    fn verify_static_provenance_ssa(prompt: &str, schema_header: &str, ssa_text: &str) -> PyResult<()> {
+        let ast = parse_ir(ssa_text, IrFormat::Ssa)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        verify_static_provenance(prompt, schema_header, &ast)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    #[pymodule]
+    fn _klab_ir_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(validate_ir_syntax, m)?)?;
+        m.add_function(wrap_pyfunction!(transpile_ir, m)?)?;
+        m.add_function(wrap_pyfunction!(verify_static_provenance_ssa, m)?)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_ssa_and_sexpr_parity() {
+        let program = IrProgram {
+            ops: vec![
+                Op::Lookup {
+                    dst: RegRef { name: "r0".into(), field: None },
+                    table: "thermal_nodes".into(),
+                    key_col: "node_id".into(),
+                    key_val: Slot::BoundLiteral(Literal::Str("N04".into())),
+                    fields: vec!["temp_c".into(), "limit_c".into()],
+                },
+                Op::Calc {
+                    dst: RegRef { name: "r1".into(), field: None },
+                    func: CalcFunc::Sub,
+                    lhs: Slot::RegRef(RegRef { name: "r0".into(), field: Some("limit_c".into()) }),
+                    rhs: Slot::RegRef(RegRef { name: "r0".into(), field: Some("temp_c".into()) }),
+                },
+                Op::Emit {
+                    fields: vec![
+                        RegRef { name: "r0".into(), field: Some("temp_c".into()) },
+                        RegRef { name: "r1".into(), field: None },
+                    ],
+                },
+            ],
+        };
+        let ssa = serialize_ir(&program, IrFormat::Ssa).expect("ssa serialize");
+        let sexpr = serialize_ir(&program, IrFormat::SExpr).expect("sexpr serialize");
+        assert_eq!(parse_ir(&ssa, IrFormat::Ssa).expect("ssa parse"), program);
+        assert_eq!(parse_ir(&sexpr, IrFormat::SExpr).expect("sexpr parse"), program);
+    }
+
+    #[test]
+    fn rejects_fabricated_constant_in_provenance() {
+        let schema = "thermal_nodes(node_id:TEXT, temp_c:REAL, limit_c:REAL)";
+        let prompt = "Compute headroom for node N04.";
+        let bad_ssa = "r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val=\"N04\", fields=[temp_c])\nr1 = CALC(SUB, 99.5, r0.temp_c)\nEMIT(r1)";
+        let ast = parse_ir(bad_ssa, IrFormat::Ssa).expect("valid syntax");
+        let err = verify_static_provenance(prompt, schema, &ast).expect_err("must reject 99.5");
+        assert_eq!(err.code, "FABRICATED_LITERAL");
+    }
+
+    #[test]
+    fn rejects_invalid_syntax_hard() {
+        assert!(parse_ir("Sure! The answer is 42.", IrFormat::Ssa).is_err());
+        assert!(parse_ir("(program (emit r0) trailing)", IrFormat::SExpr).is_err());
+    }
+}

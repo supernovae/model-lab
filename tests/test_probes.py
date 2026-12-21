@@ -60,6 +60,9 @@ PINNED_SUITE = {
     # v7: long_needle becomes a length-by-depth surface that leaves out-of-window
     # cells unscored; kv_recall added on the same grid.
     7: "48aca9e139e44f498fce14ccba90636fc927c5576de61162eeac16d6770c0adf",
+    # v8: concordance_ir counterfactual zero-identity symbolic IR probe in fast tier
+    # (inapplicable/skipped for checkpoints without zero-identity structural tokens).
+    8: "beecae25726574bd460fe053dea865d5d59eee7807d7f86746f1f469fc8ae02c",
 }
 
 RESULT_KEYS = {
