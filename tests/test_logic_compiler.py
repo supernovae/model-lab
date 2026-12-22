@@ -321,3 +321,15 @@ def test_waymark_4bit_op_entailment_and_lexical_replay(tmp_path: Path) -> None:
     for doc in replay_rendered:
         assert check_zero_identity_lexicon(doc.text.replace("<|end|>", "")) == ()
     assert all(doc.text.startswith(("<|schema|>", "<|trace|>")) for doc in val_rendered)
+
+
+def test_enrich_ingress_prompt_preserves_snake_case_identifiers() -> None:
+    import random
+
+    from klab.corpus.logic_compiler import _enrich_ingress_prompt
+
+    base = "compute thermal_nodes temp_c on node N1001 using outlet_ratio_mv and breaker_margin_a"
+    for seed in range(200):
+        enriched = _enrich_ingress_prompt(base, random.Random(seed), split="train")
+        assert "outlet_ratio_mv" in enriched
+        assert "breaker_margin_a" in enriched

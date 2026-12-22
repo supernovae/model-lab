@@ -1359,6 +1359,15 @@ _TYPO_SWAPS = (
 )
 
 
+_TYPO_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (
+        re.compile(rf"(?<![A-Za-z0-9_]){re.escape(clean)}(?![A-Za-z0-9_])"),
+        typo,
+    )
+    for clean, typo in _TYPO_SWAPS
+)
+
+
 def _enrich_ingress_prompt(
     base: str, rng: random.Random, *, split: str = "train"
 ) -> str:
@@ -1369,9 +1378,9 @@ def _enrich_ingress_prompt(
     """
     text = base
     if rng.random() < 0.35:
-        for clean, typo in _TYPO_SWAPS:
-            if clean in text and rng.random() < 0.4:
-                text = text.replace(clean, typo, 1)
+        for pattern, typo in _TYPO_PATTERNS:
+            if pattern.search(text) is not None and rng.random() < 0.4:
+                text = pattern.sub(typo, text, count=1)
                 break
     prefix = rng.choice(_NOISE_PREFIXES)
     suffix = rng.choice(_NOISE_SUFFIXES)
