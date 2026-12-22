@@ -68,6 +68,10 @@ PINNED_SUITE = {
     # multi_hop_calc, halt_residual, zero_shot_unseen_schema, underspecified,
     # out_of_scope; max_ingress_tokens=224).
     10: "5683e27fa0404b04ea9132283ca2b1ff053823ac1c6a7cbf89f2fcee73c1942e",
+    # v11: concordance_ir upgraded to v3 (6 multi-backend Step-Function Fabric
+    # slices: units+sqlite, sympy+sqlite, repo+sqlite, gated PROPOSE_WRITE,
+    # multi-turn VerifiedTrace state, unseen backend & halt; max_ingress_tokens=256).
+    11: "63151234e31119ceaebe73e811e74cda7b057648e5bc156f231ac5f3c69eb730",
 }
 
 RESULT_KEYS = {

@@ -146,6 +146,19 @@ pub enum Op {
         lhs: Slot,
         rhs: Slot,
     },
+    Call {
+        dst: RegRef,
+        backend: String,
+        op: String,
+        args: Vec<Slot>,
+    },
+    ProposeWrite {
+        table: String,
+        key_col: String,
+        key_val: Slot,
+        field: String,
+        value: Slot,
+    },
     HaltClarify {
         missing: Vec<String>,
         candidate_ops: Vec<String>,
@@ -183,7 +196,14 @@ pub fn is_valid_reg_name(s: &str) -> bool {
 pub fn is_valid_op_name(s: &str) -> bool {
     matches!(
         s,
-        "LOOKUP" | "CALC" | "HALT_CLARIFY" | "HALT_RESIDUAL" | "OUT_OF_SCOPE" | "EMIT"
+        "LOOKUP"
+            | "CALC"
+            | "CALL"
+            | "PROPOSE_WRITE"
+            | "HALT_CLARIFY"
+            | "HALT_RESIDUAL"
+            | "OUT_OF_SCOPE"
+            | "EMIT"
     )
 }
 
@@ -366,6 +386,61 @@ impl IrProgram {
                     }
                     defined.insert(dst.name.clone(), None);
                 }
+                Op::Call {
+                    dst,
+                    backend,
+                    op,
+                    args,
+                } => {
+                    if dst.field.is_some() || !is_valid_reg_name(&dst.name) {
+                        return Err(SyntaxReject::new(
+                            "INVALID_REGISTER",
+                            format!("invalid Call dst: {}", dst.canonical()),
+                        ));
+                    }
+                    if !is_valid_ident(backend) || !is_valid_ident(op) || args.is_empty() {
+                        return Err(SyntaxReject::new(
+                            "INVALID_CALL",
+                            "invalid CALL backend/op/args",
+                        ));
+                    }
+                    for arg in args {
+                        if let Slot::BoundLiteral(Literal::Str(s)) = arg {
+                            if s.trim().is_empty() {
+                                return Err(SyntaxReject::new(
+                                    "INVALID_CALL",
+                                    "CALL string argument must be non-empty",
+                                ));
+                            }
+                        }
+                        check_slot(arg, &defined)?;
+                    }
+                    if defined.contains_key(&dst.name) {
+                        return Err(SyntaxReject::new(
+                            "DUPLICATE_REGISTER",
+                            format!("duplicate register '{}'", dst.name),
+                        ));
+                    }
+                    defined.insert(dst.name.clone(), None);
+                }
+                Op::ProposeWrite {
+                    table,
+                    key_col,
+                    key_val,
+                    field,
+                    value,
+                } => {
+                    if !is_valid_ident(table) || !is_valid_ident(key_col) || !is_valid_ident(field)
+                    {
+                        return Err(SyntaxReject::new(
+                            "INVALID_PROPOSE_WRITE",
+                            "invalid PROPOSE_WRITE table/key_col/field",
+                        ));
+                    }
+                    check_slot(key_val, &defined)?;
+                    check_slot(value, &defined)?;
+                    terminated = true;
+                }
                 Op::HaltClarify {
                     missing,
                     candidate_ops,
@@ -430,7 +505,7 @@ impl IrProgram {
         if !terminated {
             return Err(SyntaxReject::new(
                 "MISSING_TERMINAL",
-                "IR program must end with EMIT, HALT_CLARIFY, HALT_RESIDUAL, or OUT_OF_SCOPE",
+                "IR program must end with EMIT, PROPOSE_WRITE, HALT_CLARIFY, HALT_RESIDUAL, or OUT_OF_SCOPE",
             ));
         }
         Ok(())

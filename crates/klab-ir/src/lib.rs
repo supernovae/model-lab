@@ -219,4 +219,83 @@ mod tests {
             .expect_err("schema-only substring absent from prompt must fail");
         assert_eq!(err_schema.code, "INVALID_HALT_RESIDUAL_SPAN");
     }
+
+    #[test]
+    fn call_and_propose_write_roundtrip_and_provenance() {
+        let schema = concat!(
+            "thermal_nodes(node_id:TEXT, temp_c:REAL, limit_c:REAL)\n",
+            "backend units(CONVERT)\n",
+            "backend sympy(SOLVE_LINEAR, POLY_EVAL)"
+        );
+        let prompt = "convert node N04 temp_c from degC to degK and propose setting limit_c to r1";
+        let program = IrProgram {
+            ops: vec![
+                Op::Lookup {
+                    dst: RegRef { name: "r0".into(), field: None },
+                    table: "thermal_nodes".into(),
+                    key_col: "node_id".into(),
+                    key_val: Slot::BoundLiteral(Literal::Str("N04".into())),
+                    fields: vec!["temp_c".into()],
+                },
+                Op::Call {
+                    dst: RegRef { name: "r1".into(), field: None },
+                    backend: "units".into(),
+                    op: "CONVERT".into(),
+                    args: vec![
+                        Slot::RegRef(RegRef { name: "r0".into(), field: Some("temp_c".into()) }),
+                        Slot::BoundLiteral(Literal::Str("degC".into())),
+                        Slot::BoundLiteral(Literal::Str("degK".into())),
+                    ],
+                },
+                Op::ProposeWrite {
+                    table: "thermal_nodes".into(),
+                    key_col: "node_id".into(),
+                    key_val: Slot::BoundLiteral(Literal::Str("N04".into())),
+                    field: "limit_c".into(),
+                    value: Slot::RegRef(RegRef { name: "r1".into(), field: None }),
+                },
+            ],
+        };
+        let ssa = serialize_ir(&program, IrFormat::Ssa).expect("ssa serialize");
+        let sexpr = serialize_ir(&program, IrFormat::SExpr).expect("sexpr serialize");
+        assert!(ssa.contains("r1 = CALL(backend=units, op=CONVERT, args=[ r0.temp_c, \" degC\", \" degK\" ])"));
+        assert!(ssa.contains("PROPOSE_WRITE(table=thermal_nodes, key_col=node_id, key_val=\"N04\", field=limit_c, value=r1)"));
+        assert_eq!(parse_ir(&ssa, IrFormat::Ssa).expect("ssa parse"), program);
+        assert_eq!(parse_ir(&sexpr, IrFormat::SExpr).expect("sexpr parse"), program);
+        // Compact CALL string args remain backward-compatible on parse.
+        let compact = ssa.replace("\" degC\"", "\"degC\"").replace("\" degK\"", "\"degK\"");
+        assert_eq!(parse_ir(&compact, IrFormat::Ssa).expect("compact call parse"), program);
+
+        verify_static_provenance(prompt, schema, &program).expect("valid call + propose_write passes");
+
+        // Unknown backend must fail.
+        let bad_backend = parse_ir(
+            "r0 = CALL(backend=duckdb, op=QUERY, args=[ \"N04\" ])\nEMIT(r0)",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        let err_b = verify_static_provenance(prompt, schema, &bad_backend)
+            .expect_err("undeclared backend must fail");
+        assert_eq!(err_b.code, "UNKNOWN_BACKEND");
+
+        // Unknown op on declared backend must fail.
+        let bad_op = parse_ir(
+            "r0 = CALL(backend=units, op=INVENT, args=[ \"degC\" ])\nEMIT(r0)",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        let err_op = verify_static_provenance(prompt, schema, &bad_op)
+            .expect_err("undeclared backend op must fail");
+        assert_eq!(err_op.code, "UNKNOWN_BACKEND_OP");
+
+        // Mutating key column must fail with IMMUTABLE_KEY_COLUMN.
+        let bad_key_write = parse_ir(
+            "r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val=\"N04\", fields=[ temp_c ])\nPROPOSE_WRITE(table=thermal_nodes, key_col=node_id, key_val=\"N04\", field=node_id, value=r0.temp_c)",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        let err_key = verify_static_provenance(prompt, schema, &bad_key_write)
+            .expect_err("primary key write must fail");
+        assert_eq!(err_key.code, "IMMUTABLE_KEY_COLUMN");
+    }
 }

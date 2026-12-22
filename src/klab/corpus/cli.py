@@ -1964,9 +1964,9 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     )
     command.add_argument(
         "--corpus-version",
-        choices=("v1", "v2"),
+        choices=("v1", "v2", "v3"),
         default="v1",
-        help="Logic corpus version: v1 (4 domains, 4 single-hop regimes) or v2 (10 train domains + 3 unseen val schemas, multi-hop CALC, HALT_RESIDUAL)",
+        help="Logic corpus version: v1 (4 domains, single-hop), v2 (10 domains + unseen schemas, multi-hop CALC, HALT_RESIDUAL), or v3 (multi-backend Step-Function Fabric: sqlite + units + sympy + repo + state + gated PROPOSE_WRITE)",
     )
     command.add_argument(
         "--lexical-replay-path",

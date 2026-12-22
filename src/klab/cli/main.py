@@ -3806,9 +3806,9 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     )
     evaluation.add_argument(
         "--concordance-suite",
-        choices=("v1", "v2"),
+        choices=("v1", "v2", "v3"),
         default="v1",
-        help="Concordance IR probe suite version: v1 (16 items/salt, 4 regimes) or v2 (24 items/salt, 6 capability slices incl. multi-hop CALC, HALT_RESIDUAL, and zero-shot unseen schemas)",
+        help="Concordance IR probe suite version: v1 (16 items/salt, 4 regimes), v2 (24 items/salt, 6 capability slices), or v3 (24 items/salt, 6 multi-backend Step-Function Fabric slices incl. units, sympy, repo, state, and PROPOSE_WRITE)",
     )
     evaluation.add_argument(
         "--memory-ablation",

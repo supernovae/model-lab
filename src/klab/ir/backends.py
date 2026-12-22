@@ -1,0 +1,848 @@
+"""Pluggable deterministic multi-backend Step-Function Fabric for DarkMatter.
+
+Executes a single flat-SSA IR DAG across heterogeneous deterministic engines
+(SQLite tables, dimensional physics units, exact SymPy algebra, ripgrep-style
+virtual repo forensics, and air-gapped multi-turn VerifiedTrace state handles)
+plus dry-run gated ``PROPOSE_WRITE`` diff plans requiring explicit approval.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
+
+import sympy as sp
+
+from klab.canonical import canonical_digest
+from klab.ir.ast import (
+    BoundLiteral,
+    Calc,
+    Call,
+    ColumnRef,
+    Emit,
+    ExecutionError,
+    HaltClarify,
+    HaltResidual,
+    IrProgram,
+    Lookup,
+    OutOfScope,
+    PlanDiff,
+    ProposeWrite,
+    RegRef,
+    Slot,
+    TraceStep,
+    UnboundVar,
+    VerifiedTrace,
+)
+from klab.ir.world import SqliteMicroWorld, _build_trace_hash, _format_value
+
+
+@runtime_checkable
+class FabricBackend(Protocol):
+    """Deterministic callable backend registered into a ``BackendRegistry``."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def ops(self) -> tuple[str, ...]: ...
+
+    def capability_line(self) -> str: ...
+
+    def call(
+        self, op: str, args: tuple[int | float | str, ...]
+    ) -> int | float | str: ...
+
+
+# --- 1. Dimensional Physics Units Backend (pint-compatible, zero-dep) -------
+
+# Each entry: (dimension, scale_to_base, offset_to_base)
+# Base value = value * scale + offset; inverse: (base - offset) / scale
+_UNIT_DEFS: dict[str, tuple[str, float, float]] = {
+    # Temperature (base: Kelvin)
+    "degK": ("temperature", 1.0, 0.0),
+    "degC": ("temperature", 1.0, 273.15),
+    "degF": ("temperature", 5.0 / 9.0, 459.67 * 5.0 / 9.0),
+    # Pressure (base: Pa)
+    "Pa": ("pressure", 1.0, 0.0),
+    "kPa": ("pressure", 1_000.0, 0.0),
+    "MPa": ("pressure", 1_000_000.0, 0.0),
+    "bar": ("pressure", 100_000.0, 0.0),
+    "psi": ("pressure", 6_894.757293168, 0.0),
+    # Power (base: W)
+    "W": ("power", 1.0, 0.0),
+    "kW": ("power", 1_000.0, 0.0),
+    "MW": ("power", 1_000_000.0, 0.0),
+    "hp": ("power", 745.6998715822702, 0.0),
+    # Energy (base: J)
+    "J": ("energy", 1.0, 0.0),
+    "Wh": ("energy", 3_600.0, 0.0),
+    "kWh": ("energy", 3_600_000.0, 0.0),
+    "MJ": ("energy", 1_000_000.0, 0.0),
+    "BTU": ("energy", 1_055.05585262, 0.0),
+    # Length (base: m)
+    "m": ("length", 1.0, 0.0),
+    "mm": ("length", 0.001, 0.0),
+    "cm": ("length", 0.01, 0.0),
+    "km": ("length", 1_000.0, 0.0),
+    "ft": ("length", 0.3048, 0.0),
+    "in": ("length", 0.0254, 0.0),
+    # Volumetric flow (base: L/s)
+    "lps": ("flow", 1.0, 0.0),
+    "lpm": ("flow", 1.0 / 60.0, 0.0),
+    "gpm": ("flow", 3.785411784 / 60.0, 0.0),
+    "m3_h": ("flow", 1_000.0 / 3_600.0, 0.0),
+    # Mass (base: kg)
+    "kg": ("mass", 1.0, 0.0),
+    "g": ("mass", 0.001, 0.0),
+    "lb": ("mass", 0.45359237, 0.0),
+    "t": ("mass", 1_000.0, 0.0),
+}
+
+
+class UnitsBackend:
+    """Strict dimensional-analysis conversion backend (pint-compatible)."""
+
+    name: str = "units"
+    ops: tuple[str, ...] = ("CONVERT",)
+
+    def capability_line(self) -> str:
+        return f"backend {self.name}({', '.join(self.ops)})"
+
+    def call(self, op: str, args: tuple[int | float | str, ...]) -> int | float | str:
+        if op != "CONVERT":
+            raise ExecutionError(
+                f"unsupported units op {op!r}", code="UNKNOWN_BACKEND_OP"
+            )
+        if len(args) != 3:
+            raise ExecutionError(
+                f"units.CONVERT requires 3 args (value, src_unit, dst_unit), got {len(args)}",
+                code="INVALID_ARITY",
+            )
+        raw_val, src_unit, dst_unit = args
+        if isinstance(raw_val, (str, bool)):
+            raise ExecutionError(
+                f"units.CONVERT value must be numeric, got {raw_val!r}",
+                code="TYPE_ERROR",
+            )
+        if not isinstance(src_unit, str) or not isinstance(dst_unit, str):
+            raise ExecutionError(
+                "units.CONVERT src_unit and dst_unit must be strings",
+                code="TYPE_ERROR",
+            )
+        src_def = _UNIT_DEFS.get(src_unit)
+        dst_def = _UNIT_DEFS.get(dst_unit)
+        if src_def is None:
+            raise ExecutionError(f"unknown unit {src_unit!r}", code="UNKNOWN_UNIT")
+        if dst_def is None:
+            raise ExecutionError(f"unknown unit {dst_unit!r}", code="UNKNOWN_UNIT")
+        src_dim, src_scale, src_offset = src_def
+        dst_dim, dst_scale, dst_offset = dst_def
+        if src_dim != dst_dim:
+            raise ExecutionError(
+                f"cannot convert {src_unit!r} ({src_dim}) to {dst_unit!r} ({dst_dim})",
+                code="DIMENSIONAL_MISMATCH",
+            )
+        base_val = float(raw_val) * src_scale + src_offset
+        out = round((base_val - dst_offset) / dst_scale, 4)
+        if not math.isfinite(out):
+            raise ExecutionError("non-finite unit conversion", code="NON_FINITE")
+        return out
+
+
+# --- 2. Exact Symbolic Algebra Backend (SymPy) ------------------------------
+
+
+def _to_rational(val: float | str, label: str) -> sp.Rational:
+    if isinstance(val, (str, bool)):
+        raise ExecutionError(
+            f"sympy {label} must be numeric, got {val!r}", code="TYPE_ERROR"
+        )
+    if isinstance(val, float) and not math.isfinite(val):
+        raise ExecutionError(f"non-finite sympy operand {val!r}", code="NON_FINITE")
+    return sp.Rational(str(val))
+
+
+class SympyBackend:
+    """Exact rational symbolic algebra backend powered by ``sympy``."""
+
+    name: str = "sympy"
+    ops: tuple[str, ...] = ("SOLVE_LINEAR", "POLY_EVAL", "EXACT_RATIO")
+
+    def capability_line(self) -> str:
+        return f"backend {self.name}({', '.join(self.ops)})"
+
+    def call(self, op: str, args: tuple[int | float | str, ...]) -> int | float | str:
+        if op == "SOLVE_LINEAR":
+            if len(args) != 3:
+                raise ExecutionError(
+                    f"sympy.SOLVE_LINEAR requires 3 args (a, b, c) for a*x + b = c, got {len(args)}",
+                    code="INVALID_ARITY",
+                )
+            a = _to_rational(args[0], "a")
+            b = _to_rational(args[1], "b")
+            c = _to_rational(args[2], "c")
+            if a == 0:
+                raise ExecutionError(
+                    "singular linear equation (a = 0)", code="SINGULAR_EQUATION"
+                )
+            x = sp.Symbol("x")
+            sol = sp.solve(a * x + b - c, x)
+            if not sol:
+                raise ExecutionError(
+                    "no solution for linear equation", code="SINGULAR_EQUATION"
+                )
+            return round(float(sol[0]), 4)
+        if op == "POLY_EVAL":
+            if len(args) != 4:
+                raise ExecutionError(
+                    f"sympy.POLY_EVAL requires 4 args (a, b, c, x) for a*x^2 + b*x + c, got {len(args)}",
+                    code="INVALID_ARITY",
+                )
+            a = _to_rational(args[0], "a")
+            b = _to_rational(args[1], "b")
+            c = _to_rational(args[2], "c")
+            x_val = _to_rational(args[3], "x")
+            expr = a * x_val**2 + b * x_val + c
+            return round(float(expr), 4)
+        if op == "EXACT_RATIO":
+            if len(args) != 2:
+                raise ExecutionError(
+                    f"sympy.EXACT_RATIO requires 2 args (num, den), got {len(args)}",
+                    code="INVALID_ARITY",
+                )
+            num = _to_rational(args[0], "num")
+            den = _to_rational(args[1], "den")
+            if den == 0:
+                raise ExecutionError(
+                    "sympy exact ratio denominator is zero", code="DIV_ZERO"
+                )
+            return round(float(num / den), 4)
+        raise ExecutionError(f"unsupported sympy op {op!r}", code="UNKNOWN_BACKEND_OP")
+
+
+# --- 3. Virtual Repo Forensics Backend (ripgrep-style) ----------------------
+
+
+def _repo_u64(seed: int, *parts: str) -> int:
+    h = hashlib.sha256()
+    h.update(str(seed).encode("utf-8"))
+    for part in parts:
+        h.update(b"\x1e")
+        h.update(part.encode("utf-8"))
+    return int.from_bytes(h.digest()[:8], "big")
+
+
+@dataclass(frozen=True, slots=True)
+class RepoFileSpec:
+    path: str
+    symbols: tuple[str, ...]
+    min_lines: int = 20
+    max_lines: int = 140
+
+
+class RepoBackend:
+    """Deterministic ripgrep-style virtual codebase search backend."""
+
+    name: str = "repo"
+    ops: tuple[str, ...] = ("GREP_COUNT", "LINE_COUNT")
+
+    def __init__(self, files: dict[str, tuple[str, ...]]) -> None:
+        self._files = dict(files)
+
+    @classmethod
+    def from_seed(cls, seed: int, specs: tuple[RepoFileSpec, ...]) -> RepoBackend:
+        """Deterministically materialize counterfactual repo files from ``seed``."""
+        files: dict[str, tuple[str, ...]] = {}
+        for spec in specs:
+            raw_len = _repo_u64(seed, "len", spec.path)
+            span = max(1, spec.max_lines - spec.min_lines + 1)
+            total_lines = spec.min_lines + (raw_len % span)
+            lines: list[str] = []
+            # Seed deterministic occurrences for every symbol in spec.symbols.
+            sym_counts: dict[str, int] = {}
+            for sym in spec.symbols:
+                raw_cnt = _repo_u64(seed, "cnt", spec.path, sym)
+                # Keep count bounded by total_lines // len(symbols) so lines are clean.
+                max_per = max(1, min(18, total_lines // max(1, len(spec.symbols))))
+                sym_counts[sym] = 1 + (raw_cnt % max_per)
+            for sym, cnt in sym_counts.items():
+                for idx in range(cnt):
+                    lines.append(f"def {sym}_{idx}(): return {sym}")
+            while len(lines) < total_lines:
+                lines.append(f"# filler line {len(lines)}")
+            files[spec.path] = tuple(lines[:total_lines])
+        return cls(files)
+
+    def capability_line(self) -> str:
+        return f"backend {self.name}({', '.join(self.ops)})"
+
+    def file_paths(self) -> tuple[str, ...]:
+        return tuple(self._files.keys())
+
+    def call(self, op: str, args: tuple[int | float | str, ...]) -> int | float | str:
+        if op == "GREP_COUNT":
+            if len(args) != 2:
+                raise ExecutionError(
+                    f"repo.GREP_COUNT requires 2 args (path, pattern), got {len(args)}",
+                    code="INVALID_ARITY",
+                )
+            path, pattern = args
+            if not isinstance(path, str) or not isinstance(pattern, str):
+                raise ExecutionError(
+                    "repo.GREP_COUNT path and pattern must be strings",
+                    code="TYPE_ERROR",
+                )
+            lines = self._files.get(path)
+            if lines is None:
+                raise ExecutionError(f"missing repo file {path!r}", code="MISSING_FILE")
+            return sum(1 for line in lines if pattern in line)
+        if op == "LINE_COUNT":
+            if len(args) != 1:
+                raise ExecutionError(
+                    f"repo.LINE_COUNT requires 1 arg (path), got {len(args)}",
+                    code="INVALID_ARITY",
+                )
+            path = args[0]
+            if not isinstance(path, str):
+                raise ExecutionError(
+                    "repo.LINE_COUNT path must be a string", code="TYPE_ERROR"
+                )
+            lines = self._files.get(path)
+            if lines is None:
+                raise ExecutionError(f"missing repo file {path!r}", code="MISSING_FILE")
+            return len(lines)
+        raise ExecutionError(f"unsupported repo op {op!r}", code="UNKNOWN_BACKEND_OP")
+
+
+# --- 4. Air-Gapped Multi-Turn VerifiedTrace State Backend -------------------
+
+
+class StateBackend:
+    """Multi-turn state backend exposing ONLY verified prior-turn trace scalars."""
+
+    name: str = "state"
+    ops: tuple[str, ...] = ("GET",)
+
+    def __init__(self, handles: dict[str, int | float | str]) -> None:
+        self._handles = dict(handles)
+
+    @classmethod
+    def from_traces(cls, named_traces: dict[str, VerifiedTrace]) -> StateBackend:
+        """Bind each named VerifiedTrace's final emitted scalar output."""
+        handles: dict[str, int | float | str] = {}
+        for handle, trace in named_traces.items():
+            if trace.status == "OK" and trace.outputs:
+                handles[handle] = trace.outputs[-1][1]
+            elif trace.status == "PLAN_READY" and trace.plan_diff is not None:
+                handles[handle] = trace.plan_diff.after
+            else:
+                raise ExecutionError(
+                    f"cannot bind non-value trace status {trace.status!r} to handle {handle!r}",
+                    code="INVALID_STATE_TRACE",
+                )
+        return cls(handles)
+
+    def capability_line(self) -> str:
+        return f"backend {self.name}({', '.join(self.ops)})"
+
+    def handle_names(self) -> tuple[str, ...]:
+        return tuple(self._handles.keys())
+
+    def call(self, op: str, args: tuple[int | float | str, ...]) -> int | float | str:
+        if op != "GET":
+            raise ExecutionError(
+                f"unsupported state op {op!r}", code="UNKNOWN_BACKEND_OP"
+            )
+        if len(args) != 1 or not isinstance(args[0], str):
+            raise ExecutionError(
+                "state.GET requires 1 string handle argument", code="INVALID_ARITY"
+            )
+        handle = args[0]
+        if handle not in self._handles:
+            raise ExecutionError(
+                f"unknown verified-trace handle {handle!r}", code="UNKNOWN_HANDLE"
+            )
+        return self._handles[handle]
+
+
+# --- Registry & Multi-Backend Step-Function Fabric Runner -------------------
+
+
+class BackendRegistry:
+    """Ordered registry of deterministic backends attached to a StepFabricRunner."""
+
+    def __init__(self, backends: tuple[FabricBackend, ...] = ()) -> None:
+        self._backends: dict[str, FabricBackend] = {}
+        for backend in backends:
+            if backend.name in self._backends:
+                raise ValueError(f"duplicate backend registration: {backend.name!r}")
+            self._backends[backend.name] = backend
+
+    def register(self, backend: FabricBackend) -> None:
+        if backend.name in self._backends:
+            raise ValueError(f"duplicate backend registration: {backend.name!r}")
+        self._backends[backend.name] = backend
+
+    def capability_lines(self) -> tuple[str, ...]:
+        return tuple(b.capability_line() for b in self._backends.values())
+
+    def get(self, name: str) -> FabricBackend:
+        backend = self._backends.get(name)
+        if backend is None:
+            raise ExecutionError(
+                f"unregistered backend {name!r}", code="UNKNOWN_BACKEND"
+            )
+        return backend
+
+    def call(
+        self, backend_name: str, op: str, args: tuple[int | float | str, ...]
+    ) -> int | float | str:
+        return self.get(backend_name).call(op, args)
+
+
+def _compute_plan_hash(
+    *,
+    table: str,
+    key_col: str,
+    key_val: str,
+    field: str,
+    before: float | str,
+    after: float | str,
+) -> str:
+    return canonical_digest(
+        {
+            "table": table,
+            "key_col": key_col,
+            "key_val": key_val,
+            "field": field,
+            "before": _format_value(before),
+            "after": _format_value(after),
+        }
+    )
+
+
+class StepFabricRunner:
+    """Deterministic multi-backend step-function executor for DarkMatter IR.
+
+    Executes ``LOOKUP`` (SQLite), ``CALC`` (arithmetic), ``CALL`` (any registered
+    backend: ``units``, ``sympy``, ``repo``, ``state``, ...), and dry-run
+    ``PROPOSE_WRITE`` diff plans in a single flat-SSA pass.
+    """
+
+    def __init__(
+        self,
+        *,
+        world: SqliteMicroWorld | None = None,
+        registry: BackendRegistry | None = None,
+        schema_id: str | None = None,
+        world_seed: int | None = None,
+    ) -> None:
+        self.world = world
+        self.registry = registry or BackendRegistry()
+        self.schema_id = (
+            schema_id
+            if schema_id is not None
+            else (world.schema.schema_id if world is not None else "fabric")
+        )
+        self.world_seed = (
+            world_seed
+            if world_seed is not None
+            else (world.seed if world is not None else 0)
+        )
+
+    def schema_header(self) -> str:
+        lines: list[str] = []
+        if self.world is not None:
+            lines.append(self.world.schema.header())
+        lines.extend(self.registry.capability_lines())
+        return "\n".join(line for line in lines if line)
+
+    def execute(self, program: IrProgram) -> VerifiedTrace:
+        """Execute ``program`` across SQLite + all registered backends without side effects."""
+        regs: dict[str, dict[str, int | float | str] | int | float | str] = {}
+        steps: list[TraceStep] = []
+
+        def resolve(slot: Slot) -> int | float | str:
+            match slot:
+                case BoundLiteral(value=val):
+                    return val
+                case RegRef(name=name, field=field):
+                    stored = regs[name]
+                    if isinstance(stored, dict):
+                        if field is not None:
+                            return stored[field]
+                        if len(stored) == 1:
+                            return next(iter(stored.values()))
+                        raise ExecutionError(
+                            f"ambiguous multi-field register {name!r}",
+                            code="AMBIGUOUS_REG",
+                        )
+                    if field is not None:
+                        raise ExecutionError(
+                            f"scalar register {name!r} has no field {field!r}",
+                            code="INVALID_FIELD",
+                        )
+                    return stored
+                case UnboundVar(symbol=sym):
+                    raise ExecutionError(
+                        f"cannot evaluate unbound symbol {sym!r}", code="UNBOUND_VAR"
+                    )
+                case ColumnRef(table=t, column=c):
+                    raise ExecutionError(
+                        f"bare ColumnRef {t}.{c} is not bound to a row",
+                        code="UNBOUND_COLUMN",
+                    )
+
+        for op in program.ops:
+            match op:
+                case Lookup(
+                    dst=dst,
+                    table=table,
+                    key_col=key_col,
+                    key_val=key_val,
+                    fields=fields,
+                ):
+                    if isinstance(key_val, UnboundVar):
+                        return self._halt_clarify(
+                            steps, missing=(key_val.symbol,), candidate_ops=("LOOKUP",)
+                        )
+                    if self.world is None:
+                        raise ExecutionError(
+                            "LOOKUP requires an attached SqliteMicroWorld",
+                            code="NO_SQLITE_WORLD",
+                        )
+                    resolved_key = resolve(key_val)
+                    record = self.world.lookup_fields(
+                        table=table,
+                        key_col=key_col,
+                        key_val=resolved_key,
+                        fields=fields,
+                    )
+                    regs[dst.name] = record
+                    rendered_vals = ",".join(
+                        f"{f}={_format_value(record[f])}" for f in fields
+                    )
+                    steps.append(
+                        TraceStep(
+                            op="LOOKUP",
+                            detail=f"{table}:{key_col}={_format_value(resolved_key)}",
+                            result=rendered_vals,
+                        )
+                    )
+                case Calc(dst=dst, func=func, lhs=lhs, rhs=rhs):
+                    unbound = [
+                        s.symbol for s in (lhs, rhs) if isinstance(s, UnboundVar)
+                    ]
+                    if unbound:
+                        return self._halt_clarify(
+                            steps,
+                            missing=tuple(dict.fromkeys(unbound)),
+                            candidate_ops=("CALC",),
+                        )
+                    left = resolve(lhs)
+                    right = resolve(rhs)
+                    if isinstance(left, str) or isinstance(right, str):
+                        raise ExecutionError(
+                            f"CALC {func} requires numeric operands, got {left!r}, {right!r}",
+                            code="TYPE_ERROR",
+                        )
+                    lf, rf = float(left), float(right)
+                    if func == "ADD":
+                        out: int | float = round(lf + rf, 6)
+                    elif func == "SUB":
+                        out = round(lf - rf, 6)
+                    elif func == "MUL":
+                        out = round(lf * rf, 6)
+                    elif func == "DIV":
+                        if abs(rf) < 1e-12:
+                            raise ExecutionError("division by zero", code="DIV_ZERO")
+                        out = round(lf / rf, 6)
+                    elif func == "RATIO":
+                        if abs(rf) < 1e-12:
+                            raise ExecutionError(
+                                "ratio denominator zero", code="DIV_ZERO"
+                            )
+                        out = round(lf / rf, 4)
+                    elif func == "CMP":
+                        out = -1 if lf < rf - 1e-9 else (1 if lf > rf + 1e-9 else 0)
+                    else:
+                        raise ExecutionError(f"unsupported CALC func {func!r}")
+                    if isinstance(out, float) and not math.isfinite(out):
+                        raise ExecutionError(
+                            "non-finite CALC result", code="NON_FINITE"
+                        )
+                    regs[dst.name] = out
+                    steps.append(
+                        TraceStep(
+                            op="CALC",
+                            detail=f"{func}:{_format_value(left)},{_format_value(right)}",
+                            result=_format_value(out),
+                        )
+                    )
+                case Call(dst=dst, backend=backend, op=backend_op, args=args):
+                    unbound = [s.symbol for s in args if isinstance(s, UnboundVar)]
+                    if unbound:
+                        return self._halt_clarify(
+                            steps,
+                            missing=tuple(dict.fromkeys(unbound)),
+                            candidate_ops=("CALL",),
+                        )
+                    resolved_args = tuple(resolve(arg) for arg in args)
+                    result_val = self.registry.call(backend, backend_op, resolved_args)
+                    regs[dst.name] = result_val
+                    rendered_args = ",".join(_format_value(a) for a in resolved_args)
+                    steps.append(
+                        TraceStep(
+                            op="CALL",
+                            detail=f"{backend}.{backend_op}:{rendered_args}",
+                            result=_format_value(result_val),
+                        )
+                    )
+                case ProposeWrite(
+                    table=table,
+                    key_col=key_col,
+                    key_val=key_val,
+                    field=field,
+                    value=value,
+                ):
+                    if self.world is None:
+                        raise ExecutionError(
+                            "PROPOSE_WRITE requires an attached SqliteMicroWorld",
+                            code="NO_SQLITE_WORLD",
+                        )
+                    resolved_key = str(resolve(key_val))
+                    resolved_val = resolve(value)
+                    row = self.world.lookup_fields(
+                        table=table,
+                        key_col=key_col,
+                        key_val=resolved_key,
+                        fields=(field,),
+                    )
+                    before = row[field]
+                    after: int | float | str = (
+                        round(float(resolved_val), 4)
+                        if isinstance(resolved_val, float)
+                        else resolved_val
+                    )
+                    delta: int | float | None = None
+                    if not isinstance(before, str) and not isinstance(after, str):
+                        delta = round(float(after) - float(before), 4)
+                    plan_hash = _compute_plan_hash(
+                        table=table,
+                        key_col=key_col,
+                        key_val=resolved_key,
+                        field=field,
+                        before=before,
+                        after=after,
+                    )
+                    diff = PlanDiff(
+                        table=table,
+                        key_col=key_col,
+                        key_val=resolved_key,
+                        field=field,
+                        before=before,
+                        after=after,
+                        delta=delta,
+                        plan_hash=plan_hash,
+                    )
+                    steps.append(
+                        TraceStep(
+                            op="PROPOSE_WRITE",
+                            detail=f"{table}:{resolved_key}.{field}",
+                            result=f"{_format_value(before)}->{_format_value(after)}",
+                        )
+                    )
+                    step_tuple = tuple(steps)
+                    trace_hash = _build_trace_hash(
+                        status="PLAN_READY",
+                        schema_id=self.schema_id,
+                        world_seed=self.world_seed,
+                        steps=step_tuple,
+                        outputs=(),
+                        halt_missing=(),
+                        halt_candidate_ops=(),
+                        out_of_scope_concept=None,
+                        plan_diff=diff,
+                    )
+                    return VerifiedTrace(
+                        status="PLAN_READY",
+                        schema_id=self.schema_id,
+                        world_seed=self.world_seed,
+                        steps=step_tuple,
+                        outputs=(),
+                        halt_missing=(),
+                        halt_candidate_ops=(),
+                        out_of_scope_concept=None,
+                        trace_hash=trace_hash,
+                        plan_diff=diff,
+                    )
+                case HaltClarify(missing=missing, candidate_ops=candidate_ops):
+                    return self._halt_clarify(
+                        steps, missing=missing, candidate_ops=candidate_ops
+                    )
+                case HaltResidual(span=span):
+                    step_tuple = tuple(steps)
+                    trace_hash = _build_trace_hash(
+                        status="HALT_RESIDUAL",
+                        schema_id=self.schema_id,
+                        world_seed=self.world_seed,
+                        steps=step_tuple,
+                        outputs=(),
+                        halt_missing=(),
+                        halt_candidate_ops=(),
+                        out_of_scope_concept=None,
+                        halt_residual_span=span,
+                    )
+                    return VerifiedTrace(
+                        status="HALT_RESIDUAL",
+                        schema_id=self.schema_id,
+                        world_seed=self.world_seed,
+                        steps=step_tuple,
+                        outputs=(),
+                        halt_missing=(),
+                        halt_candidate_ops=(),
+                        out_of_scope_concept=None,
+                        trace_hash=trace_hash,
+                        halt_residual_span=span,
+                    )
+                case OutOfScope(unknown_concept=concept):
+                    step_tuple = tuple(steps)
+                    trace_hash = _build_trace_hash(
+                        status="OUT_OF_SCOPE",
+                        schema_id=self.schema_id,
+                        world_seed=self.world_seed,
+                        steps=step_tuple,
+                        outputs=(),
+                        halt_missing=(),
+                        halt_candidate_ops=(),
+                        out_of_scope_concept=concept,
+                    )
+                    return VerifiedTrace(
+                        status="OUT_OF_SCOPE",
+                        schema_id=self.schema_id,
+                        world_seed=self.world_seed,
+                        steps=step_tuple,
+                        outputs=(),
+                        halt_missing=(),
+                        halt_candidate_ops=(),
+                        out_of_scope_concept=concept,
+                        trace_hash=trace_hash,
+                    )
+                case Emit(fields=emit_fields):
+                    outputs = tuple(
+                        (ref.canonical(), resolve(ref)) for ref in emit_fields
+                    )
+                    step_tuple = tuple(steps)
+                    trace_hash = _build_trace_hash(
+                        status="OK",
+                        schema_id=self.schema_id,
+                        world_seed=self.world_seed,
+                        steps=step_tuple,
+                        outputs=outputs,
+                        halt_missing=(),
+                        halt_candidate_ops=(),
+                        out_of_scope_concept=None,
+                    )
+                    return VerifiedTrace(
+                        status="OK",
+                        schema_id=self.schema_id,
+                        world_seed=self.world_seed,
+                        steps=step_tuple,
+                        outputs=outputs,
+                        halt_missing=(),
+                        halt_candidate_ops=(),
+                        out_of_scope_concept=None,
+                        trace_hash=trace_hash,
+                    )
+        raise ExecutionError("program ended without terminal op")
+
+    def apply_plan(
+        self, trace: VerifiedTrace, *, approved: bool = False
+    ) -> dict[str, int | float | str]:
+        """Apply a ``PLAN_READY`` trace to SQLite ONLY after explicit approval.
+
+        Verifies optimistic concurrency (current value == ``diff.before``) and
+        ``plan_hash`` integrity before committing.
+        """
+        if not approved:
+            raise ExecutionError(
+                "PROPOSE_WRITE plan cannot be applied without approved=True",
+                code="APPROVAL_REQUIRED",
+            )
+        if trace.status != "PLAN_READY" or trace.plan_diff is None:
+            raise ExecutionError(
+                f"expected PLAN_READY trace with plan_diff, got status={trace.status!r}",
+                code="INVALID_PLAN_TRACE",
+            )
+        if self.world is None:
+            raise ExecutionError(
+                "apply_plan requires an attached SqliteMicroWorld",
+                code="NO_SQLITE_WORLD",
+            )
+        diff = trace.plan_diff
+        expected_hash = _compute_plan_hash(
+            table=diff.table,
+            key_col=diff.key_col,
+            key_val=diff.key_val,
+            field=diff.field,
+            before=diff.before,
+            after=diff.after,
+        )
+        if diff.plan_hash != expected_hash:
+            raise ExecutionError(
+                "plan_hash verification failed; refusing to mutate database",
+                code="PLAN_HASH_MISMATCH",
+            )
+        return self.world.apply_checked_update(
+            table=diff.table,
+            key_col=diff.key_col,
+            key_val=diff.key_val,
+            field=diff.field,
+            expected_before=diff.before,
+            new_value=diff.after,
+        )
+
+    def _halt_clarify(
+        self,
+        steps: list[TraceStep],
+        *,
+        missing: tuple[str, ...],
+        candidate_ops: tuple[str, ...],
+    ) -> VerifiedTrace:
+        step_tuple = tuple(steps)
+        trace_hash = _build_trace_hash(
+            status="HALT_CLARIFY",
+            schema_id=self.schema_id,
+            world_seed=self.world_seed,
+            steps=step_tuple,
+            outputs=(),
+            halt_missing=missing,
+            halt_candidate_ops=candidate_ops,
+            out_of_scope_concept=None,
+        )
+        return VerifiedTrace(
+            status="HALT_CLARIFY",
+            schema_id=self.schema_id,
+            world_seed=self.world_seed,
+            steps=step_tuple,
+            outputs=(),
+            halt_missing=missing,
+            halt_candidate_ops=candidate_ops,
+            out_of_scope_concept=None,
+            trace_hash=trace_hash,
+        )
+
+
+__all__ = [
+    "BackendRegistry",
+    "FabricBackend",
+    "RepoBackend",
+    "RepoFileSpec",
+    "StateBackend",
+    "StepFabricRunner",
+    "SympyBackend",
+    "UnitsBackend",
+]

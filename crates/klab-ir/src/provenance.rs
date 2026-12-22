@@ -2,8 +2,14 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{IrProgram, Literal, Op, ProvenanceError, Slot};
 
-fn parse_schema_ordered(schema_header: &str) -> Result<HashMap<String, Vec<String>>, ProvenanceError> {
+struct ParsedHeader {
+    tables: HashMap<String, Vec<String>>,
+    backends: HashMap<String, HashSet<String>>,
+}
+
+fn parse_schema_capabilities(schema_header: &str) -> Result<ParsedHeader, ProvenanceError> {
     let mut tables: HashMap<String, Vec<String>> = HashMap::new();
+    let mut backends: HashMap<String, HashSet<String>> = HashMap::new();
     for raw in schema_header.replace(';', "\n").lines() {
         let line = raw.trim();
         if line.is_empty() {
@@ -21,8 +27,39 @@ fn parse_schema_ordered(schema_header: &str) -> Result<HashMap<String, Vec<Strin
                 format!("malformed schema header line: {line}"),
             ));
         }
-        let table = line[..open].trim();
+        let head = line[..open].trim();
         let inner = &line[open + 1..line.len() - 1];
+        if let Some(rest) = head.strip_prefix("backend") {
+            if !rest.starts_with(char::is_whitespace) {
+                return Err(ProvenanceError::new(
+                    "INVALID_SCHEMA_HEADER",
+                    format!("malformed backend declaration: {line}"),
+                ));
+            }
+            let backend_name = rest.trim();
+            if backend_name.is_empty() {
+                return Err(ProvenanceError::new(
+                    "INVALID_SCHEMA_HEADER",
+                    format!("empty backend name: {line}"),
+                ));
+            }
+            let mut ops: HashSet<String> = HashSet::new();
+            for part in inner.split(',') {
+                let op_name = part.trim();
+                if !op_name.is_empty() {
+                    ops.insert(op_name.to_string());
+                }
+            }
+            if ops.is_empty() {
+                return Err(ProvenanceError::new(
+                    "INVALID_SCHEMA_HEADER",
+                    format!("backend {backend_name} declares no ops"),
+                ));
+            }
+            backends.entry(backend_name.to_string()).or_default().extend(ops);
+            continue;
+        }
+        let table = head;
         let mut cols: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for part in inner.split(',') {
@@ -49,18 +86,19 @@ fn parse_schema_ordered(schema_header: &str) -> Result<HashMap<String, Vec<Strin
         }
         tables.insert(table.to_string(), cols);
     }
-    if tables.is_empty() {
+    if tables.is_empty() && backends.is_empty() {
         return Err(ProvenanceError::new(
             "INVALID_SCHEMA_HEADER",
             "empty schema header",
         ));
     }
-    Ok(tables)
+    Ok(ParsedHeader { tables, backends })
 }
 
 pub fn parse_schema_header(schema_header: &str) -> Result<HashMap<String, HashSet<String>>, ProvenanceError> {
-    let ordered = parse_schema_ordered(schema_header)?;
-    Ok(ordered
+    let parsed = parse_schema_capabilities(schema_header)?;
+    Ok(parsed
+        .tables
         .into_iter()
         .map(|(table, cols)| (table, cols.into_iter().collect()))
         .collect())
@@ -203,7 +241,9 @@ pub fn verify_static_provenance(
     schema_header: &str,
     ast: &IrProgram,
 ) -> Result<(), ProvenanceError> {
-    let ordered_tables = parse_schema_ordered(schema_header)?;
+    let parsed = parse_schema_capabilities(schema_header)?;
+    let ordered_tables = parsed.tables;
+    let backends = parsed.backends;
     let tables: HashMap<String, HashSet<String>> = ordered_tables
         .iter()
         .map(|(t, cols)| (t.clone(), cols.iter().cloned().collect()))
@@ -219,7 +259,10 @@ pub fn verify_static_provenance(
         .collect();
     let haystack = format!("{schema_header}\n{prompt}");
     let numbers = extract_numbers(&haystack);
-    let terminates_with_emit = matches!(ast.ops.last(), Some(Op::Emit { .. }));
+    let terminates_with_exec = matches!(
+        ast.ops.last(),
+        Some(Op::Emit { .. } | Op::ProposeWrite { .. })
+    );
 
     for op in &ast.ops {
         match op {
@@ -244,11 +287,60 @@ pub fn verify_static_provenance(
                         ));
                     }
                 }
-                check_slot(key_val, &tables, &haystack, &numbers, terminates_with_emit)?;
+                check_slot(key_val, &tables, &haystack, &numbers, terminates_with_exec)?;
             }
             Op::Calc { lhs, rhs, .. } => {
-                check_slot(lhs, &tables, &haystack, &numbers, terminates_with_emit)?;
-                check_slot(rhs, &tables, &haystack, &numbers, terminates_with_emit)?;
+                check_slot(lhs, &tables, &haystack, &numbers, terminates_with_exec)?;
+                check_slot(rhs, &tables, &haystack, &numbers, terminates_with_exec)?;
+            }
+            Op::Call { backend, op: backend_op, args, .. } => {
+                let Some(ops) = backends.get(backend) else {
+                    return Err(ProvenanceError::new(
+                        "UNKNOWN_BACKEND",
+                        format!("unknown backend '{backend}' in CALL"),
+                    ));
+                };
+                if !ops.contains(backend_op) {
+                    return Err(ProvenanceError::new(
+                        "UNKNOWN_BACKEND_OP",
+                        format!("unknown op '{backend_op}' on backend '{backend}'"),
+                    ));
+                }
+                for arg in args {
+                    check_slot(arg, &tables, &haystack, &numbers, terminates_with_exec)?;
+                }
+            }
+            Op::ProposeWrite { table, key_col, key_val, field, value } => {
+                let Some(cols) = tables.get(table) else {
+                    return Err(ProvenanceError::new(
+                        "UNKNOWN_TABLE",
+                        format!("unknown table '{table}' in PROPOSE_WRITE"),
+                    ));
+                };
+                if !cols.contains(key_col) {
+                    return Err(ProvenanceError::new(
+                        "UNKNOWN_COLUMN",
+                        format!("unknown key column '{key_col}' on table '{table}'"),
+                    ));
+                }
+                if !cols.contains(field) {
+                    return Err(ProvenanceError::new(
+                        "UNKNOWN_COLUMN",
+                        format!("unknown target field '{field}' on table '{table}'"),
+                    ));
+                }
+                let primary_key = ordered_tables
+                    .get(table)
+                    .and_then(|c| c.first())
+                    .map(String::as_str);
+                if field == key_col || primary_key == Some(field.as_str()) {
+                    return Err(ProvenanceError::new(
+                        "IMMUTABLE_KEY_COLUMN",
+                        format!("PROPOSE_WRITE cannot mutate key column '{field}' on table '{table}'"),
+                    ));
+                }
+                check_slot(key_val, &tables, &haystack, &numbers, terminates_with_exec)?;
+                check_slot(value, &tables, &haystack, &numbers, terminates_with_exec)?;
             }
             Op::HaltClarify { missing, .. } => {
                 for sym in missing {

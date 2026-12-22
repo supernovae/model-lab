@@ -21,6 +21,7 @@ from klab.ir.ast import (
     IrProgram,
     Lookup,
     OutOfScope,
+    PlanDiff,
     RegRef,
     Slot,
     TraceStep,
@@ -108,6 +109,7 @@ def _build_trace_hash(
     halt_candidate_ops: tuple[str, ...],
     out_of_scope_concept: str | None,
     halt_residual_span: str | None = None,
+    plan_diff: PlanDiff | None = None,
 ) -> str:
     payload: dict[str, object] = {
         "status": status,
@@ -121,6 +123,19 @@ def _build_trace_hash(
     }
     if halt_residual_span is not None:
         payload["halt_residual_span"] = halt_residual_span
+    if plan_diff is not None:
+        payload["plan_diff"] = {
+            "table": plan_diff.table,
+            "key_col": plan_diff.key_col,
+            "key_val": plan_diff.key_val,
+            "field": plan_diff.field,
+            "before": _format_value(plan_diff.before),
+            "after": _format_value(plan_diff.after),
+            "delta": _format_value(plan_diff.delta)
+            if plan_diff.delta is not None
+            else None,
+            "plan_hash": plan_diff.plan_hash,
+        }
     return canonical_digest(payload)
 
 
@@ -201,6 +216,73 @@ class SqliteMicroWorld:
                 f"row {key_val!r} not found in {table!r}", code="MISSING_ROW"
             )
         return dict(row)
+
+    def lookup_fields(
+        self,
+        *,
+        table: str,
+        key_col: str,
+        key_val: float | str,
+        fields: tuple[str, ...],
+    ) -> dict[str, int | float | str]:
+        if table not in self._tables:
+            raise ExecutionError(f"unknown table {table!r}", code="UNKNOWN_TABLE")
+        spec = self._tables[table]
+        known_cols = {c.name for c in spec.columns}
+        if key_col not in known_cols or any(f not in known_cols for f in fields):
+            raise ExecutionError(
+                f"unknown column in lookup on {table!r}", code="UNKNOWN_COLUMN"
+            )
+        quoted_fields = ", ".join(f'"{f}"' for f in fields)
+        row = self._conn.execute(
+            f'SELECT {quoted_fields} FROM "{table}" WHERE "{key_col}" = ?',
+            (key_val,),
+        ).fetchone()
+        if row is None:
+            raise ExecutionError(
+                f"no row matching {table}.{key_col}={key_val!r}",
+                code="MISSING_ROW",
+            )
+        return {f: row[f] for f in fields}
+
+    def apply_checked_update(
+        self,
+        *,
+        table: str,
+        key_col: str,
+        key_val: str,
+        field: str,
+        expected_before: float | str,
+        new_value: float | str,
+    ) -> dict[str, int | float | str]:
+        """Optimistically checked SQLite UPDATE used only after explicit plan approval."""
+        if table not in self._tables:
+            raise ExecutionError(f"unknown table {table!r}", code="UNKNOWN_TABLE")
+        spec = self._tables[table]
+        known_cols = {c.name for c in spec.columns}
+        if key_col not in known_cols or field not in known_cols:
+            raise ExecutionError(
+                f"unknown column in update on {table!r}", code="UNKNOWN_COLUMN"
+            )
+        if field == key_col or field == spec.key_col:
+            raise ExecutionError(
+                f"cannot mutate key column {field!r} on {table!r}",
+                code="IMMUTABLE_KEY_COLUMN",
+            )
+        current = self.lookup_fields(
+            table=table, key_col=key_col, key_val=key_val, fields=(field,)
+        )[field]
+        if _format_value(current) != _format_value(expected_before):
+            raise ExecutionError(
+                f"stale plan on {table}.{key_val}.{field}: expected {_format_value(expected_before)}, found {_format_value(current)}",
+                code="STALE_PLAN",
+            )
+        self._conn.execute(
+            f'UPDATE "{table}" SET "{field}" = ? WHERE "{key_col}" = ?',
+            (new_value, key_val),
+        )
+        self._conn.commit()
+        return self.fetch_row(table, key_val)
 
     def execute(self, program: IrProgram) -> VerifiedTrace:
         """Execute a validated IrProgram deterministically and return VerifiedTrace."""

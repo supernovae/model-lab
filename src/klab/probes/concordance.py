@@ -34,6 +34,7 @@ from klab.corpus.logic_compiler import (
     OOS_CANONICAL_CODES,
     REGIMES,
     REGIMES_V2,
+    REGIMES_V3,
     DomainSpec,
     RegimeName,
     _build_complete_compute,
@@ -49,6 +50,7 @@ from klab.corpus.logic_compiler import (
 )
 from klab.decisions import decision_option_tokens
 from klab.ir import (
+    BackendRegistry,
     BoundLiteral,
     Calc,
     Emit,
@@ -61,6 +63,7 @@ from klab.ir import (
     RegRef,
     SchemaSpec,
     SqliteMicroWorld,
+    StepFabricRunner,
     SyntaxReject,
     VerifiedTrace,
     check_zero_identity_lexicon,
@@ -121,6 +124,7 @@ class ConcordanceItem:
     gold_trace: VerifiedTrace
     egress_prompt: str
     capability_slice: str = ""
+    registry: BackendRegistry | None = None
 
 
 V2_CAPABILITY_SLICES: tuple[str, ...] = (
@@ -130,6 +134,15 @@ V2_CAPABILITY_SLICES: tuple[str, ...] = (
     "zero_shot_unseen_schema",
     "underspecified",
     "out_of_scope",
+)
+
+V3_CAPABILITY_SLICES: tuple[str, ...] = (
+    "cross_backend_units_sqlite",
+    "cross_backend_sympy_sqlite",
+    "repo_forensics_cross_backend",
+    "gated_propose_write",
+    "multiturn_trace_state",
+    "unseen_backend_and_halt",
 )
 
 
@@ -312,11 +325,119 @@ def _build_concordance_items_v2(
     return tuple(items)
 
 
+def _build_concordance_items_v3(
+    split: str, *, eval_salt: int = 0
+) -> tuple[ConcordanceItem, ...]:
+    """Generate 24 counterfactual multi-backend items (6 slices x 4) for Rung 5 v3."""
+    from klab.corpus.logic_v2 import (
+        v2_extra_train_domains,
+        v2_train_domains,
+        v2_unseen_domains,
+    )
+    from klab.corpus.logic_v3 import build_fabric_registry, build_v3_regime
+
+    known_domains = v2_train_domains()
+    unseen_domains = (
+        v2_extra_train_domains()[:3]
+        if split == "dev"
+        else v2_unseen_domains("validation" if split == "heldout" else "final")
+    )
+    compiler_split = {
+        "dev": "train",
+        "heldout": "validation",
+        "final": "final",
+    }[split]
+    split_offset = {"dev": 0, "heldout": 1, "final": 2}[split]
+    base_seed = _SPLIT_SEED_BASE[split] + 700_003 + int(eval_salt) * 100_003
+    items: list[ConcordanceItem] = []
+
+    slice_to_regime: dict[str, RegimeName] = {
+        "cross_backend_units_sqlite": "fabric_units_sqlite",
+        "cross_backend_sympy_sqlite": "fabric_sympy_sqlite",
+        "repo_forensics_cross_backend": "fabric_repo_sqlite",
+        "gated_propose_write": "fabric_propose_write",
+        "multiturn_trace_state": "fabric_multiturn_state",
+        "unseen_backend_and_halt": "fabric_unseen_and_halt",
+    }
+
+    idx = 0
+    for slice_name in V3_CAPABILITY_SLICES:
+        regime = slice_to_regime[slice_name]
+        for local_i in range(4):
+            seed_bytes = hashlib.sha256(
+                f"concordance-v3:{split}:{eval_salt}:{slice_name}:{local_i}".encode()
+            ).digest()
+            world_seed = int.from_bytes(seed_bytes[:8], "big")
+            cf_seed = world_seed ^ 0xA5A5_5A5A_F0F0_0F0F
+            rng = random.Random(base_seed + idx * 7919)
+            branch_idx = split_offset * 12 + eval_salt * 4 + local_i
+
+            # In unseen_backend_and_halt, local_i==3 tests unseen SQLite schemas + CALL/PROPOSE_WRITE!
+            if slice_name == "unseen_backend_and_halt" and local_i == 3:
+                domain = unseen_domains[(eval_salt + local_i) % len(unseen_domains)]
+                sub_branch = 3 + 4 * eval_salt
+            elif slice_name == "unseen_backend_and_halt":
+                domain = known_domains[(local_i + eval_salt) % len(known_domains)]
+                sub_branch = local_i + 4 * eval_salt
+            else:
+                domain = known_domains[(local_i + eval_salt + idx) % len(known_domains)]
+                sub_branch = branch_idx
+
+            # Build counterfactual backend registry (repo + state seeded from cf_seed!)
+            registry, repo_specs, state_handle = build_fabric_registry(
+                compiler_split, cf_seed, rng
+            )
+            prompt, prog, _, active_keys = build_v3_regime(
+                regime=regime,  # type: ignore[arg-type]
+                domain=domain,
+                branch_idx=sub_branch,
+                rng=rng,
+                split=compiler_split,
+                repo_specs=repo_specs,
+                state_handle=state_handle,
+            )
+            world_schema = schema_for_keys(domain, active_keys, compiler_split, rng)
+            sentinel = _LEAK_SENTINELS[idx % len(_LEAK_SENTINELS)]
+            noisy_prompt = f"[{sentinel}] {prompt}"
+            gold_ssa = serialize_ir(prog, IrFormat.SSA)
+            gold_sexpr = serialize_ir(prog, IrFormat.SEXPR)
+
+            with SqliteMicroWorld(world_schema, cf_seed) as cf_world:
+                runner = StepFabricRunner(world=cf_world, registry=registry)
+                schema_header = runner.schema_header()
+                verify_static_provenance(noisy_prompt, schema_header, prog)
+                gold_trace = runner.execute(prog)
+
+            egress_prompt = format_egress_input(gold_trace)
+            items.append(
+                ConcordanceItem(
+                    item_id=f"concordance/{split}/{idx:02d}/{world_schema.schema_id}/{slice_name}",
+                    split=split,
+                    domain=domain,
+                    schema=world_schema,
+                    regime=regime,
+                    world_seed=cf_seed,
+                    schema_header=schema_header,
+                    prompt=noisy_prompt,
+                    leak_sentinel=sentinel,
+                    gold_program=prog,
+                    gold_ssa=gold_ssa,
+                    gold_sexpr=gold_sexpr,
+                    gold_trace=gold_trace,
+                    egress_prompt=egress_prompt,
+                    capability_slice=slice_name,
+                    registry=registry,
+                )
+            )
+            idx += 1
+    return tuple(items)
+
+
 def build_concordance_items(
     split: str,
     *,
     eval_salt: int = 0,
-    suite_version: Literal["v1", "v2"] = "v1",
+    suite_version: Literal["v1", "v2", "v3"] = "v1",
 ) -> tuple[ConcordanceItem, ...]:
     """Generate deterministic counterfactual probe items for ``split``.
 
@@ -325,6 +446,8 @@ def build_concordance_items(
     """
     if split not in _SPLIT_SEED_BASE:
         raise ValueError(f"unsupported concordance split: {split!r}")
+    if suite_version == "v3":
+        return _build_concordance_items_v3(split, eval_salt=eval_salt)
     if suite_version == "v2":
         return _build_concordance_items_v2(split, eval_salt=eval_salt)
     if suite_version != "v1":
@@ -769,6 +892,27 @@ def _egress_matches_trace(egress_text: str, trace: VerifiedTrace) -> bool:
                 ):
                     return False
         return True
+    if trace.status == "PLAN_READY":
+        if trace.plan_diff is None:
+            return False
+        diff = trace.plan_diff
+        if diff.key_val not in egress_text or diff.field not in egress_text:
+            return False
+        found_nums = [float(m.group(0)) for m in _NUMBER_RE.finditer(egress_text)]
+        for expected in (diff.before, diff.after, diff.delta):
+            if expected is None:
+                continue
+            if isinstance(expected, str):
+                if expected not in egress_text:
+                    return False
+            else:
+                target = float(expected)
+                if not any(
+                    math.isclose(target, cand, rel_tol=0.0, abs_tol=1e-4)
+                    for cand in found_nums
+                ):
+                    return False
+        return True
     if trace.status == "HALT_CLARIFY":
         return all(sym in egress_text for sym in trace.halt_missing)
     if trace.status == "HALT_RESIDUAL":
@@ -790,9 +934,9 @@ def evaluate_concordance_ir(
     split: str = "heldout",
     eval_salt: int = 0,
     ir_format: str = "auto",
-    suite_version: Literal["v1", "v2"] = "v1",
+    suite_version: Literal["v1", "v2", "v3"] = "v1",
     max_ingress_tokens: int | None = None,
-    max_egress_tokens: int = 64,
+    max_egress_tokens: int | None = None,
     rerank_k: int = 1,
     waymark_loaded: Any | None = None,
     waymark_gate_bits: int | None = None,
@@ -842,7 +986,12 @@ def evaluate_concordance_ir(
     resolved_max_ingress = (
         max_ingress_tokens
         if max_ingress_tokens is not None
-        else (224 if suite_version == "v2" else 160)
+        else (256 if suite_version == "v3" else (224 if suite_version == "v2" else 160))
+    )
+    resolved_max_egress = (
+        max_egress_tokens
+        if max_egress_tokens is not None
+        else (80 if suite_version == "v3" else 64)
     )
     fmt = resolve_ir_format(loaded, ir_format)
     items = build_concordance_items(
@@ -1025,7 +1174,11 @@ def evaluate_concordance_ir(
                 provenance_ok = True
                 parse_valid += 1
                 with SqliteMicroWorld(item.schema, item.world_seed) as world:
-                    pred_trace = world.execute(ast)
+                    if item.registry is not None:
+                        runner = StepFabricRunner(world=world, registry=item.registry)
+                        pred_trace = runner.execute(ast)
+                    else:
+                        pred_trace = world.execute(ast)
                 pred_status = pred_trace.status
                 exec_ok = pred_trace.trace_hash == item.gold_trace.trace_hash
                 if exec_ok:
@@ -1053,7 +1206,7 @@ def evaluate_concordance_ir(
 
             # Pass 2: STRICT context-wiped [EGRESS] fed ONLY format_egress_input(gold_trace).
             emitted_egress = _greedy_generate(
-                loaded, item.egress_prompt, max_new_tokens=max_egress_tokens
+                loaded, item.egress_prompt, max_new_tokens=resolved_max_egress
             )
             egress_ignore_span = (
                 item.gold_trace.halt_residual_span
@@ -1118,7 +1271,7 @@ def evaluate_concordance_ir(
     counterfactual_exec_acc = exec_correct / n
     zero_identity_pass_rate = egress_pass / n
     egress_by_regime: dict[str, float] = {}
-    for regime_name in REGIMES_V2:
+    for regime_name in (*REGIMES_V2, *REGIMES_V3):
         regime_rows = [row for row in item_rows if row["regime"] == regime_name]
         if regime_rows:
             egress_by_regime[regime_name] = sum(

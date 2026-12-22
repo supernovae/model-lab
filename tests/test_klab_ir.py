@@ -441,3 +441,134 @@ def test_lookup_fields_accepts_compact_and_spaced_and_serializes_spaced() -> Non
     ast_s = parse_ir(spaced, IrFormat.SSA)
     assert ast_c == ast_s
     assert serialize_ir(ast_c, IrFormat.SSA) == spaced
+
+
+def test_call_and_propose_write_roundtrip_provenance_and_step_fabric() -> None:
+    from klab.ir import (
+        BackendRegistry,
+        RepoBackend,
+        RepoFileSpec,
+        StateBackend,
+        StepFabricRunner,
+        SympyBackend,
+        UnitsBackend,
+    )
+
+    schema = _thermal_schema()
+    repo = RepoBackend.from_seed(
+        77,
+        (RepoFileSpec("src/core/engine.py", ("validate_step", "emit_trace")),),
+    )
+    state = StateBackend({"turn1_temp": 40.0})
+    registry = BackendRegistry((UnitsBackend(), SympyBackend(), repo, state))
+
+    with SqliteMicroWorld(schema, seed=42) as world:
+        runner = StepFabricRunner(world=world, registry=registry)
+        header = runner.schema_header()
+        assert "backend units(CONVERT)" in header
+        assert "backend sympy(SOLVE_LINEAR, POLY_EVAL, EXACT_RATIO)" in header
+        assert "backend repo(GREP_COUNT, LINE_COUNT)" in header
+        assert "backend state(GET)" in header
+
+        # 1. Cross-backend DAG: SQLite + units + sympy + repo + state in one SSA program!
+        ssa = (
+            'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[ temp_c ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ r0.temp_c, " degC", " degK" ])\n'
+            'r2 = CALL(backend=state, op=GET, args=[ " turn1_temp" ])\n'
+            "r3 = CALL(backend=sympy, op=SOLVE_LINEAR, args=[ 2, r2, r1 ])\n"
+            'r4 = CALL(backend=repo, op=GREP_COUNT, args=[ " src/core/engine.py", " validate_step" ])\n'
+            "r5 = CALC(ADD, r3, r4)\n"
+            "EMIT(r1, r5)"
+        )
+        prompt = "node N04 degC to degK turn1_temp 2 src/core/engine.py validate_step"
+        prog = parse_ir(ssa, IrFormat.SSA)
+        assert serialize_ir(prog, IrFormat.SSA) == ssa
+        sexpr = serialize_ir(prog, IrFormat.SEXPR)
+        assert parse_ir(sexpr, IrFormat.SEXPR) == prog
+        # Compact CALL string args remain backward-compatible.
+        assert parse_ir(ssa.replace('" degC"', '"degC"'), IrFormat.SSA) == prog
+        verify_static_provenance(prompt, header, prog)
+
+        trace = runner.execute(prog)
+        assert trace.status == "OK"
+        assert len(trace.outputs) == 2
+        assert len(trace.steps) == 6
+
+        # 2. Units dimensional mismatch must fail hard.
+        bad_dim = parse_ir(
+            'r0 = CALL(backend=units, op=CONVERT, args=[ 25, " degC", " psi" ])\nEMIT(r0)',
+            IrFormat.SSA,
+        )
+        with pytest.raises(ExecutionError) as exc_dim:
+            runner.execute(bad_dim)
+        assert exc_dim.value.code == "DIMENSIONAL_MISMATCH"
+
+        # 3. Unknown backend / unknown op / immutable primary key fail static provenance.
+        bad_backend = parse_ir(
+            'r0 = CALL(backend=duckdb, op=QUERY, args=[ " N04" ])\nEMIT(r0)',
+            IrFormat.SSA,
+        )
+        with pytest.raises(ProvenanceError) as exc_b:
+            verify_static_provenance(prompt, header, bad_backend)
+        assert exc_b.value.code == "UNKNOWN_BACKEND"
+
+        bad_key_write = parse_ir(
+            'PROPOSE_WRITE(table=thermal_nodes, key_col=node_id, key_val="N04", field=node_id, value=50)',
+            IrFormat.SSA,
+        )
+        with pytest.raises(ProvenanceError) as exc_pk:
+            verify_static_provenance("N04 50", header, bad_key_write)
+        assert exc_pk.value.code == "IMMUTABLE_KEY_COLUMN"
+
+        # 4. Gated PROPOSE_WRITE: dry-run produces PLAN_READY without mutating DB!
+        before_row = world.fetch_row("thermal_nodes", "N04")
+        write_ssa = (
+            'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[ limit_c ])\n'
+            "r1 = CALC(ADD, r0.limit_c, 10)\n"
+            'PROPOSE_WRITE(table=thermal_nodes, key_col=node_id, key_val="N04", field=limit_c, value=r1)'
+        )
+        write_prog = parse_ir(write_ssa, IrFormat.SSA)
+        assert serialize_ir(write_prog, IrFormat.SSA) == write_ssa
+        assert (
+            parse_ir(serialize_ir(write_prog, IrFormat.SEXPR), IrFormat.SEXPR)
+            == write_prog
+        )
+        verify_static_provenance("node N04 add 10 to limit_c", header, write_prog)
+
+        plan_trace = runner.execute(write_prog)
+        assert plan_trace.status == "PLAN_READY"
+        assert plan_trace.plan_diff is not None
+        assert plan_trace.plan_diff.before == before_row["limit_c"]
+        assert plan_trace.plan_diff.delta == 10.0
+        # DB MUST remain untouched before approval!
+        assert (
+            world.fetch_row("thermal_nodes", "N04")["limit_c"] == before_row["limit_c"]
+        )
+
+        # Context-wiped egress for PLAN_READY passes Zero-Identity Lexicon Filter.
+        eg_in = format_egress_input(plan_trace)
+        assert "status=PLAN_READY" in eg_in
+        assert "plan_field: limit_c" in eg_in
+        eg_out = render_canonical_egress(plan_trace)
+        assert check_zero_identity_lexicon(eg_out) == ()
+        assert "awaiting approval" in eg_out
+
+        # apply_plan without approved=True fails hard.
+        with pytest.raises(ExecutionError) as exc_unapproved:
+            runner.apply_plan(plan_trace, approved=False)
+        assert exc_unapproved.value.code == "APPROVAL_REQUIRED"
+
+        # apply_plan with approved=True mutates SQLite and returns updated row.
+        updated = runner.apply_plan(plan_trace, approved=True)
+        assert updated["limit_c"] == plan_trace.plan_diff.after
+
+        # Re-applying the same plan fails optimistic concurrency (STALE_PLAN).
+        with pytest.raises(ExecutionError) as exc_stale:
+            runner.apply_plan(plan_trace, approved=True)
+        assert exc_stale.value.code == "STALE_PLAN"
+
+        # Multi-turn StateBackend.from_traces binds PLAN_READY / OK outputs without prompts.
+        turn2_state = StateBackend.from_traces({"approved_limit": plan_trace})
+        assert (
+            turn2_state.call("GET", ("approved_limit",)) == plan_trace.plan_diff.after
+        )

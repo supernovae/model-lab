@@ -62,6 +62,17 @@ def format_egress_input(trace: VerifiedTrace) -> str:
     if trace.status == "OK":
         emitted = "; ".join(f"{name} = {_fmt(val)}" for name, val in trace.outputs)
         lines.append(f"emit: {emitted}")
+    elif trace.status == "PLAN_READY":
+        if trace.plan_diff is None:
+            raise ValueError("PLAN_READY trace requires plan_diff")
+        diff = trace.plan_diff
+        lines.append(f"plan_table: {diff.table}")
+        lines.append(f"plan_key: {diff.key_val}")
+        lines.append(f"plan_field: {diff.field}")
+        lines.append(f"plan_before: {_fmt(diff.before)}")
+        lines.append(f"plan_after: {_fmt(diff.after)}")
+        if diff.delta is not None:
+            lines.append(f"plan_delta: {_fmt(diff.delta)}")
     elif trace.status == "HALT_CLARIFY":
         lines.append("<|halt_clarify|>")
         lines.append(f"missing: {', '.join(trace.halt_missing)}")
@@ -122,6 +133,16 @@ def render_canonical_egress(trace: VerifiedTrace) -> str:
     if trace.status == "OK":
         parts = [f"{name} = {_fmt(val)}" for name, val in trace.outputs]
         text = f"Result ({trace.schema_id}): " + "; ".join(parts) + "."
+    elif trace.status == "PLAN_READY":
+        if trace.plan_diff is None:
+            raise ValueError("PLAN_READY trace requires plan_diff")
+        diff = trace.plan_diff
+        delta_part = f" (delta {_fmt(diff.delta)})" if diff.delta is not None else ""
+        text = (
+            f"Plan ready ({diff.table}): set {diff.key_val} {diff.field} "
+            f"from {_fmt(diff.before)} to {_fmt(diff.after)}{delta_part}; "
+            f"awaiting approval."
+        )
     elif trace.status == "HALT_CLARIFY":
         missing = ", ".join(trace.halt_missing)
         ops = ", ".join(trace.halt_candidate_ops)

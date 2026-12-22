@@ -10,6 +10,7 @@ from klab.ir.ast import (
     VALID_CALC_FUNCS,
     BoundLiteral,
     Calc,
+    Call,
     ColumnRef,
     Emit,
     HaltClarify,
@@ -19,6 +20,7 @@ from klab.ir.ast import (
     Lookup,
     Op,
     OutOfScope,
+    ProposeWrite,
     RegRef,
     Slot,
     SyntaxReject,
@@ -42,6 +44,24 @@ def _serialize_slot_ssa(slot: Slot) -> str:
             return f"?{sym}({format_string(reason)})"
 
 
+def _serialize_call_arg_ssa(slot: Slot) -> str:
+    if isinstance(slot, BoundLiteral) and isinstance(slot.value, str):
+        return format_string(" " + slot.value.strip())
+    return _serialize_slot_ssa(slot)
+
+
+def _serialize_call_arg_sexpr(slot: Slot) -> str:
+    if isinstance(slot, BoundLiteral) and isinstance(slot.value, str):
+        return format_string(" " + slot.value.strip())
+    return _serialize_slot_sexpr(slot)
+
+
+def _normalize_call_arg(slot: Slot) -> Slot:
+    if isinstance(slot, BoundLiteral) and isinstance(slot.value, str):
+        return BoundLiteral(slot.value.strip())
+    return slot
+
+
 def _serialize_op_ssa(op: Op) -> str:
     match op:
         case Lookup(
@@ -56,6 +76,20 @@ def _serialize_op_ssa(op: Op) -> str:
             return (
                 f"{dst.name} = CALC({func}, "
                 f"{_serialize_slot_ssa(lhs)}, {_serialize_slot_ssa(rhs)})"
+            )
+        case Call(dst=dst, backend=backend, op=backend_op, args=args):
+            rendered_args = ", ".join(_serialize_call_arg_ssa(arg) for arg in args)
+            return (
+                f"{dst.name} = CALL(backend={backend}, op={backend_op}, "
+                f"args=[ {rendered_args} ])"
+            )
+        case ProposeWrite(
+            table=table, key_col=key_col, key_val=key_val, field=field, value=value
+        ):
+            return (
+                f"PROPOSE_WRITE(table={table}, key_col={key_col}, "
+                f"key_val={_serialize_slot_ssa(key_val)}, field={field}, "
+                f"value={_serialize_slot_ssa(value)})"
             )
         case HaltClarify(missing=missing, candidate_ops=candidate_ops):
             return (
@@ -96,6 +130,17 @@ def _serialize_op_sexpr(op: Op) -> str:
             return (
                 f"(calc {dst.name} {func} "
                 f"{_serialize_slot_sexpr(lhs)} {_serialize_slot_sexpr(rhs)})"
+            )
+        case Call(dst=dst, backend=backend, op=backend_op, args=args):
+            rendered_args = " ".join(_serialize_call_arg_sexpr(arg) for arg in args)
+            return f"(call {dst.name} {backend} {backend_op} ({rendered_args}))"
+        case ProposeWrite(
+            table=table, key_col=key_col, key_val=key_val, field=field, value=value
+        ):
+            return (
+                f"(propose-write {table} {key_col} "
+                f"{_serialize_slot_sexpr(key_val)} {field} "
+                f"{_serialize_slot_sexpr(value)})"
             )
         case HaltClarify(missing=missing, candidate_ops=candidate_ops):
             return (
@@ -293,6 +338,18 @@ def _parse_ident_list_ssa(cur: _Cursor) -> tuple[str, ...]:
     return tuple(items)
 
 
+def _parse_slot_list_ssa(cur: _Cursor) -> tuple[Slot, ...]:
+    cur.expect("[")
+    items: list[Slot] = []
+    if cur.peek().kind != "]":
+        items.append(_normalize_call_arg(_parse_slot_ssa(cur)))
+        while cur.peek().kind == ",":
+            cur.next()
+            items.append(_normalize_call_arg(_parse_slot_ssa(cur)))
+    cur.expect("]")
+    return tuple(items)
+
+
 def _parse_ssa(text: str) -> IrProgram:
     if not isinstance(text, str) or not text.strip():
         raise SyntaxReject("empty SSA IR input")
@@ -346,6 +403,39 @@ def _parse_ssa(text: str) -> IrProgram:
             cur.expect(")")
             cur.expect("EOF")
             ops.append(Emit(fields=tuple(refs)))
+        elif head.text == "PROPOSE_WRITE":
+            cur.next()
+            cur.expect("(")
+            cur.expect("IDENT", "table")
+            cur.expect("=")
+            table = cur.expect("IDENT").text
+            cur.expect(",")
+            cur.expect("IDENT", "key_col")
+            cur.expect("=")
+            key_col = cur.expect("IDENT").text
+            cur.expect(",")
+            cur.expect("IDENT", "key_val")
+            cur.expect("=")
+            key_val = _parse_slot_ssa(cur)
+            cur.expect(",")
+            cur.expect("IDENT", "field")
+            cur.expect("=")
+            field = cur.expect("IDENT").text
+            cur.expect(",")
+            cur.expect("IDENT", "value")
+            cur.expect("=")
+            value = _parse_slot_ssa(cur)
+            cur.expect(")")
+            cur.expect("EOF")
+            ops.append(
+                ProposeWrite(
+                    table=table,
+                    key_col=key_col,
+                    key_val=key_val,
+                    field=field,
+                    value=value,
+                )
+            )
         else:
             dst = RegRef(name=cur.expect("IDENT").text)
             cur.expect("=")
@@ -390,6 +480,22 @@ def _parse_ssa(text: str) -> IrProgram:
                 cur.expect(")")
                 cur.expect("EOF")
                 ops.append(Calc(dst=dst, func=func_tok.text, lhs=lhs, rhs=rhs))  # type: ignore[arg-type]
+            elif op_tok.text == "CALL":
+                cur.expect("(")
+                cur.expect("IDENT", "backend")
+                cur.expect("=")
+                backend = cur.expect("IDENT").text
+                cur.expect(",")
+                cur.expect("IDENT", "op")
+                cur.expect("=")
+                backend_op = cur.expect("IDENT").text
+                cur.expect(",")
+                cur.expect("IDENT", "args")
+                cur.expect("=")
+                args = _parse_slot_list_ssa(cur)
+                cur.expect(")")
+                cur.expect("EOF")
+                ops.append(Call(dst=dst, backend=backend, op=backend_op, args=args))
             else:
                 raise SyntaxReject(f"unsupported SSA op {op_tok.text!r}")
     return IrProgram(ops=tuple(ops))
@@ -459,6 +565,27 @@ def _parse_op_sexpr(cur: _Cursor) -> Op:
         rhs = _parse_slot_sexpr(cur)
         cur.expect(")")
         return Calc(dst=dst, func=func_tok.text, lhs=lhs, rhs=rhs)  # type: ignore[arg-type]
+    if head.text == "call":
+        dst = RegRef(name=cur.expect("IDENT").text)
+        backend = cur.expect("IDENT").text
+        backend_op = cur.expect("IDENT").text
+        cur.expect("(")
+        args: list[Slot] = []
+        while cur.peek().kind != ")":
+            args.append(_normalize_call_arg(_parse_slot_sexpr(cur)))
+        cur.expect(")")
+        cur.expect(")")
+        return Call(dst=dst, backend=backend, op=backend_op, args=tuple(args))
+    if head.text == "propose-write":
+        table = cur.expect("IDENT").text
+        key_col = cur.expect("IDENT").text
+        key_val = _parse_slot_sexpr(cur)
+        field = cur.expect("IDENT").text
+        value = _parse_slot_sexpr(cur)
+        cur.expect(")")
+        return ProposeWrite(
+            table=table, key_col=key_col, key_val=key_val, field=field, value=value
+        )
     if head.text == "halt-clarify":
         cur.expect("(")
         cur.expect("IDENT", "missing")

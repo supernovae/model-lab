@@ -997,3 +997,78 @@ def test_concordance_v2_slices_unseen_schemas_and_oracle(monkeypatch) -> None:
             lookup_ops = [op for op in it.gold_program.ops if isinstance(op, Lookup)]
             if calc_ops and calc_ops[0].func == "MUL":
                 assert len(lookup_ops[0].fields) == 1
+
+
+def test_concordance_v3_step_fabric_slices_and_counterfactual_reseed(
+    monkeypatch,
+) -> None:
+    from klab.ir import render_canonical_egress
+    from klab.probes.concordance import V3_CAPABILITY_SLICES
+
+    dev = build_concordance_items("dev", eval_salt=0, suite_version="v3")
+    heldout = build_concordance_items("heldout", eval_salt=0, suite_version="v3")
+    heldout_s1 = build_concordance_items("heldout", eval_salt=1, suite_version="v3")
+    final = build_concordance_items("final", eval_salt=0, suite_version="v3")
+
+    for items in (dev, heldout, heldout_s1, final):
+        assert len(items) == 24
+        assert {it.capability_slice for it in items} == set(V3_CAPABILITY_SLICES)
+        assert all(it.registry is not None for it in items)
+
+    # Different salts mutate counterfactual SQLite/repo/state traces.
+    assert [it.gold_trace.trace_hash for it in heldout] != [
+        it.gold_trace.trace_hash for it in heldout_s1
+    ]
+
+    # Unseen schemas in heldout vs final stay strictly disjoint.
+    heldout_unseen_tables = {
+        it.domain.table.name
+        for it in heldout
+        if it.capability_slice == "unseen_backend_and_halt"
+        and it.gold_trace.status in {"OK", "PLAN_READY"}
+    }
+    final_unseen_tables = {
+        it.domain.table.name
+        for it in final
+        if it.capability_slice == "unseen_backend_and_halt"
+        and it.gold_trace.status in {"OK", "PLAN_READY"}
+    }
+    assert heldout_unseen_tables and final_unseen_tables
+    assert heldout_unseen_tables.isdisjoint(final_unseen_tables)
+
+    # Perfect oracle scores 1.0 across all 6 multi-backend slices including PLAN_READY.
+    gold_by_ingress = {
+        f"<|schema|>\n{it.schema_header}\n<|ingress|>\n{it.prompt}\n<|ir|>\n": it.gold_ssa
+        for it in heldout
+    }
+    gold_by_egress = {
+        it.egress_prompt: render_canonical_egress(it.gold_trace) for it in heldout
+    }
+
+    def perfect_oracle(_loaded, prompt: str, *, max_new_tokens: int, **_kw) -> str:
+        del max_new_tokens
+        if prompt in gold_by_ingress:
+            return gold_by_ingress[prompt]
+        return gold_by_egress[prompt]
+
+    monkeypatch.setattr("klab.probes.concordance._generate_candidate", perfect_oracle)
+    fake_loaded = SimpleNamespace(
+        config=SimpleNamespace(
+            name="darkmatter-rung5-40m-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+        )
+    )
+    res = evaluate_concordance_ir(
+        fake_loaded, split="heldout", eval_salt=0, ir_format="ssa", suite_version="v3"
+    )
+    assert res["suite_version"] == "v3"
+    assert res["n"] == 24
+    assert res["parse_valid_rate"] == 1.0
+    assert res["counterfactual_exec_acc"] == 1.0
+    assert res["abstain_f1"] == 1.0
+    assert res["zero_identity_pass_rate"] == 1.0
+    assert set(res["by_slice"]) == set(V3_CAPABILITY_SLICES)
+    for sdata in res["by_slice"].values():
+        assert sdata["n"] == 4
+        assert sdata["counterfactual_exec_acc"] == 1.0
+        assert sdata["zero_identity_pass_rate"] == 1.0

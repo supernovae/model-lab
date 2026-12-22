@@ -521,3 +521,53 @@ def test_v2_procedural_residual_spans_oov_key_prefixes_and_minimal_mul_fields(
     )
     assert manifest["parse_errors"] == 0
     assert manifest["lexicon_violations"] == 0
+
+
+def test_v3_step_fabric_corpus_parity_disjointness_and_waymark_4bit(
+    tmp_path: Path,
+) -> None:
+    from klab.corpus.logic_v2 import v2_unseen_domains
+    from klab.corpus.logic_v3 import REGIMES_V3
+
+    out_dir = tmp_path / "logic-v3"
+    manifest = compile_logic_corpus(
+        out_dir,
+        skeletons=180,
+        seed=42,
+        oov_byte_symbol_fraction=0.15,
+        waymark_gate_bits=4,
+        corpus_version="v3",
+    )
+    assert manifest["corpus_version"] == "v3"
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    assert set(manifest["regime_counts"]) == set(REGIMES_V3)
+
+    train_text = (out_dir / "corpus_ssa.train.jsonl").read_text(encoding="utf-8")
+    assert "backend units(CONVERT)" in train_text
+    assert "backend sympy(SOLVE_LINEAR, POLY_EVAL, EXACT_RATIO)" in train_text
+    assert "backend repo(GREP_COUNT, LINE_COUNT)" in train_text
+    assert "backend state(GET)" in train_text
+    assert "PROPOSE_WRITE(" in train_text
+    assert "status=PLAN_READY" in train_text
+
+    # Unseen val/final SQLite tables, repo paths, and state handles must never leak into train.
+    for dom in (*v2_unseen_domains("validation"), *v2_unseen_domains("final")):
+        assert dom.table.name not in train_text
+    for leaked in (
+        "src/audit/guard.py",
+        "src/vault/crypt.py",
+        "prev_delta_v",
+        "t1_sealed_val",
+    ):
+        assert leaked not in train_text
+
+    # Waymark 4-bit records cover 16-dim targets cleanly.
+    wm_lines = (
+        (out_dir / "waymark_gate.validation.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    assert len(wm_lines) >= 20
+    first_wm = json.loads(wm_lines[0])
+    assert len(first_wm["decision_target"]) == 16

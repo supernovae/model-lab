@@ -310,6 +310,41 @@ fn parse_ident_list_ssa(cur: &mut Cursor) -> Result<Vec<String>, SyntaxReject> {
     Ok(items)
 }
 
+fn parse_slot_list_ssa(cur: &mut Cursor) -> Result<Vec<Slot>, SyntaxReject> {
+    cur.expect(TokKind::LBracket, None)?;
+    let mut items = Vec::new();
+    if cur.peek(0).kind != TokKind::RBracket {
+        items.push(normalize_call_arg(parse_slot_ssa(cur)?));
+        while cur.peek(0).kind == TokKind::Comma {
+            cur.next();
+            items.push(normalize_call_arg(parse_slot_ssa(cur)?));
+        }
+    }
+    cur.expect(TokKind::RBracket, None)?;
+    Ok(items)
+}
+
+fn normalize_call_arg(slot: Slot) -> Slot {
+    match slot {
+        Slot::BoundLiteral(Literal::Str(s)) => Slot::BoundLiteral(Literal::Str(s.trim().to_string())),
+        other => other,
+    }
+}
+
+fn serialize_call_arg_ssa(slot: &Slot) -> Result<String, SyntaxReject> {
+    match slot {
+        Slot::BoundLiteral(Literal::Str(s)) => Ok(escape_string(&format!(" {}", s.trim()))),
+        other => serialize_slot_ssa(other),
+    }
+}
+
+fn serialize_call_arg_sexpr(slot: &Slot) -> Result<String, SyntaxReject> {
+    match slot {
+        Slot::BoundLiteral(Literal::Str(s)) => Ok(escape_string(&format!(" {}", s.trim()))),
+        other => serialize_slot_sexpr(other),
+    }
+}
+
 fn parse_ssa(text: &str) -> Result<IrProgram, SyntaxReject> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -377,6 +412,38 @@ fn parse_ssa(text: &str) -> Result<IrProgram, SyntaxReject> {
                 cur.expect(TokKind::Eof, None)?;
                 ops.push(Op::Emit { fields });
             }
+            "PROPOSE_WRITE" => {
+                cur.next();
+                cur.expect(TokKind::LParen, None)?;
+                cur.expect(TokKind::Ident, Some("table"))?;
+                cur.expect(TokKind::Eq, None)?;
+                let table = cur.expect(TokKind::Ident, None)?.text;
+                cur.expect(TokKind::Comma, None)?;
+                cur.expect(TokKind::Ident, Some("key_col"))?;
+                cur.expect(TokKind::Eq, None)?;
+                let key_col = cur.expect(TokKind::Ident, None)?.text;
+                cur.expect(TokKind::Comma, None)?;
+                cur.expect(TokKind::Ident, Some("key_val"))?;
+                cur.expect(TokKind::Eq, None)?;
+                let key_val = parse_slot_ssa(&mut cur)?;
+                cur.expect(TokKind::Comma, None)?;
+                cur.expect(TokKind::Ident, Some("field"))?;
+                cur.expect(TokKind::Eq, None)?;
+                let field = cur.expect(TokKind::Ident, None)?.text;
+                cur.expect(TokKind::Comma, None)?;
+                cur.expect(TokKind::Ident, Some("value"))?;
+                cur.expect(TokKind::Eq, None)?;
+                let value = parse_slot_ssa(&mut cur)?;
+                cur.expect(TokKind::RParen, None)?;
+                cur.expect(TokKind::Eof, None)?;
+                ops.push(Op::ProposeWrite {
+                    table,
+                    key_col,
+                    key_val,
+                    field,
+                    value,
+                });
+            }
             _ => {
                 let dst = RegRef {
                     name: cur.expect(TokKind::Ident, None)?.text,
@@ -422,6 +489,23 @@ fn parse_ssa(text: &str) -> Result<IrProgram, SyntaxReject> {
                         cur.expect(TokKind::RParen, None)?;
                         cur.expect(TokKind::Eof, None)?;
                         ops.push(Op::Calc { dst, func, lhs, rhs });
+                    }
+                    "CALL" => {
+                        cur.expect(TokKind::LParen, None)?;
+                        cur.expect(TokKind::Ident, Some("backend"))?;
+                        cur.expect(TokKind::Eq, None)?;
+                        let backend = cur.expect(TokKind::Ident, None)?.text;
+                        cur.expect(TokKind::Comma, None)?;
+                        cur.expect(TokKind::Ident, Some("op"))?;
+                        cur.expect(TokKind::Eq, None)?;
+                        let op = cur.expect(TokKind::Ident, None)?.text;
+                        cur.expect(TokKind::Comma, None)?;
+                        cur.expect(TokKind::Ident, Some("args"))?;
+                        cur.expect(TokKind::Eq, None)?;
+                        let args = parse_slot_list_ssa(&mut cur)?;
+                        cur.expect(TokKind::RParen, None)?;
+                        cur.expect(TokKind::Eof, None)?;
+                        ops.push(Op::Call { dst, backend, op, args });
                     }
                     other => {
                         return Err(SyntaxReject::new(
@@ -515,6 +599,37 @@ fn parse_op_sexpr(cur: &mut Cursor) -> Result<Op, SyntaxReject> {
             let rhs = parse_slot_sexpr(cur)?;
             cur.expect(TokKind::RParen, None)?;
             Ok(Op::Calc { dst, func, lhs, rhs })
+        }
+        "call" => {
+            let dst = RegRef {
+                name: cur.expect(TokKind::Ident, None)?.text,
+                field: None,
+            };
+            let backend = cur.expect(TokKind::Ident, None)?.text;
+            let op = cur.expect(TokKind::Ident, None)?.text;
+            cur.expect(TokKind::LParen, None)?;
+            let mut args = Vec::new();
+            while cur.peek(0).kind != TokKind::RParen {
+                args.push(normalize_call_arg(parse_slot_sexpr(cur)?));
+            }
+            cur.expect(TokKind::RParen, None)?;
+            cur.expect(TokKind::RParen, None)?;
+            Ok(Op::Call { dst, backend, op, args })
+        }
+        "propose-write" => {
+            let table = cur.expect(TokKind::Ident, None)?.text;
+            let key_col = cur.expect(TokKind::Ident, None)?.text;
+            let key_val = parse_slot_sexpr(cur)?;
+            let field = cur.expect(TokKind::Ident, None)?.text;
+            let value = parse_slot_sexpr(cur)?;
+            cur.expect(TokKind::RParen, None)?;
+            Ok(Op::ProposeWrite {
+                table,
+                key_col,
+                key_val,
+                field,
+                value,
+            })
         }
         "halt-clarify" => {
             cur.expect(TokKind::LParen, None)?;
@@ -628,6 +743,25 @@ pub fn serialize_ir(program: &IrProgram, fmt: IrFormat) -> Result<String, Syntax
                         serialize_slot_ssa(lhs)?,
                         serialize_slot_ssa(rhs)?
                     ),
+                    Op::Call { dst, backend, op, args } => {
+                        let rendered_args: Result<Vec<String>, SyntaxReject> =
+                            args.iter().map(serialize_call_arg_ssa).collect();
+                        format!(
+                            "{} = CALL(backend={}, op={}, args=[ {} ])",
+                            dst.name,
+                            backend,
+                            op,
+                            rendered_args?.join(", ")
+                        )
+                    }
+                    Op::ProposeWrite { table, key_col, key_val, field, value } => format!(
+                        "PROPOSE_WRITE(table={}, key_col={}, key_val={}, field={}, value={})",
+                        table,
+                        key_col,
+                        serialize_slot_ssa(key_val)?,
+                        field,
+                        serialize_slot_ssa(value)?
+                    ),
                     Op::HaltClarify { missing, candidate_ops } => format!(
                         "HALT_CLARIFY(missing=[ {} ], candidate_ops=[{}])",
                         missing.join(", "),
@@ -667,6 +801,25 @@ pub fn serialize_ir(program: &IrProgram, fmt: IrFormat) -> Result<String, Syntax
                         func.as_str(),
                         serialize_slot_sexpr(lhs)?,
                         serialize_slot_sexpr(rhs)?
+                    ),
+                    Op::Call { dst, backend, op, args } => {
+                        let rendered_args: Result<Vec<String>, SyntaxReject> =
+                            args.iter().map(serialize_call_arg_sexpr).collect();
+                        format!(
+                            "  (call {} {} {} ({}))",
+                            dst.name,
+                            backend,
+                            op,
+                            rendered_args?.join(" ")
+                        )
+                    }
+                    Op::ProposeWrite { table, key_col, key_val, field, value } => format!(
+                        "  (propose-write {} {} {} {} {})",
+                        table,
+                        key_col,
+                        serialize_slot_sexpr(key_val)?,
+                        field,
+                        serialize_slot_sexpr(value)?
                     ),
                     Op::HaltClarify { missing, candidate_ops } => format!(
                         "  (halt-clarify (missing {}) (candidate-ops {}))",

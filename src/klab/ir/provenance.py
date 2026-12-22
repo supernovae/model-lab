@@ -14,6 +14,7 @@ import re
 from klab.ir.ast import (
     BoundLiteral,
     Calc,
+    Call,
     ColumnRef,
     Emit,
     HaltClarify,
@@ -21,23 +22,45 @@ from klab.ir.ast import (
     IrProgram,
     Lookup,
     OutOfScope,
+    ProposeWrite,
     ProvenanceError,
     Slot,
     UnboundVar,
 )
 
 _SCHEMA_LINE_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)\s*$")
+_BACKEND_LINE_RE = re.compile(
+    r"^\s*backend\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)\s*$"
+)
 _NUMERIC_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])([+-]?(?:[0-9]+\.[0-9]+|[0-9]+))(?![A-Za-z0-9_])"
 )
 
 
-def _parse_schema_columns_ordered(schema_header: str) -> dict[str, tuple[str, ...]]:
-    """Parse ``table(col1:TYPE, col2:TYPE, ...)`` preserving column order."""
+def parse_schema_capabilities(
+    schema_header: str,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, frozenset[str]]]:
+    """Parse table lines and ``backend name(OP1, OP2)`` capability declarations."""
     tables: dict[str, tuple[str, ...]] = {}
+    backends_mut: dict[str, set[str]] = {}
     for raw_line in schema_header.replace(";", "\n").splitlines():
         line = raw_line.strip()
         if not line:
+            continue
+        backend_match = _BACKEND_LINE_RE.match(line)
+        if backend_match is not None:
+            backend_name = backend_match.group(1)
+            ops = {
+                part.strip()
+                for part in backend_match.group(2).split(",")
+                if part.strip()
+            }
+            if not ops:
+                raise ProvenanceError(
+                    f"backend {backend_name!r} declares no ops",
+                    code="INVALID_SCHEMA_HEADER",
+                )
+            backends_mut.setdefault(backend_name, set()).update(ops)
             continue
         match = _SCHEMA_LINE_RE.match(line)
         if match is None:
@@ -66,17 +89,15 @@ def _parse_schema_columns_ordered(schema_header: str) -> dict[str, tuple[str, ..
                 code="INVALID_SCHEMA_HEADER",
             )
         tables[table_name] = tuple(cols)
-    if not tables:
+    if not tables and not backends_mut:
         raise ProvenanceError("empty schema header", code="INVALID_SCHEMA_HEADER")
-    return tables
+    return tables, {name: frozenset(ops) for name, ops in backends_mut.items()}
 
 
 def parse_schema_header(schema_header: str) -> dict[str, frozenset[str]]:
     """Parse ``table(col1:TYPE, col2:TYPE, ...)`` lines into ``{table: {cols}}``."""
-    return {
-        table: frozenset(cols)
-        for table, cols in _parse_schema_columns_ordered(schema_header).items()
-    }
+    tables, _ = parse_schema_capabilities(schema_header)
+    return {table: frozenset(cols) for table, cols in tables.items()}
 
 
 def _contains_identifier(text: str, sym: str) -> bool:
@@ -154,7 +175,7 @@ def _check_slot(
 
 def verify_static_provenance(prompt: str, schema_header: str, ast: IrProgram) -> None:
     """Verify every literal and schema reference in ``ast`` against ``prompt`` + ``schema_header``."""
-    ordered_tables = _parse_schema_columns_ordered(schema_header)
+    ordered_tables, backends = parse_schema_capabilities(schema_header)
     schema_tables = {table: frozenset(cols) for table, cols in ordered_tables.items()}
     key_cols = {cols[0] for cols in ordered_tables.values()}
     non_key_cols = {
@@ -162,7 +183,7 @@ def verify_static_provenance(prompt: str, schema_header: str, ast: IrProgram) ->
     } - key_cols
     haystack = f"{schema_header}\n{prompt}"
     haystack_numbers = _extract_numeric_literals(haystack)
-    terminates_with_emit = isinstance(ast.ops[-1], Emit)
+    terminates_with_exec = isinstance(ast.ops[-1], (Emit, ProposeWrite))
 
     for op in ast.ops:
         match op:
@@ -189,7 +210,7 @@ def verify_static_provenance(prompt: str, schema_header: str, ast: IrProgram) ->
                     schema_tables=schema_tables,
                     haystack=haystack,
                     haystack_numbers=haystack_numbers,
-                    terminates_with_emit=terminates_with_emit,
+                    terminates_with_emit=terminates_with_exec,
                 )
             case Calc(lhs=lhs, rhs=rhs):
                 _check_slot(
@@ -197,14 +218,72 @@ def verify_static_provenance(prompt: str, schema_header: str, ast: IrProgram) ->
                     schema_tables=schema_tables,
                     haystack=haystack,
                     haystack_numbers=haystack_numbers,
-                    terminates_with_emit=terminates_with_emit,
+                    terminates_with_emit=terminates_with_exec,
                 )
                 _check_slot(
                     rhs,
                     schema_tables=schema_tables,
                     haystack=haystack,
                     haystack_numbers=haystack_numbers,
-                    terminates_with_emit=terminates_with_emit,
+                    terminates_with_emit=terminates_with_exec,
+                )
+            case Call(backend=backend, op=backend_op, args=args):
+                if backend not in backends:
+                    raise ProvenanceError(
+                        f"unknown backend {backend!r} in CALL",
+                        code="UNKNOWN_BACKEND",
+                    )
+                if backend_op not in backends[backend]:
+                    raise ProvenanceError(
+                        f"unknown op {backend_op!r} on backend {backend!r}",
+                        code="UNKNOWN_BACKEND_OP",
+                    )
+                for arg in args:
+                    _check_slot(
+                        arg,
+                        schema_tables=schema_tables,
+                        haystack=haystack,
+                        haystack_numbers=haystack_numbers,
+                        terminates_with_emit=terminates_with_exec,
+                    )
+            case ProposeWrite(
+                table=table, key_col=key_col, key_val=key_val, field=field, value=value
+            ):
+                if table not in schema_tables:
+                    raise ProvenanceError(
+                        f"unknown table {table!r} in PROPOSE_WRITE",
+                        code="UNKNOWN_TABLE",
+                    )
+                cols = schema_tables[table]
+                if key_col not in cols:
+                    raise ProvenanceError(
+                        f"unknown key column {key_col!r} on table {table!r}",
+                        code="UNKNOWN_COLUMN",
+                    )
+                if field not in cols:
+                    raise ProvenanceError(
+                        f"unknown target field {field!r} on table {table!r}",
+                        code="UNKNOWN_COLUMN",
+                    )
+                primary_key = ordered_tables[table][0]
+                if field == key_col or field == primary_key:
+                    raise ProvenanceError(
+                        f"PROPOSE_WRITE cannot mutate key column {field!r} on table {table!r}",
+                        code="IMMUTABLE_KEY_COLUMN",
+                    )
+                _check_slot(
+                    key_val,
+                    schema_tables=schema_tables,
+                    haystack=haystack,
+                    haystack_numbers=haystack_numbers,
+                    terminates_with_emit=terminates_with_exec,
+                )
+                _check_slot(
+                    value,
+                    schema_tables=schema_tables,
+                    haystack=haystack,
+                    haystack_numbers=haystack_numbers,
+                    terminates_with_emit=terminates_with_exec,
                 )
             case HaltClarify(missing=missing):
                 for sym in missing:

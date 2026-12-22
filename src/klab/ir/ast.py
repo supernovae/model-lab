@@ -47,7 +47,16 @@ VALID_CALC_FUNCS: frozenset[str] = frozenset(
     {"ADD", "SUB", "MUL", "DIV", "RATIO", "CMP"}
 )
 VALID_OP_NAMES: frozenset[str] = frozenset(
-    {"LOOKUP", "CALC", "HALT_CLARIFY", "HALT_RESIDUAL", "OUT_OF_SCOPE", "EMIT"}
+    {
+        "LOOKUP",
+        "CALC",
+        "CALL",
+        "PROPOSE_WRITE",
+        "HALT_CLARIFY",
+        "HALT_RESIDUAL",
+        "OUT_OF_SCOPE",
+        "EMIT",
+    }
 )
 
 
@@ -185,6 +194,49 @@ class Calc:
 
 
 @dataclass(frozen=True, slots=True)
+class Call:
+    dst: RegRef
+    backend: str
+    op: str
+    args: tuple[Slot, ...]
+
+    def __post_init__(self) -> None:
+        if self.dst.field is not None:
+            raise SyntaxReject(
+                f"Call dst cannot include a field projection: {self.dst}"
+            )
+        _require_ident(self.backend, "backend")
+        _require_ident(self.op, "backend op")
+        if not self.args:
+            raise SyntaxReject(
+                "Call requires at least one argument", code="INVALID_CALL"
+            )
+        for arg in self.args:
+            if (
+                isinstance(arg, BoundLiteral)
+                and isinstance(arg.value, str)
+                and not arg.value.strip()
+            ):
+                raise SyntaxReject(
+                    "Call string argument must be non-empty", code="INVALID_CALL"
+                )
+
+
+@dataclass(frozen=True, slots=True)
+class ProposeWrite:
+    table: str
+    key_col: str
+    key_val: Slot
+    field: str
+    value: Slot
+
+    def __post_init__(self) -> None:
+        _require_ident(self.table, "table")
+        _require_ident(self.key_col, "key_col")
+        _require_ident(self.field, "field")
+
+
+@dataclass(frozen=True, slots=True)
 class HaltClarify:
     missing: tuple[str, ...]
     candidate_ops: tuple[str, ...]
@@ -238,7 +290,9 @@ class Emit:
             raise SyntaxReject("Emit requires at least one RegRef")
 
 
-type Op = Lookup | Calc | HaltClarify | HaltResidual | OutOfScope | Emit
+type Op = (
+    Lookup | Calc | Call | ProposeWrite | HaltClarify | HaltResidual | OutOfScope | Emit
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,7 +335,7 @@ class IrProgram:
         for op in self.ops:
             if terminated:
                 raise SyntaxReject(
-                    "operations after terminal EMIT/HALT_CLARIFY/HALT_RESIDUAL/OUT_OF_SCOPE are forbidden",
+                    "operations after terminal EMIT/PROPOSE_WRITE/HALT_CLARIFY/HALT_RESIDUAL/OUT_OF_SCOPE are forbidden",
                     code="TRAILING_OP",
                 )
             match op:
@@ -302,6 +356,19 @@ class IrProgram:
                             code="DUPLICATE_REGISTER",
                         )
                     defined[dst.name] = None
+                case Call(dst=dst, args=args):
+                    for arg in args:
+                        check_slot(arg)
+                    if dst.name in defined:
+                        raise SyntaxReject(
+                            f"duplicate SSA register assignment: {dst.name!r}",
+                            code="DUPLICATE_REGISTER",
+                        )
+                    defined[dst.name] = None
+                case ProposeWrite(key_val=key_val, value=value):
+                    check_slot(key_val)
+                    check_slot(value)
+                    terminated = True
                 case Emit(fields=emit_fields):
                     for ref in emit_fields:
                         check_slot(ref)
@@ -310,7 +377,7 @@ class IrProgram:
                     terminated = True
         if not terminated:
             raise SyntaxReject(
-                "IR program must terminate with EMIT, HALT_CLARIFY, HALT_RESIDUAL, or OUT_OF_SCOPE",
+                "IR program must terminate with EMIT, PROPOSE_WRITE, HALT_CLARIFY, HALT_RESIDUAL, or OUT_OF_SCOPE",
                 code="MISSING_TERMINAL",
             )
 
@@ -323,10 +390,24 @@ class TraceStep:
 
 
 @dataclass(frozen=True, slots=True)
+class PlanDiff:
+    """Dry-run mutation plan emitted by PROPOSE_WRITE; never auto-applied."""
+
+    table: str
+    key_col: str
+    key_val: str
+    field: str
+    before: int | float | str
+    after: int | float | str
+    delta: int | float | None
+    plan_hash: str
+
+
+@dataclass(frozen=True, slots=True)
 class VerifiedTrace:
     """Immutable deterministic execution trace; strictly excludes raw user prompts."""
 
-    status: Literal["OK", "HALT_CLARIFY", "HALT_RESIDUAL", "OUT_OF_SCOPE"]
+    status: Literal["OK", "PLAN_READY", "HALT_CLARIFY", "HALT_RESIDUAL", "OUT_OF_SCOPE"]
     schema_id: str
     world_seed: int
     steps: tuple[TraceStep, ...]
@@ -336,3 +417,4 @@ class VerifiedTrace:
     out_of_scope_concept: str | None
     trace_hash: str
     halt_residual_span: str | None = None
+    plan_diff: PlanDiff | None = None
