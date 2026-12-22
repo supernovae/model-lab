@@ -613,6 +613,8 @@ def evaluate_concordance_ir(
         raise ValueError("symbolic_op_enum requires waymark_loaded for gate scoring")
     if waymark_veto_only and waymark_loaded is None:
         raise ValueError("waymark_veto_only requires waymark_loaded for gate scoring")
+    if waymark_veto_only and rerank_k < 2:
+        raise ValueError("waymark_veto_only requires rerank_k >= 2")
     if waymark_veto_only and symbolic_op_enum:
         raise ValueError("waymark_veto_only cannot be combined with symbolic_op_enum")
     resolved_wm_bits: int | None = None
@@ -731,14 +733,19 @@ def evaluate_concordance_ir(
             if waymark_loaded is not None:
                 wm_scores = flat_wm_scores[wm_start:wm_end]
                 if waymark_veto_only:
-                    best_pos = next(
+                    first_ok = next(
                         (
                             pos
                             for pos, sc in enumerate(wm_scores)
                             if float(sc.get("p_structural", sc["p_accept"]))
                             >= waymark_veto_threshold
                         ),
-                        max(
+                        None,
+                    )
+                    if first_ok is not None:
+                        best_pos = first_ok
+                    else:
+                        best_pos = max(
                             range(len(static_valid_candidates)),
                             key=lambda pos: (
                                 float(
@@ -749,8 +756,7 @@ def evaluate_concordance_ir(
                                 float(wm_scores[pos]["p_accept"]),
                                 -pos,
                             ),
-                        ),
-                    )
+                        )
                 else:
                     best_pos = max(
                         range(len(static_valid_candidates)),

@@ -88,7 +88,7 @@ fn contains_identifier(text: &str, sym: &str) -> bool {
         if prev_ok && next_ok {
             return true;
         }
-        offset = start + 1;
+        offset = start + text[start..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }

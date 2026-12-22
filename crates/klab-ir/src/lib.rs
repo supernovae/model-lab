@@ -146,5 +146,18 @@ mod tests {
         let err_unm = verify_static_provenance(prompt, schema, &bad_unmentioned)
             .expect_err("unmentioned external symbol must be rejected");
         assert_eq!(err_unm.code, "INVALID_HALT_MISSING");
+
+        // Non-ASCII UTF-8 symbol constructed directly via pub API must never panic.
+        let utf8_halt = IrProgram {
+            ops: vec![Op::HaltClarify {
+                missing: vec!["Δt".into()],
+                candidate_ops: vec!["CALC".into()],
+            }],
+        };
+        let err_utf8 = verify_static_provenance("compute Δt_extra", schema, &utf8_halt)
+            .expect_err("identifier boundary rejects Δt inside Δt_extra without UTF-8 panic");
+        assert_eq!(err_utf8.code, "INVALID_HALT_MISSING");
+        verify_static_provenance("compute Δt now", schema, &utf8_halt)
+            .expect("standalone UTF-8 symbol passes");
     }
 }

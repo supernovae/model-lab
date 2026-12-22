@@ -791,3 +791,13 @@ def test_waymark_veto_only_preserves_valid_greedy_and_rescues_invalid_halt(
     assert veto_only["waymark_veto_only"] is True
     assert veto_only["parse_valid_rate"] == 1.0
     assert veto_only["counterfactual_exec_acc"] == 1.0
+
+    with pytest.raises(ValueError, match="rerank_k >= 2"):
+        evaluate_concordance_ir(
+            fake_loaded,
+            split="heldout",
+            ir_format="ssa",
+            rerank_k=1,
+            waymark_loaded=SimpleNamespace(),
+            waymark_veto_only=True,
+        )
