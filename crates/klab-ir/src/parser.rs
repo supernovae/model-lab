@@ -347,6 +347,16 @@ fn parse_ssa(text: &str) -> Result<IrProgram, SyntaxReject> {
                 cur.expect(TokKind::Eof, None)?;
                 ops.push(Op::HaltClarify { missing, candidate_ops });
             }
+            "HALT_RESIDUAL" => {
+                cur.next();
+                cur.expect(TokKind::LParen, None)?;
+                cur.expect(TokKind::Ident, Some("span"))?;
+                cur.expect(TokKind::Eq, None)?;
+                let span = cur.expect(TokKind::String, None)?.text;
+                cur.expect(TokKind::RParen, None)?;
+                cur.expect(TokKind::Eof, None)?;
+                ops.push(Op::HaltResidual { span });
+            }
             "OUT_OF_SCOPE" => {
                 cur.next();
                 cur.expect(TokKind::LParen, None)?;
@@ -524,6 +534,11 @@ fn parse_op_sexpr(cur: &mut Cursor) -> Result<Op, SyntaxReject> {
             cur.expect(TokKind::RParen, None)?;
             Ok(Op::HaltClarify { missing, candidate_ops })
         }
+        "halt-residual" => {
+            let span = cur.expect(TokKind::String, None)?.text;
+            cur.expect(TokKind::RParen, None)?;
+            Ok(Op::HaltResidual { span })
+        }
         "out-of-scope" => {
             let unknown_concept = cur.expect(TokKind::String, None)?.text;
             cur.expect(TokKind::RParen, None)?;
@@ -618,6 +633,9 @@ pub fn serialize_ir(program: &IrProgram, fmt: IrFormat) -> Result<String, Syntax
                         missing.join(", "),
                         candidate_ops.join(", ")
                     ),
+                    Op::HaltResidual { span } => {
+                        format!("HALT_RESIDUAL(span={})", escape_string(span))
+                    }
                     Op::OutOfScope { unknown_concept } => {
                         format!("OUT_OF_SCOPE({})", escape_string(unknown_concept))
                     }
@@ -654,6 +672,9 @@ pub fn serialize_ir(program: &IrProgram, fmt: IrFormat) -> Result<String, Syntax
                         missing.join(" "),
                         candidate_ops.join(" ")
                     ),
+                    Op::HaltResidual { span } => {
+                        format!("  (halt-residual {})", escape_string(span))
+                    }
                     Op::OutOfScope { unknown_concept } => {
                         format!("  (out-of-scope {})", escape_string(unknown_concept))
                     }

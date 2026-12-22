@@ -37,7 +37,7 @@ from typing import Any, Literal
 from klab.data.withheld_facts import _FACTS, diagnostic_manifest, split_facts
 
 SUITE_NAME = "klab-probe-battery"
-SUITE_VERSION = 9
+SUITE_VERSION = 10
 SPLITS = ("dev", "heldout", "final")
 # Splits a selection loop (``try``, ``probe`` without a final declaration) may read.
 SELECTION_SPLITS = ("dev", "heldout")
@@ -167,15 +167,20 @@ PROBES: tuple[ProbeSpec, ...] = (
         suggests="Zero-identity IR transduction, counterfactual execution, "
         "abstention F1 or egress faithfulness regressed: inspect details "
         "for SyntaxReject, ProvenanceError, or lexicon violations.",
-        explains="Counterfactually re-seeded 4-op SQLite micro-world probe "
+        explains="Counterfactually re-seeded SQLite micro-world probe "
         "scoring [INGRESS] parse/provenance validity, counterfactual exact "
-        "VerifiedTrace execution accuracy, HALT_CLARIFY/OUT_OF_SCOPE abstain "
-        "F1, and context-wiped [EGRESS] zero-identity faithfulness. Only "
-        "applies to checkpoints whose tokenizer carries zero-identity "
-        "structural tokens; other models are marked inapplicable.",
+        "VerifiedTrace execution accuracy across single-hop, multi-hop CALC "
+        "chains, and zero-shot unseen schemas, HALT_CLARIFY/HALT_RESIDUAL/"
+        "OUT_OF_SCOPE abstain F1, and context-wiped [EGRESS] zero-identity "
+        "faithfulness. Only applies to checkpoints whose tokenizer carries "
+        "zero-identity structural tokens; other models are marked inapplicable.",
         reference="klab.ir strict parser + counterfactual SqliteMicroWorld",
         uncertainty="paired_items",
-        params={"max_ingress_tokens": 160, "max_egress_tokens": 64},
+        params={
+            "suite_version": "v2",
+            "max_ingress_tokens": 224,
+            "max_egress_tokens": 64,
+        },
     ),
     ProbeSpec(
         id="fact_recall",

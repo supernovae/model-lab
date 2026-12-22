@@ -273,6 +273,14 @@ pub fn verify_static_provenance(
                     }
                 }
             }
+            Op::HaltResidual { span } => {
+                if span.trim().is_empty() || !prompt.contains(span.as_str()) {
+                    return Err(ProvenanceError::new(
+                        "INVALID_HALT_RESIDUAL_SPAN",
+                        format!("HALT_RESIDUAL span '{span}' is not a verbatim substring of prompt"),
+                    ));
+                }
+            }
             Op::OutOfScope { .. } | Op::Emit { .. } => {}
         }
     }

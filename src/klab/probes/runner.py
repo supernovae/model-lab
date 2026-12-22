@@ -593,8 +593,9 @@ def _measure(
         out = evaluate_concordance_ir(
             loaded,
             split=verdict_split(),
-            max_ingress_tokens=int(spec.params.get("max_ingress_tokens", 96)),
-            max_egress_tokens=int(spec.params.get("max_egress_tokens", 48)),
+            suite_version=str(spec.params.get("suite_version", "v1")),  # type: ignore[arg-type]
+            max_ingress_tokens=int(spec.params.get("max_ingress_tokens", 160)),
+            max_egress_tokens=int(spec.params.get("max_egress_tokens", 64)),
         )
         return {"value": out["concordance_composite"], **out}
     if spec.id == "lm_eval":

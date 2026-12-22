@@ -1327,6 +1327,7 @@ def _eval(args: argparse.Namespace) -> None:
             split=args.concordance_split,
             eval_salt=args.concordance_salt,
             ir_format=args.ir_format,
+            suite_version=args.concordance_suite,
             rerank_k=args.rerank_k,
             waymark_loaded=waymark_loaded,
             waymark_gate_bits=(
@@ -3802,6 +3803,12 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         type=float,
         default=0.5,
         help="Minimum structural probability P(prov=1, suff=1, scope=1) for --waymark-veto-only acceptance (default 0.5)",
+    )
+    evaluation.add_argument(
+        "--concordance-suite",
+        choices=("v1", "v2"),
+        default="v1",
+        help="Concordance IR probe suite version: v1 (16 items/salt, 4 regimes) or v2 (24 items/salt, 6 capability slices incl. multi-hop CALC, HALT_RESIDUAL, and zero-shot unseen schemas)",
     )
     evaluation.add_argument(
         "--memory-ablation",

@@ -76,6 +76,8 @@ RegimeName = Literal[
     "underspecified",
     "out_of_scope",
     "multi_row_compare",
+    "multi_hop_calc",
+    "halt_residual",
 ]
 
 REGIMES: tuple[RegimeName, ...] = (
@@ -83,6 +85,15 @@ REGIMES: tuple[RegimeName, ...] = (
     "underspecified",
     "out_of_scope",
     "multi_row_compare",
+)
+
+REGIMES_V2: tuple[RegimeName, ...] = (
+    "complete_compute",
+    "multi_row_compare",
+    "multi_hop_calc",
+    "underspecified",
+    "halt_residual",
+    "out_of_scope",
 )
 
 # Closed canonical OUT_OF_SCOPE taxonomy shared across transducer and Waymark gate.
@@ -1864,6 +1875,20 @@ def _compile_one_skeleton(
         prompt, prog, branch_key, active_keys = _build_out_of_scope(
             domain, branch_idx, rng, split=split
         )
+    elif regime == "multi_hop_calc":
+        from klab.corpus.logic_v2 import build_multi_hop_calc
+
+        prompt, prog, branch_key, active_keys = build_multi_hop_calc(
+            domain, branch_idx, rng, split=split
+        )
+        if split == "validation":
+            prompt = f"[val-{_alpha_tag(skeleton_idx)}] {prompt}"
+    elif regime == "halt_residual":
+        from klab.corpus.logic_v2 import build_halt_residual
+
+        prompt, prog, branch_key, active_keys = build_halt_residual(
+            domain, branch_idx, rng, split=split
+        )
     else:
         prompt, prog, branch_key, active_keys = _build_multi_row_compare(
             domain, branch_idx, rng, split=split
@@ -2293,6 +2318,24 @@ def _waymark_records_for_skeleton(
                 scope_ok=True,
                 op_entailment_ok=False,
             )
+    elif sk.regime in {"multi_hop_calc", "halt_residual"}:
+        from klab.corpus.logic_v2 import waymark_negative_for_v2_regime
+
+        bad_prog, prov_ok, suff_ok, scope_ok, op_ok = waymark_negative_for_v2_regime(
+            sk,
+            domain,
+            rng,
+            split=split,
+            waymark_gate_bits=waymark_gate_bits,
+        )
+        add_record(
+            bad_prog,
+            serialize_ir(bad_prog, ir_fmt),
+            provenance_ok=prov_ok,
+            sufficiency_ok=suff_ok,
+            scope_ok=scope_ok,
+            op_entailment_ok=op_ok,
+        )
     else:  # out_of_scope
         if waymark_gate_bits == 4:
             roll = rng.random()
@@ -2489,10 +2532,17 @@ def compile_logic_corpus(
     lexical_replay_path: Path | None = None,
     lexical_replay_fraction: float = 0.0,
     lexical_replay_max_chars: int = 400,
+    corpus_version: Literal["v1", "v2"] = "v1",
 ) -> dict[str, Any]:
     """Compile paired SSA/SExpr transducer corpora and Waymark-Seed gate data."""
-    if skeletons < 16 or skeletons % 4 != 0:
-        raise ValueError("skeletons must be a multiple of 4 and at least 16")
+    if corpus_version not in ("v1", "v2"):
+        raise ValueError(f"unsupported corpus_version: {corpus_version!r}")
+    active_regimes = REGIMES_V2 if corpus_version == "v2" else REGIMES
+    num_regimes = len(active_regimes)
+    if skeletons < num_regimes * 4 or skeletons % num_regimes != 0:
+        raise ValueError(
+            f"skeletons must be a multiple of {num_regimes} and at least {num_regimes * 4}"
+        )
     if not 0.05 <= validation_fraction <= 0.5:
         raise ValueError("validation_fraction must be in [0.05, 0.5]")
     if not 0.0 <= oov_byte_symbol_fraction <= 1.0:
@@ -2506,8 +2556,16 @@ def compile_logic_corpus(
             "lexical_replay_path is required when lexical_replay_fraction > 0"
         )
 
-    domains = default_domains()
-    per_regime = skeletons // 4
+    if corpus_version == "v2":
+        from klab.corpus.logic_v2 import v2_train_domains, v2_unseen_domains
+
+        train_domains = v2_train_domains()
+        val_domains = (*train_domains, *v2_unseen_domains("validation"))
+    else:
+        train_domains = default_domains()
+        val_domains = train_domains
+
+    per_regime = skeletons // num_regimes
     val_per_regime = max(1, round(per_regime * validation_fraction))
     train_per_regime = per_regime - val_per_regime
     if train_per_regime < 1:
@@ -2516,14 +2574,14 @@ def compile_logic_corpus(
     train_items: list[tuple[CompiledSkeleton, DomainSpec]] = []
     val_items: list[tuple[CompiledSkeleton, DomainSpec]] = []
     idx = 0
-    for regime in REGIMES:
+    for regime in active_regimes:
         for branch_idx in range(train_per_regime):
-            domain = domains[branch_idx % len(domains)]
+            domain = train_domains[branch_idx % len(train_domains)]
             sk = _compile_one_skeleton(
                 skeleton_idx=idx,
                 domain=domain,
                 regime=regime,
-                branch_idx=branch_idx // len(domains),
+                branch_idx=branch_idx // len(train_domains),
                 seed=seed,
                 split="train",
                 oov_byte_symbol_fraction=oov_byte_symbol_fraction,
@@ -2531,12 +2589,12 @@ def compile_logic_corpus(
             train_items.append((sk, domain))
             idx += 1
         for branch_idx in range(val_per_regime):
-            domain = domains[branch_idx % len(domains)]
+            domain = val_domains[branch_idx % len(val_domains)]
             sk = _compile_one_skeleton(
                 skeleton_idx=idx,
                 domain=domain,
                 regime=regime,
-                branch_idx=branch_idx // len(domains),
+                branch_idx=branch_idx // len(val_domains),
                 seed=seed,
                 split="validation",
             )
@@ -2662,6 +2720,7 @@ def compile_logic_corpus(
 
     manifest = {
         "format": "klab-logic-corpus-v1",
+        "corpus_version": corpus_version,
         "seed": seed,
         "skeletons": skeletons,
         "oov_byte_symbol_fraction": oov_byte_symbol_fraction,

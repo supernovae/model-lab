@@ -47,7 +47,7 @@ VALID_CALC_FUNCS: frozenset[str] = frozenset(
     {"ADD", "SUB", "MUL", "DIV", "RATIO", "CMP"}
 )
 VALID_OP_NAMES: frozenset[str] = frozenset(
-    {"LOOKUP", "CALC", "HALT_CLARIFY", "OUT_OF_SCOPE", "EMIT"}
+    {"LOOKUP", "CALC", "HALT_CLARIFY", "HALT_RESIDUAL", "OUT_OF_SCOPE", "EMIT"}
 )
 
 
@@ -206,6 +206,18 @@ class HaltClarify:
 
 
 @dataclass(frozen=True, slots=True)
+class HaltResidual:
+    span: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.span, str) or not self.span.strip():
+            raise SyntaxReject(
+                "HaltResidual span must be a non-empty string",
+                code="INVALID_HALT_RESIDUAL",
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class OutOfScope:
     unknown_concept: str
 
@@ -226,7 +238,7 @@ class Emit:
             raise SyntaxReject("Emit requires at least one RegRef")
 
 
-type Op = Lookup | Calc | HaltClarify | OutOfScope | Emit
+type Op = Lookup | Calc | HaltClarify | HaltResidual | OutOfScope | Emit
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,7 +281,7 @@ class IrProgram:
         for op in self.ops:
             if terminated:
                 raise SyntaxReject(
-                    "operations after terminal EMIT/HALT_CLARIFY/OUT_OF_SCOPE are forbidden",
+                    "operations after terminal EMIT/HALT_CLARIFY/HALT_RESIDUAL/OUT_OF_SCOPE are forbidden",
                     code="TRAILING_OP",
                 )
             match op:
@@ -294,11 +306,11 @@ class IrProgram:
                     for ref in emit_fields:
                         check_slot(ref)
                     terminated = True
-                case HaltClarify() | OutOfScope():
+                case HaltClarify() | HaltResidual() | OutOfScope():
                     terminated = True
         if not terminated:
             raise SyntaxReject(
-                "IR program must terminate with EMIT, HALT_CLARIFY, or OUT_OF_SCOPE",
+                "IR program must terminate with EMIT, HALT_CLARIFY, HALT_RESIDUAL, or OUT_OF_SCOPE",
                 code="MISSING_TERMINAL",
             )
 
@@ -314,7 +326,7 @@ class TraceStep:
 class VerifiedTrace:
     """Immutable deterministic execution trace; strictly excludes raw user prompts."""
 
-    status: Literal["OK", "HALT_CLARIFY", "OUT_OF_SCOPE"]
+    status: Literal["OK", "HALT_CLARIFY", "HALT_RESIDUAL", "OUT_OF_SCOPE"]
     schema_id: str
     world_seed: int
     steps: tuple[TraceStep, ...]
@@ -323,3 +335,4 @@ class VerifiedTrace:
     halt_candidate_ops: tuple[str, ...]
     out_of_scope_concept: str | None
     trace_hash: str
+    halt_residual_span: str | None = None

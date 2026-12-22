@@ -243,6 +243,7 @@ def _run(args: argparse.Namespace) -> None:
             waymark_gate_bits=args.waymark_gate_bits,
             lexical_replay_path=args.lexical_replay_path,
             lexical_replay_fraction=args.lexical_replay_fraction,
+            corpus_version=args.corpus_version,
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return
@@ -1960,6 +1961,12 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         choices=(3, 4),
         default=3,
         help="Waymark gate state space: 3 (8 states A..H) or 4 (16 states A..P adding op_entailment_ok)",
+    )
+    command.add_argument(
+        "--corpus-version",
+        choices=("v1", "v2"),
+        default="v1",
+        help="Logic corpus version: v1 (4 domains, 4 single-hop regimes) or v2 (10 train domains + 3 unseen val schemas, multi-hop CALC, HALT_RESIDUAL)",
     )
     command.add_argument(
         "--lexical-replay-path",

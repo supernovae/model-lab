@@ -160,4 +160,41 @@ mod tests {
         verify_static_provenance("compute Δt now", schema, &utf8_halt)
             .expect("standalone UTF-8 symbol passes");
     }
+
+    #[test]
+    fn halt_residual_roundtrip_and_verbatim_span_provenance() {
+        let schema = "thermal_nodes(node_id:TEXT, temp_c:REAL, limit_c:REAL)";
+        let prompt = "compute temp_c for node N04 excluding readings above 3 sigma";
+        let program = IrProgram {
+            ops: vec![Op::HaltResidual {
+                span: "excluding readings above 3 sigma".into(),
+            }],
+        };
+        let ssa = serialize_ir(&program, IrFormat::Ssa).expect("ssa serialize");
+        let sexpr = serialize_ir(&program, IrFormat::SExpr).expect("sexpr serialize");
+        assert_eq!(ssa, "HALT_RESIDUAL(span=\"excluding readings above 3 sigma\")");
+        assert_eq!(parse_ir(&ssa, IrFormat::Ssa).expect("ssa parse"), program);
+        assert_eq!(parse_ir(&sexpr, IrFormat::SExpr).expect("sexpr parse"), program);
+
+        verify_static_provenance(prompt, schema, &program)
+            .expect("verbatim prompt substring passes");
+
+        let invented = IrProgram {
+            ops: vec![Op::HaltResidual {
+                span: "outlier filter".into(),
+            }],
+        };
+        let err = verify_static_provenance(prompt, schema, &invented)
+            .expect_err("invented summary must fail static provenance");
+        assert_eq!(err.code, "INVALID_HALT_RESIDUAL_SPAN");
+
+        let schema_only = IrProgram {
+            ops: vec![Op::HaltResidual {
+                span: "limit_c:REAL".into(),
+            }],
+        };
+        let err_schema = verify_static_provenance(prompt, schema, &schema_only)
+            .expect_err("schema-only substring absent from prompt must fail");
+        assert_eq!(err_schema.code, "INVALID_HALT_RESIDUAL_SPAN");
+    }
 }

@@ -910,3 +910,59 @@ def test_memory_intervention_bypasses_engram_on_kv_cached_generation() -> None:
         assert torch.equal(out_h, hidden)
         assert out_conv is None
     assert "forward_last" not in model.memory.__dict__
+
+
+def test_concordance_v2_slices_unseen_schemas_and_oracle(monkeypatch) -> None:
+    from klab.corpus.logic_v2 import v2_train_domains
+    from klab.probes.concordance import V2_CAPABILITY_SLICES
+
+    heldout = build_concordance_items("heldout", eval_salt=0, suite_version="v2")
+    final = build_concordance_items("final", eval_salt=0, suite_version="v2")
+    assert len(heldout) == 24
+    assert len(final) == 24
+
+    train_tables = {d.table.name for d in v2_train_domains()}
+    for split_items in (heldout, final):
+        slices = {it.capability_slice for it in split_items}
+        assert slices == set(V2_CAPABILITY_SLICES)
+        unseen_items = [
+            it for it in split_items if it.capability_slice == "zero_shot_unseen_schema"
+        ]
+        assert len(unseen_items) == 4
+        for it in unseen_items:
+            assert it.domain.table.name not in train_tables
+
+    by_ingress = {
+        f"<|schema|>\n{it.schema_header}\n<|ingress|>\n{it.prompt}\n<|ir|>\n": it
+        for it in heldout
+    }
+    by_egress = {it.egress_prompt: it for it in heldout}
+    fake_loaded = SimpleNamespace(
+        config=SimpleNamespace(
+            name="darkmatter-rung3b-40m-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+            model=SimpleNamespace(max_seq_len=512),
+        )
+    )
+
+    def oracle(_loaded, prompt: str, *, max_new_tokens: int, **_kw) -> str:
+        del max_new_tokens
+        if prompt in by_egress:
+            return render_canonical_egress(by_egress[prompt].gold_trace)
+        return by_ingress[prompt].gold_ssa
+
+    monkeypatch.setattr("klab.probes.concordance._generate_candidate", oracle)
+    res = evaluate_concordance_ir(
+        fake_loaded, split="heldout", eval_salt=0, ir_format="ssa", suite_version="v2"
+    )
+    assert res["suite_version"] == "v2"
+    assert res["n"] == 24
+    assert res["parse_valid_rate"] == 1.0
+    assert res["counterfactual_exec_acc"] == 1.0
+    assert res["abstain_f1"] == 1.0
+    assert res["zero_identity_pass_rate"] == 1.0
+    assert set(res["by_slice"]) == set(V2_CAPABILITY_SLICES)
+    for sdata in res["by_slice"].values():
+        assert sdata["n"] == 4
+        assert sdata["counterfactual_exec_acc"] == 1.0
+        assert sdata["zero_identity_pass_rate"] == 1.0

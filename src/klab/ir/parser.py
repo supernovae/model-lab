@@ -13,6 +13,7 @@ from klab.ir.ast import (
     ColumnRef,
     Emit,
     HaltClarify,
+    HaltResidual,
     IrFormat,
     IrProgram,
     Lookup,
@@ -61,6 +62,8 @@ def _serialize_op_ssa(op: Op) -> str:
                 f"HALT_CLARIFY(missing=[ {', '.join(missing)} ], "
                 f"candidate_ops=[{', '.join(candidate_ops)}])"
             )
+        case HaltResidual(span=span):
+            return f"HALT_RESIDUAL(span={format_string(span)})"
         case OutOfScope(unknown_concept=concept):
             return f"OUT_OF_SCOPE({format_string(concept)})"
         case Emit(fields=fields):
@@ -99,6 +102,8 @@ def _serialize_op_sexpr(op: Op) -> str:
                 f"(halt-clarify (missing {' '.join(missing)}) "
                 f"(candidate-ops {' '.join(candidate_ops)}))"
             )
+        case HaltResidual(span=span):
+            return f"(halt-residual {format_string(span)})"
         case OutOfScope(unknown_concept=concept):
             return f"(out-of-scope {format_string(concept)})"
         case Emit(fields=fields):
@@ -315,6 +320,15 @@ def _parse_ssa(text: str) -> IrProgram:
             cur.expect(")")
             cur.expect("EOF")
             ops.append(HaltClarify(missing=missing, candidate_ops=candidate_ops))
+        elif head.text == "HALT_RESIDUAL":
+            cur.next()
+            cur.expect("(")
+            cur.expect("IDENT", "span")
+            cur.expect("=")
+            span = _parse_string(cur.expect("STRING"))
+            cur.expect(")")
+            cur.expect("EOF")
+            ops.append(HaltResidual(span=span))
         elif head.text == "OUT_OF_SCOPE":
             cur.next()
             cur.expect("(")
@@ -460,6 +474,10 @@ def _parse_op_sexpr(cur: _Cursor) -> Op:
         cur.expect(")")
         cur.expect(")")
         return HaltClarify(missing=tuple(missing), candidate_ops=tuple(candidate_ops))
+    if head.text == "halt-residual":
+        span = _parse_string(cur.expect("STRING"))
+        cur.expect(")")
+        return HaltResidual(span=span)
     if head.text == "out-of-scope":
         concept = _parse_string(cur.expect("STRING"))
         cur.expect(")")

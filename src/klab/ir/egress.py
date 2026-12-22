@@ -66,6 +66,9 @@ def format_egress_input(trace: VerifiedTrace) -> str:
         lines.append("<|halt_clarify|>")
         lines.append(f"missing: {', '.join(trace.halt_missing)}")
         lines.append(f"candidate_ops: {', '.join(trace.halt_candidate_ops)}")
+    elif trace.status == "HALT_RESIDUAL":
+        lines.append("<|halt_clarify|>")
+        lines.append(f"residual_span: {trace.halt_residual_span}")
     elif trace.status == "OUT_OF_SCOPE":
         lines.append("<|out_of_scope|>")
         lines.append(f"concept: {trace.out_of_scope_concept}")
@@ -100,6 +103,11 @@ def render_canonical_egress(trace: VerifiedTrace) -> str:
         missing = ", ".join(trace.halt_missing)
         ops = ", ".join(trace.halt_candidate_ops)
         text = f"Clarification required: missing {missing}; candidate ops {ops}."
+    elif trace.status == "HALT_RESIDUAL":
+        text = (
+            f"Halt residual ({trace.schema_id}): "
+            f'unmapped constraint "{trace.halt_residual_span}".'
+        )
     else:
         text = f"Out of scope: {trace.out_of_scope_concept}."
     require_zero_identity(text)

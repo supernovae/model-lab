@@ -359,3 +359,85 @@ def test_train_missing_symbols_include_schema_prefix_collisions_without_leakage(
         assert all(sym not in reserved for sym in draws)
         prefix_hits = [sym for sym in draws if sym.split("_", 1)[0] in col_prefixes]
         assert len(prefix_hits) >= 20
+
+
+def test_v2_corpus_unseen_schemas_disjoint_modifiers_and_multihop(
+    tmp_path: Path,
+) -> None:
+    from klab.corpus.logic_v2 import (
+        RESIDUAL_MODIFIER_FAMILIES,
+        v2_train_domains,
+        v2_unseen_domains,
+    )
+
+    train_d = v2_train_domains()
+    val_unseen = v2_unseen_domains("validation")
+    fin_unseen = v2_unseen_domains("final")
+    assert len(train_d) == 10
+    assert len(val_unseen) == 3
+    assert len(fin_unseen) == 3
+
+    def sigs(domains):
+        return (
+            {d.table.name for d in domains},
+            {c.name for d in domains for c in d.table.columns},
+            {d.key_prefix for d in domains},
+            {d.entity_noun for d in domains},
+        )
+
+    tr_t, tr_c, tr_p, tr_n = sigs(train_d)
+    va_t, va_c, va_p, va_n = sigs(val_unseen)
+    fi_t, fi_c, fi_p, fi_n = sigs(fin_unseen)
+    for a, b in (
+        (tr_t, va_t),
+        (tr_t, fi_t),
+        (va_t, fi_t),
+        (tr_c, va_c),
+        (tr_c, fi_c),
+        (va_c, fi_c),
+        (tr_p, va_p),
+        (tr_p, fi_p),
+        (va_p, fi_p),
+        (tr_n, va_n),
+        (tr_n, fi_n),
+        (va_n, fi_n),
+    ):
+        assert a.isdisjoint(b), f"schema leakage: {a & b}"
+
+    # Verify disjoint HALT_RESIDUAL modifier families and zero-identity spans.
+    tr_fam = set(RESIDUAL_MODIFIER_FAMILIES["train"])
+    va_fam = set(RESIDUAL_MODIFIER_FAMILIES["validation"])
+    fi_fam = set(RESIDUAL_MODIFIER_FAMILIES["final"])
+    assert tr_fam.isdisjoint(va_fam)
+    assert tr_fam.isdisjoint(fi_fam)
+    assert va_fam.isdisjoint(fi_fam)
+    for split_fams in RESIDUAL_MODIFIER_FAMILIES.values():
+        for spans in split_fams.values():
+            for span in spans:
+                assert check_zero_identity_lexicon(span) == ()
+
+    out_dir = tmp_path / "logic-v2"
+    manifest = compile_logic_corpus(
+        out_dir,
+        skeletons=240,
+        seed=42,
+        oov_byte_symbol_fraction=0.15,
+        waymark_gate_bits=4,
+        corpus_version="v2",
+    )
+    assert manifest["corpus_version"] == "v2"
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    assert set(manifest["regime_counts"]) == {
+        "complete_compute",
+        "multi_row_compare",
+        "multi_hop_calc",
+        "underspecified",
+        "halt_residual",
+        "out_of_scope",
+    }
+
+    # Unseen validation tables must NEVER appear in corpus_ssa.train.jsonl.
+    train_text = (out_dir / "corpus_ssa.train.jsonl").read_text(encoding="utf-8")
+    for tbl_name in va_t | fi_t:
+        assert tbl_name not in train_text

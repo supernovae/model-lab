@@ -150,6 +150,9 @@ pub enum Op {
         missing: Vec<String>,
         candidate_ops: Vec<String>,
     },
+    HaltResidual {
+        span: String,
+    },
     OutOfScope {
         unknown_concept: String,
     },
@@ -180,7 +183,7 @@ pub fn is_valid_reg_name(s: &str) -> bool {
 pub fn is_valid_op_name(s: &str) -> bool {
     matches!(
         s,
-        "LOOKUP" | "CALC" | "HALT_CLARIFY" | "OUT_OF_SCOPE" | "EMIT"
+        "LOOKUP" | "CALC" | "HALT_CLARIFY" | "HALT_RESIDUAL" | "OUT_OF_SCOPE" | "EMIT"
     )
 }
 
@@ -392,6 +395,15 @@ impl IrProgram {
                     }
                     terminated = true;
                 }
+                Op::HaltResidual { span } => {
+                    if span.trim().is_empty() {
+                        return Err(SyntaxReject::new(
+                            "INVALID_HALT_RESIDUAL",
+                            "HALT_RESIDUAL span must be non-empty",
+                        ));
+                    }
+                    terminated = true;
+                }
                 Op::OutOfScope { unknown_concept } => {
                     if unknown_concept.trim().is_empty() {
                         return Err(SyntaxReject::new(
@@ -418,7 +430,7 @@ impl IrProgram {
         if !terminated {
             return Err(SyntaxReject::new(
                 "MISSING_TERMINAL",
-                "IR program must end with EMIT, HALT_CLARIFY, or OUT_OF_SCOPE",
+                "IR program must end with EMIT, HALT_CLARIFY, HALT_RESIDUAL, or OUT_OF_SCOPE",
             ));
         }
         Ok(())

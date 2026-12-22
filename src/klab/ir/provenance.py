@@ -17,6 +17,7 @@ from klab.ir.ast import (
     ColumnRef,
     Emit,
     HaltClarify,
+    HaltResidual,
     IrProgram,
     Lookup,
     OutOfScope,
@@ -219,5 +220,11 @@ def verify_static_provenance(prompt: str, schema_header: str, ast: IrProgram) ->
                             f"HALT_CLARIFY missing symbol {sym!r} absent from prompt",
                             code="INVALID_HALT_MISSING",
                         )
+            case HaltResidual(span=span):
+                if not span.strip() or span not in prompt:
+                    raise ProvenanceError(
+                        f"HALT_RESIDUAL span {span!r} is not a verbatim substring of prompt",
+                        code="INVALID_HALT_RESIDUAL_SPAN",
+                    )
             case OutOfScope() | Emit():
                 continue

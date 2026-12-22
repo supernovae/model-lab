@@ -17,6 +17,7 @@ from klab.ir.ast import (
     Emit,
     ExecutionError,
     HaltClarify,
+    HaltResidual,
     IrProgram,
     Lookup,
     OutOfScope,
@@ -106,8 +107,9 @@ def _build_trace_hash(
     halt_missing: tuple[str, ...],
     halt_candidate_ops: tuple[str, ...],
     out_of_scope_concept: str | None,
+    halt_residual_span: str | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, object] = {
         "status": status,
         "schema_id": schema_id,
         "world_seed": world_seed,
@@ -117,6 +119,8 @@ def _build_trace_hash(
         "halt_candidate_ops": list(halt_candidate_ops),
         "out_of_scope_concept": out_of_scope_concept,
     }
+    if halt_residual_span is not None:
+        payload["halt_residual_span"] = halt_residual_span
     return canonical_digest(payload)
 
 
@@ -343,6 +347,31 @@ class SqliteMicroWorld:
                 case HaltClarify(missing=missing, candidate_ops=candidate_ops):
                     return self._halt_trace(
                         steps, missing=missing, candidate_ops=candidate_ops
+                    )
+                case HaltResidual(span=span):
+                    step_tuple = tuple(steps)
+                    trace_hash = _build_trace_hash(
+                        status="HALT_RESIDUAL",
+                        schema_id=self.schema.schema_id,
+                        world_seed=self.seed,
+                        steps=step_tuple,
+                        outputs=(),
+                        halt_missing=(),
+                        halt_candidate_ops=(),
+                        out_of_scope_concept=None,
+                        halt_residual_span=span,
+                    )
+                    return VerifiedTrace(
+                        status="HALT_RESIDUAL",
+                        schema_id=self.schema.schema_id,
+                        world_seed=self.seed,
+                        steps=step_tuple,
+                        outputs=(),
+                        halt_missing=(),
+                        halt_candidate_ops=(),
+                        out_of_scope_concept=None,
+                        trace_hash=trace_hash,
+                        halt_residual_span=span,
                     )
                 case OutOfScope(unknown_concept=concept):
                     step_tuple = tuple(steps)

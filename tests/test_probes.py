@@ -64,6 +64,10 @@ PINNED_SUITE = {
     # (inapplicable/skipped for checkpoints without zero-identity structural tokens).
     8: "beecae25726574bd460fe053dea865d5d59eee7807d7f86746f1f469fc8ae02c",
     9: "5a302b8d56c099df69b37c33cf4e4812f479eb90a169e8f3d2c57e75419e02d4",
+    # v10: concordance_ir upgraded to v2 (6 capability slices: single_hop,
+    # multi_hop_calc, halt_residual, zero_shot_unseen_schema, underspecified,
+    # out_of_scope; max_ingress_tokens=224).
+    10: "5683e27fa0404b04ea9132283ca2b1ff053823ac1c6a7cbf89f2fcee73c1942e",
 }
 
 RESULT_KEYS = {

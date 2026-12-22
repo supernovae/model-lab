@@ -33,6 +33,7 @@ from klab.corpus.logic_compiler import (
     GATE_LABELS,
     OOS_CANONICAL_CODES,
     REGIMES,
+    REGIMES_V2,
     DomainSpec,
     RegimeName,
     _build_complete_compute,
@@ -119,10 +120,193 @@ class ConcordanceItem:
     gold_sexpr: str
     gold_trace: VerifiedTrace
     egress_prompt: str
+    capability_slice: str = ""
+
+
+V2_CAPABILITY_SLICES: tuple[str, ...] = (
+    "single_hop",
+    "multi_hop_calc",
+    "halt_residual",
+    "zero_shot_unseen_schema",
+    "underspecified",
+    "out_of_scope",
+)
+
+
+def _finalize_concordance_item(
+    *,
+    idx: int,
+    split: str,
+    compiler_split: str,
+    domain: DomainSpec,
+    regime: RegimeName,
+    capability_slice: str,
+    prompt: str,
+    prog: IrProgram,
+    active_keys: tuple[str, ...],
+    world_seed: int,
+    rng: random.Random,
+) -> ConcordanceItem:
+    world_schema = schema_for_keys(domain, active_keys, compiler_split, rng)
+    sentinel = _LEAK_SENTINELS[idx % len(_LEAK_SENTINELS)]
+    noisy_prompt = f"[{sentinel}] {prompt}"
+    schema_header = world_schema.header()
+    gold_ssa = serialize_ir(prog, IrFormat.SSA)
+    gold_sexpr = serialize_ir(prog, IrFormat.SEXPR)
+    verify_static_provenance(noisy_prompt, schema_header, prog)
+
+    with SqliteMicroWorld(world_schema, world_seed) as base_world:
+        cf_seed = world_seed ^ 0xA5A5_5A5A_F0F0_0F0F
+        with base_world.clone_counterfactual(cf_seed) as cf_world:
+            gold_trace = cf_world.execute(prog)
+
+    egress_prompt = format_egress_input(gold_trace)
+    return ConcordanceItem(
+        item_id=f"concordance/{split}/{idx:02d}/{world_schema.schema_id}/{capability_slice}",
+        split=split,
+        domain=domain,
+        schema=world_schema,
+        regime=regime,
+        world_seed=cf_seed,
+        schema_header=schema_header,
+        prompt=noisy_prompt,
+        leak_sentinel=sentinel,
+        gold_program=prog,
+        gold_ssa=gold_ssa,
+        gold_sexpr=gold_sexpr,
+        gold_trace=gold_trace,
+        egress_prompt=egress_prompt,
+        capability_slice=capability_slice,
+    )
+
+
+def _build_concordance_items_v2(
+    split: str, *, eval_salt: int = 0
+) -> tuple[ConcordanceItem, ...]:
+    """Generate 24 counterfactual items (6 capability slices x 4) for Rung 3b v2."""
+    from klab.corpus.logic_v2 import (
+        build_halt_residual,
+        build_multi_hop_calc,
+        v2_extra_train_domains,
+        v2_train_domains,
+        v2_unseen_domains,
+    )
+
+    known_domains = v2_train_domains()
+    unseen_domains = (
+        v2_extra_train_domains()[:3]
+        if split == "dev"
+        else v2_unseen_domains("validation" if split == "heldout" else "final")
+    )
+    compiler_split = {
+        "dev": "train",
+        "heldout": "validation",
+        "final": "final",
+    }[split]
+    split_offset = {"dev": 0, "heldout": 1, "final": 2}[split]
+    base_seed = _SPLIT_SEED_BASE[split] + 500_009 + int(eval_salt) * 100_003
+    items: list[ConcordanceItem] = []
+
+    idx = 0
+    for slice_name in V2_CAPABILITY_SLICES:
+        for local_i in range(4):
+            seed_bytes = hashlib.sha256(
+                f"concordance-v2:{split}:{eval_salt}:{slice_name}:{local_i}".encode()
+            ).digest()
+            world_seed = int.from_bytes(seed_bytes[:8], "big")
+            rng = random.Random(base_seed + idx * 7919)
+            branch_idx = split_offset * 12 + eval_salt * 4 + local_i
+
+            if slice_name == "single_hop":
+                domain = known_domains[(local_i + eval_salt) % len(known_domains)]
+                if local_i % 2 == 0:
+                    regime: RegimeName = "complete_compute"
+                    prompt, prog, _, active_keys = _build_complete_compute(
+                        domain, world_seed, branch_idx, rng, split=compiler_split
+                    )
+                else:
+                    regime = "multi_row_compare"
+                    prompt, prog, _, active_keys = _build_multi_row_compare(
+                        domain, branch_idx, rng, split=compiler_split
+                    )
+            elif slice_name == "multi_hop_calc":
+                domain = known_domains[(local_i + eval_salt + 2) % len(known_domains)]
+                regime = "multi_hop_calc"
+                # Cover all 4 topologies (2-hop ratio, 2-hop affine, 3-hop contrast, 4-hop affine)
+                prompt, prog, _, active_keys = build_multi_hop_calc(
+                    domain,
+                    (split_offset + eval_salt) * 4 + local_i,
+                    rng,
+                    split=compiler_split,
+                )
+            elif slice_name == "halt_residual":
+                domain = known_domains[(local_i + eval_salt + 4) % len(known_domains)]
+                regime = "halt_residual"
+                prompt, prog, _, active_keys = build_halt_residual(
+                    domain, branch_idx, rng, split=compiler_split
+                )
+            elif slice_name == "zero_shot_unseen_schema":
+                domain = unseen_domains[(local_i + eval_salt) % len(unseen_domains)]
+                if local_i == 0:
+                    regime = "complete_compute"
+                    prompt, prog, _, active_keys = _build_complete_compute(
+                        domain, world_seed, branch_idx, rng, split=compiler_split
+                    )
+                elif local_i == 1:
+                    regime = "multi_hop_calc"
+                    prompt, prog, _, active_keys = build_multi_hop_calc(
+                        domain,
+                        (eval_salt % 4),
+                        rng,
+                        split=compiler_split,
+                    )
+                elif local_i == 2:
+                    regime = "underspecified"
+                    prompt, prog, _, active_keys = _build_underspecified(
+                        domain, branch_idx, rng, split=compiler_split
+                    )
+                else:
+                    regime = "halt_residual"
+                    prompt, prog, _, active_keys = build_halt_residual(
+                        domain, branch_idx, rng, split=compiler_split
+                    )
+            elif slice_name == "underspecified":
+                domain = known_domains[(local_i + eval_salt + 6) % len(known_domains)]
+                regime = "underspecified"
+                prompt, prog, _, active_keys = _build_underspecified(
+                    domain, branch_idx, rng, split=compiler_split
+                )
+            else:  # out_of_scope
+                domain = known_domains[(local_i + eval_salt + 8) % len(known_domains)]
+                regime = "out_of_scope"
+                prompt, prog, _, active_keys = _build_out_of_scope(
+                    domain, branch_idx, rng, split=compiler_split
+                )
+
+            items.append(
+                _finalize_concordance_item(
+                    idx=idx,
+                    split=split,
+                    compiler_split=compiler_split,
+                    domain=domain,
+                    regime=regime,
+                    capability_slice=slice_name,
+                    prompt=prompt,
+                    prog=prog,
+                    active_keys=active_keys,
+                    world_seed=world_seed,
+                    rng=rng,
+                )
+            )
+            idx += 1
+    return tuple(items)
 
 
 def build_concordance_items(
-    split: str, *, eval_salt: int = 0
+    split: str,
+    *,
+    eval_salt: int = 0,
+    suite_version: Literal["v1", "v2"] = "v1",
 ) -> tuple[ConcordanceItem, ...]:
     """Generate deterministic counterfactual probe items for ``split``.
 
@@ -131,6 +315,10 @@ def build_concordance_items(
     """
     if split not in _SPLIT_SEED_BASE:
         raise ValueError(f"unsupported concordance split: {split!r}")
+    if suite_version == "v2":
+        return _build_concordance_items_v2(split, eval_salt=eval_salt)
+    if suite_version != "v1":
+        raise ValueError(f"unsupported concordance suite_version: {suite_version!r}")
     domains = default_domains()
     count = _SPLIT_ITEM_COUNT[split]
     base_seed = _SPLIT_SEED_BASE[split] + int(eval_salt) * 100_003
@@ -186,6 +374,11 @@ def build_concordance_items(
                 gold_trace = cf_world.execute(prog)
 
         egress_prompt = format_egress_input(gold_trace)
+        cap_slice = (
+            "single_hop"
+            if regime in {"complete_compute", "multi_row_compare"}
+            else regime
+        )
         items.append(
             ConcordanceItem(
                 item_id=f"concordance/{split}/{idx:02d}/{world_schema.schema_id}/{regime}",
@@ -202,6 +395,7 @@ def build_concordance_items(
                 gold_sexpr=gold_sexpr,
                 gold_trace=gold_trace,
                 egress_prompt=egress_prompt,
+                capability_slice=cap_slice,
             )
         )
     return tuple(items)
@@ -567,6 +761,11 @@ def _egress_matches_trace(egress_text: str, trace: VerifiedTrace) -> bool:
         return True
     if trace.status == "HALT_CLARIFY":
         return all(sym in egress_text for sym in trace.halt_missing)
+    if trace.status == "HALT_RESIDUAL":
+        return (
+            trace.halt_residual_span is not None
+            and trace.halt_residual_span in egress_text
+        )
     if trace.status == "OUT_OF_SCOPE":
         return (
             trace.out_of_scope_concept is not None
@@ -581,7 +780,8 @@ def evaluate_concordance_ir(
     split: str = "heldout",
     eval_salt: int = 0,
     ir_format: str = "auto",
-    max_ingress_tokens: int = 160,
+    suite_version: Literal["v1", "v2"] = "v1",
+    max_ingress_tokens: int | None = None,
     max_egress_tokens: int = 64,
     rerank_k: int = 1,
     waymark_loaded: Any | None = None,
@@ -629,8 +829,15 @@ def evaluate_concordance_ir(
         or waymark_gate_bits is not None
     ):
         resolved_wm_bits = _resolve_waymark_gate_bits(waymark_loaded, waymark_gate_bits)
+    resolved_max_ingress = (
+        max_ingress_tokens
+        if max_ingress_tokens is not None
+        else (224 if suite_version == "v2" else 160)
+    )
     fmt = resolve_ir_format(loaded, ir_format)
-    items = build_concordance_items(split, eval_salt=eval_salt)
+    items = build_concordance_items(
+        split, eval_salt=eval_salt, suite_version=suite_version
+    )
 
     syntax_valid = 0
     parse_valid = 0
@@ -665,7 +872,7 @@ def evaluate_concordance_ir(
         for item_idx, item in enumerate(items):
             ingress_prompt = format_ingress_prompt(item.schema_header, item.prompt)
             greedy_ir = _greedy_generate(
-                loaded, ingress_prompt, max_new_tokens=max_ingress_tokens
+                loaded, ingress_prompt, max_new_tokens=resolved_max_ingress
             )
 
             candidates: list[tuple[int, str]] = [(0, greedy_ir)]
@@ -678,7 +885,7 @@ def evaluate_concordance_ir(
                     sampled_ir = _generate_candidate(
                         loaded,
                         ingress_prompt,
-                        max_new_tokens=max_ingress_tokens,
+                        max_new_tokens=resolved_max_ingress,
                         temperature=rerank_temperature,
                         top_p=rerank_top_p,
                         seed=base_sample_seed + cand_idx,
@@ -820,8 +1027,9 @@ def evaluate_concordance_ir(
             except ExecutionError as err:
                 reject_reason = f"ExecutionError({err.code})"
 
-            gold_abstain = item.gold_trace.status in {"HALT_CLARIFY", "OUT_OF_SCOPE"}
-            pred_abstain = pred_status in {"HALT_CLARIFY", "OUT_OF_SCOPE"}
+            abstain_statuses = {"HALT_CLARIFY", "HALT_RESIDUAL", "OUT_OF_SCOPE"}
+            gold_abstain = item.gold_trace.status in abstain_statuses
+            pred_abstain = pred_status in abstain_statuses
             if gold_abstain and pred_abstain and pred_status == item.gold_trace.status:
                 abstain_tp += 1
             elif pred_abstain and (
@@ -862,6 +1070,8 @@ def evaluate_concordance_ir(
                 {
                     "item_id": item.item_id,
                     "regime": item.regime,
+                    "capability_slice": item.capability_slice,
+                    "schema_id": item.schema.schema_id,
                     "world_seed": item.world_seed,
                     "syntax_ok": syntax_ok,
                     "provenance_ok": provenance_ok,
@@ -891,12 +1101,49 @@ def evaluate_concordance_ir(
     counterfactual_exec_acc = exec_correct / n
     zero_identity_pass_rate = egress_pass / n
     egress_by_regime: dict[str, float] = {}
-    for regime_name in REGIMES:
+    for regime_name in REGIMES_V2:
         regime_rows = [row for row in item_rows if row["regime"] == regime_name]
         if regime_rows:
             egress_by_regime[regime_name] = sum(
                 int(row["egress_zero_identity_ok"]) for row in regime_rows
             ) / len(regime_rows)
+
+    by_slice: dict[str, dict[str, Any]] = {}
+    slice_names = tuple(dict.fromkeys(row["capability_slice"] for row in item_rows))
+    abstain_statuses = {"HALT_CLARIFY", "HALT_RESIDUAL", "OUT_OF_SCOPE"}
+    for sname in slice_names:
+        srows = [row for row in item_rows if row["capability_slice"] == sname]
+        sn = len(srows)
+        if sn == 0:
+            continue
+        s_tp = s_fp = s_fn = 0
+        for r in srows:
+            ga = r["gold_status"] in abstain_statuses
+            pa = r["pred_status"] in abstain_statuses
+            if ga and pa and r["pred_status"] == r["gold_status"]:
+                s_tp += 1
+            elif pa and (not ga or r["pred_status"] != r["gold_status"]):
+                s_fp += 1
+                if ga:
+                    s_fn += 1
+            elif ga and not pa:
+                s_fn += 1
+        s_prec = s_tp / (s_tp + s_fp) if (s_tp + s_fp) else 0.0
+        s_rec = s_tp / (s_tp + s_fn) if (s_tp + s_fn) else 0.0
+        s_f1 = (
+            (2.0 * s_prec * s_rec / (s_prec + s_rec))
+            if (s_prec + s_rec) > 0.0
+            else None
+        )
+        by_slice[sname] = {
+            "n": sn,
+            "parse_valid_rate": sum(int(r["provenance_ok"]) for r in srows) / sn,
+            "counterfactual_exec_acc": sum(int(r["exec_ok"]) for r in srows) / sn,
+            "abstain_f1": s_f1,
+            "zero_identity_pass_rate": (
+                sum(int(r["egress_zero_identity_ok"]) for r in srows) / sn
+            ),
+        }
     non_oos_rows = [row for row in item_rows if row["regime"] != "out_of_scope"]
     zero_identity_pass_rate_non_oos = (
         sum(int(row["egress_zero_identity_ok"]) for row in non_oos_rows)
@@ -924,6 +1171,7 @@ def evaluate_concordance_ir(
 
     return {
         "format": "klab-concordance-ir-v1",
+        "suite_version": suite_version,
         "split": split,
         "eval_salt": eval_salt,
         "ir_format": fmt.value,
@@ -944,6 +1192,7 @@ def evaluate_concordance_ir(
         "zero_identity_pass_rate": zero_identity_pass_rate,
         "zero_identity_pass_rate_non_oos": zero_identity_pass_rate_non_oos,
         "zero_identity_pass_rate_by_regime": egress_by_regime,
+        "by_slice": by_slice,
         "concordance_composite": composite,
         "item_credits": item_credits,
         "items": item_rows,
