@@ -252,7 +252,15 @@ def test_halt_residual_roundtrip_provenance_execution_and_egress() -> None:
     assert (
         parse_ir(serialize_ir(quoted_prog, IrFormat.SSA), IrFormat.SSA) == quoted_prog
     )
+    assert sexpr == '(program\n  (halt-residual " excluding readings above 3 sigma"))'
     assert parse_ir(sexpr, IrFormat.SEXPR) == prog
+    assert (
+        parse_ir(
+            '(program\n  (halt-residual "excluding readings above 3 sigma"))',
+            IrFormat.SEXPR,
+        )
+        == prog
+    )
 
     verify_static_provenance(prompt, header, prog)
 
@@ -409,9 +417,15 @@ def test_halt_residual_egress_masks_only_verbatim_quoted_span() -> None:
     # Any pronoun outside the delimited verbatim span must still be caught.
     leaked = f"I found unmapped constraint: {span}."
     assert check_zero_identity_lexicon(leaked, ignore_quoted_span=span) != ()
-    # Undelimited copy of the span must NOT be masked.
+    # Undelimited or unanchored copies of the span must NOT be masked.
     undelimited = f"Residual halt unmapped constraint {span}."
     assert check_zero_identity_lexicon(undelimited, ignore_quoted_span=span) != ()
+    unanchored_tail = f"we saw: {span}"
+    unanchored_hits = check_zero_identity_lexicon(
+        unanchored_tail, ignore_quoted_span=span
+    )
+    assert any("my" in hit for hit in unanchored_hits)
+    assert any("we" in hit for hit in unanchored_hits)
 
 
 def test_lookup_fields_accepts_compact_and_spaced_and_serializes_spaced() -> None:

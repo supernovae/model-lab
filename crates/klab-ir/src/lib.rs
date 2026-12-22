@@ -184,7 +184,19 @@ mod tests {
             program
         );
         assert!(parse_ir("HALT_RESIDUAL(span=\"   \")", IrFormat::Ssa).is_err());
+        assert_eq!(
+            sexpr,
+            "(program\n  (halt-residual \" excluding readings above 3 sigma\"))"
+        );
         assert_eq!(parse_ir(&sexpr, IrFormat::SExpr).expect("sexpr parse"), program);
+        assert_eq!(
+            parse_ir(
+                "(program\n  (halt-residual \"excluding readings above 3 sigma\"))",
+                IrFormat::SExpr
+            )
+            .expect("compact sexpr halt residual parse"),
+            program
+        );
 
         verify_static_provenance(prompt, schema, &program)
             .expect("verbatim prompt substring passes");

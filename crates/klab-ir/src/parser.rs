@@ -674,7 +674,8 @@ pub fn serialize_ir(program: &IrProgram, fmt: IrFormat) -> Result<String, Syntax
                         candidate_ops.join(" ")
                     ),
                     Op::HaltResidual { span } => {
-                        format!("  (halt-residual {})", escape_string(span))
+                        let aligned = format!(" {}", span.trim());
+                        format!("  (halt-residual {})", escape_string(&aligned))
                     }
                     Op::OutOfScope { unknown_concept } => {
                         format!("  (out-of-scope {})", escape_string(unknown_concept))

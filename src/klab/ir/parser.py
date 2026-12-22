@@ -103,7 +103,7 @@ def _serialize_op_sexpr(op: Op) -> str:
                 f"(candidate-ops {' '.join(candidate_ops)}))"
             )
         case HaltResidual(span=span):
-            return f"(halt-residual {format_string(span)})"
+            return f"(halt-residual {format_string(' ' + span.strip())})"
         case OutOfScope(unknown_concept=concept):
             return f"(out-of-scope {format_string(concept)})"
         case Emit(fields=fields):

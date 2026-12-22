@@ -89,15 +89,15 @@ def check_zero_identity_lexicon(
     """
     scan_text = text
     if ignore_quoted_span:
+        anchored_dot = f"unmapped constraint: {ignore_quoted_span}."
+        anchored_tail = f"unmapped constraint: {ignore_quoted_span}"
         quoted = f'"{ignore_quoted_span}"'
-        delimited_dot = f": {ignore_quoted_span}."
-        delimited_tail = f": {ignore_quoted_span}"
-        if quoted in scan_text:
+        if anchored_dot in scan_text:
+            scan_text = scan_text.replace(anchored_dot, "unmapped constraint: .", 1)
+        elif scan_text.endswith(anchored_tail):
+            scan_text = scan_text[: -len(anchored_tail)] + "unmapped constraint: "
+        elif quoted in scan_text:
             scan_text = scan_text.replace(quoted, '""', 1)
-        elif delimited_dot in scan_text:
-            scan_text = scan_text.replace(delimited_dot, ": .", 1)
-        elif scan_text.endswith(delimited_tail):
-            scan_text = scan_text[: -len(delimited_tail)] + ": "
     violations: list[str] = []
     for label, pattern in _FORBIDDEN_WORD_PATTERNS:
         for match in pattern.finditer(scan_text):
