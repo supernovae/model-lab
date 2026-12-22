@@ -236,8 +236,22 @@ def test_halt_residual_roundtrip_provenance_execution_and_egress() -> None:
 
     ssa = serialize_ir(prog, IrFormat.SSA)
     sexpr = serialize_ir(prog, IrFormat.SEXPR)
-    assert ssa == 'HALT_RESIDUAL(span="excluding readings above 3 sigma")'
+    assert ssa == 'HALT_RESIDUAL(span=" excluding readings above 3 sigma")'
     assert parse_ir(ssa, IrFormat.SSA) == prog
+    assert (
+        parse_ir('HALT_RESIDUAL(span="excluding readings above 3 sigma")', IrFormat.SSA)
+        == prog
+    )
+    with pytest.raises(SyntaxReject):
+        parse_ir('HALT_RESIDUAL(span="   ")', IrFormat.SSA)
+    # Escaped quotes inside ByteLevel-aligned HALT_RESIDUAL span remain lossless.
+    quoted_prog = parse_ir('HALT_RESIDUAL(span=" mode \\"turbo\\" only")', IrFormat.SSA)
+    assert serialize_ir(quoted_prog, IrFormat.SSA) == (
+        'HALT_RESIDUAL(span=" mode \\"turbo\\" only")'
+    )
+    assert (
+        parse_ir(serialize_ir(quoted_prog, IrFormat.SSA), IrFormat.SSA) == quoted_prog
+    )
     assert parse_ir(sexpr, IrFormat.SEXPR) == prog
 
     verify_static_provenance(prompt, header, prog)
@@ -386,12 +400,30 @@ def test_halt_residual_egress_masks_only_verbatim_quoted_span() -> None:
         halt_residual_span=span,
     )
     rendered = render_canonical_egress(trace)
-    assert f'"{span}"' in rendered
+    assert rendered == f"Residual halt: unmapped constraint: {span}."
     assert check_zero_identity_lexicon(rendered, ignore_quoted_span=span) == ()
+    # Quoted backward-compatible phrasing is also masked safely.
+    quoted_ok = f'Halt residual (thermal_telemetry): unmapped constraint "{span}".'
+    assert check_zero_identity_lexicon(quoted_ok, ignore_quoted_span=span) == ()
 
-    # Any pronoun outside the verbatim quoted span must still be caught.
-    leaked = f'I found unmapped constraint "{span}".'
+    # Any pronoun outside the delimited verbatim span must still be caught.
+    leaked = f"I found unmapped constraint: {span}."
     assert check_zero_identity_lexicon(leaked, ignore_quoted_span=span) != ()
-    # Unquoted copy of the span must NOT be masked.
-    unquoted = f"Halt residual (thermal_telemetry): unmapped constraint {span}."
-    assert check_zero_identity_lexicon(unquoted, ignore_quoted_span=span) != ()
+    # Undelimited copy of the span must NOT be masked.
+    undelimited = f"Residual halt unmapped constraint {span}."
+    assert check_zero_identity_lexicon(undelimited, ignore_quoted_span=span) != ()
+
+
+def test_lookup_fields_accepts_compact_and_spaced_and_serializes_spaced() -> None:
+    compact = (
+        'r0 = LOOKUP(table=freight_vessels, key_col=vessel_id, key_val="VSL6597", '
+        "fields=[draft_m, max_draft_m])\nEMIT(r0.draft_m)"
+    )
+    spaced = (
+        'r0 = LOOKUP(table=freight_vessels, key_col=vessel_id, key_val="VSL6597", '
+        "fields=[ draft_m, max_draft_m ])\nEMIT(r0.draft_m)"
+    )
+    ast_c = parse_ir(compact, IrFormat.SSA)
+    ast_s = parse_ir(spaced, IrFormat.SSA)
+    assert ast_c == ast_s
+    assert serialize_ir(ast_c, IrFormat.SSA) == spaced

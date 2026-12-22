@@ -50,7 +50,7 @@ def _serialize_op_ssa(op: Op) -> str:
             field_list = ", ".join(fields)
             return (
                 f"{dst.name} = LOOKUP(table={table}, key_col={key_col}, "
-                f"key_val={_serialize_slot_ssa(key_val)}, fields=[{field_list}])"
+                f"key_val={_serialize_slot_ssa(key_val)}, fields=[ {field_list} ])"
             )
         case Calc(dst=dst, func=func, lhs=lhs, rhs=rhs):
             return (
@@ -63,7 +63,7 @@ def _serialize_op_ssa(op: Op) -> str:
                 f"candidate_ops=[{', '.join(candidate_ops)}])"
             )
         case HaltResidual(span=span):
-            return f"HALT_RESIDUAL(span={format_string(span)})"
+            return f"HALT_RESIDUAL(span={format_string(' ' + span.strip())})"
         case OutOfScope(unknown_concept=concept):
             return f"OUT_OF_SCOPE({format_string(concept)})"
         case Emit(fields=fields):
@@ -325,7 +325,7 @@ def _parse_ssa(text: str) -> IrProgram:
             cur.expect("(")
             cur.expect("IDENT", "span")
             cur.expect("=")
-            span = _parse_string(cur.expect("STRING"))
+            span = _parse_string(cur.expect("STRING")).strip()
             cur.expect(")")
             cur.expect("EOF")
             ops.append(HaltResidual(span=span))
@@ -475,7 +475,7 @@ def _parse_op_sexpr(cur: _Cursor) -> Op:
         cur.expect(")")
         return HaltClarify(missing=tuple(missing), candidate_ops=tuple(candidate_ops))
     if head.text == "halt-residual":
-        span = _parse_string(cur.expect("STRING"))
+        span = _parse_string(cur.expect("STRING")).strip()
         cur.expect(")")
         return HaltResidual(span=span)
     if head.text == "out-of-scope":

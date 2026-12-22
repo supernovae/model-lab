@@ -82,16 +82,22 @@ def check_zero_identity_lexicon(
     """Return every zero-identity violation found in ``text`` (empty tuple = pass).
 
     When ``ignore_quoted_span`` is set (e.g. a verbatim user-authored
-    ``HALT_RESIDUAL`` constraint echoed inside double quotes), at most one exact
-    quoted occurrence ``"<span>"`` is masked before scanning so verbatim user
-    phrasing does not trigger false rejections while any forbidden token outside
-    the quoted span is still strictly caught.
+    ``HALT_RESIDUAL`` constraint echoed after ``": "`` or inside double quotes),
+    at most one exact delimited occurrence is masked before scanning so verbatim
+    user phrasing does not trigger false rejections while any forbidden token
+    outside that verbatim span is still strictly caught.
     """
     scan_text = text
     if ignore_quoted_span:
         quoted = f'"{ignore_quoted_span}"'
+        delimited_dot = f": {ignore_quoted_span}."
+        delimited_tail = f": {ignore_quoted_span}"
         if quoted in scan_text:
             scan_text = scan_text.replace(quoted, '""', 1)
+        elif delimited_dot in scan_text:
+            scan_text = scan_text.replace(delimited_dot, ": .", 1)
+        elif scan_text.endswith(delimited_tail):
+            scan_text = scan_text[: -len(delimited_tail)] + ": "
     violations: list[str] = []
     for label, pattern in _FORBIDDEN_WORD_PATTERNS:
         for match in pattern.finditer(scan_text):
@@ -122,10 +128,7 @@ def render_canonical_egress(trace: VerifiedTrace) -> str:
         text = f"Clarification required: missing {missing}; candidate ops {ops}."
     elif trace.status == "HALT_RESIDUAL":
         ignore_span = trace.halt_residual_span
-        text = (
-            f"Halt residual ({trace.schema_id}): "
-            f'unmapped constraint "{trace.halt_residual_span}".'
-        )
+        text = f"Residual halt: unmapped constraint: {trace.halt_residual_span}."
     else:
         text = f"Out of scope: {trace.out_of_scope_concept}."
     require_zero_identity(text, ignore_quoted_span=ignore_span)
