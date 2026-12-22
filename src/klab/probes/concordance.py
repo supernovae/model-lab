@@ -30,6 +30,7 @@ from klab.chat_template import resolve as resolve_chat_template
 from klab.corpus.logic_compiler import (
     GATE4_LABELS,
     GATE_LABELS,
+    OOS_CANONICAL_CODES,
     REGIMES,
     DomainSpec,
     RegimeName,
@@ -46,10 +47,16 @@ from klab.corpus.logic_compiler import (
 )
 from klab.decisions import decision_option_tokens
 from klab.ir import (
+    BoundLiteral,
+    Calc,
+    Emit,
     ExecutionError,
     IrFormat,
     IrProgram,
+    Lookup,
+    OutOfScope,
     ProvenanceError,
+    RegRef,
     SchemaSpec,
     SqliteMicroWorld,
     SyntaxReject,
@@ -257,12 +264,12 @@ def _greedy_generate(loaded: Any, prompt: str, *, max_new_tokens: int) -> str:
     )
 
 
-def _resolve_waymark_gate_bits(waymark_loaded: Any, gate_bits: int | None) -> int:
-    """Resolve 3-bit (A..H) vs 4-bit (A..P) gate layout for a Waymark checkpoint."""
-    if gate_bits is not None:
-        if gate_bits not in (3, 4):
-            raise ValueError(f"unsupported waymark gate_bits: {gate_bits}")
-        return gate_bits
+def _detect_checkpoint_waymark_gate_bits(waymark_loaded: Any) -> int | None:
+    """Inspect a Waymark checkpoint's dataset metadata to infer 3-bit (8) vs 4-bit (16).
+
+    Never guesses from the run name; returns ``None`` only when no dataset
+    metadata is reachable on disk.
+    """
     config = getattr(waymark_loaded, "config", None)
     dataset = getattr(config, "dataset", None)
     for attr in ("validation_path", "train_path"):
@@ -284,13 +291,127 @@ def _resolve_waymark_gate_bits(waymark_loaded: Any, gate_bits: int | None) -> in
                                 return 4
                             if len(dist) == 8:
                                 return 3
+                        target = str(row.get("target", "")).strip()
+                        if target in GATE4_LABELS[8:]:
+                            return 4
                         break
             except OSError, json.JSONDecodeError, AttributeError:
                 pass
-    name = str(getattr(config, "name", "") or "").lower()
-    if "4bit" in name or "rung2b" in name:
-        return 4
-    return 3
+    return None
+
+
+def _resolve_waymark_gate_bits(waymark_loaded: Any, gate_bits: int | None) -> int:
+    """Resolve 3-bit (A..H) vs 4-bit (A..P) gate layout, failing loudly on mismatch."""
+    ckpt_bits = _detect_checkpoint_waymark_gate_bits(waymark_loaded)
+    if gate_bits is not None:
+        if gate_bits not in (3, 4):
+            raise ValueError(f"unsupported waymark gate_bits: {gate_bits}")
+        if ckpt_bits is not None and ckpt_bits != gate_bits:
+            raise ValueError(
+                f"waymark gate bit-width mismatch: checkpoint expects {ckpt_bits}-bit "
+                f"gate ({1 << ckpt_bits} states), but requested {gate_bits}-bit "
+                f"({1 << gate_bits} states)"
+            )
+        return gate_bits
+    if ckpt_bits is not None:
+        return ckpt_bits
+    raise ValueError(
+        "unable to determine Waymark gate bit-width from checkpoint dataset; "
+        "pass --waymark-gate-bits 3 or 4 explicitly"
+    )
+
+
+def enumerate_symbolic_siblings(ast: IrProgram) -> list[IrProgram]:
+    """Deterministically enumerate provenance-preserving sibling IR hypotheses.
+
+    Operates strictly on the serialized AST boundary (zero generator logprobs):
+    - ``OutOfScope(...)`` -> all canonical ``OOS_CANONICAL_CODES``
+    - ``LOOKUP + CALC(op, lhs, BoundLiteral) + EMIT`` -> ``{ADD, SUB, MUL, DIV}``
+    - ``2×LOOKUP + CALC(op, r0.col, r1.col) + EMIT`` -> ``{CMP, SUB, RATIO}``
+    - ``1×LOOKUP(fields=[a, b]) + CALC(op, r0.*, r0.*) + EMIT`` -> sibling
+      ``SUB(b, a)`` (with ``EMIT(r0.a, r1)``), ``RATIO(a, b)``, ``CMP(a, b)``,
+      and ``ADD(a, b)`` (with ``EMIT(r1)``).
+    """
+    siblings: list[IrProgram] = [ast]
+    seen: set[IrProgram] = {ast}
+
+    def add(prog: IrProgram) -> None:
+        if prog not in seen:
+            seen.add(prog)
+            siblings.append(prog)
+
+    ops = ast.ops
+    if len(ops) == 1 and isinstance(ops[0], OutOfScope):
+        for code in OOS_CANONICAL_CODES:
+            add(IrProgram(ops=(OutOfScope(unknown_concept=code),)))
+        return siblings
+
+    calc_indices = [i for i, op in enumerate(ops) if isinstance(op, Calc)]
+    if len(calc_indices) != 1 or not isinstance(ops[-1], Emit):
+        return siblings
+
+    calc_idx = calc_indices[0]
+    calc = ops[calc_idx]
+    assert isinstance(calc, Calc)
+    lookups = [op for op in ops[:calc_idx] if isinstance(op, Lookup)]
+
+    # 1. Literal arithmetic: swap among {ADD, SUB, MUL, DIV} preserving exact literal.
+    if isinstance(calc.rhs, BoundLiteral):
+        for func in ("ADD", "SUB", "MUL", "DIV"):
+            new_ops = list(ops)
+            new_ops[calc_idx] = Calc(
+                dst=calc.dst, func=func, lhs=calc.lhs, rhs=calc.rhs
+            )
+            add(IrProgram(ops=tuple(new_ops)))
+        return siblings
+
+    # 2. Multi-row compare (2 LOOKUPs + CALC over two RegRefs): swap {CMP, SUB, RATIO}.
+    if (
+        len(lookups) == 2
+        and isinstance(calc.lhs, RegRef)
+        and isinstance(calc.rhs, RegRef)
+    ):
+        for func in ("CMP", "SUB", "RATIO"):
+            new_ops = list(ops)
+            new_ops[calc_idx] = Calc(
+                dst=calc.dst, func=func, lhs=calc.lhs, rhs=calc.rhs
+            )
+            add(IrProgram(ops=tuple(new_ops)))
+        return siblings
+
+    # 3. Single-row 2-column compute (1 LOOKUP with 2 fields + CALC over both fields):
+    # enumerate SUB(f1, f0) with EMIT(r0.f0, r1) and RATIO/CMP/ADD(f0, f1) with EMIT(r1).
+    if (
+        len(lookups) == 1
+        and len(lookups[0].fields) == 2
+        and isinstance(calc.lhs, RegRef)
+        and isinstance(calc.rhs, RegRef)
+    ):
+        lk = lookups[0]
+        f0, f1 = lk.fields
+        ref0 = RegRef(lk.dst.name, f0)
+        ref1 = RegRef(lk.dst.name, f1)
+        prefix = list(ops[:calc_idx])
+        add(
+            IrProgram(
+                ops=(
+                    *prefix,
+                    Calc(dst=calc.dst, func="SUB", lhs=ref1, rhs=ref0),
+                    Emit(fields=(ref0, calc.dst)),
+                )
+            )
+        )
+        for func in ("RATIO", "CMP", "ADD"):
+            add(
+                IrProgram(
+                    ops=(
+                        *prefix,
+                        Calc(dst=calc.dst, func=func, lhs=ref0, rhs=ref1),
+                        Emit(fields=(calc.dst,)),
+                    )
+                )
+            )
+    return siblings
 
 
 def score_waymark_candidates(
@@ -452,19 +573,29 @@ def evaluate_concordance_ir(
     waymark_gate_bits: int | None = None,
     rerank_temperature: float = 0.6,
     rerank_top_p: float = 0.9,
+    symbolic_op_enum: bool = False,
 ) -> dict[str, Any]:
     """Run sealed counterfactual ``concordance_ir`` evaluation on ``loaded``.
 
-    When ``rerank_k > 1``, generates candidate 0 greedily and candidates
-    ``1..rerank_k - 1`` with deterministic sampling, filters strictly through
-    :func:`klab.ir.parse_ir` + :func:`klab.ir.verify_static_provenance`, and
-    selects the highest ``P(H = 1, 1, 1)`` candidate via ``waymark_loaded`` (or
-    the first statically valid candidate when ``waymark_loaded`` is None). If no
-    candidate passes static verification, candidate 0 is kept so the hard
-    ``SyntaxReject`` / ``ProvenanceError`` is faithfully recorded.
+    When ``rerank_k > 1`` or ``symbolic_op_enum=True``, filters candidate IRs
+    strictly through :func:`klab.ir.parse_ir` + :func:`klab.ir.verify_static_provenance`,
+    optionally expands statically valid candidates with
+    :func:`enumerate_symbolic_siblings` (zero generator logprobs), and selects
+    the highest-``p_accept`` candidate via ``waymark_loaded`` (or the first
+    statically valid candidate when ``waymark_loaded`` is None). If no candidate
+    passes static verification, candidate 0 is kept so the hard ``SyntaxReject``
+    / ``ProvenanceError`` is faithfully recorded.
     """
     if rerank_k < 1:
         raise ValueError("rerank_k must be at least 1")
+    if symbolic_op_enum and waymark_loaded is None:
+        raise ValueError("symbolic_op_enum requires waymark_loaded for gate scoring")
+    resolved_wm_bits: int | None = None
+    if waymark_loaded is not None and (
+        getattr(waymark_loaded, "config", None) is not None
+        or waymark_gate_bits is not None
+    ):
+        resolved_wm_bits = _resolve_waymark_gate_bits(waymark_loaded, waymark_gate_bits)
     fmt = resolve_ir_format(loaded, ir_format)
     items = build_concordance_items(split, eval_salt=eval_salt)
 
@@ -504,14 +635,31 @@ def evaluate_concordance_ir(
         selected_p_accept: float | None = None
         static_valid_candidates: list[tuple[int, str, IrProgram]] = []
 
-        if rerank_k > 1:
+        if rerank_k > 1 or symbolic_op_enum:
+            seen_asts: set[IrProgram] = set()
             for cand_idx, cand_ir in candidates:
                 try:
                     cand_ast = parse_ir(cand_ir, fmt)
                     verify_static_provenance(item.prompt, item.schema_header, cand_ast)
-                    static_valid_candidates.append((cand_idx, cand_ir, cand_ast))
                 except SyntaxReject, ProvenanceError:
                     continue
+                if cand_ast not in seen_asts:
+                    seen_asts.add(cand_ast)
+                    static_valid_candidates.append((cand_idx, cand_ir, cand_ast))
+                if symbolic_op_enum:
+                    for sib_ast in enumerate_symbolic_siblings(cand_ast):
+                        if sib_ast in seen_asts:
+                            continue
+                        try:
+                            verify_static_provenance(
+                                item.prompt, item.schema_header, sib_ast
+                            )
+                        except ProvenanceError:
+                            continue
+                        seen_asts.add(sib_ast)
+                        static_valid_candidates.append(
+                            (len(candidates), serialize_ir(sib_ast, fmt), sib_ast)
+                        )
 
             if static_valid_candidates:
                 if waymark_loaded is not None:
@@ -617,7 +765,9 @@ def evaluate_concordance_ir(
                 "egress_trace_faithful": trace_faithful,
                 "rerank_candidates_tried": len(candidates),
                 "rerank_static_valid_count": (
-                    len(static_valid_candidates) if rerank_k > 1 else int(provenance_ok)
+                    len(static_valid_candidates)
+                    if (rerank_k > 1 or symbolic_op_enum)
+                    else int(provenance_ok)
                 ),
                 "rerank_selected_idx": selected_idx,
                 "rerank_selected_p_accept": selected_p_accept,
@@ -668,11 +818,8 @@ def evaluate_concordance_ir(
         "ir_format": fmt.value,
         "rerank_k": rerank_k,
         "rerank_waymark_enabled": waymark_loaded is not None,
-        "rerank_waymark_gate_bits": (
-            _resolve_waymark_gate_bits(waymark_loaded, waymark_gate_bits)
-            if waymark_loaded is not None
-            else None
-        ),
+        "rerank_waymark_gate_bits": resolved_wm_bits,
+        "symbolic_op_enum": symbolic_op_enum,
         "n": n,
         "syntax_valid_rate": syntax_valid_rate,
         "parse_valid_rate": parse_valid_rate,
@@ -772,12 +919,40 @@ def evaluate_waymark_gate(
     if not rows:
         raise ValueError(f"empty waymark gate file: {gate_jsonl}")
 
-    is_4bit = any(
-        len(row.get("decision_target") or ()) == 16
-        or str(row.get("target", "")).strip() in GATE4_LABELS[8:]
-        for row in rows
-    )
-    gate_bits = 4 if is_4bit else 3
+    observed_widths: set[int] = set()
+    for row in rows:
+        dist = row.get("decision_target")
+        target = str(row.get("target", "")).strip()
+        if isinstance(dist, list):
+            if len(dist) == 16:
+                observed_widths.add(4)
+            elif len(dist) == 8:
+                observed_widths.add(3)
+            else:
+                raise ValueError(
+                    f"unsupported decision_target length {len(dist)} in {gate_jsonl}"
+                )
+        elif target in GATE4_LABELS[8:]:
+            observed_widths.add(4)
+        elif target in GATE_LABELS:
+            observed_widths.add(3)
+        else:
+            raise ValueError(
+                f"unsupported waymark gate label {target!r} in {gate_jsonl}"
+            )
+    if len(observed_widths) != 1:
+        raise ValueError(
+            f"waymark gate file {gate_jsonl} mixes incompatible bit widths: {sorted(observed_widths)}"
+        )
+    gate_bits = next(iter(observed_widths))
+    ckpt_bits = _detect_checkpoint_waymark_gate_bits(loaded)
+    if ckpt_bits is not None and ckpt_bits != gate_bits:
+        raise ValueError(
+            f"waymark gate bit-width mismatch: checkpoint expects {ckpt_bits}-bit "
+            f"gate ({1 << ckpt_bits} states), but {gate_jsonl} has {gate_bits}-bit "
+            f"targets ({1 << gate_bits} states)"
+        )
+    is_4bit = gate_bits == 4
     num_states = 1 << gate_bits
     labels = GATE4_LABELS if is_4bit else GATE_LABELS
     accept_idx = num_states - 1

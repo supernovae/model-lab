@@ -536,3 +536,119 @@ def test_evaluate_waymark_gate_4bit_and_score_candidates(tmp_path: Path) -> None
     assert len(scored[0]["probs"]) == 16
     assert abs(sum(scored[0]["probs"]) - 1.0) < 1e-5
     assert "p_op_entailment" in scored[0]
+
+    # Issue #907: mismatch between checkpoint dataset width and requested flag or gate file must raise.
+    with pytest.raises(ValueError, match="bit-width mismatch"):
+        score_waymark_candidates(loaded, [first_row["prompt"]], gate_bits=3)
+
+    corpus_3bit = tmp_path / "corpus-3bit"
+    compile_logic_corpus(corpus_3bit, skeletons=16, seed=11, waymark_gate_bits=3)
+    gate_3bit = corpus_3bit / "waymark_gate.validation.jsonl"
+    with pytest.raises(ValueError, match="bit-width mismatch"):
+        evaluate_waymark_gate(loaded, gate_3bit, batch_size=4)
+
+
+def test_enumerate_symbolic_siblings_and_waymark_selection(monkeypatch) -> None:
+    from klab.ir import IrFormat, parse_ir
+    from klab.probes.concordance import enumerate_symbolic_siblings
+
+    # 1. Multi-row compare enumerates {CMP, SUB, RATIO}.
+    cmp_ast = parse_ir(
+        'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N1001", fields=[temp_c])\n'
+        'r1 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N1002", fields=[temp_c])\n'
+        "r2 = CALC(CMP, r0.temp_c, r1.temp_c)\n"
+        "EMIT(r0.temp_c, r1.temp_c, r2)",
+        IrFormat.SSA,
+    )
+    cmp_sibs = enumerate_symbolic_siblings(cmp_ast)
+    assert len(cmp_sibs) == 3
+    assert {s.ops[2].func for s in cmp_sibs} == {"CMP", "SUB", "RATIO"}
+
+    # 2. Single-row 2-col compute enumerates SUB(b,a)+EMIT(r0.a,r1) alongside RATIO/CMP/ADD.
+    ratio_ast = parse_ir(
+        'r0 = LOOKUP(table=inverter_rails, key_col=rail_id, key_val="R1001", fields=[load_w, cap_w])\n'
+        "r1 = CALC(RATIO, r0.load_w, r0.cap_w)\n"
+        "EMIT(r1)",
+        IrFormat.SSA,
+    )
+    two_col_sibs = enumerate_symbolic_siblings(ratio_ast)
+    assert any(
+        s.ops[1].func == "SUB" and len(s.ops[2].fields) == 2 for s in two_col_sibs
+    )
+
+    # 3. OUT_OF_SCOPE enumerates all 3 canonical codes.
+    oos_ast = parse_ir('OUT_OF_SCOPE("EXTERNAL_ACTION")', IrFormat.SSA)
+    oos_sibs = enumerate_symbolic_siblings(oos_ast)
+    assert {s.ops[0].unknown_concept for s in oos_sibs} == {
+        "SOCIAL_OR_OPINION",
+        "EXTERNAL_ACTION",
+        "UNSUPPORTED_DOMAIN",
+    }
+
+    # 4. End-to-end K=1 + symbolic_op_enum rescues wrong op when Waymark scores gold highest.
+    items = build_concordance_items("dev", eval_salt=0)
+    by_ingress = {
+        f"<|schema|>\n{it.schema_header}\n<|ingress|>\n{it.prompt}\n<|ir|>\n": it
+        for it in items
+    }
+    by_egress = {it.egress_prompt: it for it in items}
+    fake_loaded = SimpleNamespace(
+        config=SimpleNamespace(
+            name="darkmatter-rung2c-15m-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+            model=SimpleNamespace(max_seq_len=512),
+        )
+    )
+
+    def greedy_wrong_op(_loaded, prompt: str, *, max_new_tokens: int, **_kw) -> str:
+        del max_new_tokens
+        if prompt in by_egress:
+            return render_canonical_egress(by_egress[prompt].gold_trace)
+        it = by_ingress[prompt]
+        if it.regime == "out_of_scope":
+            gold_code = it.gold_program.ops[0].unknown_concept
+            wrong = (
+                "EXTERNAL_ACTION"
+                if gold_code != "EXTERNAL_ACTION"
+                else "SOCIAL_OR_OPINION"
+            )
+            return f'OUT_OF_SCOPE("{wrong}")'
+        return it.gold_ssa
+
+    gold_by_prompt = {it.prompt: it.gold_ssa for it in items}
+
+    def fake_score(_wm, prompts: list[str], **_kw) -> list[dict[str, object]]:
+        out = []
+        for p in prompts:
+            user_p = p.split("\n<|ingress|>\n", 1)[1].split("\n<|ir|>\n", 1)[0]
+            cand_ir = p.split("\n<|ir|>\n", 1)[1].removesuffix("\n<|gate|>")
+            is_gold = cand_ir == gold_by_prompt[user_p]
+            p_acc = 0.92 if is_gold else 0.08
+            out.append(
+                {
+                    "gate_bits": 4,
+                    "probs": [0.0] * 15 + [p_acc],
+                    "p_accept": p_acc,
+                    "pred_label": "P" if is_gold else "O",
+                }
+            )
+        return out
+
+    monkeypatch.setattr("klab.probes.concordance._generate_candidate", greedy_wrong_op)
+    monkeypatch.setattr("klab.probes.concordance.score_waymark_candidates", fake_score)
+
+    base = evaluate_concordance_ir(
+        fake_loaded, split="dev", ir_format="ssa", rerank_k=1
+    )
+    assert base["counterfactual_exec_acc"] < 1.0
+
+    rescued = evaluate_concordance_ir(
+        fake_loaded,
+        split="dev",
+        ir_format="ssa",
+        rerank_k=1,
+        waymark_loaded=SimpleNamespace(),
+        symbolic_op_enum=True,
+    )
+    assert rescued["symbolic_op_enum"] is True
+    assert rescued["counterfactual_exec_acc"] == 1.0

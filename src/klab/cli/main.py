@@ -1332,6 +1332,9 @@ def _eval(args: argparse.Namespace) -> None:
                 if args.waymark_gate_bits == "auto"
                 else int(args.waymark_gate_bits)
             ),
+            rerank_temperature=args.rerank_temperature,
+            rerank_top_p=args.rerank_top_p,
+            symbolic_op_enum=args.symbolic_op_enum,
         )
         path = write_inference_result(loaded.run, "concordance_ir", result)
         print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
@@ -3766,6 +3769,23 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         choices=("auto", "3", "4"),
         default="auto",
         help="Waymark gate bit width for --waymark-rerank (auto, 3=A..H, 4=A..P)",
+    )
+    evaluation.add_argument(
+        "--rerank-temperature",
+        type=float,
+        default=0.6,
+        help="Sampling temperature for candidate IR samples when --rerank-k > 1 (default 0.6)",
+    )
+    evaluation.add_argument(
+        "--rerank-top-p",
+        type=float,
+        default=0.9,
+        help="Nucleus sampling top-p for candidate IR samples when --rerank-k > 1 (default 0.9)",
+    )
+    evaluation.add_argument(
+        "--symbolic-op-enum",
+        action="store_true",
+        help="Deterministically enumerate provenance-preserving sibling CALC/OOS ops and score via --waymark-rerank",
     )
     evaluation.add_argument(
         "--decision-calibration",

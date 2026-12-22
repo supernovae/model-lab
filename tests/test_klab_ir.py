@@ -284,3 +284,9 @@ def test_halt_clarify_byte_level_space_alignment_roundtrip() -> None:
         serialize_ir(multi, IrFormat.SSA)
         == "HALT_CLARIFY(missing=[ alpha_c, beta_v ], candidate_ops=[CALC])"
     )
+    # Whitespace inside a single unseparated symbol span must be a hard SyntaxReject.
+    with pytest.raises(SyntaxReject):
+        parse_ir(
+            "HALT_CLARIFY(missing=[ unstated input customs_duty_pct ], candidate_ops=[LOOKUP, CALC])",
+            IrFormat.SSA,
+        )

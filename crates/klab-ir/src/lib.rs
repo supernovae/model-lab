@@ -104,5 +104,8 @@ mod tests {
         let ast_spaced = parse_ir(spaced, IrFormat::Ssa).expect("spaced parse");
         assert_eq!(ast_compact, ast_spaced);
         assert_eq!(serialize_ir(&ast_compact, IrFormat::Ssa).expect("serialize"), spaced);
+        // Whitespace inside an unseparated multi-word span must be a hard SyntaxReject.
+        let malformed = "HALT_CLARIFY(missing=[ unstated input customs_duty_pct ], candidate_ops=[LOOKUP, CALC])";
+        assert!(parse_ir(malformed, IrFormat::Ssa).is_err());
     }
 }
