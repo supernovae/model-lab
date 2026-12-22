@@ -72,6 +72,7 @@ _UNIT_DEFS: dict[str, tuple[str, float, float]] = {
     "bar": ("pressure", 100_000.0, 0.0),
     "psi": ("pressure", 6_894.757293168, 0.0),
     # Power (base: W)
+    "mW": ("power", 0.001, 0.0),
     "W": ("power", 1.0, 0.0),
     "kW": ("power", 1_000.0, 0.0),
     "MW": ("power", 1_000_000.0, 0.0),
@@ -92,6 +93,7 @@ _UNIT_DEFS: dict[str, tuple[str, float, float]] = {
     # Volumetric flow (base: L/s)
     "lps": ("flow", 1.0, 0.0),
     "lpm": ("flow", 1.0 / 60.0, 0.0),
+    "lph": ("flow", 1.0 / 3_600.0, 0.0),
     "gpm": ("flow", 3.785411784 / 60.0, 0.0),
     "m3_h": ("flow", 1_000.0 / 3_600.0, 0.0),
     # Mass (base: kg)
@@ -99,6 +101,15 @@ _UNIT_DEFS: dict[str, tuple[str, float, float]] = {
     "g": ("mass", 0.001, 0.0),
     "lb": ("mass", 0.45359237, 0.0),
     "t": ("mass", 1_000.0, 0.0),
+    # Time (base: s)
+    "s": ("time", 1.0, 0.0),
+    "ms": ("time", 0.001, 0.0),
+    "us": ("time", 1e-6, 0.0),
+    "min": ("time", 60.0, 0.0),
+    # Force (base: N)
+    "N": ("force", 1.0, 0.0),
+    "kN": ("force", 1_000.0, 0.0),
+    "lbf": ("force", 4.4482216152605, 0.0),
 }
 
 

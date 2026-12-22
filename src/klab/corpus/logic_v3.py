@@ -76,43 +76,43 @@ V3_CAPABILITY_SLICES: tuple[str, ...] = (
 _DOMAIN_UNITS: dict[str, tuple[str, tuple[str, ...]]] = {
     # v1/v2 train domains (10)
     "thermal_telemetry": ("degC", ("degK", "degF")),
-    "power_inverters": ("kW", ("W", "hp")),
+    "power_budgets": ("W", ("kW", "hp")),
     "inventory_units": ("kg", ("lb", "g")),
-    "optical_frames": ("mm", ("m", "in")),
+    "optical_calibration": ("ms", ("s", "us")),
     "hvac_chillers": ("degC", ("degK", "degF")),
-    "rf_transmitters": ("W", ("kW", "hp")),
+    "rf_transceivers": ("mW", ("W", "kW")),
     "solar_arrays": ("kW", ("W", "hp")),
     "battery_packs": ("kWh", ("MJ", "Wh")),
     "cnc_spindles": ("mm", ("cm", "in")),
-    "pump_stations": ("kPa", ("psi", "bar")),
+    "water_pumps": ("bar", ("kPa", "psi")),
     # v2 validation unseen domains (3)
-    "wind_turbines": ("kW", ("W", "MW", "hp")),
-    "pressure_vessels": ("bar", ("kPa", "psi")),
-    "cryo_tanks": ("degK", ("degC", "degF")),
+    "turbine_telemetry": ("degK", ("degC", "degF")),
+    "maritime_freight": ("m", ("ft", "cm")),
+    "cryo_storage": ("lph", ("lpm", "gpm")),
     # v2 final unseen domains (3)
-    "rail_bogies": ("degC", ("degK", "degF")),
-    "cleanroom_bays": ("Pa", ("kPa", "psi")),
-    "hydro_sluices": ("m", ("ft", "cm")),
+    "rail_diagnostics": ("kN", ("N", "lbf")),
+    "cleanroom_monitor": ("Pa", ("kPa", "psi")),
+    "hydro_control": ("m", ("ft", "cm")),
 }
 
 # For PROPOSE_WRITE cross-backend conversion: (input_unit, target_col_unit)
 _WRITE_UNIT_PAIRS: dict[str, tuple[str, str]] = {
     "thermal_telemetry": ("degF", "degC"),
-    "power_inverters": ("W", "kW"),
+    "power_budgets": ("kW", "W"),
     "inventory_units": ("lb", "kg"),
-    "optical_frames": ("in", "mm"),
+    "optical_calibration": ("s", "ms"),
     "hvac_chillers": ("degF", "degC"),
-    "rf_transmitters": ("kW", "W"),
+    "rf_transceivers": ("W", "mW"),
     "solar_arrays": ("W", "kW"),
     "battery_packs": ("MJ", "kWh"),
     "cnc_spindles": ("in", "mm"),
-    "pump_stations": ("psi", "kPa"),
-    "wind_turbines": ("W", "kW"),
-    "pressure_vessels": ("psi", "bar"),
-    "cryo_tanks": ("degC", "degK"),
-    "rail_bogies": ("degF", "degC"),
-    "cleanroom_bays": ("kPa", "Pa"),
-    "hydro_sluices": ("ft", "m"),
+    "water_pumps": ("psi", "bar"),
+    "turbine_telemetry": ("degC", "degK"),
+    "maritime_freight": ("ft", "m"),
+    "cryo_storage": ("lpm", "lph"),
+    "rail_diagnostics": ("lbf", "kN"),
+    "cleanroom_monitor": ("kPa", "Pa"),
+    "hydro_control": ("ft", "m"),
 }
 
 
