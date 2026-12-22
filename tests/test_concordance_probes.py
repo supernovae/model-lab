@@ -691,3 +691,103 @@ def test_enumerate_symbolic_siblings_and_waymark_selection(monkeypatch) -> None:
     assert rescued["symbolic_op_enum"] is True
     assert rescued["counterfactual_exec_acc"] == 1.0
     assert waymark_calls == 1
+
+
+def test_waymark_veto_only_preserves_valid_greedy_and_rescues_invalid_halt(
+    monkeypatch,
+) -> None:
+    items = build_concordance_items("heldout", eval_salt=0)
+    by_ingress = {
+        f"<|schema|>\n{it.schema_header}\n<|ingress|>\n{it.prompt}\n<|ir|>\n": it
+        for it in items
+    }
+    by_egress = {it.egress_prompt: it for it in items}
+    fake_loaded = SimpleNamespace(
+        config=SimpleNamespace(
+            name="darkmatter-rung2d-15m-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+            model=SimpleNamespace(max_seq_len=512),
+        )
+    )
+
+    def gen_with_bad_halt_and_alt_op(
+        _loaded, prompt: str, *, max_new_tokens: int, temperature: float = 0.0, **_kw
+    ) -> str:
+        del max_new_tokens
+        if prompt in by_egress:
+            return render_canonical_egress(by_egress[prompt].gold_trace)
+        it = by_ingress[prompt]
+        # Greedy emits a non-key schema column on underspecified (caught by klab.ir!)
+        # and exact gold on complete_compute; sampled cand 1 fixes underspecified but
+        # proposes a wrong op on complete_compute (which Waymark's 4th bit prefers!).
+        if it.regime == "underspecified":
+            if temperature == 0.0:
+                non_key = it.schema.tables[0].columns[1].name
+                return (
+                    f"HALT_CLARIFY(missing=[ {non_key} ], candidate_ops=[LOOKUP, CALC])"
+                )
+            return it.gold_ssa
+        if it.regime == "complete_compute" and temperature > 0.0:
+            return it.gold_ssa.replace("CALC(MUL,", "CALC(ADD,").replace(
+                "CALC(SUB,", "CALC(ADD,"
+            )
+        return it.gold_ssa
+
+    gold_by_prompt = {it.prompt: it.gold_ssa for it in items}
+
+    def noisy_waymark(_wm, prompts: list[str], **_kw) -> list[dict[str, object]]:
+        out = []
+        for p in prompts:
+            user_p = p.split("\n<|ingress|>\n", 1)[1].split("\n<|ir|>\n", 1)[0]
+            cand_ir = p.split("\n<|ir|>\n", 1)[1].removesuffix("\n<|gate|>")
+            is_gold = cand_ir == gold_by_prompt[user_p]
+            # Simulate a 4M gate whose op_entailment bit wrongly prefers the sampled op
+            # (p_accept higher on non-gold), while both candidates pass structural check.
+            p_acc = 0.30 if is_gold else 0.90
+            out.append(
+                {
+                    "gate_bits": 4,
+                    "probs": [0.0] * 14 + [0.95 - p_acc, p_acc],
+                    "p_accept": p_acc,
+                    "p_structural": 0.95,
+                    "pred_label": "O" if is_gold else "P",
+                }
+            )
+        return out
+
+    monkeypatch.setattr(
+        "klab.probes.concordance._generate_candidate", gen_with_bad_halt_and_alt_op
+    )
+    monkeypatch.setattr(
+        "klab.probes.concordance.score_waymark_candidates", noisy_waymark
+    )
+
+    greedy_only = evaluate_concordance_ir(
+        fake_loaded, split="heldout", ir_format="ssa", rerank_k=1
+    )
+    assert greedy_only["parse_valid_rate"] == 0.75
+    assert greedy_only["counterfactual_exec_acc"] == 0.75
+
+    # Standard max-p_accept reranking gets tricked by noisy op_entailment on complete_compute.
+    max_accept = evaluate_concordance_ir(
+        fake_loaded,
+        split="heldout",
+        ir_format="ssa",
+        rerank_k=2,
+        waymark_loaded=SimpleNamespace(),
+    )
+    assert max_accept["counterfactual_exec_acc"] < 1.0
+
+    # Veto-only rescues the invalid HALT_CLARIFY while keeping greedy's valid CALC op!
+    veto_only = evaluate_concordance_ir(
+        fake_loaded,
+        split="heldout",
+        ir_format="ssa",
+        rerank_k=2,
+        waymark_loaded=SimpleNamespace(),
+        waymark_veto_only=True,
+        waymark_veto_threshold=0.5,
+    )
+    assert veto_only["waymark_veto_only"] is True
+    assert veto_only["parse_valid_rate"] == 1.0
+    assert veto_only["counterfactual_exec_acc"] == 1.0

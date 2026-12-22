@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{IrProgram, Literal, Op, ProvenanceError, Slot};
 
-pub fn parse_schema_header(schema_header: &str) -> Result<HashMap<String, HashSet<String>>, ProvenanceError> {
-    let mut tables: HashMap<String, HashSet<String>> = HashMap::new();
+fn parse_schema_ordered(schema_header: &str) -> Result<HashMap<String, Vec<String>>, ProvenanceError> {
+    let mut tables: HashMap<String, Vec<String>> = HashMap::new();
     for raw in schema_header.replace(';', "\n").lines() {
         let line = raw.trim();
         if line.is_empty() {
@@ -23,7 +23,8 @@ pub fn parse_schema_header(schema_header: &str) -> Result<HashMap<String, HashSe
         }
         let table = line[..open].trim();
         let inner = &line[open + 1..line.len() - 1];
-        let mut cols = HashSet::new();
+        let mut cols: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for part in inner.split(',') {
             let entry = part.trim();
             if entry.is_empty() {
@@ -36,7 +37,9 @@ pub fn parse_schema_header(schema_header: &str) -> Result<HashMap<String, HashSe
                     format!("empty column in table {table}"),
                 ));
             }
-            cols.insert(col.to_string());
+            if seen.insert(col.to_string()) {
+                cols.push(col.to_string());
+            }
         }
         if table.is_empty() || cols.is_empty() {
             return Err(ProvenanceError::new(
@@ -53,6 +56,41 @@ pub fn parse_schema_header(schema_header: &str) -> Result<HashMap<String, HashSe
         ));
     }
     Ok(tables)
+}
+
+pub fn parse_schema_header(schema_header: &str) -> Result<HashMap<String, HashSet<String>>, ProvenanceError> {
+    let ordered = parse_schema_ordered(schema_header)?;
+    Ok(ordered
+        .into_iter()
+        .map(|(table, cols)| (table, cols.into_iter().collect()))
+        .collect())
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_identifier(text: &str, sym: &str) -> bool {
+    if sym.is_empty() {
+        return false;
+    }
+    let haystack = text.as_bytes();
+    let needle = sym.as_bytes();
+    let mut offset = 0usize;
+    while offset + needle.len() <= haystack.len() {
+        let Some(rel) = text[offset..].find(sym) else {
+            return false;
+        };
+        let start = offset + rel;
+        let end = start + needle.len();
+        let prev_ok = start == 0 || !is_ident_byte(haystack[start - 1]);
+        let next_ok = end == haystack.len() || !is_ident_byte(haystack[end]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
 }
 
 fn extract_numbers(text: &str) -> Vec<f64> {
@@ -165,7 +203,20 @@ pub fn verify_static_provenance(
     schema_header: &str,
     ast: &IrProgram,
 ) -> Result<(), ProvenanceError> {
-    let tables = parse_schema_header(schema_header)?;
+    let ordered_tables = parse_schema_ordered(schema_header)?;
+    let tables: HashMap<String, HashSet<String>> = ordered_tables
+        .iter()
+        .map(|(t, cols)| (t.clone(), cols.iter().cloned().collect()))
+        .collect();
+    let key_cols: HashSet<&str> = ordered_tables
+        .values()
+        .filter_map(|cols| cols.first().map(String::as_str))
+        .collect();
+    let non_key_cols: HashSet<&str> = ordered_tables
+        .values()
+        .flat_map(|cols| cols.iter().skip(1).map(String::as_str))
+        .filter(|col| !key_cols.contains(*col))
+        .collect();
     let haystack = format!("{schema_header}\n{prompt}");
     let numbers = extract_numbers(&haystack);
     let terminates_with_emit = matches!(ast.ops.last(), Some(Op::Emit { .. }));
@@ -199,7 +250,30 @@ pub fn verify_static_provenance(
                 check_slot(lhs, &tables, &haystack, &numbers, terminates_with_emit)?;
                 check_slot(rhs, &tables, &haystack, &numbers, terminates_with_emit)?;
             }
-            Op::HaltClarify { .. } | Op::OutOfScope { .. } | Op::Emit { .. } => {}
+            Op::HaltClarify { missing, .. } => {
+                for sym in missing {
+                    if key_cols.contains(sym.as_str()) {
+                        continue;
+                    }
+                    if non_key_cols.contains(sym.as_str()) {
+                        return Err(ProvenanceError::new(
+                            "INVALID_HALT_MISSING",
+                            format!(
+                                "HALT_CLARIFY missing symbol '{sym}' is an existing non-key schema column"
+                            ),
+                        ));
+                    }
+                    if !contains_identifier(prompt, sym) {
+                        return Err(ProvenanceError::new(
+                            "INVALID_HALT_MISSING",
+                            format!(
+                                "HALT_CLARIFY missing symbol '{sym}' absent from prompt"
+                            ),
+                        ));
+                    }
+                }
+            }
+            Op::OutOfScope { .. } | Op::Emit { .. } => {}
         }
     }
     Ok(())

@@ -31,9 +31,9 @@ _NUMERIC_TOKEN_RE = re.compile(
 )
 
 
-def parse_schema_header(schema_header: str) -> dict[str, frozenset[str]]:
-    """Parse ``table(col1:TYPE, col2:TYPE, ...)`` lines into ``{table: {cols}}``."""
-    tables: dict[str, frozenset[str]] = {}
+def _parse_schema_columns_ordered(schema_header: str) -> dict[str, tuple[str, ...]]:
+    """Parse ``table(col1:TYPE, col2:TYPE, ...)`` preserving column order."""
+    tables: dict[str, tuple[str, ...]] = {}
     for raw_line in schema_header.replace(";", "\n").splitlines():
         line = raw_line.strip()
         if not line:
@@ -44,7 +44,8 @@ def parse_schema_header(schema_header: str) -> dict[str, frozenset[str]]:
                 f"malformed schema header line: {line!r}", code="INVALID_SCHEMA_HEADER"
             )
         table_name = match.group(1)
-        cols: set[str] = set()
+        cols: list[str] = []
+        seen: set[str] = set()
         for part in match.group(2).split(","):
             entry = part.strip()
             if not entry:
@@ -55,16 +56,34 @@ def parse_schema_header(schema_header: str) -> dict[str, frozenset[str]]:
                     f"empty column declaration in {table_name!r}",
                     code="INVALID_SCHEMA_HEADER",
                 )
-            cols.add(col_name)
+            if col_name not in seen:
+                seen.add(col_name)
+                cols.append(col_name)
         if not cols:
             raise ProvenanceError(
                 f"table {table_name!r} declares no columns",
                 code="INVALID_SCHEMA_HEADER",
             )
-        tables[table_name] = frozenset(cols)
+        tables[table_name] = tuple(cols)
     if not tables:
         raise ProvenanceError("empty schema header", code="INVALID_SCHEMA_HEADER")
     return tables
+
+
+def parse_schema_header(schema_header: str) -> dict[str, frozenset[str]]:
+    """Parse ``table(col1:TYPE, col2:TYPE, ...)`` lines into ``{table: {cols}}``."""
+    return {
+        table: frozenset(cols)
+        for table, cols in _parse_schema_columns_ordered(schema_header).items()
+    }
+
+
+def _contains_identifier(text: str, sym: str) -> bool:
+    return (
+        bool(sym)
+        and re.search(rf"(?<![A-Za-z0-9_]){re.escape(sym)}(?![A-Za-z0-9_])", text)
+        is not None
+    )
 
 
 def _extract_numeric_literals(text: str) -> tuple[float, ...]:
@@ -134,7 +153,12 @@ def _check_slot(
 
 def verify_static_provenance(prompt: str, schema_header: str, ast: IrProgram) -> None:
     """Verify every literal and schema reference in ``ast`` against ``prompt`` + ``schema_header``."""
-    schema_tables = parse_schema_header(schema_header)
+    ordered_tables = _parse_schema_columns_ordered(schema_header)
+    schema_tables = {table: frozenset(cols) for table, cols in ordered_tables.items()}
+    key_cols = {cols[0] for cols in ordered_tables.values()}
+    non_key_cols = {
+        col for cols in ordered_tables.values() for col in cols[1:]
+    } - key_cols
     haystack = f"{schema_header}\n{prompt}"
     haystack_numbers = _extract_numeric_literals(haystack)
     terminates_with_emit = isinstance(ast.ops[-1], Emit)
@@ -181,5 +205,19 @@ def verify_static_provenance(prompt: str, schema_header: str, ast: IrProgram) ->
                     haystack_numbers=haystack_numbers,
                     terminates_with_emit=terminates_with_emit,
                 )
-            case HaltClarify() | OutOfScope() | Emit():
+            case HaltClarify(missing=missing):
+                for sym in missing:
+                    if sym in key_cols:
+                        continue
+                    if sym in non_key_cols:
+                        raise ProvenanceError(
+                            f"HALT_CLARIFY missing symbol {sym!r} is an existing non-key schema column",
+                            code="INVALID_HALT_MISSING",
+                        )
+                    if not _contains_identifier(prompt, sym):
+                        raise ProvenanceError(
+                            f"HALT_CLARIFY missing symbol {sym!r} absent from prompt",
+                            code="INVALID_HALT_MISSING",
+                        )
+            case OutOfScope() | Emit():
                 continue

@@ -1216,19 +1216,19 @@ _COMPARE_SUB_TEMPLATES: dict[str, tuple[str, ...]] = {
         "find {noun} {ka} minus {noun} {kb} on {a}",
         "difference of {tbl} {a}: {noun} {ka} less {noun} {kb}",
         "evaluate {a} ({ka}) minus {a} ({kb})",
-        "compute {a} offset from {noun} {kb} to {noun} {ka}",
+        "compute {a} offset from {noun} {ka} to {noun} {kb}",
         "find difference {a} at {noun} {ka} minus {noun} {kb}",
         "compute distance in {a} between {noun} {ka} and {noun} {kb}",
         "how much higher is {a} on {noun} {ka} than {noun} {kb}",
-        "calculate {a} margin from {noun} {kb} to {noun} {ka}",
+        "calculate {a} margin from {noun} {ka} to {noun} {kb}",
         "subtract {tbl} {a} of {kb} from {ka}",
         "compute signed difference of {a}: {noun} {ka} minus {noun} {kb}",
-        "measure gap in {a} from {noun} {kb} to {noun} {ka}",
+        "measure gap in {a} from {noun} {ka} to {noun} {kb}",
         "find delta between {noun} {ka} and {noun} {kb} on {a}",
         "calculate {a} excess of {noun} {ka} over {noun} {kb}",
         "compute {tbl} {a} disparity between {noun} {ka} and {noun} {kb}",
         "take {a} on {noun} {ka} less {a} on {noun} {kb}",
-        "determine net change in {a} from {noun} {kb} to {noun} {ka}",
+        "determine net difference in {a} from {noun} {ka} to {noun} {kb}",
         "find arithmetic difference in {a} for {ka} minus {kb}",
         "compute {a} divergence between {noun} {ka} and {noun} {kb}",
         "evaluate difference of {noun} {ka} and {noun} {kb} in {a}",
@@ -1260,7 +1260,7 @@ _COMPARE_RATIO_TEMPLATES: dict[str, tuple[str, ...]] = {
         "find relative {a} share of {noun} {ka} to {noun} {kb}",
         "divide {tbl} {a} for {ka} by {kb}",
         "compute {a} ratio {ka} / {kb} in {tbl}",
-        "determine {a} multiple from {noun} {kb} to {noun} {ka}",
+        "determine {a} multiple from {noun} {ka} to {noun} {kb}",
         "get ratio between {noun} {ka} {a} and {noun} {kb} {a}",
         "compute dimensionless {a} ratio of {noun} {ka} over {noun} {kb}",
         "calculate {noun} {ka} {a} per {noun} {kb} {a}",
@@ -2031,17 +2031,16 @@ def _mutate_program_op_entailment(
         if not isinstance(gold_halt, HaltClarify):
             raise TypeError(f"expected HaltClarify in {sk.skeleton_id}")
         tbl = domain.table
-        alt_syms = [
-            sym
-            for sym in (
-                tbl.key_col,
-                domain.metric_a,
-                domain.metric_b,
-                domain.aux_metric,
+        # Prefer tbl.key_col (provenance-valid key column) when gold is an external
+        # missing symbol so the mutated HALT_CLARIFY stays provenance_ok=True while
+        # violating op_entailment_ok; when gold is already tbl.key_col, fall back to
+        # a non-key schema column (which static provenance rejects as INVALID_HALT_MISSING).
+        if tbl.key_col not in gold_halt.missing:
+            wrong_sym = tbl.key_col
+        else:
+            wrong_sym = rng.choice(
+                (domain.metric_a, domain.metric_b, domain.aux_metric)
             )
-            if sym not in gold_halt.missing
-        ]
-        wrong_sym = rng.choice(alt_syms)
         return IrProgram(
             ops=(
                 HaltClarify(
@@ -2188,12 +2187,20 @@ def _waymark_records_for_skeleton(
         mentioned_keys = extract_prompt_entity_keys(domain, sk.prompt)
         roll = rng.random()
         if waymark_gate_bits == 4 and roll < 0.30:
-            # O = (1, 1, 1, 0): HALT_CLARIFY with wrong missing symbol.
+            # HALT_CLARIFY with wrong missing symbol:
+            # - When gold is an external symbol, mutating to tbl.key_col yields
+            #   O = (1, 1, 1, 0) (provenance_ok=True, op_entailment_ok=False).
+            # - When gold is already tbl.key_col, mutating to a non-key schema column
+            #   yields G = (0, 1, 1, 0) (rejected by static HALT provenance).
             bad_prog = _mutate_program_op_entailment(sk, domain, rng)
+            bad_halt = bad_prog.ops[-1]
+            expected_prov = isinstance(bad_halt, HaltClarify) and bad_halt.missing == (
+                tbl.key_col,
+            )
             add_record(
                 bad_prog,
                 serialize_ir(bad_prog, ir_fmt),
-                provenance_ok=True,
+                provenance_ok=expected_prov,
                 sufficiency_ok=True,
                 scope_ok=True,
                 op_entailment_ok=False,

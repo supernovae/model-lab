@@ -527,10 +527,16 @@ def score_waymark_candidates(
 
             for probs, (orig_idx, _) in zip(batch_probs, chunk, strict=True):
                 pred_idx = max(range(num_states), key=probs.__getitem__)
+                p_structural = (
+                    float(probs[14] + probs[15])
+                    if resolved_bits == 4
+                    else float(probs[7])
+                )
                 entry: dict[str, Any] = {
                     "gate_bits": resolved_bits,
                     "probs": probs,
                     "p_accept": float(probs[accept_idx]),
+                    "p_structural": p_structural,
                     "pred_label": labels[pred_idx],
                 }
                 if resolved_bits == 4:
@@ -582,6 +588,8 @@ def evaluate_concordance_ir(
     rerank_temperature: float = 0.6,
     rerank_top_p: float = 0.9,
     symbolic_op_enum: bool = False,
+    waymark_veto_only: bool = False,
+    waymark_veto_threshold: float = 0.5,
 ) -> dict[str, Any]:
     """Run sealed counterfactual ``concordance_ir`` evaluation on ``loaded``.
 
@@ -589,15 +597,24 @@ def evaluate_concordance_ir(
     strictly through :func:`klab.ir.parse_ir` + :func:`klab.ir.verify_static_provenance`,
     optionally expands statically valid candidates with
     :func:`enumerate_symbolic_siblings` (zero generator logprobs), and selects
-    the highest-``p_accept`` candidate via ``waymark_loaded`` (or the first
-    statically valid candidate when ``waymark_loaded`` is None). If no candidate
-    passes static verification, candidate 0 is kept so the hard ``SyntaxReject``
-    / ``ProvenanceError`` is faithfully recorded.
+    a candidate via ``waymark_loaded`` (or the first statically valid candidate
+    when ``waymark_loaded`` is None). Under ``waymark_veto_only=True``, Waymark
+    acts strictly as a structural veto: the first statically valid candidate
+    whose ``p_structural = P(prov=1, suff=1, scope=1) >= waymark_veto_threshold``
+    is kept without allowing the gate to overwrite a valid generator op choice.
+    If no candidate passes static verification, candidate 0 is kept so the hard
+    ``SyntaxReject`` / ``ProvenanceError`` is faithfully recorded.
     """
     if rerank_k < 1:
         raise ValueError("rerank_k must be at least 1")
+    if not 0.0 <= waymark_veto_threshold <= 1.0:
+        raise ValueError("waymark_veto_threshold must be between 0.0 and 1.0")
     if symbolic_op_enum and waymark_loaded is None:
         raise ValueError("symbolic_op_enum requires waymark_loaded for gate scoring")
+    if waymark_veto_only and waymark_loaded is None:
+        raise ValueError("waymark_veto_only requires waymark_loaded for gate scoring")
+    if waymark_veto_only and symbolic_op_enum:
+        raise ValueError("waymark_veto_only cannot be combined with symbolic_op_enum")
     resolved_wm_bits: int | None = None
     if waymark_loaded is not None and (
         getattr(waymark_loaded, "config", None) is not None
@@ -708,16 +725,44 @@ def evaluate_concordance_ir(
     ) in zip(prepared_items, wm_slices, strict=True):
         selected_idx = 0
         selected_p_accept: float | None = None
+        selected_p_structural: float | None = None
 
         if (rerank_k > 1 or symbolic_op_enum) and static_valid_candidates:
             if waymark_loaded is not None:
                 wm_scores = flat_wm_scores[wm_start:wm_end]
-                best_pos = max(
-                    range(len(static_valid_candidates)),
-                    key=lambda pos: wm_scores[pos]["p_accept"],
-                )
+                if waymark_veto_only:
+                    best_pos = next(
+                        (
+                            pos
+                            for pos, sc in enumerate(wm_scores)
+                            if float(sc.get("p_structural", sc["p_accept"]))
+                            >= waymark_veto_threshold
+                        ),
+                        max(
+                            range(len(static_valid_candidates)),
+                            key=lambda pos: (
+                                float(
+                                    wm_scores[pos].get(
+                                        "p_structural", wm_scores[pos]["p_accept"]
+                                    )
+                                ),
+                                float(wm_scores[pos]["p_accept"]),
+                                -pos,
+                            ),
+                        ),
+                    )
+                else:
+                    best_pos = max(
+                        range(len(static_valid_candidates)),
+                        key=lambda pos: wm_scores[pos]["p_accept"],
+                    )
                 selected_idx, emitted_ir, _ = static_valid_candidates[best_pos]
                 selected_p_accept = float(wm_scores[best_pos]["p_accept"])
+                selected_p_structural = float(
+                    wm_scores[best_pos].get(
+                        "p_structural", wm_scores[best_pos]["p_accept"]
+                    )
+                )
             else:
                 selected_idx, emitted_ir, _ = static_valid_candidates[0]
         else:
@@ -807,6 +852,7 @@ def evaluate_concordance_ir(
                 ),
                 "rerank_selected_idx": selected_idx,
                 "rerank_selected_p_accept": selected_p_accept,
+                "rerank_selected_p_structural": selected_p_structural,
             }
         )
 
@@ -856,6 +902,8 @@ def evaluate_concordance_ir(
         "rerank_waymark_enabled": waymark_loaded is not None,
         "rerank_waymark_gate_bits": resolved_wm_bits,
         "symbolic_op_enum": symbolic_op_enum,
+        "waymark_veto_only": waymark_veto_only,
+        "waymark_veto_threshold": waymark_veto_threshold,
         "n": n,
         "syntax_valid_rate": syntax_valid_rate,
         "parse_valid_rate": parse_valid_rate,

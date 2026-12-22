@@ -191,6 +191,42 @@ def test_static_provenance_rejects_fabricated_constants_and_unknown_schema() -> 
     assert exc_tbl.value.code == "UNKNOWN_TABLE"
 
 
+def test_halt_clarify_static_provenance_enforces_key_or_prompt_grounded_non_column() -> (
+    None
+):
+    schema = _thermal_schema()
+    header = schema.header()
+    prompt = "derive thermal_nodes temp_c on node N04 needing coolant_delta_c"
+
+    ok_external = parse_ir(
+        "HALT_CLARIFY(missing=[ coolant_delta_c ], candidate_ops=[LOOKUP, CALC])",
+        IrFormat.SSA,
+    )
+    verify_static_provenance(prompt, header, ok_external)
+
+    ok_key = parse_ir(
+        "HALT_CLARIFY(missing=[ node_id ], candidate_ops=[LOOKUP])",
+        IrFormat.SSA,
+    )
+    verify_static_provenance("fetch temp_c from thermal_nodes", header, ok_key)
+
+    bad_non_key_col = parse_ir(
+        "HALT_CLARIFY(missing=[ fan_rpm ], candidate_ops=[LOOKUP, CALC])",
+        IrFormat.SSA,
+    )
+    with pytest.raises(ProvenanceError) as exc_col:
+        verify_static_provenance(prompt, header, bad_non_key_col)
+    assert exc_col.value.code == "INVALID_HALT_MISSING"
+
+    bad_unmentioned = parse_ir(
+        "HALT_CLARIFY(missing=[ fabricated_bias ], candidate_ops=[LOOKUP, CALC])",
+        IrFormat.SSA,
+    )
+    with pytest.raises(ProvenanceError) as exc_unm:
+        verify_static_provenance(prompt, header, bad_unmentioned)
+    assert exc_unm.value.code == "INVALID_HALT_MISSING"
+
+
 def test_halt_clarify_on_unbound_formula() -> None:
     schema = _thermal_schema()
     program = parse_ir(

@@ -108,4 +108,43 @@ mod tests {
         let malformed = "HALT_CLARIFY(missing=[ unstated input customs_duty_pct ], candidate_ops=[LOOKUP, CALC])";
         assert!(parse_ir(malformed, IrFormat::Ssa).is_err());
     }
+
+    #[test]
+    fn halt_clarify_provenance_enforces_key_or_prompt_grounded_non_column() {
+        let schema = "thermal_nodes(node_id:TEXT, temp_c:REAL, coolant_lpm:REAL)";
+        let prompt = "derive thermal_nodes temp_c on node N04 needing coolant_delta_c";
+
+        let ok_external = parse_ir(
+            "HALT_CLARIFY(missing=[ coolant_delta_c ], candidate_ops=[LOOKUP, CALC])",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        verify_static_provenance(prompt, schema, &ok_external).expect("prompt-grounded external sym passes");
+
+        let ok_key = parse_ir(
+            "HALT_CLARIFY(missing=[ node_id ], candidate_ops=[LOOKUP])",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        verify_static_provenance("fetch temp_c from thermal_nodes", schema, &ok_key)
+            .expect("schema key column passes");
+
+        let bad_schema_col = parse_ir(
+            "HALT_CLARIFY(missing=[ coolant_lpm ], candidate_ops=[LOOKUP, CALC])",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        let err_col = verify_static_provenance(prompt, schema, &bad_schema_col)
+            .expect_err("existing non-key schema column must be rejected");
+        assert_eq!(err_col.code, "INVALID_HALT_MISSING");
+
+        let bad_unmentioned = parse_ir(
+            "HALT_CLARIFY(missing=[ fabricated_bias ], candidate_ops=[LOOKUP, CALC])",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        let err_unm = verify_static_provenance(prompt, schema, &bad_unmentioned)
+            .expect_err("unmentioned external symbol must be rejected");
+        assert_eq!(err_unm.code, "INVALID_HALT_MISSING");
+    }
 }
