@@ -1337,6 +1337,7 @@ def _eval(args: argparse.Namespace) -> None:
             symbolic_op_enum=args.symbolic_op_enum,
             waymark_veto_only=args.waymark_veto_only,
             waymark_veto_threshold=args.waymark_veto_threshold,
+            memory_ablation=args.memory_ablation,
         )
         path = write_inference_result(loaded.run, "concordance_ir", result)
         print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
@@ -3799,6 +3800,12 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         type=float,
         default=0.5,
         help="Minimum structural probability P(prov=1, suff=1, scope=1) for --waymark-veto-only acceptance (default 0.5)",
+    )
+    evaluation.add_argument(
+        "--memory-ablation",
+        choices=("full", "zero_engram", "zero_all_memory"),
+        default="full",
+        help="Forward-only sparse memory ablation during --concordance-ir evaluation (default full)",
     )
     evaluation.add_argument(
         "--decision-calibration",

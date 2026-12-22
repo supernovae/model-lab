@@ -333,3 +333,29 @@ def test_enrich_ingress_prompt_preserves_snake_case_identifiers() -> None:
         enriched = _enrich_ingress_prompt(base, random.Random(seed), split="train")
         assert "outlet_ratio_mv" in enriched
         assert "breaker_margin_a" in enriched
+
+
+def test_train_missing_symbols_include_schema_prefix_collisions_without_leakage() -> (
+    None
+):
+    import random
+
+    from klab.corpus.logic_compiler import default_domains, sample_train_missing_symbol
+
+    for domain in default_domains():
+        col_names = {c.name for c in domain.table.columns}
+        col_prefixes = {
+            c.name.split("_", 1)[0]
+            for c in domain.table.columns
+            if c.name != domain.table.key_col and "_" in c.name
+        }
+        reserved = (
+            set(domain.val_missing_symbols)
+            | set(domain.final_missing_symbols)
+            | col_names
+        )
+        rng = random.Random(123)
+        draws = [sample_train_missing_symbol(domain, rng) for _ in range(300)]
+        assert all(sym not in reserved for sym in draws)
+        prefix_hits = [sym for sym in draws if sym.split("_", 1)[0] in col_prefixes]
+        assert len(prefix_hits) >= 20

@@ -801,3 +801,54 @@ def test_waymark_veto_only_preserves_valid_greedy_and_rescues_invalid_halt(
             waymark_loaded=SimpleNamespace(),
             waymark_veto_only=True,
         )
+
+
+def test_concordance_ir_memory_ablation_hooks(monkeypatch) -> None:
+    import contextlib
+
+    items = build_concordance_items("dev", eval_salt=0)
+    by_ingress = {
+        f"<|schema|>\n{it.schema_header}\n<|ingress|>\n{it.prompt}\n<|ir|>\n": it
+        for it in items
+    }
+    by_egress = {it.egress_prompt: it for it in items}
+    dummy_model = torch.nn.Linear(4, 4)
+    fake_loaded = SimpleNamespace(
+        model=dummy_model,
+        config=SimpleNamespace(
+            name="darkmatter-rung3a-40m-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+            model=SimpleNamespace(max_seq_len=512),
+        ),
+    )
+    entered_modes: list[str] = []
+
+    @contextlib.contextmanager
+    def fake_intervention(model, mode):
+        assert model is dummy_model
+        entered_modes.append(mode)
+        yield
+
+    def fake_gen(_loaded, prompt: str, *, max_new_tokens: int, **_kw) -> str:
+        del max_new_tokens
+        if prompt in by_egress:
+            return render_canonical_egress(by_egress[prompt].gold_trace)
+        return by_ingress[prompt].gold_ssa
+
+    monkeypatch.setattr("klab.probes.concordance._generate_candidate", fake_gen)
+    monkeypatch.setattr(
+        "klab.grmc.compartmentalization.memory_intervention", fake_intervention
+    )
+
+    for mode in ("full", "zero_engram", "zero_all_memory"):
+        res = evaluate_concordance_ir(
+            fake_loaded, split="dev", ir_format="ssa", memory_ablation=mode
+        )
+        assert res["memory_ablation"] == mode
+        assert res["counterfactual_exec_acc"] == 1.0
+    assert entered_modes == ["zero_engram", "zero_all_memory"]
+
+    with pytest.raises(ValueError, match="memory_ablation"):
+        evaluate_concordance_ir(
+            fake_loaded, split="dev", ir_format="ssa", memory_ablation="bogus"
+        )

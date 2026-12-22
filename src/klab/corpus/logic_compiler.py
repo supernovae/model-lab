@@ -929,14 +929,30 @@ def sample_train_missing_symbol(domain: DomainSpec, rng: random.Random) -> str:
     Guaranteed disjoint from every domain's schema columns and reserved
     validation/final missing symbols so the transducer learns general
     variable-length identifier copying rather than memorizing fixed words.
+    Roughly 20% of draws intentionally share the first underscore-delimited
+    segment of an active non-key schema column (e.g. ``coolant_*`` alongside
+    ``coolant_lpm``) so pointer-copy heads learn not to autocomplete an
+    unseen prompt symbol into an existing column.
     """
     reserved = (
         set(domain.val_missing_symbols)
         | set(domain.final_missing_symbols)
         | {c.name for c in domain.table.columns}
     )
+    col_prefixes = tuple(
+        dict.fromkeys(
+            c.name.split("_", 1)[0]
+            for c in domain.table.columns
+            if c.name != domain.table.key_col and "_" in c.name
+        )
+    )
+    use_col_prefix = bool(col_prefixes) and rng.random() < 0.20
     for _ in range(32):
-        prefix = rng.choice(_PROC_SYM_PREFIXES)
+        prefix = (
+            rng.choice(col_prefixes)
+            if use_col_prefix
+            else rng.choice(_PROC_SYM_PREFIXES)
+        )
         stem = rng.choice(_PROC_SYM_STEMS)
         shape = rng.randrange(3)
         if shape == 0:

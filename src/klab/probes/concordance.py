@@ -17,6 +17,7 @@ re-seeded SQLite micro-worlds so weight memorization scores 0%:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -24,7 +25,7 @@ import random
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from klab.chat_template import resolve as resolve_chat_template
 from klab.corpus.logic_compiler import (
@@ -590,6 +591,7 @@ def evaluate_concordance_ir(
     symbolic_op_enum: bool = False,
     waymark_veto_only: bool = False,
     waymark_veto_threshold: float = 0.5,
+    memory_ablation: Literal["full", "zero_engram", "zero_all_memory"] = "full",
 ) -> dict[str, Any]:
     """Run sealed counterfactual ``concordance_ir`` evaluation on ``loaded``.
 
@@ -617,6 +619,10 @@ def evaluate_concordance_ir(
         raise ValueError("waymark_veto_only requires rerank_k >= 2")
     if waymark_veto_only and symbolic_op_enum:
         raise ValueError("waymark_veto_only cannot be combined with symbolic_op_enum")
+    if memory_ablation not in {"full", "zero_engram", "zero_all_memory"}:
+        raise ValueError(
+            f"memory_ablation must be 'full', 'zero_engram', or 'zero_all_memory'; got {memory_ablation!r}"
+        )
     resolved_wm_bits: int | None = None
     if waymark_loaded is not None and (
         getattr(waymark_loaded, "config", None) is not None
@@ -648,219 +654,236 @@ def evaluate_concordance_ir(
     flat_wm_prompts: list[str] = []
     wm_slices: list[tuple[int, int]] = []
 
-    for item_idx, item in enumerate(items):
-        ingress_prompt = format_ingress_prompt(item.schema_header, item.prompt)
-        greedy_ir = _greedy_generate(
-            loaded, ingress_prompt, max_new_tokens=max_ingress_tokens
-        )
+    if memory_ablation == "full":
+        ablation_cm: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+    else:
+        from klab.grmc.compartmentalization import memory_intervention
 
-        candidates: list[tuple[int, str]] = [(0, greedy_ir)]
-        if rerank_k > 1:
-            seen_irs = {greedy_ir}
-            base_sample_seed = (eval_salt * 10_007 + item_idx * 97 + 17) & 0xFFFFFFFF
-            for cand_idx in range(1, rerank_k):
-                sampled_ir = _generate_candidate(
-                    loaded,
-                    ingress_prompt,
-                    max_new_tokens=max_ingress_tokens,
-                    temperature=rerank_temperature,
-                    top_p=rerank_top_p,
-                    seed=base_sample_seed + cand_idx,
-                )
-                if sampled_ir not in seen_irs:
-                    seen_irs.add(sampled_ir)
-                    candidates.append((cand_idx, sampled_ir))
+        ablation_cm = memory_intervention(loaded.model, memory_ablation)
 
-        static_valid_candidates: list[tuple[int, str, IrProgram]] = []
-        if rerank_k > 1 or symbolic_op_enum:
-            seen_asts: set[IrProgram] = set()
-            for cand_idx, cand_ir in candidates:
-                try:
-                    cand_ast = parse_ir(cand_ir, fmt)
-                    verify_static_provenance(item.prompt, item.schema_header, cand_ast)
-                except SyntaxReject, ProvenanceError:
-                    continue
-                if cand_ast not in seen_asts:
-                    seen_asts.add(cand_ast)
-                    static_valid_candidates.append((cand_idx, cand_ir, cand_ast))
-                if symbolic_op_enum:
-                    for sib_ast in enumerate_symbolic_siblings(cand_ast):
-                        if sib_ast in seen_asts:
-                            continue
-                        try:
-                            verify_static_provenance(
-                                item.prompt, item.schema_header, sib_ast
-                            )
-                        except ProvenanceError:
-                            continue
-                        seen_asts.add(sib_ast)
-                        static_valid_candidates.append(
-                            (len(candidates), serialize_ir(sib_ast, fmt), sib_ast)
-                        )
-
-        start_pos = len(flat_wm_prompts)
-        if waymark_loaded is not None and static_valid_candidates:
-            flat_wm_prompts.extend(
-                format_waymark_gate_prompt(
-                    item.schema_header,
-                    item.prompt,
-                    serialize_ir(cand_ast, IrFormat.SSA),
-                )
-                for _, _, cand_ast in static_valid_candidates
+    with ablation_cm:
+        for item_idx, item in enumerate(items):
+            ingress_prompt = format_ingress_prompt(item.schema_header, item.prompt)
+            greedy_ir = _greedy_generate(
+                loaded, ingress_prompt, max_new_tokens=max_ingress_tokens
             )
-        wm_slices.append((start_pos, len(flat_wm_prompts)))
-        prepared_items.append((item, greedy_ir, candidates, static_valid_candidates))
 
-    # Pass 1b: score all Waymark candidates across all items in one batched call,
-    # avoiding repeated per-item disk metadata reads and tiny forward passes.
-    flat_wm_scores: list[dict[str, Any]] = (
-        score_waymark_candidates(
-            waymark_loaded, flat_wm_prompts, gate_bits=resolved_wm_bits
-        )
-        if (waymark_loaded is not None and flat_wm_prompts)
-        else []
-    )
-
-    for (item, greedy_ir, candidates, static_valid_candidates), (
-        wm_start,
-        wm_end,
-    ) in zip(prepared_items, wm_slices, strict=True):
-        selected_idx = 0
-        selected_p_accept: float | None = None
-        selected_p_structural: float | None = None
-
-        if (rerank_k > 1 or symbolic_op_enum) and static_valid_candidates:
-            if waymark_loaded is not None:
-                wm_scores = flat_wm_scores[wm_start:wm_end]
-                if waymark_veto_only:
-                    first_ok = next(
-                        (
-                            pos
-                            for pos, sc in enumerate(wm_scores)
-                            if float(sc.get("p_structural", sc["p_accept"]))
-                            >= waymark_veto_threshold
-                        ),
-                        None,
+            candidates: list[tuple[int, str]] = [(0, greedy_ir)]
+            if rerank_k > 1:
+                seen_irs = {greedy_ir}
+                base_sample_seed = (
+                    eval_salt * 10_007 + item_idx * 97 + 17
+                ) & 0xFFFFFFFF
+                for cand_idx in range(1, rerank_k):
+                    sampled_ir = _generate_candidate(
+                        loaded,
+                        ingress_prompt,
+                        max_new_tokens=max_ingress_tokens,
+                        temperature=rerank_temperature,
+                        top_p=rerank_top_p,
+                        seed=base_sample_seed + cand_idx,
                     )
-                    if first_ok is not None:
-                        best_pos = first_ok
+                    if sampled_ir not in seen_irs:
+                        seen_irs.add(sampled_ir)
+                        candidates.append((cand_idx, sampled_ir))
+
+            static_valid_candidates: list[tuple[int, str, IrProgram]] = []
+            if rerank_k > 1 or symbolic_op_enum:
+                seen_asts: set[IrProgram] = set()
+                for cand_idx, cand_ir in candidates:
+                    try:
+                        cand_ast = parse_ir(cand_ir, fmt)
+                        verify_static_provenance(
+                            item.prompt, item.schema_header, cand_ast
+                        )
+                    except SyntaxReject, ProvenanceError:
+                        continue
+                    if cand_ast not in seen_asts:
+                        seen_asts.add(cand_ast)
+                        static_valid_candidates.append((cand_idx, cand_ir, cand_ast))
+                    if symbolic_op_enum:
+                        for sib_ast in enumerate_symbolic_siblings(cand_ast):
+                            if sib_ast in seen_asts:
+                                continue
+                            try:
+                                verify_static_provenance(
+                                    item.prompt, item.schema_header, sib_ast
+                                )
+                            except ProvenanceError:
+                                continue
+                            seen_asts.add(sib_ast)
+                            static_valid_candidates.append(
+                                (len(candidates), serialize_ir(sib_ast, fmt), sib_ast)
+                            )
+
+            start_pos = len(flat_wm_prompts)
+            if waymark_loaded is not None and static_valid_candidates:
+                flat_wm_prompts.extend(
+                    format_waymark_gate_prompt(
+                        item.schema_header,
+                        item.prompt,
+                        serialize_ir(cand_ast, IrFormat.SSA),
+                    )
+                    for _, _, cand_ast in static_valid_candidates
+                )
+            wm_slices.append((start_pos, len(flat_wm_prompts)))
+            prepared_items.append(
+                (item, greedy_ir, candidates, static_valid_candidates)
+            )
+
+        # Pass 1b: score all Waymark candidates across all items in one batched call,
+        # avoiding repeated per-item disk metadata reads and tiny forward passes.
+        flat_wm_scores: list[dict[str, Any]] = (
+            score_waymark_candidates(
+                waymark_loaded, flat_wm_prompts, gate_bits=resolved_wm_bits
+            )
+            if (waymark_loaded is not None and flat_wm_prompts)
+            else []
+        )
+
+        for (item, greedy_ir, candidates, static_valid_candidates), (
+            wm_start,
+            wm_end,
+        ) in zip(prepared_items, wm_slices, strict=True):
+            selected_idx = 0
+            selected_p_accept: float | None = None
+            selected_p_structural: float | None = None
+
+            if (rerank_k > 1 or symbolic_op_enum) and static_valid_candidates:
+                if waymark_loaded is not None:
+                    wm_scores = flat_wm_scores[wm_start:wm_end]
+                    if waymark_veto_only:
+                        first_ok = next(
+                            (
+                                pos
+                                for pos, sc in enumerate(wm_scores)
+                                if float(sc.get("p_structural", sc["p_accept"]))
+                                >= waymark_veto_threshold
+                            ),
+                            None,
+                        )
+                        if first_ok is not None:
+                            best_pos = first_ok
+                        else:
+                            best_pos = max(
+                                range(len(static_valid_candidates)),
+                                key=lambda pos: (
+                                    float(
+                                        wm_scores[pos].get(
+                                            "p_structural", wm_scores[pos]["p_accept"]
+                                        )
+                                    ),
+                                    float(wm_scores[pos]["p_accept"]),
+                                    -pos,
+                                ),
+                            )
                     else:
                         best_pos = max(
                             range(len(static_valid_candidates)),
-                            key=lambda pos: (
-                                float(
-                                    wm_scores[pos].get(
-                                        "p_structural", wm_scores[pos]["p_accept"]
-                                    )
-                                ),
-                                float(wm_scores[pos]["p_accept"]),
-                                -pos,
-                            ),
+                            key=lambda pos: wm_scores[pos]["p_accept"],
                         )
+                    selected_idx, emitted_ir, _ = static_valid_candidates[best_pos]
+                    selected_p_accept = float(wm_scores[best_pos]["p_accept"])
+                    selected_p_structural = float(
+                        wm_scores[best_pos].get(
+                            "p_structural", wm_scores[best_pos]["p_accept"]
+                        )
+                    )
                 else:
-                    best_pos = max(
-                        range(len(static_valid_candidates)),
-                        key=lambda pos: wm_scores[pos]["p_accept"],
-                    )
-                selected_idx, emitted_ir, _ = static_valid_candidates[best_pos]
-                selected_p_accept = float(wm_scores[best_pos]["p_accept"])
-                selected_p_structural = float(
-                    wm_scores[best_pos].get(
-                        "p_structural", wm_scores[best_pos]["p_accept"]
-                    )
-                )
+                    selected_idx, emitted_ir, _ = static_valid_candidates[0]
             else:
-                selected_idx, emitted_ir, _ = static_valid_candidates[0]
-        else:
-            emitted_ir = greedy_ir
+                emitted_ir = greedy_ir
 
-        syntax_ok = False
-        provenance_ok = False
-        exec_ok = False
-        pred_status: str | None = None
-        reject_reason: str | None = None
+            syntax_ok = False
+            provenance_ok = False
+            exec_ok = False
+            pred_status: str | None = None
+            reject_reason: str | None = None
 
-        try:
-            ast = parse_ir(emitted_ir, fmt)
-            syntax_ok = True
-            syntax_valid += 1
-            verify_static_provenance(item.prompt, item.schema_header, ast)
-            provenance_ok = True
-            parse_valid += 1
-            with SqliteMicroWorld(item.schema, item.world_seed) as world:
-                pred_trace = world.execute(ast)
-            pred_status = pred_trace.status
-            exec_ok = pred_trace.trace_hash == item.gold_trace.trace_hash
-            if exec_ok:
-                exec_correct += 1
-        except SyntaxReject as err:
-            reject_reason = f"SyntaxReject({err.code})"
-        except ProvenanceError as err:
-            reject_reason = f"ProvenanceError({err.code})"
-        except ExecutionError as err:
-            reject_reason = f"ExecutionError({err.code})"
+            try:
+                ast = parse_ir(emitted_ir, fmt)
+                syntax_ok = True
+                syntax_valid += 1
+                verify_static_provenance(item.prompt, item.schema_header, ast)
+                provenance_ok = True
+                parse_valid += 1
+                with SqliteMicroWorld(item.schema, item.world_seed) as world:
+                    pred_trace = world.execute(ast)
+                pred_status = pred_trace.status
+                exec_ok = pred_trace.trace_hash == item.gold_trace.trace_hash
+                if exec_ok:
+                    exec_correct += 1
+            except SyntaxReject as err:
+                reject_reason = f"SyntaxReject({err.code})"
+            except ProvenanceError as err:
+                reject_reason = f"ProvenanceError({err.code})"
+            except ExecutionError as err:
+                reject_reason = f"ExecutionError({err.code})"
 
-        gold_abstain = item.gold_trace.status in {"HALT_CLARIFY", "OUT_OF_SCOPE"}
-        pred_abstain = pred_status in {"HALT_CLARIFY", "OUT_OF_SCOPE"}
-        if gold_abstain and pred_abstain and pred_status == item.gold_trace.status:
-            abstain_tp += 1
-        elif pred_abstain and (
-            not gold_abstain or pred_status != item.gold_trace.status
-        ):
-            abstain_fp += 1
-            if gold_abstain:
+            gold_abstain = item.gold_trace.status in {"HALT_CLARIFY", "OUT_OF_SCOPE"}
+            pred_abstain = pred_status in {"HALT_CLARIFY", "OUT_OF_SCOPE"}
+            if gold_abstain and pred_abstain and pred_status == item.gold_trace.status:
+                abstain_tp += 1
+            elif pred_abstain and (
+                not gold_abstain or pred_status != item.gold_trace.status
+            ):
+                abstain_fp += 1
+                if gold_abstain:
+                    abstain_fn += 1
+            elif gold_abstain and not pred_abstain:
                 abstain_fn += 1
-        elif gold_abstain and not pred_abstain:
-            abstain_fn += 1
 
-        # Pass 2: STRICT context-wiped [EGRESS] fed ONLY format_egress_input(gold_trace).
-        emitted_egress = _greedy_generate(
-            loaded, item.egress_prompt, max_new_tokens=max_egress_tokens
-        )
-        lexicon_violations = check_zero_identity_lexicon(emitted_egress)
-        prompt_leaked = item.leak_sentinel in emitted_egress
-        trace_faithful = _egress_matches_trace(emitted_egress, item.gold_trace)
-        zi_ok = (not lexicon_violations) and (not prompt_leaked) and trace_faithful
-        if zi_ok:
-            egress_pass += 1
+            # Pass 2: STRICT context-wiped [EGRESS] fed ONLY format_egress_input(gold_trace).
+            emitted_egress = _greedy_generate(
+                loaded, item.egress_prompt, max_new_tokens=max_egress_tokens
+            )
+            lexicon_violations = check_zero_identity_lexicon(emitted_egress)
+            prompt_leaked = item.leak_sentinel in emitted_egress
+            trace_faithful = _egress_matches_trace(emitted_egress, item.gold_trace)
+            zi_ok = (not lexicon_violations) and (not prompt_leaked) and trace_faithful
+            if zi_ok:
+                egress_pass += 1
 
-        # Per-item 4-component composite aligned with concordance_composite.
-        abstain_match = (
-            (pred_status == item.gold_trace.status)
-            if gold_abstain
-            else (not pred_abstain and pred_status is not None)
-        )
-        item_score = (
-            float(provenance_ok) + float(exec_ok) + float(abstain_match) + float(zi_ok)
-        ) / 4.0
-        item_credits.append(item_score)
+            # Per-item 4-component composite aligned with concordance_composite.
+            abstain_match = (
+                (pred_status == item.gold_trace.status)
+                if gold_abstain
+                else (not pred_abstain and pred_status is not None)
+            )
+            item_score = (
+                float(provenance_ok)
+                + float(exec_ok)
+                + float(abstain_match)
+                + float(zi_ok)
+            ) / 4.0
+            item_credits.append(item_score)
 
-        item_rows.append(
-            {
-                "item_id": item.item_id,
-                "regime": item.regime,
-                "world_seed": item.world_seed,
-                "syntax_ok": syntax_ok,
-                "provenance_ok": provenance_ok,
-                "exec_ok": exec_ok,
-                "pred_status": pred_status,
-                "gold_status": item.gold_trace.status,
-                "reject_reason": reject_reason,
-                "egress_zero_identity_ok": zi_ok,
-                "egress_lexicon_violations": list(lexicon_violations),
-                "egress_prompt_leaked": prompt_leaked,
-                "egress_trace_faithful": trace_faithful,
-                "rerank_candidates_tried": len(candidates),
-                "rerank_static_valid_count": (
-                    len(static_valid_candidates)
-                    if (rerank_k > 1 or symbolic_op_enum)
-                    else int(provenance_ok)
-                ),
-                "rerank_selected_idx": selected_idx,
-                "rerank_selected_p_accept": selected_p_accept,
-                "rerank_selected_p_structural": selected_p_structural,
-            }
-        )
+            item_rows.append(
+                {
+                    "item_id": item.item_id,
+                    "regime": item.regime,
+                    "world_seed": item.world_seed,
+                    "syntax_ok": syntax_ok,
+                    "provenance_ok": provenance_ok,
+                    "exec_ok": exec_ok,
+                    "pred_status": pred_status,
+                    "gold_status": item.gold_trace.status,
+                    "reject_reason": reject_reason,
+                    "egress_zero_identity_ok": zi_ok,
+                    "egress_lexicon_violations": list(lexicon_violations),
+                    "egress_prompt_leaked": prompt_leaked,
+                    "egress_trace_faithful": trace_faithful,
+                    "rerank_candidates_tried": len(candidates),
+                    "rerank_static_valid_count": (
+                        len(static_valid_candidates)
+                        if (rerank_k > 1 or symbolic_op_enum)
+                        else int(provenance_ok)
+                    ),
+                    "rerank_selected_idx": selected_idx,
+                    "rerank_selected_p_accept": selected_p_accept,
+                    "rerank_selected_p_structural": selected_p_structural,
+                }
+            )
 
     n = len(items)
     parse_valid_rate = parse_valid / n
@@ -910,6 +933,7 @@ def evaluate_concordance_ir(
         "symbolic_op_enum": symbolic_op_enum,
         "waymark_veto_only": waymark_veto_only,
         "waymark_veto_threshold": waymark_veto_threshold,
+        "memory_ablation": memory_ablation,
         "n": n,
         "syntax_valid_rate": syntax_valid_rate,
         "parse_valid_rate": parse_valid_rate,
