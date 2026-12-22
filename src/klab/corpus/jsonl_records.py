@@ -271,12 +271,16 @@ def forward_rows(
     path: Path, *, max_record_bytes: int | None, expected_sha256: str
 ) -> Iterator[ForwardRows]:
     """Validate skipped/trailing rows and close the reader on every exit path."""
-    with closing(records_from_path(path, max_record_bytes=max_record_bytes)) as rows:
-        yield ForwardRows(rows)
-        # Preserve complete JSON validation even for rows with no kept document.
-        for _ in rows:
-            pass
-    from klab.training.manifest import sha256_file
-
-    if sha256_file(path) != expected_sha256:
-        raise ValueError("source replay file changed")
+    with path.open("rb") as stream:
+        reader = _HashingLines(stream)
+        with closing(
+            iter_jsonl_records(
+                reader, source=str(path), max_record_bytes=max_record_bytes
+            )
+        ) as rows:
+            yield ForwardRows(rows)
+            # Preserve complete JSON validation even for rows with no kept document.
+            for _ in rows:
+                pass
+        if reader.digest.hexdigest() != expected_sha256:
+            raise ValueError("source replay file changed")
