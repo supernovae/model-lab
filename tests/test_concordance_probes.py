@@ -547,6 +547,31 @@ def test_evaluate_waymark_gate_4bit_and_score_candidates(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="bit-width mismatch"):
         evaluate_waymark_gate(loaded, gate_3bit, batch_size=4)
 
+    # Target-only 4-bit JSONL (no decision_target) mixing A..H and I..P labels resolves cleanly to 4-bit.
+    target_only_4bit = tmp_path / "target_only_4bit.jsonl"
+    target_only_4bit.write_text(
+        "\n".join(
+            json.dumps({"prompt": first_row["prompt"], "target": lbl})
+            for lbl in ("A", "P")
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    loaded_to = SimpleNamespace(
+        model=dense_model,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        config=SimpleNamespace(
+            name="waymark-target-only",
+            dataset=SimpleNamespace(validation_path=str(target_only_4bit)),
+            model=dense_cfg,
+            runtime=RuntimeConfig(engine="pytorch", backend="cpu", precision="fp32"),
+        ),
+    )
+    to_report = evaluate_waymark_gate(loaded_to, target_only_4bit, batch_size=2)
+    assert to_report["gate_bits"] == 4
+    assert "op_entailment_ok" in to_report
+
 
 def test_enumerate_symbolic_siblings_and_waymark_selection(monkeypatch) -> None:
     from klab.ir import IrFormat, parse_ir
@@ -585,6 +610,16 @@ def test_enumerate_symbolic_siblings_and_waymark_selection(monkeypatch) -> None:
         "UNSUPPORTED_DOMAIN",
     }
 
+    # 3b. Literal 0 skips DIV to avoid guaranteed divide-by-zero siblings.
+    zero_ast = parse_ir(
+        'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N1001", fields=[temp_c])\n'
+        "r1 = CALC(ADD, r0.temp_c, 0)\n"
+        "EMIT(r1)",
+        IrFormat.SSA,
+    )
+    zero_sibs = enumerate_symbolic_siblings(zero_ast)
+    assert {s.ops[1].func for s in zero_sibs} == {"ADD", "SUB", "MUL"}
+
     # 4. End-to-end K=1 + symbolic_op_enum rescues wrong op when Waymark scores gold highest.
     items = build_concordance_items("dev", eval_salt=0)
     by_ingress = {
@@ -616,8 +651,11 @@ def test_enumerate_symbolic_siblings_and_waymark_selection(monkeypatch) -> None:
         return it.gold_ssa
 
     gold_by_prompt = {it.prompt: it.gold_ssa for it in items}
+    waymark_calls = 0
 
     def fake_score(_wm, prompts: list[str], **_kw) -> list[dict[str, object]]:
+        nonlocal waymark_calls
+        waymark_calls += 1
         out = []
         for p in prompts:
             user_p = p.split("\n<|ingress|>\n", 1)[1].split("\n<|ir|>\n", 1)[0]
@@ -652,3 +690,4 @@ def test_enumerate_symbolic_siblings_and_waymark_selection(monkeypatch) -> None:
     )
     assert rescued["symbolic_op_enum"] is True
     assert rescued["counterfactual_exec_acc"] == 1.0
+    assert waymark_calls == 1

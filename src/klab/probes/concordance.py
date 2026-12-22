@@ -279,6 +279,7 @@ def _detect_checkpoint_waymark_gate_bits(waymark_loaded: Any) -> int | None:
         path = Path(raw_path)
         if path.is_file():
             try:
+                saw_target_3bit = False
                 with path.open("r", encoding="utf-8") as handle:
                     for line in handle:
                         line = line.strip()
@@ -294,7 +295,10 @@ def _detect_checkpoint_waymark_gate_bits(waymark_loaded: Any) -> int | None:
                         target = str(row.get("target", "")).strip()
                         if target in GATE4_LABELS[8:]:
                             return 4
-                        break
+                        if target in GATE_LABELS:
+                            saw_target_3bit = True
+                if saw_target_3bit:
+                    return 3
             except OSError, json.JSONDecodeError, AttributeError:
                 pass
     return None
@@ -355,9 +359,13 @@ def enumerate_symbolic_siblings(ast: IrProgram) -> list[IrProgram]:
     assert isinstance(calc, Calc)
     lookups = [op for op in ops[:calc_idx] if isinstance(op, Lookup)]
 
-    # 1. Literal arithmetic: swap among {ADD, SUB, MUL, DIV} preserving exact literal.
+    # 1. Literal arithmetic: swap among {ADD, SUB, MUL, DIV} preserving exact literal,
+    # skipping DIV when the literal is zero to avoid guaranteed divide-by-zero candidates.
     if isinstance(calc.rhs, BoundLiteral):
+        is_zero = isinstance(calc.rhs.value, (int, float)) and calc.rhs.value == 0
         for func in ("ADD", "SUB", "MUL", "DIV"):
+            if func == "DIV" and is_zero:
+                continue
             new_ops = list(ops)
             new_ops[calc_idx] = Calc(
                 dst=calc.dst, func=func, lhs=calc.lhs, rhs=calc.rhs
@@ -608,6 +616,19 @@ def evaluate_concordance_ir(
     item_rows: list[dict[str, Any]] = []
     item_credits: list[float] = []
 
+    # Pass 1: generate [INGRESS] candidates and filter through strict static
+    # syntax + provenance verification (and optional AST sibling enumeration).
+    prepared_items: list[
+        tuple[
+            ConcordanceItem,
+            str,
+            list[tuple[int, str]],
+            list[tuple[int, str, IrProgram]],
+        ]
+    ] = []
+    flat_wm_prompts: list[str] = []
+    wm_slices: list[tuple[int, int]] = []
+
     for item_idx, item in enumerate(items):
         ingress_prompt = format_ingress_prompt(item.schema_header, item.prompt)
         greedy_ir = _greedy_generate(
@@ -631,10 +652,7 @@ def evaluate_concordance_ir(
                     seen_irs.add(sampled_ir)
                     candidates.append((cand_idx, sampled_ir))
 
-        selected_idx = 0
-        selected_p_accept: float | None = None
         static_valid_candidates: list[tuple[int, str, IrProgram]] = []
-
         if rerank_k > 1 or symbolic_op_enum:
             seen_asts: set[IrProgram] = set()
             for cand_idx, cand_ir in candidates:
@@ -661,29 +679,47 @@ def evaluate_concordance_ir(
                             (len(candidates), serialize_ir(sib_ast, fmt), sib_ast)
                         )
 
-            if static_valid_candidates:
-                if waymark_loaded is not None:
-                    wm_prompts = [
-                        format_waymark_gate_prompt(
-                            item.schema_header,
-                            item.prompt,
-                            serialize_ir(cand_ast, IrFormat.SSA),
-                        )
-                        for _, _, cand_ast in static_valid_candidates
-                    ]
-                    wm_scores = score_waymark_candidates(
-                        waymark_loaded, wm_prompts, gate_bits=waymark_gate_bits
-                    )
-                    best_pos = max(
-                        range(len(static_valid_candidates)),
-                        key=lambda pos: wm_scores[pos]["p_accept"],
-                    )
-                    selected_idx, emitted_ir, _ = static_valid_candidates[best_pos]
-                    selected_p_accept = float(wm_scores[best_pos]["p_accept"])
-                else:
-                    selected_idx, emitted_ir, _ = static_valid_candidates[0]
+        start_pos = len(flat_wm_prompts)
+        if waymark_loaded is not None and static_valid_candidates:
+            flat_wm_prompts.extend(
+                format_waymark_gate_prompt(
+                    item.schema_header,
+                    item.prompt,
+                    serialize_ir(cand_ast, IrFormat.SSA),
+                )
+                for _, _, cand_ast in static_valid_candidates
+            )
+        wm_slices.append((start_pos, len(flat_wm_prompts)))
+        prepared_items.append((item, greedy_ir, candidates, static_valid_candidates))
+
+    # Pass 1b: score all Waymark candidates across all items in one batched call,
+    # avoiding repeated per-item disk metadata reads and tiny forward passes.
+    flat_wm_scores: list[dict[str, Any]] = (
+        score_waymark_candidates(
+            waymark_loaded, flat_wm_prompts, gate_bits=resolved_wm_bits
+        )
+        if (waymark_loaded is not None and flat_wm_prompts)
+        else []
+    )
+
+    for (item, greedy_ir, candidates, static_valid_candidates), (
+        wm_start,
+        wm_end,
+    ) in zip(prepared_items, wm_slices, strict=True):
+        selected_idx = 0
+        selected_p_accept: float | None = None
+
+        if (rerank_k > 1 or symbolic_op_enum) and static_valid_candidates:
+            if waymark_loaded is not None:
+                wm_scores = flat_wm_scores[wm_start:wm_end]
+                best_pos = max(
+                    range(len(static_valid_candidates)),
+                    key=lambda pos: wm_scores[pos]["p_accept"],
+                )
+                selected_idx, emitted_ir, _ = static_valid_candidates[best_pos]
+                selected_p_accept = float(wm_scores[best_pos]["p_accept"])
             else:
-                emitted_ir = greedy_ir
+                selected_idx, emitted_ir, _ = static_valid_candidates[0]
         else:
             emitted_ir = greedy_ir
 
@@ -919,32 +955,38 @@ def evaluate_waymark_gate(
     if not rows:
         raise ValueError(f"empty waymark gate file: {gate_jsonl}")
 
-    observed_widths: set[int] = set()
+    dist_widths: set[int] = set()
+    saw_4bit_only_label = False
     for row in rows:
         dist = row.get("decision_target")
         target = str(row.get("target", "")).strip()
+        if target not in GATE4_LABELS:
+            raise ValueError(
+                f"unsupported waymark gate label {target!r} in {gate_jsonl}"
+            )
+        if target in GATE4_LABELS[8:]:
+            saw_4bit_only_label = True
         if isinstance(dist, list):
             if len(dist) == 16:
-                observed_widths.add(4)
+                dist_widths.add(4)
             elif len(dist) == 8:
-                observed_widths.add(3)
+                dist_widths.add(3)
             else:
                 raise ValueError(
                     f"unsupported decision_target length {len(dist)} in {gate_jsonl}"
                 )
-        elif target in GATE4_LABELS[8:]:
-            observed_widths.add(4)
-        elif target in GATE_LABELS:
-            observed_widths.add(3)
-        else:
-            raise ValueError(
-                f"unsupported waymark gate label {target!r} in {gate_jsonl}"
-            )
-    if len(observed_widths) != 1:
+    if len(dist_widths) > 1:
         raise ValueError(
-            f"waymark gate file {gate_jsonl} mixes incompatible bit widths: {sorted(observed_widths)}"
+            f"waymark gate file {gate_jsonl} mixes incompatible bit widths: {sorted(dist_widths)}"
         )
-    gate_bits = next(iter(observed_widths))
+    if dist_widths == {3} and saw_4bit_only_label:
+        raise ValueError(
+            f"waymark gate file {gate_jsonl} mixes 3-bit decision_target with 4-bit labels"
+        )
+    if dist_widths:
+        gate_bits = next(iter(dist_widths))
+    else:
+        gate_bits = 4 if saw_4bit_only_label else 3
     ckpt_bits = _detect_checkpoint_waymark_gate_bits(loaded)
     if ckpt_bits is not None and ckpt_bits != gate_bits:
         raise ValueError(
