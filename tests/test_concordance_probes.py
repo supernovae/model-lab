@@ -852,3 +852,61 @@ def test_concordance_ir_memory_ablation_hooks(monkeypatch) -> None:
         evaluate_concordance_ir(
             fake_loaded, split="dev", ir_format="ssa", memory_ablation="bogus"
         )
+
+
+def test_memory_intervention_bypasses_engram_on_kv_cached_generation() -> None:
+    from klab.grmc.compartmentalization import memory_intervention
+
+    torch.manual_seed(11)
+    model_cfg = ModelConfig(
+        vocab_size=260,
+        hidden_dim=32,
+        num_layers=2,
+        num_heads=4,
+        num_kv_heads=2,
+        ffn_dim=64,
+        max_seq_len=32,
+        memory="ngram",
+        memory_injection="after_block",
+        memory_table_size=263,
+        memory_dim=8,
+        memory_ngram_size=2,
+        memory_ngram_orders=(2,),
+        memory_hash_heads=2,
+        memory_conv_kernel_size=2,
+        memory_block_index=0,
+    )
+    model = DenseLM(model_cfg, AttentionConfig(kind="dense", implementation="sdpa"))
+    model.eval()
+    # Ensure non-zero Engram weights so bypassing measurably changes KV-cached logits.
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "memory" in name:
+                param.normal_(mean=0.0, std=0.5)
+
+    prefix = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    step_tok = torch.tensor([[5]], dtype=torch.long)
+
+    def run_cached() -> torch.Tensor:
+        _, cache = model.forward_cached(prefix, cache_capacity=16)
+        step_logits, _ = model.forward_cached(step_tok, cache=cache)
+        return step_logits
+
+    full_logits = run_cached()
+    with memory_intervention(model, "zero_engram"):
+        assert model.bypass_engram is True
+        ze_logits = run_cached()
+    assert model.bypass_engram is False
+    restored_logits = run_cached()
+
+    assert not torch.allclose(full_logits, ze_logits, atol=1e-5)
+    assert torch.allclose(full_logits, restored_logits, atol=1e-6)
+
+    # Also verify forward_last passthrough restores cleanly when bypass_engram is unavailable.
+    hidden = torch.randn(1, 1, 32)
+    hist = torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.long)
+    with memory_intervention(model, "zero_engram"):
+        out_h, out_conv = model.memory.forward_last(hidden, hist, None)
+        assert torch.equal(out_h, hidden)
+        assert out_conv is None
+    assert "forward_last" not in model.memory.__dict__

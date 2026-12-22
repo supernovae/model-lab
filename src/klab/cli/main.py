@@ -1230,6 +1230,8 @@ def _eval(args: argparse.Namespace) -> None:
         or Path(args.checkpoint).name in {"latest.json", "best.json"}
     ):
         raise ValueError("--engram-off requires --answers and a named --checkpoint")
+    if args.memory_ablation != "full" and not args.concordance_ir:
+        raise ValueError("--memory-ablation requires --concordance-ir")
     if args.decision_calibration is not None and args.decisions is None:
         raise ValueError("--decision-calibration requires --decisions")
     if args.gradient_against is not None and args.panel is None:

@@ -172,12 +172,21 @@ def memory_intervention(
     handles: list[torch.utils.hooks.RemovableHandle] = []
     saved_weights: list[tuple[nn.Parameter, Tensor]] = []
     saved_flags: list[tuple[nn.Module, str, Any]] = []
+    saved_overrides: list[tuple[nn.Module, str, bool, Any]] = []
 
     with ExitStack() as stack:
         stack.enter_context(torch.no_grad())
         stack.enter_context(eager_uncompiled_blocks(model))
         try:
             if mode in {"zero_engram", "zero_all_memory"}:
+                if (
+                    hasattr(model, "bypass_engram")
+                    and not model.training
+                    and getattr(getattr(model, "config", None), "memory", None)
+                    == "ngram"
+                ):
+                    saved_flags.append((model, "bypass_engram", model.bypass_engram))
+                    model.bypass_engram = True  # type: ignore[assignment]
                 for name, module in model.named_modules():
                     if not name or not _is_engram_module(name, module):
                         continue
@@ -199,6 +208,26 @@ def memory_intervention(
                         return output
 
                     handles.append(module.register_forward_hook(_passthrough_engram))
+                    if callable(getattr(module, "forward_last", None)):
+                        had_instance_attr = "forward_last" in module.__dict__
+                        prev_fn = (
+                            module.__dict__["forward_last"]
+                            if had_instance_attr
+                            else None
+                        )
+                        saved_overrides.append(
+                            (module, "forward_last", had_instance_attr, prev_fn)
+                        )
+
+                        def _passthrough_forward_last(
+                            hidden: Tensor,
+                            history_ids: Tensor,
+                            convolution_history: Tensor | None = None,
+                        ) -> tuple[Tensor, Tensor | None]:
+                            del history_ids
+                            return hidden, convolution_history
+
+                        module.forward_last = _passthrough_forward_last  # type: ignore[method-assign]
 
             if mode == "zero_all_memory":
                 for name, module in model.named_modules():
@@ -282,7 +311,12 @@ def memory_intervention(
         finally:
             for handle in handles:
                 handle.remove()
-            for mod, attr, prev in saved_flags:
+            for mod, attr, had_instance_attr, prev_fn in reversed(saved_overrides):
+                if had_instance_attr:
+                    setattr(mod, attr, prev_fn)
+                elif attr in mod.__dict__:
+                    delattr(mod, attr)
+            for mod, attr, prev in reversed(saved_flags):
                 setattr(mod, attr, prev)
             for param, original in saved_weights:
                 param.data.copy_(original)
