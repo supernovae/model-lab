@@ -264,6 +264,11 @@ class SqliteMicroWorld:
             raise ExecutionError(
                 f"unknown column in update on {table!r}", code="UNKNOWN_COLUMN"
             )
+        if key_col != spec.key_col:
+            raise ExecutionError(
+                f"update key_col {key_col!r} must match primary key {spec.key_col!r} on {table!r}",
+                code="INVALID_WRITE_KEY_COLUMN",
+            )
         if field == key_col or field == spec.key_col:
             raise ExecutionError(
                 f"cannot mutate key column {field!r} on {table!r}",
@@ -277,10 +282,16 @@ class SqliteMicroWorld:
                 f"stale plan on {table}.{key_val}.{field}: expected {_format_value(expected_before)}, found {_format_value(current)}",
                 code="STALE_PLAN",
             )
-        self._conn.execute(
+        cur = self._conn.execute(
             f'UPDATE "{table}" SET "{field}" = ? WHERE "{key_col}" = ?',
             (new_value, key_val),
         )
+        if cur.rowcount != 1:
+            self._conn.rollback()
+            raise ExecutionError(
+                f"expected single-row update on {table}.{key_val}, matched {cur.rowcount}",
+                code="NON_UNIQUE_WRITE",
+            )
         self._conn.commit()
         return self.fetch_row(table, key_val)
 

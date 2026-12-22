@@ -266,6 +266,11 @@ def verify_static_provenance(prompt: str, schema_header: str, ast: IrProgram) ->
                         code="UNKNOWN_COLUMN",
                     )
                 primary_key = ordered_tables[table][0]
+                if key_col != primary_key:
+                    raise ProvenanceError(
+                        f"PROPOSE_WRITE key_col {key_col!r} must be primary key {primary_key!r} on table {table!r}",
+                        code="INVALID_WRITE_KEY_COLUMN",
+                    )
                 if field == key_col or field == primary_key:
                     raise ProvenanceError(
                         f"PROPOSE_WRITE cannot mutate key column {field!r} on table {table!r}",

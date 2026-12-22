@@ -1953,7 +1953,11 @@ def _compile_one_skeleton(
             verify_static_provenance(prompt, schema_header, parsed_ssa)
             verify_static_provenance(prompt, schema_header, parsed_sexpr)
             trace_ssa = runner.execute(parsed_ssa)
-            trace_sexpr = runner.execute(parsed_sexpr)
+            trace_sexpr = (
+                trace_ssa
+                if parsed_sexpr == parsed_ssa
+                else runner.execute(parsed_sexpr)
+            )
         if trace_ssa.trace_hash != trace_sexpr.trace_hash:
             raise RuntimeError(
                 f"SSA/SExpr semantic trace hash divergence on skeleton {skeleton_idx}"

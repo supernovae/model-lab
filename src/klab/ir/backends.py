@@ -199,13 +199,8 @@ class SympyBackend:
                 raise ExecutionError(
                     "singular linear equation (a = 0)", code="SINGULAR_EQUATION"
                 )
-            x = sp.Symbol("x")
-            sol = sp.solve(a * x + b - c, x)
-            if not sol:
-                raise ExecutionError(
-                    "no solution for linear equation", code="SINGULAR_EQUATION"
-                )
-            return round(float(sol[0]), 4)
+            sol = (c - b) / a
+            return round(float(sol), 4)
         if op == "POLY_EVAL":
             if len(args) != 4:
                 raise ExecutionError(
@@ -416,6 +411,8 @@ class BackendRegistry:
 
 def _compute_plan_hash(
     *,
+    schema_id: str,
+    world_seed: int,
     table: str,
     key_col: str,
     key_val: str,
@@ -425,6 +422,8 @@ def _compute_plan_hash(
 ) -> str:
     return canonical_digest(
         {
+            "schema_id": schema_id,
+            "world_seed": world_seed,
             "table": table,
             "key_col": key_col,
             "key_val": key_val,
@@ -619,10 +618,34 @@ class StepFabricRunner:
                     field=field,
                     value=value,
                 ):
+                    unbound = [
+                        s.symbol for s in (key_val, value) if isinstance(s, UnboundVar)
+                    ]
+                    if unbound:
+                        return self._halt_clarify(
+                            steps,
+                            missing=tuple(dict.fromkeys(unbound)),
+                            candidate_ops=("PROPOSE_WRITE",),
+                        )
                     if self.world is None:
                         raise ExecutionError(
                             "PROPOSE_WRITE requires an attached SqliteMicroWorld",
                             code="NO_SQLITE_WORLD",
+                        )
+                    spec = self.world.schema.table_map().get(table)
+                    if spec is None:
+                        raise ExecutionError(
+                            f"unknown table {table!r}", code="UNKNOWN_TABLE"
+                        )
+                    if key_col != spec.key_col:
+                        raise ExecutionError(
+                            f"PROPOSE_WRITE key_col {key_col!r} must match primary key {spec.key_col!r} on {table!r}",
+                            code="INVALID_WRITE_KEY_COLUMN",
+                        )
+                    if field == spec.key_col:
+                        raise ExecutionError(
+                            f"cannot mutate key column {field!r} on {table!r}",
+                            code="IMMUTABLE_KEY_COLUMN",
                         )
                     resolved_key = str(resolve(key_val))
                     resolved_val = resolve(value)
@@ -642,6 +665,8 @@ class StepFabricRunner:
                     if not isinstance(before, str) and not isinstance(after, str):
                         delta = round(float(after) - float(before), 4)
                     plan_hash = _compute_plan_hash(
+                        schema_id=self.schema_id,
+                        world_seed=self.world_seed,
                         table=table,
                         key_col=key_col,
                         key_val=resolved_key,
@@ -793,8 +818,16 @@ class StepFabricRunner:
                 "apply_plan requires an attached SqliteMicroWorld",
                 code="NO_SQLITE_WORLD",
             )
+        if trace.schema_id != self.schema_id or trace.world_seed != self.world_seed:
+            raise ExecutionError(
+                f"plan trace world ({trace.schema_id}, seed={trace.world_seed}) "
+                f"does not match runner ({self.schema_id}, seed={self.world_seed})",
+                code="WORLD_MISMATCH",
+            )
         diff = trace.plan_diff
         expected_hash = _compute_plan_hash(
+            schema_id=self.schema_id,
+            world_seed=self.world_seed,
             table=diff.table,
             key_col=diff.key_col,
             key_val=diff.key_val,

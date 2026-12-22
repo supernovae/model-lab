@@ -572,3 +572,52 @@ def test_call_and_propose_write_roundtrip_provenance_and_step_fabric() -> None:
         assert (
             turn2_state.call("GET", ("approved_limit",)) == plan_trace.plan_diff.after
         )
+
+        # Non-primary-key PROPOSE_WRITE must be rejected in static provenance, execute, and apply_checked_update.
+        non_pk_write = parse_ir(
+            'PROPOSE_WRITE(table=thermal_nodes, key_col=temp_c, key_val="N04", field=limit_c, value=50)',
+            IrFormat.SSA,
+        )
+        with pytest.raises(ProvenanceError) as exc_non_pk_prov:
+            verify_static_provenance("N04 50", header, non_pk_write)
+        assert exc_non_pk_prov.value.code == "INVALID_WRITE_KEY_COLUMN"
+        with pytest.raises(ExecutionError) as exc_non_pk_exec:
+            runner.execute(non_pk_write)
+        assert exc_non_pk_exec.value.code == "INVALID_WRITE_KEY_COLUMN"
+        with pytest.raises(ExecutionError) as exc_non_pk_upd:
+            world.apply_checked_update(
+                table="thermal_nodes",
+                key_col="temp_c",
+                key_val="N04",
+                field="limit_c",
+                expected_before=before_row["limit_c"],
+                new_value=50,
+            )
+        assert exc_non_pk_upd.value.code == "INVALID_WRITE_KEY_COLUMN"
+
+        # UnboundVar in PROPOSE_WRITE returns HALT_CLARIFY consistently with Lookup/Calc/Call.
+        unbound_write = parse_ir(
+            'PROPOSE_WRITE(table=thermal_nodes, key_col=node_id, key_val="N04", field=limit_c, value=?target_c("missing"))',
+            IrFormat.SSA,
+        )
+        unbound_trace = runner.execute(unbound_write)
+        assert unbound_trace.status == "HALT_CLARIFY"
+        assert unbound_trace.halt_missing == ("target_c",)
+        assert unbound_trace.halt_candidate_ops == ("PROPOSE_WRITE",)
+
+        # Cross-world apply_plan replay must fail with WORLD_MISMATCH.
+        with SqliteMicroWorld(schema, seed=99) as other_world:
+            other_runner = StepFabricRunner(world=other_world, registry=registry)
+            with pytest.raises(ExecutionError) as exc_world:
+                other_runner.apply_plan(plan_trace, approved=True)
+            assert exc_world.value.code == "WORLD_MISMATCH"
+
+        # Table names starting with "backend" (no space) parse cleanly as tables.
+        backend_tbl_hdr = (
+            "backend_nodes(node_id:TEXT, temp_c:REAL)\nbackend units(CONVERT)"
+        )
+        backend_tbl_prog = parse_ir(
+            'r0 = LOOKUP(table=backend_nodes, key_col=node_id, key_val="N04", fields=[ temp_c ])\nEMIT(r0.temp_c)',
+            IrFormat.SSA,
+        )
+        verify_static_provenance("node N04", backend_tbl_hdr, backend_tbl_prog)

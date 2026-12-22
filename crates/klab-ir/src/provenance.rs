@@ -30,34 +30,30 @@ fn parse_schema_capabilities(schema_header: &str) -> Result<ParsedHeader, Proven
         let head = line[..open].trim();
         let inner = &line[open + 1..line.len() - 1];
         if let Some(rest) = head.strip_prefix("backend") {
-            if !rest.starts_with(char::is_whitespace) {
-                return Err(ProvenanceError::new(
-                    "INVALID_SCHEMA_HEADER",
-                    format!("malformed backend declaration: {line}"),
-                ));
-            }
-            let backend_name = rest.trim();
-            if backend_name.is_empty() {
-                return Err(ProvenanceError::new(
-                    "INVALID_SCHEMA_HEADER",
-                    format!("empty backend name: {line}"),
-                ));
-            }
-            let mut ops: HashSet<String> = HashSet::new();
-            for part in inner.split(',') {
-                let op_name = part.trim();
-                if !op_name.is_empty() {
-                    ops.insert(op_name.to_string());
+            if rest.starts_with(char::is_whitespace) {
+                let backend_name = rest.trim();
+                if backend_name.is_empty() {
+                    return Err(ProvenanceError::new(
+                        "INVALID_SCHEMA_HEADER",
+                        format!("empty backend name: {line}"),
+                    ));
                 }
+                let mut ops: HashSet<String> = HashSet::new();
+                for part in inner.split(',') {
+                    let op_name = part.trim();
+                    if !op_name.is_empty() {
+                        ops.insert(op_name.to_string());
+                    }
+                }
+                if ops.is_empty() {
+                    return Err(ProvenanceError::new(
+                        "INVALID_SCHEMA_HEADER",
+                        format!("backend {backend_name} declares no ops"),
+                    ));
+                }
+                backends.entry(backend_name.to_string()).or_default().extend(ops);
+                continue;
             }
-            if ops.is_empty() {
-                return Err(ProvenanceError::new(
-                    "INVALID_SCHEMA_HEADER",
-                    format!("backend {backend_name} declares no ops"),
-                ));
-            }
-            backends.entry(backend_name.to_string()).or_default().extend(ops);
-            continue;
         }
         let table = head;
         let mut cols: Vec<String> = Vec::new();
@@ -333,6 +329,15 @@ pub fn verify_static_provenance(
                     .get(table)
                     .and_then(|c| c.first())
                     .map(String::as_str);
+                if primary_key != Some(key_col.as_str()) {
+                    return Err(ProvenanceError::new(
+                        "INVALID_WRITE_KEY_COLUMN",
+                        format!(
+                            "PROPOSE_WRITE key_col '{key_col}' must be primary key '{}' on table '{table}'",
+                            primary_key.unwrap_or("")
+                        ),
+                    ));
+                }
                 if field == key_col || primary_key == Some(field.as_str()) {
                     return Err(ProvenanceError::new(
                         "IMMUTABLE_KEY_COLUMN",

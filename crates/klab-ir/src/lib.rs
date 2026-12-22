@@ -297,5 +297,25 @@ mod tests {
         let err_key = verify_static_provenance(prompt, schema, &bad_key_write)
             .expect_err("primary key write must fail");
         assert_eq!(err_key.code, "IMMUTABLE_KEY_COLUMN");
+
+        // Non-primary key_col in PROPOSE_WRITE must fail with INVALID_WRITE_KEY_COLUMN.
+        let bad_non_pk = parse_ir(
+            "PROPOSE_WRITE(table=thermal_nodes, key_col=temp_c, key_val=\"N04\", field=limit_c, value=50)",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        let err_non_pk = verify_static_provenance("N04 50", schema, &bad_non_pk)
+            .expect_err("non-primary-key write key_col must fail");
+        assert_eq!(err_non_pk.code, "INVALID_WRITE_KEY_COLUMN");
+
+        // SQLite table names starting with "backend" (no space) must parse as tables, matching Python.
+        let backend_tbl_schema = "backend_nodes(node_id:TEXT, temp_c:REAL)\nbackend units(CONVERT)";
+        let backend_tbl_prog = parse_ir(
+            "r0 = LOOKUP(table=backend_nodes, key_col=node_id, key_val=\"N04\", fields=[ temp_c ])\nEMIT(r0.temp_c)",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        verify_static_provenance("node N04", backend_tbl_schema, &backend_tbl_prog)
+            .expect("table starting with 'backend' must be allowed");
     }
 }
