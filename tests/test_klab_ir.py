@@ -363,3 +363,35 @@ def test_halt_clarify_byte_level_space_alignment_roundtrip() -> None:
             "HALT_CLARIFY(missing=[ unstated input customs_duty_pct ], candidate_ops=[LOOKUP, CALC])",
             IrFormat.SSA,
         )
+
+
+def test_halt_residual_egress_masks_only_verbatim_quoted_span() -> None:
+    from klab.ir import (
+        VerifiedTrace,
+        check_zero_identity_lexicon,
+        render_canonical_egress,
+    )
+
+    span = "using my custom rule"
+    trace = VerifiedTrace(
+        schema_id="thermal_telemetry",
+        world_seed=1,
+        status="HALT_RESIDUAL",
+        steps=(),
+        outputs=(),
+        halt_missing=(),
+        halt_candidate_ops=(),
+        out_of_scope_concept=None,
+        trace_hash="0" * 64,
+        halt_residual_span=span,
+    )
+    rendered = render_canonical_egress(trace)
+    assert f'"{span}"' in rendered
+    assert check_zero_identity_lexicon(rendered, ignore_quoted_span=span) == ()
+
+    # Any pronoun outside the verbatim quoted span must still be caught.
+    leaked = f'I found unmapped constraint "{span}".'
+    assert check_zero_identity_lexicon(leaked, ignore_quoted_span=span) != ()
+    # Unquoted copy of the span must NOT be masked.
+    unquoted = f"Halt residual (thermal_telemetry): unmapped constraint {span}."
+    assert check_zero_identity_lexicon(unquoted, ignore_quoted_span=span) != ()

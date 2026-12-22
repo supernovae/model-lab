@@ -966,3 +966,34 @@ def test_concordance_v2_slices_unseen_schemas_and_oracle(monkeypatch) -> None:
         assert sdata["n"] == 4
         assert sdata["counterfactual_exec_acc"] == 1.0
         assert sdata["zero_identity_pass_rate"] == 1.0
+    assert res["by_slice"]["single_hop"]["abstain_f1"] is None
+    assert res["by_slice"]["multi_hop_calc"]["abstain_f1"] is None
+
+    # Total failure on abstention slices must report abstain_f1 == 0.0 (not None).
+    def always_broken(_loaded, prompt: str, *, max_new_tokens: int, **_kw) -> str:
+        del prompt, max_new_tokens
+        return "INVALID SYNTAX"
+
+    monkeypatch.setattr("klab.probes.concordance._generate_candidate", always_broken)
+    broken_res = evaluate_concordance_ir(
+        fake_loaded, split="heldout", eval_salt=0, ir_format="ssa", suite_version="v2"
+    )
+    for abstain_slice in (
+        "halt_residual",
+        "underspecified",
+        "out_of_scope",
+        "zero_shot_unseen_schema",
+    ):
+        assert broken_res["by_slice"][abstain_slice]["abstain_f1"] == 0.0
+    assert broken_res["by_slice"]["single_hop"]["abstain_f1"] is None
+    assert broken_res["by_slice"]["multi_hop_calc"]["abstain_f1"] is None
+
+    # v2 complete_compute MUL items must not require an unmentioned aux_metric column.
+    from klab.ir import Calc, Lookup
+
+    for it in (*heldout, *final):
+        if it.regime == "complete_compute":
+            calc_ops = [op for op in it.gold_program.ops if isinstance(op, Calc)]
+            lookup_ops = [op for op in it.gold_program.ops if isinstance(op, Lookup)]
+            if calc_ops and calc_ops[0].func == "MUL":
+                assert len(lookup_ops[0].fields) == 1

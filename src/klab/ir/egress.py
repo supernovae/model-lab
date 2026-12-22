@@ -76,18 +76,34 @@ def format_egress_input(trace: VerifiedTrace) -> str:
     return "\n".join(lines) + "\n"
 
 
-def check_zero_identity_lexicon(text: str) -> tuple[str, ...]:
-    """Return every zero-identity violation found in ``text`` (empty tuple = pass)."""
+def check_zero_identity_lexicon(
+    text: str, *, ignore_quoted_span: str | None = None
+) -> tuple[str, ...]:
+    """Return every zero-identity violation found in ``text`` (empty tuple = pass).
+
+    When ``ignore_quoted_span`` is set (e.g. a verbatim user-authored
+    ``HALT_RESIDUAL`` constraint echoed inside double quotes), at most one exact
+    quoted occurrence ``"<span>"`` is masked before scanning so verbatim user
+    phrasing does not trigger false rejections while any forbidden token outside
+    the quoted span is still strictly caught.
+    """
+    scan_text = text
+    if ignore_quoted_span:
+        quoted = f'"{ignore_quoted_span}"'
+        if quoted in scan_text:
+            scan_text = scan_text.replace(quoted, '""', 1)
     violations: list[str] = []
     for label, pattern in _FORBIDDEN_WORD_PATTERNS:
-        for match in pattern.finditer(text):
+        for match in pattern.finditer(scan_text):
             violations.append(f"{label}:{match.group(0)!r}")
     return tuple(violations)
 
 
-def require_zero_identity(text: str) -> None:
+def require_zero_identity(text: str, *, ignore_quoted_span: str | None = None) -> None:
     """Raise ``ValueError`` if ``text`` violates the Zero-Identity Lexicon Filter."""
-    violations = check_zero_identity_lexicon(text)
+    violations = check_zero_identity_lexicon(
+        text, ignore_quoted_span=ignore_quoted_span
+    )
     if violations:
         raise ValueError(
             "Zero-Identity Lexicon Filter rejected text: " + ", ".join(violations)
@@ -96,6 +112,7 @@ def require_zero_identity(text: str) -> None:
 
 def render_canonical_egress(trace: VerifiedTrace) -> str:
     """Deterministic pronoun-free declarative English target for ``VerifiedTrace``."""
+    ignore_span: str | None = None
     if trace.status == "OK":
         parts = [f"{name} = {_fmt(val)}" for name, val in trace.outputs]
         text = f"Result ({trace.schema_id}): " + "; ".join(parts) + "."
@@ -104,11 +121,12 @@ def render_canonical_egress(trace: VerifiedTrace) -> str:
         ops = ", ".join(trace.halt_candidate_ops)
         text = f"Clarification required: missing {missing}; candidate ops {ops}."
     elif trace.status == "HALT_RESIDUAL":
+        ignore_span = trace.halt_residual_span
         text = (
             f"Halt residual ({trace.schema_id}): "
             f'unmapped constraint "{trace.halt_residual_span}".'
         )
     else:
         text = f"Out of scope: {trace.out_of_scope_concept}."
-    require_zero_identity(text)
+    require_zero_identity(text, ignore_quoted_span=ignore_span)
     return text

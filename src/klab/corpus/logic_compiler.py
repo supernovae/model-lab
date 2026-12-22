@@ -1480,6 +1480,8 @@ def _build_complete_compute(
     rng: random.Random,
     *,
     split: str = "train",
+    enrich: bool = True,
+    minimal_lookup_fields: bool = False,
 ) -> tuple[str, IrProgram, str, tuple[str, ...]]:
     del world_seed
     tbl = domain.table
@@ -1566,6 +1568,11 @@ def _build_complete_compute(
             key=key,
             val=format_number(factor),
         )
+        mul_fields = (
+            (domain.metric_a,)
+            if minimal_lookup_fields
+            else (domain.metric_a, domain.aux_metric)
+        )
         prog = IrProgram(
             ops=(
                 Lookup(
@@ -1573,7 +1580,7 @@ def _build_complete_compute(
                     tbl.name,
                     tbl.key_col,
                     BoundLiteral(key),
-                    (domain.metric_a, domain.aux_metric),
+                    mul_fields,
                 ),
                 Calc(
                     RegRef("r1"),
@@ -1644,8 +1651,9 @@ def _build_complete_compute(
                 Emit((RegRef("r1"),)),
             )
         )
+    prompt = _enrich_ingress_prompt(base, rng, split=split) if enrich else base
     return (
-        _enrich_ingress_prompt(base, rng, split=split),
+        prompt,
         prog,
         f"complete:{op_kind}",
         (key,),
@@ -1849,6 +1857,7 @@ def _compile_one_skeleton(
     *,
     split: str = "train",
     oov_byte_symbol_fraction: float = 0.0,
+    minimal_lookup_fields: bool = False,
 ) -> CompiledSkeleton:
     item_seed = int.from_bytes(
         hashlib.sha256(f"{seed}:{split}:{skeleton_idx}:{regime}".encode()).digest()[:8],
@@ -1859,7 +1868,12 @@ def _compile_one_skeleton(
 
     if regime == "complete_compute":
         prompt, prog, branch_key, active_keys = _build_complete_compute(
-            domain, world_seed, branch_idx, rng, split=split
+            domain,
+            world_seed,
+            branch_idx,
+            rng,
+            split=split,
+            minimal_lookup_fields=minimal_lookup_fields,
         )
         if split == "validation":
             prompt = f"[val-{_alpha_tag(skeleton_idx)}] {prompt}"
@@ -2573,10 +2587,26 @@ def compile_logic_corpus(
 
     train_items: list[tuple[CompiledSkeleton, DomainSpec]] = []
     val_items: list[tuple[CompiledSkeleton, DomainSpec]] = []
+    use_v2_minimal_fields = corpus_version == "v2"
+    prefix_rng = random.Random(seed ^ 0x3C3C3C3C) if corpus_version == "v2" else None
+    sample_oov_prefix_fn = None
+    if corpus_version == "v2":
+        from dataclasses import replace as dc_replace
+
+        from klab.corpus.logic_v2 import sample_oov_key_prefix
+
+        sample_oov_prefix_fn = (dc_replace, sample_oov_key_prefix)
     idx = 0
     for regime in active_regimes:
         for branch_idx in range(train_per_regime):
             domain = train_domains[branch_idx % len(train_domains)]
+            if (
+                prefix_rng is not None
+                and sample_oov_prefix_fn is not None
+                and prefix_rng.random() < 0.20
+            ):
+                dc_replace_fn, sample_prefix = sample_oov_prefix_fn
+                domain = dc_replace_fn(domain, key_prefix=sample_prefix(prefix_rng))
             sk = _compile_one_skeleton(
                 skeleton_idx=idx,
                 domain=domain,
@@ -2585,6 +2615,7 @@ def compile_logic_corpus(
                 seed=seed,
                 split="train",
                 oov_byte_symbol_fraction=oov_byte_symbol_fraction,
+                minimal_lookup_fields=use_v2_minimal_fields,
             )
             train_items.append((sk, domain))
             idx += 1
@@ -2597,6 +2628,7 @@ def compile_logic_corpus(
                 branch_idx=branch_idx // len(val_domains),
                 seed=seed,
                 split="validation",
+                minimal_lookup_fields=use_v2_minimal_fields,
             )
             val_items.append((sk, domain))
             idx += 1
@@ -2634,9 +2666,16 @@ def compile_logic_corpus(
             sexpr_in, sexpr_eg = _transducer_records(sk, IrFormat.SEXPR)
 
             # Final lexicon check over emitted egress targets.
+            ignore_span = (
+                sk.trace.halt_residual_span
+                if sk.trace.status == "HALT_RESIDUAL"
+                else None
+            )
             for rec in (ssa_eg, sexpr_eg):
                 target_clean = str(rec["target"]).replace("<|end|>", "").strip()
-                violations = check_zero_identity_lexicon(target_clean)
+                violations = check_zero_identity_lexicon(
+                    target_clean, ignore_quoted_span=ignore_span
+                )
                 if violations:
                     raise ValueError(
                         f"Zero-Identity Lexicon Filter failed on emitted record: {violations}"

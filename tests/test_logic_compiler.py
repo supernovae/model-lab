@@ -441,3 +441,83 @@ def test_v2_corpus_unseen_schemas_disjoint_modifiers_and_multihop(
     train_text = (out_dir / "corpus_ssa.train.jsonl").read_text(encoding="utf-8")
     for tbl_name in va_t | fi_t:
         assert tbl_name not in train_text
+
+
+def test_v2_procedural_residual_spans_oov_key_prefixes_and_minimal_mul_fields(
+    tmp_path: Path,
+) -> None:
+    import random
+
+    from klab.corpus.logic_compiler import _build_complete_compute
+    from klab.corpus.logic_v2 import (
+        RESIDUAL_MODIFIER_FAMILIES,
+        build_halt_residual,
+        sample_oov_key_prefix,
+        sample_train_residual_span,
+        v2_train_domains,
+        v2_unseen_domains,
+    )
+    from klab.ir import Lookup
+
+    # 1. Procedural train HALT_RESIDUAL spans: high cardinality, zero-ID, disjoint from val/final.
+    heldout_spans = {
+        s
+        for split_name in ("validation", "final")
+        for spans in RESIDUAL_MODIFIER_FAMILIES[split_name].values()
+        for s in spans
+    }
+    rng = random.Random(77)
+    sampled_spans = [sample_train_residual_span(rng)[1] for _ in range(250)]
+    assert len(set(sampled_spans)) >= 80
+    assert all(s not in heldout_spans for s in sampled_spans)
+    assert all(check_zero_identity_lexicon(s) == () for s in sampled_spans)
+
+    # 2. build_halt_residual enriches only once (no doubled punctuation/wrappers before span).
+    dom = v2_train_domains()[0]
+    for i in range(20):
+        prompt, prog, _, _ = build_halt_residual(
+            dom, i, random.Random(i), split="train"
+        )
+        assert prompt.count("ops ping:") <= 1
+        assert "??," not in prompt and "?? " not in prompt
+        assert prog.ops[0].span in prompt  # type: ignore[union-attr]
+
+    # 3. Procedural 3-letter key prefixes are strictly disjoint from all known schemas.
+    all_known_prefixes = {
+        d.key_prefix
+        for d in (
+            *v2_train_domains(),
+            *v2_unseen_domains("validation"),
+            *v2_unseen_domains("final"),
+        )
+    }
+    p_rng = random.Random(99)
+    oov_prefixes = [sample_oov_key_prefix(p_rng) for _ in range(200)]
+    assert all(len(p) == 3 and p.isalpha() and p.isupper() for p in oov_prefixes)
+    assert all(p not in all_known_prefixes for p in oov_prefixes)
+    assert len(set(oov_prefixes)) >= 150
+
+    # 4. minimal_lookup_fields=True drops unmentioned aux_metric on MUL while v1 keeps it.
+    _, prog_v1, b_v1, _ = _build_complete_compute(
+        dom, 1, 2, random.Random(5), split="validation", minimal_lookup_fields=False
+    )
+    _, prog_v2, b_v2, _ = _build_complete_compute(
+        dom, 1, 2, random.Random(5), split="validation", minimal_lookup_fields=True
+    )
+    assert b_v1 == "complete:MUL" and b_v2 == "complete:MUL"
+    assert isinstance(prog_v1.ops[0], Lookup) and isinstance(prog_v2.ops[0], Lookup)
+    assert prog_v1.ops[0].fields == (dom.metric_a, dom.aux_metric)
+    assert prog_v2.ops[0].fields == (dom.metric_a,)
+
+    # 5. Compiled v2 corpus exercises OOV key prefixes on train without touching validation.
+    out_dir = tmp_path / "logic-v2-oov"
+    manifest = compile_logic_corpus(
+        out_dir,
+        skeletons=240,
+        seed=42,
+        oov_byte_symbol_fraction=0.15,
+        waymark_gate_bits=4,
+        corpus_version="v2",
+    )
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0

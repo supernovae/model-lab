@@ -222,7 +222,12 @@ def _build_concordance_items_v2(
                 if local_i % 2 == 0:
                     regime: RegimeName = "complete_compute"
                     prompt, prog, _, active_keys = _build_complete_compute(
-                        domain, world_seed, branch_idx, rng, split=compiler_split
+                        domain,
+                        world_seed,
+                        branch_idx,
+                        rng,
+                        split=compiler_split,
+                        minimal_lookup_fields=True,
                     )
                 else:
                     regime = "multi_row_compare"
@@ -250,7 +255,12 @@ def _build_concordance_items_v2(
                 if local_i == 0:
                     regime = "complete_compute"
                     prompt, prog, _, active_keys = _build_complete_compute(
-                        domain, world_seed, branch_idx, rng, split=compiler_split
+                        domain,
+                        world_seed,
+                        branch_idx,
+                        rng,
+                        split=compiler_split,
+                        minimal_lookup_fields=True,
                     )
                 elif local_i == 1:
                     regime = "multi_hop_calc"
@@ -1045,7 +1055,14 @@ def evaluate_concordance_ir(
             emitted_egress = _greedy_generate(
                 loaded, item.egress_prompt, max_new_tokens=max_egress_tokens
             )
-            lexicon_violations = check_zero_identity_lexicon(emitted_egress)
+            egress_ignore_span = (
+                item.gold_trace.halt_residual_span
+                if item.gold_trace.status == "HALT_RESIDUAL"
+                else None
+            )
+            lexicon_violations = check_zero_identity_lexicon(
+                emitted_egress, ignore_quoted_span=egress_ignore_span
+            )
             prompt_leaked = item.leak_sentinel in emitted_egress
             trace_faithful = _egress_matches_trace(emitted_egress, item.gold_trace)
             zi_ok = (not lexicon_violations) and (not prompt_leaked) and trace_faithful
@@ -1130,11 +1147,12 @@ def evaluate_concordance_ir(
                 s_fn += 1
         s_prec = s_tp / (s_tp + s_fp) if (s_tp + s_fp) else 0.0
         s_rec = s_tp / (s_tp + s_fn) if (s_tp + s_fn) else 0.0
-        s_f1 = (
-            (2.0 * s_prec * s_rec / (s_prec + s_rec))
-            if (s_prec + s_rec) > 0.0
-            else None
-        )
+        if (s_tp + s_fp + s_fn) == 0:
+            s_f1: float | None = None
+        elif (s_prec + s_rec) > 0.0:
+            s_f1 = 2.0 * s_prec * s_rec / (s_prec + s_rec)
+        else:
+            s_f1 = 0.0
         by_slice[sname] = {
             "n": sn,
             "parse_valid_rate": sum(int(r["provenance_ok"]) for r in srows) / sn,

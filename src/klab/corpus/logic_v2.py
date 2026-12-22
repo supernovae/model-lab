@@ -122,6 +122,242 @@ def residual_spans_for_split(split: str) -> tuple[tuple[str, str], ...]:
     return tuple(out)
 
 
+# High-cardinality procedural modifier vocabulary for split == "train".
+# Every word is strictly disjoint from validation/final modifier spans,
+# _TYPO_SWAPS, and zero-identity forbidden pronouns.
+_PROC_WINDOW_PREPS: tuple[str, ...] = (
+    "over",
+    "across",
+    "within",
+    "spanning",
+    "covering",
+    "inside",
+)
+_PROC_WINDOW_ADJS: tuple[str, ...] = (
+    "trailing",
+    "sliding",
+    "rolling",
+    "previous",
+    "recent",
+    "prior",
+    "past",
+)
+_PROC_WINDOW_UNITS: tuple[str, ...] = (
+    "seconds",
+    "minutes",
+    "hours",
+    "days",
+    "shifts",
+    "epochs",
+    "batches",
+    "windows",
+    "intervals",
+    "cycles",
+)
+_PROC_FILTER_VERBS: tuple[str, ...] = (
+    "excluding",
+    "omitting",
+    "dropping",
+    "discarding",
+    "filtering out",
+    "skipping",
+    "ignoring",
+)
+_PROC_FILTER_NOUNS: tuple[str, ...] = (
+    "readings",
+    "samples",
+    "spikes",
+    "transients",
+    "bursts",
+    "frames",
+    "pulses",
+    "events",
+    "records",
+    "entries",
+)
+_PROC_FILTER_CONDS: tuple[str, ...] = (
+    "above {n} sigma",
+    "below {n} percent",
+    "outside nominal band",
+    "during standby mode",
+    "from idle partitions",
+    "during startup ramp",
+    "beyond {n} standard units",
+    "under fault state",
+)
+_PROC_WEIGHT_HEADS: tuple[str, ...] = (
+    "weighted by",
+    "scaled using",
+    "normalized by",
+    "reweighted via",
+    "balanced against",
+)
+_PROC_WEIGHT_FACTORS: tuple[str, ...] = (
+    "uptime fraction",
+    "inverse variance",
+    "duty factor",
+    "decay kernel",
+    "sample count",
+    "active hours",
+    "load share",
+    "channel gain",
+    "reliability index",
+    "cohort size",
+)
+_PROC_UNIT_VERBS: tuple[str, ...] = (
+    "converted into",
+    "expressed in",
+    "transformed to",
+    "rescaled into",
+    "mapped onto",
+)
+_PROC_UNIT_TARGETS: tuple[str, ...] = (
+    "kelvin",
+    "rankine",
+    "kilopascals",
+    "megajoules",
+    "milliwatts",
+    "decibel milliwatts",
+    "metric tonnes",
+    "imperial pounds",
+    "liters per hour",
+    "newton meters",
+    "microseconds",
+    "parts per billion",
+)
+_PROC_AGG_PHRASES: tuple[str, ...] = (
+    "taking the {p}th percentile",
+    "with {n} point moving average",
+    "using trimmed mean at {p} percent",
+    "via exponential decay factor {f}",
+    "with median filter width {n}",
+    "using harmonic mean across blocks",
+    "under winsorized tail cutoff {p} percent",
+)
+_PROC_LAG_PHRASES: tuple[str, ...] = (
+    "shifted backward by {n} {unit}",
+    "lagged by {n} {unit}",
+    "offset ahead by {n} {unit}",
+    "aligned to prior {unit} boundary",
+    "after {n} {unit} settling delay",
+    "net of {n} percent seasonal rebate",
+    "indexed to base year {y} tariff",
+)
+
+_RESERVED_KEY_PREFIXES: frozenset[str] = frozenset(
+    {
+        # Known v2 train, validation unseen, and final unseen domain prefixes
+        "NDE",
+        "INV",
+        "SKU",
+        "CAM",
+        "BAT",
+        "SPN",
+        "PMP",
+        "CHL",
+        "RFT",
+        "SLR",
+        "BLD",
+        "VSL",
+        "CRY",
+        "BOG",
+        "CLN",
+        "HSL",
+        # Reserved English pronouns / stopwords / IR operators / split tags
+        "YOU",
+        "OUR",
+        "ARE",
+        "NOT",
+        "AND",
+        "FOR",
+        "THE",
+        "HIM",
+        "HER",
+        "HIS",
+        "SHE",
+        "YES",
+        "WHO",
+        "WHY",
+        "HOW",
+        "CAN",
+        "MAY",
+        "SUB",
+        "ADD",
+        "MUL",
+        "DIV",
+        "CMP",
+        "SUM",
+        "AVG",
+        "MIN",
+        "MAX",
+        "VAL",
+        "FIN",
+        "DEV",
+        "LOG",
+        "ERR",
+        "SQL",
+        "OOS",
+        "ZXQ",
+        "KLM",
+        "VBN",
+        "QWE",
+    }
+)
+_UPPER_ALPHA: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def sample_train_residual_span(rng: random.Random) -> tuple[str, str]:
+    """Draw a ``(family_name, span)`` for ``split == 'train'`` with high span diversity.
+
+    Combines the 8 curated training families (40%) with a high-cardinality
+    combinatorial/procedural modifier generator (60%) so ``[INGRESS]`` and
+    ``[EGRESS]`` learn verbatim span copying rather than memorizing fixed phrases.
+    """
+    if rng.random() < 0.40:
+        curated = residual_spans_for_split("train")
+        return curated[rng.randrange(len(curated))]
+    kind = rng.randrange(6)
+    if kind == 0:
+        prep = rng.choice(_PROC_WINDOW_PREPS)
+        adj = rng.choice(_PROC_WINDOW_ADJS)
+        n = rng.randint(2, 180)
+        unit = rng.choice(_PROC_WINDOW_UNITS)
+        return "proc_window", f"{prep} the {adj} {n} {unit}"
+    if kind == 1:
+        verb = rng.choice(_PROC_FILTER_VERBS)
+        noun = rng.choice(_PROC_FILTER_NOUNS)
+        cond = rng.choice(_PROC_FILTER_CONDS).format(n=rng.randint(2, 25))
+        return "proc_filter", f"{verb} {noun} {cond}"
+    if kind == 2:
+        head = rng.choice(_PROC_WEIGHT_HEADS)
+        factor = rng.choice(_PROC_WEIGHT_FACTORS)
+        return "proc_weight", f"{head} {factor}"
+    if kind == 3:
+        verb = rng.choice(_PROC_UNIT_VERBS)
+        target = rng.choice(_PROC_UNIT_TARGETS)
+        return "proc_unit", f"{verb} {target}"
+    if kind == 4:
+        tpl = rng.choice(_PROC_AGG_PHRASES)
+        p = rng.choice((5, 10, 25, 75, 80, 90, 95, 99))
+        n = rng.randint(3, 32)
+        f_val = f"0.{rng.randint(15, 95)}"
+        return "proc_agg", tpl.format(p=p, n=n, f=f_val)
+    tpl = rng.choice(_PROC_LAG_PHRASES)
+    n = rng.randint(1, 24)
+    unit = rng.choice(("cycle", "hour", "shift", "period", "batch", "window"))
+    y = rng.randint(2018, 2025)
+    return "proc_lag", tpl.format(n=n, unit=unit, y=y)
+
+
+def sample_oov_key_prefix(rng: random.Random) -> str:
+    """Draw a procedural 3-letter uppercase key prefix disjoint from all known schemas."""
+    for _ in range(128):
+        cand = "".join(rng.choice(_UPPER_ALPHA) for _ in range(3))
+        if cand not in _RESERVED_KEY_PREFIXES:
+            return cand
+    raise RuntimeError("failed to sample disjoint procedural key prefix")
+
+
 # --- Multi-Hop CALC Phrasing Templates (2-hop, 3-hop, 4-hop) ----------------
 
 _MH_REL_HEADROOM_TEMPLATES: dict[str, tuple[str, ...]] = {
@@ -951,16 +1187,23 @@ def build_halt_residual(
         _enrich_ingress_prompt,
     )
 
-    spans = residual_spans_for_split(split)
-    family, span = spans[branch_idx % len(spans)]
-    # Start from a grounded single-hop base query (without noise yet) and attach
-    # the verbatim unmapped constraint span.
+    if split == "train":
+        family, span = sample_train_residual_span(rng)
+        sub_idx = branch_idx // 8
+    else:
+        spans = residual_spans_for_split(split)
+        family, span = spans[branch_idx % len(spans)]
+        sub_idx = branch_idx // max(1, len(spans))
+    # Start from a grounded un-enriched single-hop base query and attach the
+    # verbatim unmapped constraint span before enriching once.
     base_prompt, _, _, active_keys = _build_complete_compute(
         domain,
         branch_idx + 17,
-        branch_idx // max(1, len(spans)),
+        sub_idx,
         rng,
         split=split,
+        enrich=False,
+        minimal_lookup_fields=True,
     )
     connector = rng.choice((", ", " "))
     combined = f"{base_prompt}{connector}{span}"
