@@ -441,3 +441,180 @@ def test_klab_fabric_cli_plan_apply_macro_and_gate_exhausted(
     assert exhausted["status"] == "GATE_EXHAUSTED"
     assert exhausted["gate_exhausted"] is True
     assert "GATE_EXHAUSTED" in exhausted["output"]
+
+
+def test_fabric_plan_apply_existing_db_and_second_write(tmp_path: Path) -> None:
+    """PR #921 B1: plan->apply works on pre-existing user SQLite DBs & second writes."""
+    import sqlite3
+
+    from klab.ir.fabric_cli import apply_fabric_plan, run_fabric_step
+
+    # 1. Pre-existing user SQLite DB (world.seed=0) with default CLI world_seed=42
+    user_db = tmp_path / "user_inventory.sqlite"
+    conn = sqlite3.connect(str(user_db))
+    conn.execute("CREATE TABLE racks (rack_id TEXT PRIMARY KEY, limit_c REAL NOT NULL)")
+    conn.execute("INSERT INTO racks VALUES ('RK01', 65.0)")
+    conn.commit()
+    conn.close()
+
+    session_path = tmp_path / "user_session.json"
+    plan1 = run_fabric_step(
+        mode="plan",
+        ir_text=(
+            'r0 = LOOKUP(table=racks, key_col=rack_id, key_val="RK01", fields=[ limit_c ])\n'
+            "r1 = CALC(ADD, r0.limit_c, 5)\n"
+            'PROPOSE_WRITE(table=racks, key_col=rack_id, key_val="RK01", field=limit_c, value=r1)'
+        ),
+        db_path=user_db,
+        world_seed=42,
+        session_path=session_path,
+    )
+    assert plan1["status"] == "PLAN_READY"
+    applied1 = apply_fabric_plan(
+        session_path=session_path,
+        plan_hash=plan1["plan_hash"],
+        save_handle="rk01_limit",
+    )
+    assert applied1["status"] == "COMMITTED"
+    assert float(applied1["receipt"]["committed_value"]) == pytest.approx(70.0)
+
+    # 2. Second consecutive write on the same existing DB also succeeds cleanly
+    plan2 = run_fabric_step(
+        mode="plan",
+        ir_text=(
+            'r0 = LOOKUP(table=racks, key_col=rack_id, key_val="RK01", fields=[ limit_c ])\n'
+            "r1 = CALC(SUB, r0.limit_c, 2.5)\n"
+            'PROPOSE_WRITE(table=racks, key_col=rack_id, key_val="RK01", field=limit_c, value=r1)'
+        ),
+        db_path=user_db,
+        world_seed=42,
+        session_path=session_path,
+    )
+    applied2 = apply_fabric_plan(
+        session_path=session_path,
+        plan_hash=plan2["plan_hash"],
+        save_handle="rk01_limit_v2",
+    )
+    assert applied2["status"] == "COMMITTED"
+    assert float(applied2["receipt"]["committed_value"]) == pytest.approx(67.5)
+
+
+def test_fabric_apply_rejects_swapped_pending_plan_hash(tmp_path: Path) -> None:
+    """PR #921 B2: apply_fabric_plan binds --plan-hash strictly to trace.plan_diff.plan_hash."""
+    import sqlite3
+
+    from klab.ir.fabric_cli import apply_fabric_plan, run_fabric_step
+
+    db_path = tmp_path / "swap_test.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE racks (rack_id TEXT PRIMARY KEY, limit_c REAL)")
+    conn.execute("INSERT INTO racks VALUES ('RK01', 60.0)")
+    conn.commit()
+    conn.close()
+
+    session_path = tmp_path / "swap_session.json"
+    plan = run_fabric_step(
+        mode="plan",
+        ir_text=(
+            'r0 = LOOKUP(table=racks, key_col=rack_id, key_val="RK01", fields=[ limit_c ])\n'
+            "r1 = CALC(ADD, r0.limit_c, 10)\n"
+            'PROPOSE_WRITE(table=racks, key_col=rack_id, key_val="RK01", field=limit_c, value=r1)'
+        ),
+        db_path=db_path,
+        session_path=session_path,
+    )
+    raw = json.loads(session_path.read_text(encoding="utf-8"))
+    # Re-key the valid PLAN_READY trace under a forged plan hash
+    raw["pending_plans"]["deadbeef0000"] = raw["pending_plans"][plan["plan_hash"]]
+    session_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+
+    with pytest.raises(ExecutionError, match="does not match") as exc_info:
+        apply_fabric_plan(session_path=session_path, plan_hash="deadbeef0000")
+    assert exc_info.value.code == "PLAN_HASH_MISMATCH"
+
+    # Verify DB row remained untouched
+    conn = sqlite3.connect(str(db_path))
+    val = conn.execute("SELECT limit_c FROM racks WHERE rack_id='RK01'").fetchone()[0]
+    conn.close()
+    assert float(val) == pytest.approx(60.0)
+
+
+def test_fabric_plan_mode_does_not_persist_handle_on_non_plan_trace(
+    tmp_path: Path,
+) -> None:
+    """PR #921 NB2: mode='plan' rejects non-PLAN_READY without writing --save-handle."""
+    from klab.ir.fabric_cli import FabricSession, run_fabric_step
+
+    session_path = tmp_path / "plan_guard_session.json"
+    with pytest.raises(ValueError, match="PLAN_READY"):
+        run_fabric_step(
+            mode="plan",
+            ir_text=(
+                'r0 = CALL(backend=units, op=CONVERT, args=[ 10, " degC", " degK" ])\n'
+                "EMIT(r0)"
+            ),
+            session_path=session_path,
+            save_handle="oops",
+        )
+    assert not session_path.exists()
+    assert "oops" not in FabricSession(session_path).state_values
+
+
+def test_macro_overwrite_cascades_effect_and_rejects_tampered_effect(
+    tmp_path: Path,
+) -> None:
+    """PR #921 NB1: overwriting a child macro updates parent effect; tampered JSON fails load."""
+    store_path = tmp_path / "macros_cascade.json"
+    store = MacroStore(store_path)
+    store.register(
+        "child_step",
+        (
+            'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val=?nid("param"), fields=[ limit_c ])\n'
+            "r1 = CALC(ADD, r0.limit_c, 1)\n"
+            "EMIT(r1)"
+        ),
+        params=(MacroParam("nid", "str"),),
+    )
+    parent, _ = store.register(
+        "parent_step",
+        ('r0 = CALL(backend=macro, op=CHILD_STEP, args=[ ?nid("param") ])\nEMIT(r0)'),
+        params=(MacroParam("nid", "str"),),
+    )
+    assert parent.effect == "READ_ONLY"
+
+    # Overwrite child_step to MUTATING -> parent_step must immediately cascade to MUTATING
+    store.register(
+        "child_step",
+        (
+            'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val=?nid("param"), fields=[ limit_c ])\n'
+            "r1 = CALC(ADD, r0.limit_c, 1)\n"
+            'PROPOSE_WRITE(table=thermal_nodes, key_col=node_id, key_val=?nid("param"), field=limit_c, value=r1)'
+        ),
+        params=(MacroParam("nid", "str"),),
+        overwrite=True,
+    )
+    assert store.get("parent_step").effect == "MUTATING"
+    assert store.explain("parent_step", flatten=True)["effect"] == "MUTATING"
+
+    # Reload cleanly from disk
+    reloaded = MacroStore(store_path)
+    assert reloaded.get("parent_step").effect == "MUTATING"
+
+    # Tamper effect to READ_ONLY in JSON -> _load must fail loudly
+    raw = json.loads(store_path.read_text(encoding="utf-8"))
+    for entry in raw["macros"]:
+        if entry["name"] == "parent_step":
+            entry["effect"] = "READ_ONLY"
+    store_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="digest|metadata"):
+        MacroStore(store_path)
+
+
+def test_repo_and_state_backend_reject_unknown_or_partial_params() -> None:
+    """PR #921 NB3: repo & state backend builders reject unknown/partial params."""
+    with pytest.raises(ValueError, match="repo"):
+        build_backend("repo", {"seed": 1})
+    with pytest.raises(ValueError, match="repo"):
+        build_backend("repo", {"unknown": 1})
+    with pytest.raises(ValueError, match="state"):
+        build_backend("state", {"unknown": 1})

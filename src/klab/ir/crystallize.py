@@ -16,7 +16,9 @@ grammar extensions or regex hacks.
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -254,6 +256,7 @@ def _compute_macro_id(
     template_ssa: str,
     params: tuple[MacroParam, ...],
     dependencies: tuple[str, ...],
+    effect: MacroEffect,
 ) -> str:
     return canonical_digest(
         {
@@ -262,6 +265,7 @@ def _compute_macro_id(
             "template_ssa": template_ssa,
             "params": [p.to_dict() for p in params],
             "dependencies": list(dependencies),
+            "effect": effect,
         }
     )
 
@@ -429,6 +433,7 @@ class MacroStore:
         assert self._path is not None
         raw = json.loads(self._path.read_text(encoding="utf-8"))
         entries = raw.get("macros", []) if isinstance(raw, dict) else []
+        loaded: dict[str, CrystallizedMacro] = {}
         for entry in entries:
             macro = CrystallizedMacro.from_dict(entry)
             expected_id = _compute_macro_id(
@@ -436,12 +441,133 @@ class MacroStore:
                 template_ssa=macro.template_ssa,
                 params=macro.params,
                 dependencies=macro.dependencies,
+                effect=macro.effect,
             )
             if macro.macro_id != expected_id:
                 raise ValueError(
                     f"macro {macro.name!r} failed content-address digest check"
                 )
-            self._macros[macro.name] = macro
+            loaded[macro.name] = macro
+        self._macros = loaded
+        # Verify topological acyclicity and recomputed derived metadata (effect,
+        # ast_shape_hash, required_tables, required_backends) against flattened IR.
+        for name in self._topological_order(set(self._macros)):
+            macro = self._macros[name]
+            ast = parse_ir(macro.template_ssa, IrFormat.SSA)
+            deps = _extract_dependencies(ast)
+            if deps != macro.dependencies:
+                raise ValueError(
+                    f"macro {name!r} dependencies {macro.dependencies!r} do not match template {deps!r}"
+                )
+            self._check_acyclic(name, deps)
+            recomputed = self._derive_macro_metadata(
+                name=name,
+                ast=ast,
+                canonical_ssa=macro.template_ssa,
+                params=macro.params,
+                deps=deps,
+                description=macro.description,
+                created_from_trace_hash=macro.created_from_trace_hash,
+            )
+            if (
+                macro.effect != recomputed.effect
+                or macro.ast_shape_hash != recomputed.ast_shape_hash
+                or macro.required_tables != recomputed.required_tables
+                or macro.required_backends != recomputed.required_backends
+            ):
+                raise ValueError(
+                    f"macro {name!r} metadata does not match flattened IR "
+                    f"(effect={macro.effect!r} vs {recomputed.effect!r})"
+                )
+
+    def _topological_order(self, names: set[str]) -> list[str]:
+        """Return ``names`` ordered so every dependency precedes its dependents."""
+        visited: set[str] = set()
+        visiting: set[str] = set()
+        order: list[str] = []
+
+        def dfs(cur: str) -> None:
+            if cur in visiting:
+                raise ValueError(
+                    f"CYCLIC_MACRO_DAG: cycle detected involving macro {cur!r}"
+                )
+            if cur in visited:
+                return
+            visiting.add(cur)
+            for dep in self._macros[cur].dependencies:
+                if dep in names:
+                    dfs(dep)
+            visiting.remove(cur)
+            visited.add(cur)
+            order.append(cur)
+
+        for name in sorted(names):
+            dfs(name)
+        return order
+
+    def _derive_macro_metadata(
+        self,
+        *,
+        name: str,
+        ast: IrProgram,
+        canonical_ssa: str,
+        params: tuple[MacroParam, ...],
+        deps: tuple[str, ...],
+        description: str,
+        created_from_trace_hash: str | None,
+    ) -> CrystallizedMacro:
+        sym_bindings: dict[str, Slot] = {
+            p.name: UnboundVar(p.name, "param") for p in params
+        }
+        flat_ops, _, has_mutating = self._flatten_program(
+            ast,
+            param_bindings=sym_bindings,
+            reg_counter=[0],
+            active_stack=(name,),
+        )
+        flat_prog = IrProgram(ops=tuple(flat_ops))
+        parse_ir(serialize_ir(flat_prog, IrFormat.SSA), IrFormat.SSA)
+
+        dep_mutating = any(self._macros[d].effect == "MUTATING" for d in deps)
+        effect: MacroEffect = (
+            "MUTATING" if (has_mutating or dep_mutating) else "READ_ONLY"
+        )
+        tables = sorted(
+            {op.table for op in flat_prog.ops if isinstance(op, (Lookup, ProposeWrite))}
+        )
+        backends = sorted({op.backend for op in flat_prog.ops if isinstance(op, Call)})
+        shape_hash = _compute_ast_shape_hash(flat_prog)
+        macro_id = _compute_macro_id(
+            name=name,
+            template_ssa=canonical_ssa,
+            params=params,
+            dependencies=deps,
+            effect=effect,
+        )
+        return CrystallizedMacro(
+            macro_id=macro_id,
+            name=name,
+            params=params,
+            template_ssa=canonical_ssa,
+            effect=effect,
+            ast_shape_hash=shape_hash,
+            dependencies=deps,
+            required_tables=tuple(tables),
+            required_backends=tuple(backends),
+            description=description,
+            created_from_trace_hash=created_from_trace_hash,
+        )
+
+    def _transitive_dependents(self, root_name: str) -> set[str]:
+        dependents: set[str] = set()
+        frontier = [root_name]
+        while frontier:
+            target = frontier.pop()
+            for cname, cmacro in self._macros.items():
+                if target in cmacro.dependencies and cname not in dependents:
+                    dependents.add(cname)
+                    frontier.append(cname)
+        return dependents
 
     def save(self) -> None:
         if self._path is None:
@@ -451,9 +577,20 @@ class MacroStore:
             "format": "klab-macro-store-v1",
             "macros": [self._macros[name].to_dict() for name in sorted(self._macros)],
         }
-        self._path.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self._path.parent),
+            prefix=f".{self._path.name}.",
+            suffix=".tmp",
         )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(serialized)
+            os.replace(tmp_name, self._path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
 
     def get(self, name: str) -> CrystallizedMacro:
         macro = self._macros.get(name)
@@ -700,63 +837,53 @@ class MacroStore:
         deps = _extract_dependencies(ast)
         self._check_acyclic(name, deps)
 
-        # Flatten symbolically with placeholder UnboundVars to verify composition,
-        # collect transitive tables/backends, and bubble MUTATING effect automatically.
-        sym_bindings: dict[str, Slot] = {
-            p.name: UnboundVar(p.name, "param") for p in resolved_params
-        }
-        flat_ops, _, has_mutating = self._flatten_program(
-            ast,
-            param_bindings=sym_bindings,
-            reg_counter=[0],
-            active_stack=(name,),
-        )
-        # Validate that the flattened program itself is valid flat-SSA IR.
-        flat_prog = IrProgram(ops=tuple(flat_ops))
-        parse_ir(serialize_ir(flat_prog, IrFormat.SSA), IrFormat.SSA)
+        # Stage update atomically so overwriting a dependency cascades derived
+        # metadata (effect, ast_shape_hash, required_tables, required_backends,
+        # macro_id) to every transitive dependent, and rolls back on any error.
+        previous_macros = dict(self._macros)
+        try:
+            macro = self._derive_macro_metadata(
+                name=name,
+                ast=ast,
+                canonical_ssa=canonical_ssa,
+                params=resolved_params,
+                deps=deps,
+                description=description,
+                created_from_trace_hash=created_from_trace_hash,
+            )
+            self._macros[name] = macro
 
-        # Effect bubbles automatically from any inner ProposeWrite or mutating dependency.
-        dep_mutating = any(self._macros[d].effect == "MUTATING" for d in deps)
-        effect: MacroEffect = (
-            "MUTATING" if (has_mutating or dep_mutating) else "READ_ONLY"
-        )
-
-        tables = sorted(
-            {op.table for op in flat_prog.ops if isinstance(op, (Lookup, ProposeWrite))}
-        )
-        backends = sorted({op.backend for op in flat_prog.ops if isinstance(op, Call)})
-        shape_hash = _compute_ast_shape_hash(flat_prog)
-        macro_id = _compute_macro_id(
-            name=name,
-            template_ssa=canonical_ssa,
-            params=resolved_params,
-            dependencies=deps,
-        )
+            dependents = self._transitive_dependents(name)
+            if dependents:
+                for dep_name in self._topological_order(dependents):
+                    cur = self._macros[dep_name]
+                    cur_ast = parse_ir(cur.template_ssa, IrFormat.SSA)
+                    self._macros[dep_name] = self._derive_macro_metadata(
+                        name=cur.name,
+                        ast=cur_ast,
+                        canonical_ssa=cur.template_ssa,
+                        params=cur.params,
+                        deps=cur.dependencies,
+                        description=cur.description,
+                        created_from_trace_hash=cur.created_from_trace_hash,
+                    )
+        except Exception:
+            self._macros = previous_macros
+            raise
 
         # AST-isomorphic deduplication warning/suggestion.
         warnings: list[str] = []
         for existing in self._macros.values():
-            if existing.name != name and existing.ast_shape_hash == shape_hash:
+            if (
+                existing.name != name
+                and existing.ast_shape_hash == macro.ast_shape_hash
+            ):
                 warnings.append(
                     f"AST_ISOMORPHIC_DUPLICATE: macro {name!r} shares identical flattened "
-                    f"AST structure ({shape_hash[:12]}) with existing macro {existing.name!r}; "
+                    f"AST structure ({macro.ast_shape_hash[:12]}) with existing macro {existing.name!r}; "
                     f"consider reusing {existing.name!r} instead."
                 )
 
-        macro = CrystallizedMacro(
-            macro_id=macro_id,
-            name=name,
-            params=resolved_params,
-            template_ssa=canonical_ssa,
-            effect=effect,
-            ast_shape_hash=shape_hash,
-            dependencies=deps,
-            required_tables=tuple(tables),
-            required_backends=tuple(backends),
-            description=description,
-            created_from_trace_hash=created_from_trace_hash,
-        )
-        self._macros[name] = macro
         self.save()
         return macro, warnings
 

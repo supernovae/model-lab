@@ -666,7 +666,10 @@ def _build_sympy_backend(params: Mapping[str, Any] | None) -> FabricBackend:
 
 def _build_repo_backend(params: Mapping[str, Any] | None) -> FabricBackend:
     cfg = dict(params or {})
-    if "files" in cfg:
+    if not cfg:
+        return RepoBackend({})
+    keys = set(cfg)
+    if keys == {"files"}:
         raw_files = cfg["files"]
         if not isinstance(raw_files, Mapping):
             raise ValueError("repo backend 'files' param must map path -> lines")
@@ -675,17 +678,25 @@ def _build_repo_backend(params: Mapping[str, Any] | None) -> FabricBackend:
             for path, lines in raw_files.items()
         }
         return RepoBackend(files)
-    if "seed" in cfg and "specs" in cfg:
+    if keys == {"seed", "specs"}:
         specs = tuple(
             s if isinstance(s, RepoFileSpec) else RepoFileSpec(**dict(s))
             for s in cfg["specs"]
         )
         return RepoBackend.from_seed(int(cfg["seed"]), specs)
-    return RepoBackend({})
+    raise ValueError(
+        "built-in 'repo' backend accepts either {'files': ...} or {'seed': ..., 'specs': ...}, "
+        f"got keys {sorted(keys)!r}"
+    )
 
 
 def _build_state_backend(params: Mapping[str, Any] | None) -> FabricBackend:
     cfg = dict(params or {})
+    extra = set(cfg) - {"handles"}
+    if extra:
+        raise ValueError(
+            f"built-in 'state' backend accepts only 'handles', got unexpected keys {sorted(extra)!r}"
+        )
     handles = cfg.get("handles")
     if handles is None:
         return StateBackend({})
@@ -735,24 +746,30 @@ def is_builtin_backend(name: str) -> bool:
     return name in BUILTIN_BACKENDS
 
 
-def _load_external_backend(name: str) -> BackendSpec | None:
-    matches = [
-        entry
-        for entry in entry_points(group=BACKEND_ENTRY_POINT_GROUP)
-        if entry.name == name
-    ]
-    if not matches:
+def _load_external_backend(
+    name: str, *, matches: Sequence[Any] | None = None
+) -> BackendSpec | None:
+    resolved = (
+        list(matches)
+        if matches is not None
+        else [
+            entry
+            for entry in entry_points(group=BACKEND_ENTRY_POINT_GROUP)
+            if entry.name == name
+        ]
+    )
+    if not resolved:
         return None
-    if len(matches) > 1:
+    if len(resolved) > 1:
         owners = sorted(
             entry.dist.name if entry.dist is not None else entry.value
-            for entry in matches
+            for entry in resolved
         )
         raise ValueError(
             f"backend {name!r} is registered by more than one package: "
             + ", ".join(owners)
         )
-    entry = matches[0]
+    entry = resolved[0]
     loaded = entry.load()
     if not isinstance(loaded, BackendSpec):
         raise TypeError(
@@ -781,7 +798,7 @@ def discover_backends(*, include_builtins: bool = True) -> dict[str, BackendSpec
             raise ValueError(
                 f"external klab.backends entry point {name!r} collides with built-in backend"
             )
-        loaded = _load_external_backend(name)
+        loaded = _load_external_backend(name, matches=by_name[name])
         if loaded is not None:
             specs[name] = loaded
     return specs

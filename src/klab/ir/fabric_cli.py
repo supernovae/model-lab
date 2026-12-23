@@ -24,7 +24,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sqlite3
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Self
@@ -230,9 +232,18 @@ class FabricSession:
             },
             "pending_plans": self.pending_plans,
         }
-        self.path.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.path.parent), prefix=f".{self.path.name}.", suffix=".tmp"
         )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(serialized)
+            os.replace(tmp_name, self.path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
 
     def build_state_backend(self) -> StateBackend:
         handles: dict[str, int | float | str] = dict(self.state_values)
@@ -704,6 +715,11 @@ def run_fabric_step(
             rendered = render_canonical_egress(trace)
             egress_mode = "deterministic_canonical"
 
+        if mode == "plan" and trace.status != "PLAN_READY":
+            raise ValueError(
+                f"klab fabric plan expects a PROPOSE_WRITE -> PLAN_READY trace, got status={trace.status!r}"
+            )
+
         plan_hash: str | None = None
         if trace.status == "PLAN_READY" and trace.plan_diff is not None:
             plan_hash = session.record_plan(
@@ -711,16 +727,11 @@ def run_fabric_step(
                 ir_ssa=emitted_ir,
                 db_path=db_path,
                 schema_domain=schema_domain,
-                world_seed=world_seed,
+                world_seed=trace.world_seed,
             )
         elif trace.status == "OK" and trace.outputs and save_handle:
             session.state_values[save_handle] = trace.outputs[-1][1]
             session.save()
-
-        if mode == "plan" and trace.status != "PLAN_READY":
-            raise ValueError(
-                f"klab fabric plan expects a PROPOSE_WRITE -> PLAN_READY trace, got status={trace.status!r}"
-            )
 
         out: dict[str, Any] = {
             "format": "klab-fabric-result-v1",
@@ -771,6 +782,18 @@ def apply_fabric_plan(
             code="UNKNOWN_PLAN_HASH",
         )
     trace = _deserialize_trace(entry["trace"])
+    if trace.plan_diff is None or trace.plan_diff.plan_hash != plan_hash:
+        actual = trace.plan_diff.plan_hash if trace.plan_diff is not None else None
+        raise ExecutionError(
+            f"pending plan {plan_hash!r} does not match trace plan_diff hash {actual!r}",
+            code="PLAN_HASH_MISMATCH",
+        )
+    recorded_seed = entry.get("world_seed")
+    if recorded_seed is not None and int(recorded_seed) != trace.world_seed:
+        raise ExecutionError(
+            f"pending plan world_seed {recorded_seed!r} disagrees with trace world_seed {trace.world_seed!r}",
+            code="WORLD_MISMATCH",
+        )
     resolved_db = (
         db_path
         if db_path is not None
@@ -781,7 +804,7 @@ def apply_fabric_plan(
             "apply requires a persistent SQLite --db file (ephemeral in-memory plans cannot be applied across CLI invocations)",
             code="EPHEMERAL_PLAN_WORLD",
         )
-    world_seed = int(entry.get("world_seed", 0))
+    world_seed = trace.world_seed
     with ExistingSqliteWorld(resolved_db, schema_id=trace.schema_id) as world:
         world.seed = world_seed
         runner = StepFabricRunner(
