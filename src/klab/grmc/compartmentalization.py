@@ -29,7 +29,7 @@ def parse_memory_intervention_mode(mode: str) -> tuple[str, int | None]:
         return mode, None
     if mode.startswith("zero_engram_site:"):
         raw = mode.split(":", 1)[1]
-        if raw.isdigit():
+        if raw.isascii() and raw.isdigit():
             return "zero_engram_site", int(raw)
     raise ValueError(f"unsupported memory intervention mode: {mode!r}")
 
@@ -194,7 +194,7 @@ def memory_intervention(
                     if cfg is not None
                     else ()
                 )
-                if configured_sites and target_site not in configured_sites:
+                if cfg is not None and target_site not in configured_sites:
                     raise ValueError(
                         f"Engram site {target_site} not in configured memory_block_sites {configured_sites}"
                     )
@@ -213,9 +213,11 @@ def memory_intervention(
                 target_names: set[str] = {f"extra_memories.{target_site}"}
                 if primary_site == target_site:
                     target_names.add("memory")
+                matched_site = False
                 for name, module in model.named_modules():
                     if name not in target_names or not _is_engram_module(name, module):
                         continue
+                    matched_site = True
 
                     def _passthrough_site(
                         _mod: nn.Module, inputs: tuple[Any, ...], output: Any
@@ -252,6 +254,10 @@ def memory_intervention(
                             return hidden, convolution_history
 
                         module.forward_last = _passthrough_site_last  # type: ignore[method-assign]
+                if not matched_site and not saved_flags:
+                    raise ValueError(
+                        f"Engram site {target_site} matched no Engram module on {type(model).__name__}"
+                    )
 
             if base_mode in {"zero_engram", "zero_all_memory"}:
                 if (
@@ -340,6 +346,9 @@ def memory_intervention(
                     )
 
             if base_mode == "swapped_engram_shard":
+                if hasattr(model, "_cache_owner"):
+                    saved_flags.append((model, "_cache_owner", model._cache_owner))
+                    model._cache_owner = object()
                 if swap_weights:
                     param_map = dict(model.named_parameters())
                     for key, replacement in swap_weights.items():

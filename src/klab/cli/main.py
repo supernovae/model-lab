@@ -1214,7 +1214,7 @@ def _eval(args: argparse.Namespace) -> None:
         or Path(args.checkpoint).name in {"latest.json", "best.json"}
     ):
         raise ValueError(
-            "Engram telemetry or timing requires --answers and a named --checkpoint"
+            "Engram lookup timing requires --answers and a named --checkpoint"
         )
     if (
         args.engram_telemetry
@@ -1226,7 +1226,7 @@ def _eval(args: argparse.Namespace) -> None:
         )
     ):
         raise ValueError(
-            "Engram telemetry or timing requires --answers and a named --checkpoint"
+            "Engram telemetry requires --concordance-ir, or --answers and a named --checkpoint"
         )
     if args.answer_local_lookup is not None and (
         args.answers is None

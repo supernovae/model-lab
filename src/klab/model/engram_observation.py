@@ -6,6 +6,7 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from time import perf_counter_ns
+from typing import Any
 
 
 class EngramObservation:
@@ -14,12 +15,12 @@ class EngramObservation:
 
     def __init__(self, store=None, *, measure_lookup_latency=False, backend="cpu"):
         self.streams = {}
-        self.global_keys: dict[tuple[str, int, int, int], set[tuple[int, ...]]] = {}
-        self.global_addresses: dict[tuple[str, int, int, int], set[int]] = {}
-        self.port_gate_sum: dict[str, float] = {}
+        self.global_keys: dict[tuple[str, int, int, int], set[int]] = {}
+        self.global_address_masks: dict[tuple[str, int, int, int], bytearray] = {}
+        self._port_gate_sum_tensors: dict[str, Any] = {}
         self.port_gate_elements: dict[str, int] = {}
         self.calls = 0
-        self.gate_sum = 0.0
+        self._gate_sum_tensor: Any = None
         self.gate_elements = 0
         self.store = store
         self.before = self._cache_counters()
@@ -95,26 +96,40 @@ class EngramObservation:
             return (x.flatten() if mask is None else x[mask]).detach().cpu().tolist()
 
         tokens = [flatten(x) for x in shifts]
+        vocab_stride = max(int(getattr(memory, "vocab_size", 0) or 0), 1 << 20)
         for stream, (address, size) in enumerate(
             zip(addresses, memory.table_sizes, strict=True)
         ):
             order = memory.ngram_orders[stream // memory.hash_heads]
-            keys = list(zip(*tokens[:order], strict=True))
+            order_tokens = tokens[:order]
+            n_pos = len(order_tokens[0]) if order_tokens else 0
             buckets = flatten(address)
-            if len(keys) != len(buckets):
+            if n_pos != len(buckets):
                 raise ValueError("Engram key and address counters are misaligned")
-            unique_keys = len(set(keys))
+            packed_keys: list[int] = []
+            for pos_i in range(n_pos):
+                code = 0
+                for shift_i in range(order):
+                    code = code * vocab_stride + int(order_tokens[shift_i][pos_i])
+                packed_keys.append(code)
+            unique_keys = len(set(packed_keys))
             unique_addresses = len(set(buckets))
             stream_key = (memory.port_key, stream, order, size)
-            self.global_keys.setdefault(stream_key, set()).update(keys)
-            self.global_addresses.setdefault(stream_key, set()).update(buckets)
+            self.global_keys.setdefault(stream_key, set()).update(packed_keys)
+            addr_mask = self.global_address_masks.get(stream_key)
+            if addr_mask is None:
+                addr_mask = bytearray(size)
+                self.global_address_masks[stream_key] = addr_mask
+            for b in buckets:
+                if 0 <= b < size:
+                    addr_mask[b] = 1
             counters = self.streams.setdefault(stream_key, Counter())
             counters.update(
                 {
-                    "lookup_positions": len(keys),
+                    "lookup_positions": n_pos,
                     "distinct_keys_per_call_sum": unique_keys,
                     "occupied_rows_per_call_sum": unique_addresses,
-                    "repeated_keys_per_call_sum": len(keys) - unique_keys,
+                    "repeated_keys_per_call_sum": n_pos - unique_keys,
                     "address_collision_excess_per_call_sum": unique_keys
                     - unique_addresses,
                 }
@@ -123,12 +138,17 @@ class EngramObservation:
                 counters["peak_occupied_rows_in_call"], unique_addresses
             )
         gated = gate if mask is None else gate[mask]
-        gate_total = float(gated.detach().float().sum().cpu())
+        gate_total_t = gated.detach().float().sum()
         gate_count = gated.numel()
-        self.gate_sum += gate_total
+        self._gate_sum_tensor = (
+            gate_total_t
+            if self._gate_sum_tensor is None
+            else self._gate_sum_tensor + gate_total_t
+        )
         self.gate_elements += gate_count
-        self.port_gate_sum[memory.port_key] = (
-            self.port_gate_sum.get(memory.port_key, 0.0) + gate_total
+        prev_port_t = self._port_gate_sum_tensors.get(memory.port_key)
+        self._port_gate_sum_tensors[memory.port_key] = (
+            gate_total_t if prev_port_t is None else prev_port_t + gate_total_t
         )
         self.port_gate_elements[memory.port_key] = (
             self.port_gate_elements.get(memory.port_key, 0) + gate_count
@@ -154,20 +174,24 @@ class EngramObservation:
             if after is not None
             else {"available": False, "reason": "no tiered NVMe cache"}
         )
-        return {
-            "available": True,
-            "condition": condition,
-            "scope": "observed lexical Engram calls; sums are per-call, not global distinct counts",
-            "lookup_calls": self.calls,
-            "gate_mean": self.gate_sum / self.gate_elements
-            if self.gate_elements
-            else None,
-            "port_gate_mean": {
-                port: self.port_gate_sum[port] / self.port_gate_elements[port]
-                for port in sorted(self.port_gate_elements)
-                if self.port_gate_elements[port] > 0
-            },
-            "streams": [
+        gate_sum = (
+            float(self._gate_sum_tensor.cpu().item())
+            if self._gate_sum_tensor is not None
+            else 0.0
+        )
+        port_gate_mean = {
+            port: float(self._port_gate_sum_tensors[port].cpu().item())
+            / self.port_gate_elements[port]
+            for port in sorted(self.port_gate_elements)
+            if self.port_gate_elements[port] > 0
+        }
+        stream_rows = []
+        for (port, stream, order, size), counts in sorted(self.streams.items()):
+            skey = (port, stream, order, size)
+            g_keys = len(self.global_keys.get(skey, ()))
+            addr_mask = self.global_address_masks.get(skey)
+            g_rows = sum(addr_mask) if addr_mask is not None else 0
+            stream_rows.append(
                 {
                     "port": port,
                     "stream": stream,
@@ -175,39 +199,24 @@ class EngramObservation:
                     "configured_rows": size,
                     "peak_address_coverage": counts["peak_occupied_rows_in_call"]
                     / size,
-                    "global_distinct_keys": len(
-                        self.global_keys.get((port, stream, order, size), ())
-                    ),
-                    "global_occupied_rows": len(
-                        self.global_addresses.get((port, stream, order, size), ())
-                    ),
-                    "global_address_coverage": len(
-                        self.global_addresses.get((port, stream, order, size), ())
-                    )
-                    / size,
-                    "global_collision_excess": (
-                        len(self.global_keys.get((port, stream, order, size), ()))
-                        - len(
-                            self.global_addresses.get((port, stream, order, size), ())
-                        )
-                    ),
-                    "global_collision_rate": (
-                        (
-                            len(self.global_keys.get((port, stream, order, size), ()))
-                            - len(
-                                self.global_addresses.get(
-                                    (port, stream, order, size), ()
-                                )
-                            )
-                        )
-                        / len(self.global_keys[(port, stream, order, size)])
-                        if self.global_keys.get((port, stream, order, size))
-                        else 0.0
-                    ),
+                    "global_distinct_keys": g_keys,
+                    "global_occupied_rows": g_rows,
+                    "global_address_coverage": g_rows / size,
+                    "global_collision_excess": g_keys - g_rows,
+                    "global_collision_rate": (g_keys - g_rows) / g_keys
+                    if g_keys
+                    else 0.0,
                     **counts,
                 }
-                for (port, stream, order, size), counts in sorted(self.streams.items())
-            ],
+            )
+        return {
+            "available": True,
+            "condition": condition,
+            "scope": "observed lexical Engram calls; sums are per-call, not global distinct counts",
+            "lookup_calls": self.calls,
+            "gate_mean": gate_sum / self.gate_elements if self.gate_elements else None,
+            "port_gate_mean": port_gate_mean,
+            "streams": stream_rows,
             "tiered_cache": cache,
             "updates": {
                 "available": False,

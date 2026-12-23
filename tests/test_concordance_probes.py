@@ -1367,3 +1367,88 @@ def test_dual_depth_engram_per_site_ablation_swapped_kv_and_packing(
     assert res["memory_ablation"] == "zero_engram_site:2"
     assert res["engram_telemetry"]["packing"]["site_count"] == 2
     assert res["engram_telemetry"]["runtime"]["condition"] == "zero_engram_site:2"
+
+    # Regression checks for PR #919 review findings:
+    # 1. All-zero matrix must report 0.0 effective rank, and non-zero matrices must
+    #    match Roy & Vetterli SVD Shannon effective rank over singular values.
+    import math
+
+    from klab.grmc.engram_packing import _matrix_effective_rank
+
+    assert _matrix_effective_rank(torch.zeros((16, 8))) == 0.0
+    diag_erank = _matrix_effective_rank(torch.diag(torch.tensor([10.0, 1.0, 0.0, 0.0])))
+    p0, p1 = 10.0 / 11.0, 1.0 / 11.0
+    expected_erank = math.exp(-(p0 * math.log(p0) + p1 * math.log(p1)))
+    assert diag_erank == pytest.approx(expected_erank, rel=1e-4)
+
+    # 2. tiered_nvme TokenNgramMemory (table=None) must not crash analyze_engram_packing.
+    class _TieredStub(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.table = None
+            self.extra_tables = torch.nn.ModuleList()
+            self.tiered_nvme = True
+            self.table_sizes = (263, 269)
+            self.ngram_orders = (2,)
+            self.hash_heads = 2
+            self.value_dim = 8
+            self.port_key = "memory"
+            self.output = torch.nn.Linear(16, 32, bias=False)
+
+    _TieredStub.__name__ = "TokenNgramMemory"
+
+    class _TieredModelStub(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.memory = _TieredStub()
+            self.extra_memories = torch.nn.ModuleDict()
+
+    tiered_packing = analyze_engram_packing(_TieredModelStub())
+    assert tiered_packing["site_count"] == 1
+    assert tiered_packing["sites"][0]["storage"] == "tiered_nvme"
+    assert tiered_packing["sites"][0]["table_weights_available"] is False
+    assert tiered_packing["sites"][0]["streams"] == []
+    assert tiered_packing["sites"][0]["table_params"] == (263 + 269) * 8
+    assert tiered_packing["params"]["engram_tables"] == (263 + 269) * 8
+
+    # 3. zero_engram_site:<idx> must fail loudly on non-after_block Engram models (empty memory_block_sites).
+    emb_cfg = ModelConfig(
+        vocab_size=260,
+        hidden_dim=32,
+        num_layers=2,
+        num_heads=4,
+        num_kv_heads=2,
+        ffn_dim=64,
+        max_seq_len=32,
+        memory="ngram",
+        memory_injection="embedding",
+        memory_table_size=263,
+        memory_dim=8,
+        memory_ngram_size=2,
+        memory_ngram_orders=(2,),
+        memory_hash_heads=2,
+        memory_conv_kernel_size=2,
+    )
+    emb_model = DenseLM(emb_cfg, AttentionConfig(kind="dense", implementation="sdpa"))
+    emb_model.eval()
+    with (
+        pytest.raises(ValueError, match="not in configured memory_block_sites"),
+        memory_intervention(emb_model, "zero_engram_site:0"),
+    ):
+        pass
+
+    # 4. Unicode superscript digits are rejected as unsupported memory intervention mode.
+    with (
+        pytest.raises(ValueError, match="unsupported memory intervention mode"),
+        memory_intervention(model, "zero_engram_site:²"),
+    ):
+        pass
+
+    # 5. swapped_engram_shard invalidates pre-existing GenerationCache via _cache_owner rotation.
+    _, outside_cache = model.forward_cached(prefix, cache_capacity=16)
+    orig_owner = model._cache_owner
+    with memory_intervention(model, "swapped_engram_shard"):
+        assert model._cache_owner is not orig_owner
+        with pytest.raises(ValueError, match="cache belongs to a different model"):
+            model.forward_cached(step_tok, cache=outside_cache)
+    assert model._cache_owner is orig_owner
