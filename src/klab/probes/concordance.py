@@ -945,7 +945,8 @@ def evaluate_concordance_ir(
     symbolic_op_enum: bool = False,
     waymark_veto_only: bool = False,
     waymark_veto_threshold: float = 0.5,
-    memory_ablation: Literal["full", "zero_engram", "zero_all_memory"] = "full",
+    memory_ablation: str = "full",
+    engram_telemetry: bool = False,
 ) -> dict[str, Any]:
     """Run sealed counterfactual ``concordance_ir`` evaluation on ``loaded``.
 
@@ -973,10 +974,15 @@ def evaluate_concordance_ir(
         raise ValueError("waymark_veto_only requires rerank_k >= 2")
     if waymark_veto_only and symbolic_op_enum:
         raise ValueError("waymark_veto_only cannot be combined with symbolic_op_enum")
-    if memory_ablation not in {"full", "zero_engram", "zero_all_memory"}:
+    from klab.grmc.compartmentalization import parse_memory_intervention_mode
+
+    try:
+        parse_memory_intervention_mode(memory_ablation)
+    except ValueError as err:
         raise ValueError(
-            f"memory_ablation must be 'full', 'zero_engram', or 'zero_all_memory'; got {memory_ablation!r}"
-        )
+            f"memory_ablation must be 'full', 'zero_engram', 'zero_all_memory', "
+            f"'swapped_engram_shard', or 'zero_engram_site:<idx>'; got {memory_ablation!r}"
+        ) from err
     resolved_wm_bits: int | None = None
     if waymark_loaded is not None and (
         getattr(waymark_loaded, "config", None) is not None
@@ -1027,7 +1033,22 @@ def evaluate_concordance_ir(
 
         ablation_cm = memory_intervention(loaded.model, memory_ablation)
 
-    with ablation_cm:
+    engram_observer: Any | None = None
+    if engram_telemetry:
+        from klab.model.engram_observation import EngramObservation, observe_engram
+
+        store = getattr(
+            getattr(loaded, "model", None), "_tiered_nvme_engram_store", None
+        )
+        backend_name = str(getattr(loaded, "backend", "cpu"))
+        engram_observer = EngramObservation(store=store, backend=backend_name)
+        observe_cm: contextlib.AbstractContextManager[None] = observe_engram(
+            engram_observer
+        )
+    else:
+        observe_cm = contextlib.nullcontext()
+
+    with ablation_cm, observe_cm:
         for item_idx, item in enumerate(items):
             ingress_prompt = format_ingress_prompt(item.schema_header, item.prompt)
             greedy_ir = _greedy_generate(
@@ -1340,7 +1361,7 @@ def evaluate_concordance_ir(
         + zero_identity_pass_rate
     ) / 4.0
 
-    return {
+    result_payload: dict[str, Any] = {
         "format": "klab-concordance-ir-v1",
         "suite_version": suite_version,
         "split": split,
@@ -1368,6 +1389,21 @@ def evaluate_concordance_ir(
         "item_credits": item_credits,
         "items": item_rows,
     }
+    if engram_observer is not None:
+        import torch
+
+        from klab.grmc.engram_packing import analyze_engram_packing
+
+        model_obj = getattr(loaded, "model", None)
+        result_payload["engram_telemetry"] = {
+            "runtime": engram_observer.report(memory_ablation),
+            "packing": (
+                analyze_engram_packing(model_obj)
+                if isinstance(model_obj, torch.nn.Module)
+                else None
+            ),
+        }
+    return result_payload
 
 
 # --- Waymark-Seed Gate Scorer -----------------------------------------------

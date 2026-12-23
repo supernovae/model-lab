@@ -427,6 +427,7 @@ class DenseLM(nn.Module):
         # backward. Training uses it to stop an update that outgrows the device.
         self.before_block: Callable[[], None] | None = None
         self._bypass_engram = False
+        self._bypass_engram_sites: frozenset[int] = frozenset()
 
     _initialize = staticmethod(initialize_module)
 
@@ -443,6 +444,33 @@ class DenseLM(nn.Module):
             # Projected keys and values may include memory from preceding blocks.
             self._cache_owner = object()
 
+    @property
+    def bypass_engram_sites(self) -> frozenset[int]:
+        return self._bypass_engram_sites
+
+    @bypass_engram_sites.setter
+    def bypass_engram_sites(
+        self, sites: frozenset[int] | set[int] | tuple[int, ...]
+    ) -> None:
+        resolved = frozenset(int(site) for site in sites)
+        if resolved and (self.training or self.config.memory != "ngram"):
+            raise ValueError("Engram site bypass needs an evaluation-mode ngram model")
+        if resolved != self._bypass_engram_sites:
+            self._bypass_engram_sites = resolved
+            self._cache_owner = object()
+
+    def _site_engram_bypassed(self, block_index: int | None) -> bool:
+        if self._bypass_engram:
+            return True
+        if not self._bypass_engram_sites:
+            return False
+        if block_index is not None:
+            return block_index in self._bypass_engram_sites
+        primary_sites = self.config.memory_block_sites
+        if primary_sites:
+            return primary_sites[0] in self._bypass_engram_sites
+        return False
+
     def _apply_memory(
         self,
         hidden: Tensor,
@@ -455,7 +483,7 @@ class DenseLM(nn.Module):
         block_index: int | None = None,
         mem_valve_scale: Tensor | None = None,
     ) -> Tensor:
-        if self.bypass_engram:
+        if self._site_engram_bypassed(block_index):
             return hidden
         extra_key = str(block_index)
         memory = self.memory
@@ -1042,7 +1070,15 @@ class DenseLM(nn.Module):
                 raise ValueError(
                     "byte_addresses must match cached input IDs in shape and device"
                 )
-        if not self.bypass_engram and getattr(self.memory, "conv", None) is not None:
+        primary_site = (
+            self.config.memory_block_sites[0]
+            if self.config.memory_block_sites
+            else None
+        )
+        if (
+            not self._site_engram_bypassed(primary_site)
+            and getattr(self.memory, "conv", None) is not None
+        ):
             expected_history = (
                 cache.batch_size,
                 self.memory.conv_history_length,
@@ -1068,7 +1104,8 @@ class DenseLM(nn.Module):
         expected_extra = {
             key
             for key, memory in self.extra_memories.items()
-            if not self.bypass_engram and getattr(memory, "conv", None) is not None
+            if not self._site_engram_bypassed(int(key))
+            and getattr(memory, "conv", None) is not None
         }
         if set(cache.memory_histories) - expected_extra or (
             cache.length and set(cache.memory_histories) != expected_extra

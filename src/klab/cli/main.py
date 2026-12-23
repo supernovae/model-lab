@@ -1208,10 +1208,22 @@ def _eval_distribution(args: argparse.Namespace) -> None:
 def _eval(args: argparse.Namespace) -> None:
     from klab.evaluation.inference import load_run, write_inference_result
 
-    if (args.engram_telemetry or args.engram_lookup_latency) and (
+    if args.engram_lookup_latency and (
         args.answers is None
         or not args.checkpoint
         or Path(args.checkpoint).name in {"latest.json", "best.json"}
+    ):
+        raise ValueError(
+            "Engram telemetry or timing requires --answers and a named --checkpoint"
+        )
+    if (
+        args.engram_telemetry
+        and not args.concordance_ir
+        and (
+            args.answers is None
+            or not args.checkpoint
+            or Path(args.checkpoint).name in {"latest.json", "best.json"}
+        )
     ):
         raise ValueError(
             "Engram telemetry or timing requires --answers and a named --checkpoint"
@@ -1354,6 +1366,7 @@ def _eval(args: argparse.Namespace) -> None:
             waymark_veto_only=args.waymark_veto_only,
             waymark_veto_threshold=args.waymark_veto_threshold,
             memory_ablation=args.memory_ablation,
+            engram_telemetry=args.engram_telemetry,
         )
         path = write_inference_result(loaded.run, "concordance_ir", result)
         print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
@@ -3741,7 +3754,7 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     evaluation.add_argument(
         "--engram-telemetry",
         action="store_true",
-        help="Collect scoped lexical Engram counters during capability answer evaluation",
+        help="Collect scoped lexical Engram runtime & packing telemetry during capability answer or --concordance-ir evaluation",
     )
     evaluation.add_argument(
         "--engram-lookup-latency",
@@ -3880,9 +3893,8 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     )
     evaluation.add_argument(
         "--memory-ablation",
-        choices=("full", "zero_engram", "zero_all_memory"),
         default="full",
-        help="Forward-only sparse memory ablation during --concordance-ir evaluation (default full)",
+        help="Forward-only sparse memory ablation during --concordance-ir evaluation: full, zero_engram, zero_all_memory, swapped_engram_shard, or zero_engram_site:<block_idx> (default full)",
     )
     evaluation.add_argument(
         "--decision-calibration",

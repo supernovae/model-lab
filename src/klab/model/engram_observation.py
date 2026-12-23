@@ -14,6 +14,10 @@ class EngramObservation:
 
     def __init__(self, store=None, *, measure_lookup_latency=False, backend="cpu"):
         self.streams = {}
+        self.global_keys: dict[tuple[str, int, int, int], set[tuple[int, ...]]] = {}
+        self.global_addresses: dict[tuple[str, int, int, int], set[int]] = {}
+        self.port_gate_sum: dict[str, float] = {}
+        self.port_gate_elements: dict[str, int] = {}
         self.calls = 0
         self.gate_sum = 0.0
         self.gate_elements = 0
@@ -101,9 +105,10 @@ class EngramObservation:
                 raise ValueError("Engram key and address counters are misaligned")
             unique_keys = len(set(keys))
             unique_addresses = len(set(buckets))
-            counters = self.streams.setdefault(
-                (memory.port_key, stream, order, size), Counter()
-            )
+            stream_key = (memory.port_key, stream, order, size)
+            self.global_keys.setdefault(stream_key, set()).update(keys)
+            self.global_addresses.setdefault(stream_key, set()).update(buckets)
+            counters = self.streams.setdefault(stream_key, Counter())
             counters.update(
                 {
                     "lookup_positions": len(keys),
@@ -118,8 +123,16 @@ class EngramObservation:
                 counters["peak_occupied_rows_in_call"], unique_addresses
             )
         gated = gate if mask is None else gate[mask]
-        self.gate_sum += float(gated.detach().float().sum().cpu())
-        self.gate_elements += gated.numel()
+        gate_total = float(gated.detach().float().sum().cpu())
+        gate_count = gated.numel()
+        self.gate_sum += gate_total
+        self.gate_elements += gate_count
+        self.port_gate_sum[memory.port_key] = (
+            self.port_gate_sum.get(memory.port_key, 0.0) + gate_total
+        )
+        self.port_gate_elements[memory.port_key] = (
+            self.port_gate_elements.get(memory.port_key, 0) + gate_count
+        )
 
     def report(self, condition):
         after = self._cache_counters()
@@ -149,6 +162,11 @@ class EngramObservation:
             "gate_mean": self.gate_sum / self.gate_elements
             if self.gate_elements
             else None,
+            "port_gate_mean": {
+                port: self.port_gate_sum[port] / self.port_gate_elements[port]
+                for port in sorted(self.port_gate_elements)
+                if self.port_gate_elements[port] > 0
+            },
             "streams": [
                 {
                     "port": port,
@@ -157,6 +175,35 @@ class EngramObservation:
                     "configured_rows": size,
                     "peak_address_coverage": counts["peak_occupied_rows_in_call"]
                     / size,
+                    "global_distinct_keys": len(
+                        self.global_keys.get((port, stream, order, size), ())
+                    ),
+                    "global_occupied_rows": len(
+                        self.global_addresses.get((port, stream, order, size), ())
+                    ),
+                    "global_address_coverage": len(
+                        self.global_addresses.get((port, stream, order, size), ())
+                    )
+                    / size,
+                    "global_collision_excess": (
+                        len(self.global_keys.get((port, stream, order, size), ()))
+                        - len(
+                            self.global_addresses.get((port, stream, order, size), ())
+                        )
+                    ),
+                    "global_collision_rate": (
+                        (
+                            len(self.global_keys.get((port, stream, order, size), ()))
+                            - len(
+                                self.global_addresses.get(
+                                    (port, stream, order, size), ()
+                                )
+                            )
+                        )
+                        / len(self.global_keys[(port, stream, order, size)])
+                        if self.global_keys.get((port, stream, order, size))
+                        else 0.0
+                    ),
                     **counts,
                 }
                 for (port, stream, order, size), counts in sorted(self.streams.items())

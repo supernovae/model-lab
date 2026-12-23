@@ -18,9 +18,20 @@ from pydantic import BaseModel, ConfigDict
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-MemoryInterventionMode = Literal[
-    "full", "zero_engram", "zero_all_memory", "swapped_engram_shard"
-]
+MemoryInterventionMode = (
+    Literal["full", "zero_engram", "zero_all_memory", "swapped_engram_shard"] | str
+)
+
+
+def parse_memory_intervention_mode(mode: str) -> tuple[str, int | None]:
+    """Validate and parse a memory intervention mode (including ``zero_engram_site:<idx>``)."""
+    if mode in {"full", "zero_engram", "zero_all_memory", "swapped_engram_shard"}:
+        return mode, None
+    if mode.startswith("zero_engram_site:"):
+        raw = mode.split(":", 1)[1]
+        if raw.isdigit():
+            return "zero_engram_site", int(raw)
+    raise ValueError(f"unsupported memory intervention mode: {mode!r}")
 
 
 class CompartmentalizationMetrics(BaseModel):
@@ -156,18 +167,15 @@ def memory_intervention(
       both the dense trunk and PKM fast-weight operators active.
     - ``zero_all_memory``: zeros both Engram and PKM contributions, isolating
       the pure dense trunk (attention + SwiGLU).
+    - ``zero_engram_site:<idx>``: zeros only the Engram site injected after
+      decoder block ``<idx>``, leaving all other Engram sites and the dense trunk
+      intact.
     - ``swapped_engram_shard``: either swaps explicit Engram table tensors from
       ``swap_weights`` or applies a zero-copy deterministic address-shard
       permutation so every n-gram reads an unrelated trained Engram row with
       matched embedding norm statistics.
     """
-    if mode not in {
-        "full",
-        "zero_engram",
-        "zero_all_memory",
-        "swapped_engram_shard",
-    }:
-        raise ValueError(f"unsupported memory intervention mode: {mode!r}")
+    base_mode, target_site = parse_memory_intervention_mode(mode)
 
     handles: list[torch.utils.hooks.RemovableHandle] = []
     saved_weights: list[tuple[nn.Parameter, Tensor]] = []
@@ -178,7 +186,74 @@ def memory_intervention(
         stack.enter_context(torch.no_grad())
         stack.enter_context(eager_uncompiled_blocks(model))
         try:
-            if mode in {"zero_engram", "zero_all_memory"}:
+            if base_mode == "zero_engram_site":
+                assert target_site is not None
+                cfg = getattr(model, "config", None)
+                configured_sites = (
+                    tuple(getattr(cfg, "memory_block_sites", ()))
+                    if cfg is not None
+                    else ()
+                )
+                if configured_sites and target_site not in configured_sites:
+                    raise ValueError(
+                        f"Engram site {target_site} not in configured memory_block_sites {configured_sites}"
+                    )
+                if (
+                    hasattr(model, "bypass_engram_sites")
+                    and not model.training
+                    and getattr(cfg, "memory", None) == "ngram"
+                ):
+                    saved_flags.append(
+                        (model, "bypass_engram_sites", model.bypass_engram_sites)
+                    )
+                    model.bypass_engram_sites = model.bypass_engram_sites | {
+                        target_site
+                    }  # type: ignore[assignment]
+                primary_site = configured_sites[0] if configured_sites else None
+                target_names: set[str] = {f"extra_memories.{target_site}"}
+                if primary_site == target_site:
+                    target_names.add("memory")
+                for name, module in model.named_modules():
+                    if name not in target_names or not _is_engram_module(name, module):
+                        continue
+
+                    def _passthrough_site(
+                        _mod: nn.Module, inputs: tuple[Any, ...], output: Any
+                    ) -> Any:
+                        if (
+                            inputs
+                            and isinstance(inputs[0], Tensor)
+                            and isinstance(output, Tensor)
+                            and output.shape == inputs[0].shape
+                        ):
+                            return inputs[0]
+                        if isinstance(output, Tensor):
+                            return torch.zeros_like(output)
+                        return output
+
+                    handles.append(module.register_forward_hook(_passthrough_site))
+                    if callable(getattr(module, "forward_last", None)):
+                        had_instance_attr = "forward_last" in module.__dict__
+                        prev_fn = (
+                            module.__dict__["forward_last"]
+                            if had_instance_attr
+                            else None
+                        )
+                        saved_overrides.append(
+                            (module, "forward_last", had_instance_attr, prev_fn)
+                        )
+
+                        def _passthrough_site_last(
+                            hidden: Tensor,
+                            history_ids: Tensor,
+                            convolution_history: Tensor | None = None,
+                        ) -> tuple[Tensor, Tensor | None]:
+                            del history_ids
+                            return hidden, convolution_history
+
+                        module.forward_last = _passthrough_site_last  # type: ignore[method-assign]
+
+            if base_mode in {"zero_engram", "zero_all_memory"}:
                 if (
                     hasattr(model, "bypass_engram")
                     and not model.training
@@ -229,7 +304,7 @@ def memory_intervention(
 
                         module.forward_last = _passthrough_forward_last  # type: ignore[method-assign]
 
-            if mode == "zero_all_memory":
+            if base_mode == "zero_all_memory":
                 for name, module in model.named_modules():
                     if not name or not _is_pkm_module(name, module):
                         continue
@@ -264,7 +339,7 @@ def memory_intervention(
                         )
                     )
 
-            if mode == "swapped_engram_shard":
+            if base_mode == "swapped_engram_shard":
                 if swap_weights:
                     param_map = dict(model.named_parameters())
                     for key, replacement in swap_weights.items():
@@ -307,6 +382,45 @@ def memory_intervention(
                         handles.append(
                             module.register_forward_pre_hook(_permute_engram_addresses)
                         )
+                        if callable(getattr(module, "forward_last", None)):
+                            had_instance_attr = "forward_last" in module.__dict__
+                            orig_fn = module.forward_last
+                            prev_fn = (
+                                module.__dict__["forward_last"]
+                                if had_instance_attr
+                                else None
+                            )
+                            saved_overrides.append(
+                                (module, "forward_last", had_instance_attr, prev_fn)
+                            )
+
+                            def _make_permuted_forward_last(
+                                mod: nn.Module, fn: Any
+                            ) -> Any:
+                                def _permuted_forward_last(
+                                    hidden: Tensor,
+                                    history_ids: Tensor,
+                                    convolution_history: Tensor | None = None,
+                                ) -> tuple[Tensor, Tensor | None]:
+                                    bound = int(
+                                        getattr(mod, "vocab_size", None)
+                                        or getattr(mod, "table_size", None)
+                                        or max(16, int(history_ids.max().item()) + 1)
+                                    )
+                                    pad_id = int(getattr(mod, "padding_token_id", 0))
+                                    scrambled = permute_engram_token_ids(
+                                        history_ids,
+                                        bound=bound,
+                                        pad_id=pad_id,
+                                        swap_seed=swap_seed,
+                                    )
+                                    return fn(hidden, scrambled, convolution_history)
+
+                                return _permuted_forward_last
+
+                            module.forward_last = _make_permuted_forward_last(
+                                module, orig_fn
+                            )  # type: ignore[method-assign]
             yield
         finally:
             for handle in handles:

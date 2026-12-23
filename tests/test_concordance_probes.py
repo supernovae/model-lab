@@ -1242,3 +1242,128 @@ def test_multiturn_interactive_episodes_airgap_and_oracle(monkeypatch) -> None:
     ):
         with pytest.raises(ValueError, match=match):
             _eval(parser.parse_args(bad_argv))
+
+
+def test_dual_depth_engram_per_site_ablation_swapped_kv_and_packing(
+    monkeypatch,
+) -> None:
+    from klab.grmc.compartmentalization import memory_intervention
+    from klab.grmc.engram_packing import analyze_engram_packing
+    from klab.model.engram_observation import EngramObservation, observe_engram
+
+    torch.manual_seed(23)
+    model_cfg = ModelConfig(
+        vocab_size=260,
+        hidden_dim=32,
+        num_layers=4,
+        num_heads=4,
+        num_kv_heads=2,
+        ffn_dim=64,
+        max_seq_len=32,
+        memory="ngram",
+        memory_injection="after_block",
+        memory_block_indices=(0, 2),
+        memory_table_size=263,
+        memory_dim=8,
+        memory_ngram_size=3,
+        memory_ngram_orders=(2, 3),
+        memory_hash_heads=2,
+        memory_conv_kernel_size=2,
+    )
+    model = DenseLM(model_cfg, AttentionConfig(kind="dense", implementation="sdpa"))
+    model.eval()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "memory" in name or "extra_memories" in name:
+                param.normal_(mean=0.0, std=0.5)
+
+    prefix = torch.tensor([[1, 2, 3, 4, 5]], dtype=torch.long)
+    step_tok = torch.tensor([[6]], dtype=torch.long)
+
+    def run_cached() -> torch.Tensor:
+        _, cache = model.forward_cached(prefix, cache_capacity=16)
+        step_logits, _ = model.forward_cached(step_tok, cache=cache)
+        return step_logits
+
+    obs = EngramObservation(backend="cpu")
+    with observe_engram(obs):
+        full_logits = run_cached()
+    obs_report = obs.report("full")
+    assert set(obs_report["port_gate_mean"]) == {"memory", "extra_memories.2"}
+    assert all("global_distinct_keys" in s for s in obs_report["streams"])
+    assert all("global_collision_rate" in s for s in obs_report["streams"])
+
+    with memory_intervention(model, "zero_engram_site:0"):
+        assert model.bypass_engram_sites == frozenset({0})
+        s0_logits = run_cached()
+    assert model.bypass_engram_sites == frozenset()
+
+    with memory_intervention(model, "zero_engram_site:2"):
+        assert model.bypass_engram_sites == frozenset({2})
+        s2_logits = run_cached()
+    assert model.bypass_engram_sites == frozenset()
+
+    with memory_intervention(model, "zero_engram"):
+        ze_logits = run_cached()
+
+    with memory_intervention(model, "swapped_engram_shard"):
+        sw_logits = run_cached()
+
+    restored_logits = run_cached()
+    assert torch.allclose(full_logits, restored_logits, atol=1e-6)
+    assert not torch.allclose(full_logits, s0_logits, atol=1e-5)
+    assert not torch.allclose(full_logits, s2_logits, atol=1e-5)
+    assert not torch.allclose(s0_logits, s2_logits, atol=1e-5)
+    assert not torch.allclose(s0_logits, ze_logits, atol=1e-5)
+    assert not torch.allclose(full_logits, sw_logits, atol=1e-5)
+
+    with (
+        pytest.raises(ValueError, match="not in configured memory_block_sites"),
+        memory_intervention(model, "zero_engram_site:3"),
+    ):
+        pass
+
+    packing = analyze_engram_packing(model)
+    assert packing["site_count"] == 2
+    assert [s["block_index"] for s in packing["sites"]] == [0, 2]
+    assert packing["params"]["engram_tables"] > 0
+    assert packing["params"]["pkm_sparse"] == 0
+    for site in packing["sites"]:
+        assert 0.0 < site["mean_pareto_90_row_fraction"] <= 1.0
+        assert 0.0 < site["mean_value_dim_utilization"] <= 1.0
+        assert 0.0 < site["output_proj_rank_utilization"] <= 1.0
+
+    # Concordance eval with engram_telemetry=True attaches both runtime and packing dicts.
+    items = build_concordance_items("dev", eval_salt=0)
+    by_ingress = {
+        f"<|schema|>\n{it.schema_header}\n<|ingress|>\n{it.prompt}\n<|ir|>\n": it
+        for it in items
+    }
+    by_egress = {it.egress_prompt: it for it in items}
+    fake_loaded = SimpleNamespace(
+        model=model,
+        backend="cpu",
+        config=SimpleNamespace(
+            name="darkmatter-rung6a-110m-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+            model=model_cfg,
+        ),
+    )
+
+    def oracle(_loaded, prompt: str, *, max_new_tokens: int, **_kw) -> str:
+        del max_new_tokens
+        if prompt in by_egress:
+            return render_canonical_egress(by_egress[prompt].gold_trace)
+        return by_ingress[prompt].gold_ssa
+
+    monkeypatch.setattr("klab.probes.concordance._generate_candidate", oracle)
+    res = evaluate_concordance_ir(
+        fake_loaded,
+        split="dev",
+        ir_format="ssa",
+        memory_ablation="zero_engram_site:2",
+        engram_telemetry=True,
+    )
+    assert res["memory_ablation"] == "zero_engram_site:2"
+    assert res["engram_telemetry"]["packing"]["site_count"] == 2
+    assert res["engram_telemetry"]["runtime"]["condition"] == "zero_engram_site:2"
