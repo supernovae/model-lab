@@ -1264,3 +1264,298 @@ def test_waymark_veto_then_joint_exhaustion_and_survivor_ranking(
     assert chosen3 == ir1
     assert exhausted3 is False
     assert indiv_v3 == 2
+
+
+def test_parameterized_plugin_target_identity_blocks_retargeting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rung 7a.5 Gate 1: plan on env=staging rejects apply retargeted to env=prod."""
+    from klab.ir import backends as backends_mod
+    from klab.ir.fabric_cli import apply_fabric_plan, run_fabric_step
+
+    writes_by_env: dict[str, list[tuple[str, Any]]] = {"staging": [], "prod": []}
+    live_override: dict[str, str | None] = {"target": None}
+
+    class DeployPlugin:
+        name = "deploy"
+        ops = ("SET_REPLICAS",)
+        mutating_ops = ("SET_REPLICAS",)
+
+        def __init__(self, env: str) -> None:
+            self.env = env
+
+        def target_identity(self) -> str:
+            return live_override["target"] or f"deploy:{self.env}"
+
+        def capability_line(self) -> str:
+            return "backend deploy(SET_REPLICAS)"
+
+        def call(
+            self, op: str, args: tuple[int | float | str, ...]
+        ) -> int | float | str:
+            writes_by_env[self.env].append((op, args))
+            return args[-1]
+
+        def propose(
+            self, op: str, args: tuple[int | float | str, ...]
+        ) -> dict[str, Any]:
+            svc, count = args
+            return {
+                "table": f"deploy_{self.env}",
+                "key_col": "service",
+                "key_val": str(svc),
+                "field": "replicas",
+                "before": 2,
+                "after": count,
+            }
+
+        def apply(
+            self, op: str, args: tuple[int | float | str, ...], diff: Any
+        ) -> int | float | str:
+            writes_by_env[self.env].append((op, args))
+            return diff.after
+
+    deploy_spec = BackendSpec(
+        name="deploy",
+        ops=("SET_REPLICAS",),
+        mutating_ops=("SET_REPLICAS",),
+        build=lambda params: DeployPlugin(
+            env=str((params or {}).get("env", "staging"))
+        ),
+        description="Mock parameterized deployment plugin",
+    )
+    orig_spec = backends_mod.backend_spec
+
+    def _patched_spec(name: str) -> BackendSpec:
+        if name == "deploy":
+            return deploy_spec
+        return orig_spec(name)
+
+    monkeypatch.setattr(backends_mod, "backend_spec", _patched_spec)
+
+    session_path = tmp_path / "deploy_session.json"
+    ir_src = 'r0 = CALL(backend=deploy, op=SET_REPLICAS, args=[ " api", 6 ])\nEMIT(r0)'
+
+    # 1. Stage dry-run plan targeting env="staging"
+    plan = run_fabric_step(
+        mode="plan",
+        ir_text=ir_src,
+        backend_names=("deploy",),
+        backend_params={"deploy": {"env": "staging"}},
+        session_path=session_path,
+    )
+    assert plan["status"] == "PLAN_READY"
+    assert plan["trace"]["plan_diff"]["backend_params"] == '{"env":"staging"}'
+    assert plan["trace"]["plan_diff"]["backend_target_identity"] == "deploy:staging"
+    assert writes_by_env["staging"] == []
+    assert writes_by_env["prod"] == []
+
+    # 2. Retargeting apply to env="prod" via --backend-params fails with WORLD_MISMATCH (0 writes to prod)
+    with pytest.raises(ExecutionError) as exc_retarget:
+        apply_fabric_plan(
+            session_path=session_path,
+            plan_hash=plan["plan_hash"],
+            backend_names=("deploy",),
+            backend_params={"deploy": {"env": "prod"}},
+        )
+    assert exc_retarget.value.code == "WORLD_MISMATCH"
+    assert writes_by_env["prod"] == []
+    assert writes_by_env["staging"] == []
+
+    # 3. Dynamic plugin target_identity() drift (same params, live target switched to prod) also fails!
+    live_override["target"] = "deploy:prod"
+    with pytest.raises(ExecutionError) as exc_drift:
+        apply_fabric_plan(
+            session_path=session_path,
+            plan_hash=plan["plan_hash"],
+            backend_names=("deploy",),
+            backend_params={"deploy": {"env": "staging"}},
+        )
+    assert exc_drift.value.code == "WORLD_MISMATCH"
+    assert writes_by_env["prod"] == []
+    assert writes_by_env["staging"] == []
+
+    # 4. Restoring matching target_identity & params commits cleanly to staging only
+    live_override["target"] = None
+    applied = apply_fabric_plan(
+        session_path=session_path,
+        plan_hash=plan["plan_hash"],
+        backend_names=("deploy",),
+        backend_params={"deploy": {"env": "staging"}},
+    )
+    assert applied["status"] == "COMMITTED"
+    assert len(writes_by_env["staging"]) == 1
+    assert writes_by_env["prod"] == []
+
+
+def test_deterministic_ssa_ambiguity_engine_and_optin_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rung 7a.5 Gate 4: all 5 divergence classes + read-only equivalence + opt-in CLI."""
+    from klab.ir import (
+        BackendRegistry,
+        SqliteMicroWorld,
+        StepFabricRunner,
+        UnitsBackend,
+        analyze_ssa_ambiguity,
+        check_zero_identity_lexicon,
+    )
+    from klab.ir.fabric_cli import run_fabric_step
+    from klab.ir.world import ColumnSpec, SchemaSpec, TableSpec
+
+    schema = SchemaSpec(
+        schema_id="battery_diag",
+        tables=(
+            TableSpec(
+                name="packs",
+                key_col="pack_id",
+                columns=(
+                    ColumnSpec("pack_id", "TEXT"),
+                    ColumnSpec("pack_v", "REAL", 40.0, 60.0, 2, unit="V"),
+                    ColumnSpec("soc_pct", "REAL", 10.0, 95.0, 2, unit="pct"),
+                ),
+                row_keys=("PK01",),
+            ),
+        ),
+    )
+
+    with SqliteMicroWorld(schema, seed=42) as world:
+        runner = StepFabricRunner(
+            world=world,
+            registry=BackendRegistry((UnitsBackend(),)),
+        )
+
+        # 0. Read-only outcome equivalence suppression (different ASTs, identical VerifiedTrace output)
+        eq_a = parse_ir(
+            'r0 = LOOKUP(table=packs, key_col=pack_id, key_val="PK01", fields=[ pack_v ])\n'
+            "r1 = CALC(ADD, r0.pack_v, 0)\n"
+            "EMIT(r1)",
+            IrFormat.SSA,
+        )
+        eq_b = parse_ir(
+            'r0 = LOOKUP(table=packs, key_col=pack_id, key_val="PK01", fields=[ pack_v ])\n'
+            "EMIT(r0.pack_v)",
+            IrFormat.SSA,
+        )
+        rep_eq = analyze_ssa_ambiguity([eq_a, eq_b], runner=runner)
+        assert rep_eq.status == "EQUIVALENT"
+        assert rep_eq.is_ambiguous is False
+        assert rep_eq.clarification_prompt is None
+        assert rep_eq.equivalent_outputs is not None
+
+        # 1. COLUMN_DIVERGENCE
+        col_a = parse_ir(
+            'r0 = LOOKUP(table=packs, key_col=pack_id, key_val="PK01", fields=[ pack_v ])\nEMIT(r0.pack_v)',
+            IrFormat.SSA,
+        )
+        col_b = parse_ir(
+            'r0 = LOOKUP(table=packs, key_col=pack_id, key_val="PK01", fields=[ soc_pct ])\nEMIT(r0.soc_pct)',
+            IrFormat.SSA,
+        )
+        rep_col = analyze_ssa_ambiguity([col_a, col_b], runner=runner)
+        assert rep_col.status == "COLUMN_DIVERGENCE"
+        assert rep_col.is_ambiguous is True
+        assert rep_col.clarification_prompt is not None
+        assert "pack_v" in rep_col.clarification_prompt
+        assert "soc_pct" in rep_col.clarification_prompt
+        assert check_zero_identity_lexicon(rep_col.clarification_prompt) == ()
+
+        # 2. OP_DIVERGENCE
+        op_a = parse_ir(
+            'r0 = LOOKUP(table=packs, key_col=pack_id, key_val="PK01", fields=[ pack_v, soc_pct ])\n'
+            "r1 = CALC(SUB, r0.pack_v, r0.soc_pct)\nEMIT(r1)",
+            IrFormat.SSA,
+        )
+        op_b = parse_ir(
+            'r0 = LOOKUP(table=packs, key_col=pack_id, key_val="PK01", fields=[ pack_v, soc_pct ])\n'
+            "r1 = CALC(RATIO, r0.pack_v, r0.soc_pct)\nEMIT(r1)",
+            IrFormat.SSA,
+        )
+        rep_op = analyze_ssa_ambiguity([op_a, op_b], runner=runner)
+        assert rep_op.status == "OP_DIVERGENCE"
+        assert rep_op.clarification_prompt is not None
+        assert "SUB" in rep_op.clarification_prompt
+        assert "RATIO" in rep_op.clarification_prompt
+        assert check_zero_identity_lexicon(rep_op.clarification_prompt) == ()
+
+        # 3. LITERAL_DIVERGENCE
+        lit_a = parse_ir(
+            'r0 = LOOKUP(table=packs, key_col=pack_id, key_val="PK01", fields=[ pack_v ])\n'
+            "r1 = CALC(ADD, r0.pack_v, 10)\nEMIT(r1)",
+            IrFormat.SSA,
+        )
+        lit_b = parse_ir(
+            'r0 = LOOKUP(table=packs, key_col=pack_id, key_val="PK01", fields=[ pack_v ])\n'
+            "r1 = CALC(ADD, r0.pack_v, 25)\nEMIT(r1)",
+            IrFormat.SSA,
+        )
+        rep_lit = analyze_ssa_ambiguity([lit_a, lit_b], runner=runner)
+        assert rep_lit.status == "LITERAL_DIVERGENCE"
+        assert rep_lit.clarification_prompt is not None
+        assert "10" in rep_lit.clarification_prompt
+        assert "25" in rep_lit.clarification_prompt
+        assert check_zero_identity_lexicon(rep_lit.clarification_prompt) == ()
+
+        # 4. BACKEND_DIVERGENCE
+        be_a = parse_ir(
+            'r0 = CALL(backend=units, op=CONVERT, args=[ 10, " degC", " degK" ])\nEMIT(r0)',
+            IrFormat.SSA,
+        )
+        be_b = parse_ir(
+            "r0 = CALL(backend=sympy, op=EXACT_RATIO, args=[ 10, 2 ])\nEMIT(r0)",
+            IrFormat.SSA,
+        )
+        rep_be = analyze_ssa_ambiguity([be_a, be_b], runner=None)
+        assert rep_be.status == "BACKEND_DIVERGENCE"
+        assert rep_be.clarification_prompt is not None
+        assert "units.CONVERT" in rep_be.clarification_prompt
+        assert "sympy.EXACT_RATIO" in rep_be.clarification_prompt
+        assert check_zero_identity_lexicon(rep_be.clarification_prompt) == ()
+
+        # 5. STRUCTURAL_DIVERGENCE (EMIT vs HALT_RESIDUAL)
+        st_b = parse_ir('HALT_RESIDUAL(span=" excluding spikes")', IrFormat.SSA)
+        rep_st = analyze_ssa_ambiguity([col_a, st_b], runner=runner)
+        assert rep_st.status == "STRUCTURAL_DIVERGENCE"
+        assert rep_st.clarification_prompt is not None
+        assert "EMIT" in rep_st.clarification_prompt
+        assert "HALT_RESIDUAL" in rep_st.clarification_prompt
+        assert check_zero_identity_lexicon(rep_st.clarification_prompt) == ()
+
+    # 6. Opt-in --detect-ambiguity in run_fabric_step (default off leaves behavior unchanged)
+    ir_sub = (
+        'r0 = CALL(backend=units, op=CONVERT, args=[ 10, " degC", " degK" ])\nEMIT(r0)'
+    )
+    ir_alt = "r0 = CALL(backend=sympy, op=EXACT_RATIO, args=[ 10, 2 ])\nEMIT(r0)"
+    monkeypatch.setattr(
+        "klab.ir.fabric_cli._compile_neural_ir",
+        lambda **kw: (
+            (
+                ir_sub,
+                False,
+                0.95,
+                [parse_ir(ir_sub, IrFormat.SSA), parse_ir(ir_alt, IrFormat.SSA)],
+            )
+            if kw.get("return_survivors")
+            else (ir_sub, False, 0.95)
+        ),
+    )
+    # Default off -> executes normally
+    res_off = run_fabric_step(
+        mode="run",
+        prompt="convert 10 degC to degK or ratio 10 2",
+        loaded=SimpleNamespace(),
+        detect_ambiguity=False,
+    )
+    assert res_off["status"] == "OK"
+
+    # Opt-in on -> halts with structured AMBIGUOUS clarification
+    res_on = run_fabric_step(
+        mode="run",
+        prompt="convert 10 degC to degK or ratio 10 2",
+        loaded=SimpleNamespace(),
+        detect_ambiguity=True,
+    )
+    assert res_on["status"] == "AMBIGUOUS"
+    assert res_on["ambiguity"]["status"] == "BACKEND_DIVERGENCE"
+    assert "units.CONVERT" in res_on["output"]
+    assert check_zero_identity_lexicon(res_on["output"]) == ()

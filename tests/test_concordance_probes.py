@@ -1823,3 +1823,69 @@ def test_ordered_plan_diff_egress_verification_and_e2e_pred_egress(
     assert res["pred_trace_egress_faithful_rate"] == 1.0
     assert res["e2e_pred_egress_pass_rate"] == res["counterfactual_exec_acc"]
     assert res["e2e_pred_egress_pass_rate"] < 1.0
+
+
+def test_p1_crossed_polarity_64_case_audit_and_shallow_controls(monkeypatch) -> None:
+    """Rung 7a.5 Gate 2: 16 balanced 4-way XOR groups cap prompt-only & candidate-only at 0.500 / 0/16."""
+    from klab.ir import IrFormat, parse_ir, verify_static_provenance
+    from klab.probes.concordance import (
+        build_p1_crossed_polarity_groups,
+        evaluate_p1_crossed_polarity,
+        evaluate_p1_crossed_polarity_shallow_controls,
+    )
+
+    items = build_p1_crossed_polarity_groups()
+    assert len(items) == 64
+    groups = {it.group_id for it in items}
+    assert len(groups) == 16
+    assert sum(1 for it in items if it.expected_accept) == 32
+    assert sum(1 for it in items if not it.expected_accept) == 32
+
+    # Every item must pass parse_ir and verify_static_provenance
+    for it in items:
+        ast = parse_ir(it.candidate_ir, IrFormat.SSA)
+        verify_static_provenance(it.prompt, it.schema_header, ast)
+
+    # Both prompt-only and candidate-only shallow classifiers score 0.500 accuracy and 0/16 group-exact
+    controls = evaluate_p1_crossed_polarity_shallow_controls(items)
+    for key in ("prompt_only_oracle", "candidate_only_oracle"):
+        assert controls[key]["item_accuracy"] == pytest.approx(0.50)
+        assert controls[key]["group_exact_count"] == 0
+        assert controls[key]["group_exact_accuracy"] == pytest.approx(0.0)
+
+    # Oracle verifier clears 64/64 and 16/16 group-exact; prompt-blind verifier caps at 0/16
+    def perfect_scorer(_loaded, prompts: list[str], **_kw):
+        out = []
+        for it, _p in zip(items, prompts, strict=True):
+            sc = 0.95 if it.expected_accept else 0.05
+            out.append({"p_structural": sc, "p_accept": sc})
+        return out
+
+    monkeypatch.setattr(
+        "klab.probes.concordance.score_waymark_candidates", perfect_scorer
+    )
+    perf = evaluate_p1_crossed_polarity(SimpleNamespace(), items=items)
+    assert perf["p_structural"]["item_accuracy"] == pytest.approx(1.0)
+    assert perf["p_structural"]["group_exact_count"] == 16
+    assert perf["p_accept"]["group_exact_count"] == 16
+    assert perf["p_structural"]["per_cell"]["ignore_lookup_emit"]["accept_rate"] == 1.0
+    assert (
+        perf["p_structural"]["per_cell"]["ignore_halt_residual"]["reject_rate"] == 1.0
+    )
+    assert perf["p_structural"]["per_cell"]["apply_lookup_emit"]["reject_rate"] == 1.0
+    assert perf["p_structural"]["per_cell"]["apply_halt_residual"]["accept_rate"] == 1.0
+
+    # Candidate-only mock scorer (always accepts HALT_RESIDUAL, rejects LOOKUP+EMIT) -> 0.500, 0/16
+    def cand_only_scorer(_loaded, prompts: list[str], **_kw):
+        out = []
+        for it, _p in zip(items, prompts, strict=True):
+            sc = 0.90 if it.candidate_kind == "halt_residual" else 0.10
+            out.append({"p_structural": sc, "p_accept": sc})
+        return out
+
+    monkeypatch.setattr(
+        "klab.probes.concordance.score_waymark_candidates", cand_only_scorer
+    )
+    cand_res = evaluate_p1_crossed_polarity(SimpleNamespace(), items=items)
+    assert cand_res["p_structural"]["item_accuracy"] == pytest.approx(0.50)
+    assert cand_res["p_structural"]["group_exact_count"] == 0

@@ -31,6 +31,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Self
 
+from klab.ir.ambiguity import AmbiguityReport, analyze_ssa_ambiguity
 from klab.ir.ast import (
     ExecutionError,
     IrFormat,
@@ -47,6 +48,7 @@ from klab.ir.backends import (
     StateBackend,
     StepFabricRunner,
     build_backend,
+    canonical_backend_params,
     discover_backends,
 )
 from klab.ir.crystallize import MacroParam, MacroStore
@@ -155,6 +157,8 @@ def _serialize_trace(trace: VerifiedTrace) -> dict[str, Any]:
             "backend_name": d.backend_name,
             "backend_op": d.backend_op,
             "backend_args": list(d.backend_args),
+            "backend_params": d.backend_params,
+            "backend_target_identity": d.backend_target_identity,
         }
     return {
         "status": trace.status,
@@ -199,6 +203,16 @@ def _deserialize_trace(raw: Mapping[str, Any]) -> VerifiedTrace:
                 str(raw_diff["backend_op"]) if raw_diff.get("backend_op") else None
             ),
             backend_args=tuple(raw_diff.get("backend_args", ())),
+            backend_params=(
+                str(raw_diff["backend_params"])
+                if raw_diff.get("backend_params") is not None
+                else None
+            ),
+            backend_target_identity=(
+                str(raw_diff["backend_target_identity"])
+                if raw_diff.get("backend_target_identity") is not None
+                else None
+            ),
         )
         if raw_diff is not None
         else None
@@ -321,8 +335,11 @@ class FabricSession:
             "world_seed": world_seed,
             "backend_names": list(backend_names),
             "backend_params": {
-                str(k): dict(v) for k, v in (backend_params or {}).items()
+                str(k): json.loads(canonical_backend_params(v))
+                for k, v in sorted((backend_params or {}).items())
             },
+            "backend_params_canonical": trace.plan_diff.backend_params,
+            "backend_target_identity": trace.plan_diff.backend_target_identity,
         }
         self.save()
         return plan_hash
@@ -541,7 +558,7 @@ def _build_registry(
             instances.append(session.build_state_backend())
         else:
             instances.append(build_backend(name, params_map.get(name)))
-    return BackendRegistry(tuple(instances))
+    return BackendRegistry(tuple(instances), backend_params=params_map)
 
 
 def _compile_neural_ir(
@@ -559,7 +576,8 @@ def _compile_neural_ir(
     rerank_temperature: float,
     rerank_top_p: float,
     max_ingress_tokens: int = 256,
-) -> tuple[str, bool, float | None]:
+    return_survivors: bool = False,
+) -> tuple[str, bool, float | None] | tuple[str, bool, float | None, list[IrProgram]]:
     """Lower natural-language ``prompt`` via transducer + Rust wall + optional Waymark veto."""
     from klab.corpus.logic_compiler import (
         format_ingress_prompt,
@@ -573,12 +591,32 @@ def _compile_neural_ir(
         score_waymark_candidates,
     )
 
+    def _ret(
+        ir_out: str,
+        exhausted: bool,
+        p_struct: float | None,
+        survivors: list[IrProgram],
+    ) -> (
+        tuple[str, bool, float | None] | tuple[str, bool, float | None, list[IrProgram]]
+    ):
+        if return_survivors:
+            return ir_out, exhausted, p_struct, survivors
+        return ir_out, exhausted, p_struct
+
     ingress_prompt = format_ingress_prompt(schema_header, prompt)
     greedy_ir = _greedy_generate(
         loaded, ingress_prompt, max_new_tokens=max_ingress_tokens
     )
     if rerank_k <= 1 and waymark_loaded is None:
-        return greedy_ir, False, None
+        surv: list[IrProgram] = []
+        if return_survivors:
+            try:
+                g_ast = parse_ir(greedy_ir, ir_format)
+                verify_static_provenance(prompt, schema_header, g_ast)
+                surv = [g_ast]
+            except SyntaxReject, ProvenanceError:
+                surv = []
+        return _ret(greedy_ir, False, None, surv)
 
     candidates = [greedy_ir]
     seen = {greedy_ir}
@@ -608,9 +646,9 @@ def _compile_neural_ir(
             valid.append((cand_ir, ast))
 
     if not valid:
-        return greedy_ir, False, None
+        return _ret(greedy_ir, False, None, [])
     if waymark_loaded is None:
-        return valid[0][0], False, None
+        return _ret(valid[0][0], False, None, [ast for _, ast in valid])
 
     resolved_bits = _resolve_waymark_gate_bits(waymark_loaded, waymark_gate_bits)
     wm_prompts = [
@@ -631,29 +669,28 @@ def _compile_neural_ir(
         if passing:
             best = max(passing, key=lambda i: float(scores[i]["p_accept"]))
             p_struct = float(scores[best].get("p_structural", scores[best]["p_accept"]))
-            return valid[best][0], False, p_struct
+            return _ret(valid[best][0], False, p_struct, [valid[i][1] for i in passing])
         max_struct = max(float(sc.get("p_structural", sc["p_accept"])) for sc in scores)
-        return valid[0][0], True, max_struct
+        return _ret(valid[0][0], True, max_struct, [])
     if waymark_veto_only:
-        first_ok = next(
-            (
-                i
-                for i, sc in enumerate(scores)
-                if float(sc.get("p_structural", sc["p_accept"]))
-                >= waymark_veto_threshold
-            ),
-            None,
-        )
-        if first_ok is not None:
+        passing = [
+            i
+            for i, sc in enumerate(scores)
+            if float(sc.get("p_structural", sc["p_accept"])) >= waymark_veto_threshold
+        ]
+        if passing:
+            first_ok = passing[0]
             p_struct = float(
                 scores[first_ok].get("p_structural", scores[first_ok]["p_accept"])
             )
-            return valid[first_ok][0], False, p_struct
+            return _ret(
+                valid[first_ok][0], False, p_struct, [valid[i][1] for i in passing]
+            )
         max_struct = max(float(sc.get("p_structural", sc["p_accept"])) for sc in scores)
-        return valid[0][0], True, max_struct
+        return _ret(valid[0][0], True, max_struct, [])
     best = max(range(len(valid)), key=lambda i: float(scores[i]["p_accept"]))
     p_struct = float(scores[best].get("p_structural", scores[best]["p_accept"]))
-    return valid[best][0], False, p_struct
+    return _ret(valid[best][0], False, p_struct, [ast for _, ast in valid])
 
 
 def run_fabric_step(
@@ -682,6 +719,7 @@ def run_fabric_step(
     session_path: Path | None = None,
     save_handle: str | None = None,
     use_neural_egress: bool = False,
+    detect_ambiguity: bool = False,
 ) -> dict[str, Any]:
     """Execute one ``klab fabric run`` or ``klab fabric plan`` step end to end."""
     from klab.ir import parse_ir, serialize_ir, verify_static_provenance
@@ -712,6 +750,7 @@ def run_fabric_step(
         gate_exhausted = False
         p_structural: float | None = None
         macro_meta: dict[str, Any] | None = None
+        ambiguity_report: AmbiguityReport | None = None
 
         if macro_name is not None:
             if macro_store_path is None:
@@ -729,7 +768,7 @@ def run_fabric_step(
             compiled_via = "direct_ir"
         else:
             assert prompt is not None and loaded is not None
-            emitted_ir, gate_exhausted, p_structural = _compile_neural_ir(
+            compiled = _compile_neural_ir(
                 loaded=loaded,
                 schema_header=schema_header,
                 prompt=prompt,
@@ -742,7 +781,13 @@ def run_fabric_step(
                 waymark_veto_threshold=waymark_veto_threshold,
                 rerank_temperature=rerank_temperature,
                 rerank_top_p=rerank_top_p,
+                return_survivors=detect_ambiguity,
             )
+            if len(compiled) == 4:
+                emitted_ir, gate_exhausted, p_structural, surviving_asts = compiled
+            else:
+                emitted_ir, gate_exhausted, p_structural = compiled
+                surviving_asts = []
             compiled_via = "neural_transducer"
             if gate_exhausted:
                 return {
@@ -758,6 +803,22 @@ def run_fabric_step(
                         f"Waymark structural threshold {waymark_veto_threshold:.2f}."
                     ),
                 }
+            if detect_ambiguity and len(surviving_asts) >= 2:
+                ambiguity_report = analyze_ssa_ambiguity(surviving_asts, runner=runner)
+                if ambiguity_report.is_ambiguous:
+                    return {
+                        "format": "klab-fabric-result-v1",
+                        "mode": mode,
+                        "status": "AMBIGUOUS",
+                        "compiled_via": compiled_via,
+                        "egress_mode": "deterministic_ambiguity_clarification",
+                        "gate_exhausted": False,
+                        "p_structural": p_structural,
+                        "schema_header": schema_header,
+                        "ir_ssa": emitted_ir,
+                        "ambiguity": ambiguity_report.to_dict(),
+                        "output": ambiguity_report.clarification_prompt or "",
+                    }
             ast = parse_ir(emitted_ir, IrFormat.SSA)
             verify_static_provenance(prompt, schema_header, ast)
 
@@ -839,6 +900,8 @@ def run_fabric_step(
                 "macro_id": macro_meta["macro_id"],
                 "effect": macro_meta["effect"],
             }
+        if ambiguity_report is not None:
+            out["ambiguity"] = ambiguity_report.to_dict()
         return out
     finally:
         if world is not None:
@@ -885,13 +948,46 @@ def apply_fabric_plan(
 
     # Mutating plugin plan path (optional DB, routes via registered backend.apply)
     if trace.plan_diff.backend_name is not None:
+        target_bname = trace.plan_diff.backend_name
         recorded_names = [str(n) for n in entry.get("backend_names", ())]
-        names = list(backend_names) or recorded_names or [trace.plan_diff.backend_name]
-        if trace.plan_diff.backend_name not in names:
-            names.append(trace.plan_diff.backend_name)
-        merged_params: dict[str, dict[str, Any]] = {
+        names = list(backend_names) or recorded_names or [target_bname]
+        if target_bname not in names:
+            names.append(target_bname)
+        recorded_params: dict[str, dict[str, Any]] = {
             str(k): dict(v) for k, v in (entry.get("backend_params") or {}).items()
         }
+        # Reject retargeting if supplied --backend-params diverge from the planned destination!
+        recorded_canonical = (
+            trace.plan_diff.backend_params
+            if trace.plan_diff.backend_params is not None
+            else canonical_backend_params(recorded_params.get(target_bname))
+        )
+        if entry.get("backend_params_canonical") is not None and (
+            entry["backend_params_canonical"] != recorded_canonical
+        ):
+            raise ExecutionError(
+                f"pending plan backend_params_canonical disagrees with trace for {target_bname!r}",
+                code="WORLD_MISMATCH",
+            )
+        if (
+            entry.get("backend_target_identity")
+            != trace.plan_diff.backend_target_identity
+        ):
+            raise ExecutionError(
+                f"pending plan backend_target_identity disagrees with trace for {target_bname!r}",
+                code="WORLD_MISMATCH",
+            )
+        if backend_params:
+            supplied_for_target = backend_params.get(target_bname)
+            if supplied_for_target is not None:
+                supplied_canonical = canonical_backend_params(supplied_for_target)
+                if supplied_canonical != recorded_canonical:
+                    raise ExecutionError(
+                        f"plan was staged for {target_bname!r} with params {recorded_canonical}, "
+                        f"refusing retarget to {supplied_canonical}",
+                        code="WORLD_MISMATCH",
+                    )
+        merged_params: dict[str, dict[str, Any]] = dict(recorded_params)
         if backend_params:
             for k, v in backend_params.items():
                 merged_params[str(k)] = dict(v)
@@ -1080,6 +1176,7 @@ def _handle_fabric_run_or_plan(args: Any, *, mode: str) -> None:
         session_path=args.session,
         save_handle=args.save_handle,
         use_neural_egress=args.neural_egress,
+        detect_ambiguity=bool(getattr(args, "detect_ambiguity", False)),
     )
     print(json.dumps(result, indent=2, allow_nan=False))
 
@@ -1342,6 +1439,11 @@ def _add_execution_args(parser: Any, *, runs_dir_default: str) -> None:
         "--neural-egress",
         action="store_true",
         help="Use air-gapped neural [EGRESS] for non-write traces (PLAN_READY always uses deterministic canonical diff)",
+    )
+    parser.add_argument(
+        "--detect-ambiguity",
+        action="store_true",
+        help="Opt-in deterministic SSA AST-diff ambiguity detector across surviving valid candidates",
     )
 
 

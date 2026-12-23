@@ -406,6 +406,8 @@ class PlanDiff:
     backend_name: str | None = None
     backend_op: str | None = None
     backend_args: tuple[int | float | str, ...] = ()
+    backend_params: str | None = None
+    backend_target_identity: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

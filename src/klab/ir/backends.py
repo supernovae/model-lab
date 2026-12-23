@@ -9,6 +9,7 @@ plus dry-run gated ``PROPOSE_WRITE`` diff plans requiring explicit approval.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -583,6 +584,15 @@ class StateBackend:
 # --- Registry & Multi-Backend Step-Function Fabric Runner -------------------
 
 
+def canonical_backend_params(params: Mapping[str, Any] | None) -> str:
+    """Return a canonical, key-sorted JSON digest representation of backend params."""
+    if not params:
+        return "{}"
+    return json.dumps(
+        dict(params), sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+
+
 class BackendRegistry:
     """Ordered registry of deterministic backends attached to a StepFabricRunner."""
 
@@ -591,22 +601,31 @@ class BackendRegistry:
         backends: tuple[FabricBackend, ...] = (),
         *,
         mutating_ops: Mapping[str, tuple[str, ...]] | None = None,
+        backend_params: Mapping[str, Mapping[str, Any] | None] | None = None,
     ) -> None:
         self._backends: dict[str, FabricBackend] = {}
         self._mutating_ops: dict[str, frozenset[str]] = {}
+        self._backend_params: dict[str, str] = {}
         explicit_mut = dict(mutating_ops or {})
+        explicit_params = dict(backend_params or {})
         for backend in backends:
-            self.register(backend, mutating_ops=explicit_mut.get(backend.name))
+            self.register(
+                backend,
+                mutating_ops=explicit_mut.get(backend.name),
+                params=explicit_params.get(backend.name),
+            )
 
     def register(
         self,
         backend: FabricBackend,
         *,
         mutating_ops: Sequence[str] | None = None,
+        params: Mapping[str, Any] | None = None,
     ) -> None:
         if backend.name in self._backends:
             raise ValueError(f"duplicate backend registration: {backend.name!r}")
         self._backends[backend.name] = backend
+        self._backend_params[backend.name] = canonical_backend_params(params)
         declared: set[str] = set(getattr(backend, "mutating_ops", ()) or ())
         if mutating_ops is not None:
             declared.update(mutating_ops)
@@ -615,6 +634,19 @@ class BackendRegistry:
         except ValueError:
             pass
         self._mutating_ops[backend.name] = frozenset(declared)
+
+    def backend_params_canonical(self, name: str) -> str:
+        """Return canonicalized JSON params bound to registered backend ``name``."""
+        return self._backend_params.get(name, "{}")
+
+    def backend_target_identity(self, name: str) -> str | None:
+        """Return optional plugin-supplied ``target_identity()`` string for ``name``."""
+        backend = self.get(name)
+        target_fn = getattr(backend, "target_identity", None)
+        if callable(target_fn):
+            val = target_fn()
+            return str(val) if val is not None else None
+        return None
 
     def is_mutating_op(self, backend_name: str, op: str) -> bool:
         """Return True iff ``backend_name.op`` is declared MUTATING."""
@@ -652,7 +684,7 @@ class BackendRegistry:
             instances.append(build_backend(name, params_map.get(name)))
             if spec.mutating_ops:
                 mut_map[name] = spec.mutating_ops
-        return cls(tuple(instances), mutating_ops=mut_map)
+        return cls(tuple(instances), mutating_ops=mut_map, backend_params=params_map)
 
 
 # --- 5. Pluggable Entry-Point Registry (`klab.backends`) --------------------
@@ -909,6 +941,8 @@ def _compute_plan_hash(
     backend_name: str | None = None,
     backend_op: str | None = None,
     backend_args: tuple[int | float | str, ...] = (),
+    backend_params: str | None = None,
+    backend_target_identity: str | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "schema_id": schema_id,
@@ -930,6 +964,10 @@ def _compute_plan_hash(
         payload["backend_args"] = [
             [type(a).__name__, _format_value(a)] for a in backend_args
         ]
+        if backend_params is not None:
+            payload["backend_params"] = backend_params
+        if backend_target_identity is not None:
+            payload["backend_target_identity"] = backend_target_identity
     return canonical_digest(payload)
 
 
@@ -1201,6 +1239,8 @@ class StepFabricRunner:
                         ):
                             p_delta = round(float(p_after) - float(p_before), 4)
                         p_unit = str(proposal["unit"]) if proposal.get("unit") else None
+                        b_params = self.registry.backend_params_canonical(backend)
+                        b_target = self.registry.backend_target_identity(backend)
                         plan_hash = _compute_plan_hash(
                             schema_id=self.schema_id,
                             world_seed=self.world_seed,
@@ -1215,6 +1255,8 @@ class StepFabricRunner:
                             backend_name=backend,
                             backend_op=backend_op,
                             backend_args=resolved_args,
+                            backend_params=b_params,
+                            backend_target_identity=b_target,
                         )
                         diff = PlanDiff(
                             table=p_table,
@@ -1230,6 +1272,8 @@ class StepFabricRunner:
                             backend_name=backend,
                             backend_op=backend_op,
                             backend_args=resolved_args,
+                            backend_params=b_params,
+                            backend_target_identity=b_target,
                         )
                         rendered_args = ",".join(
                             _format_value(a) for a in resolved_args
@@ -1573,6 +1617,27 @@ class StepFabricRunner:
                 f"runner world_identity {self.world_identity!r}",
                 code="WORLD_MISMATCH",
             )
+        # Validate parameterized plugin destination identity BEFORE hash/apply!
+        current_b_params: str | None = None
+        current_b_target: str | None = None
+        if diff.backend_name is not None:
+            current_b_params = self.registry.backend_params_canonical(diff.backend_name)
+            current_b_target = self.registry.backend_target_identity(diff.backend_name)
+            if diff.backend_target_identity != current_b_target:
+                raise ExecutionError(
+                    f"plan plugin target_identity {diff.backend_target_identity!r} does not match "
+                    f"live backend {diff.backend_name!r} target_identity {current_b_target!r}",
+                    code="WORLD_MISMATCH",
+                )
+            if (
+                diff.backend_params is not None
+                and diff.backend_params != current_b_params
+            ):
+                raise ExecutionError(
+                    f"plan backend_params {diff.backend_params!r} do not match "
+                    f"live backend {diff.backend_name!r} params {current_b_params!r}",
+                    code="WORLD_MISMATCH",
+                )
         expected_hash = _compute_plan_hash(
             schema_id=self.schema_id,
             world_seed=self.world_seed,
@@ -1587,6 +1652,10 @@ class StepFabricRunner:
             backend_name=diff.backend_name,
             backend_op=diff.backend_op,
             backend_args=diff.backend_args,
+            backend_params=(
+                current_b_params if diff.backend_params is not None else None
+            ),
+            backend_target_identity=current_b_target,
         )
         if diff.plan_hash != expected_hash:
             raise ExecutionError(
@@ -1739,6 +1808,7 @@ __all__ = [
     "backend_spec",
     "build_backend",
     "builtin_backend_names",
+    "canonical_backend_params",
     "discover_backends",
     "is_builtin_backend",
     "is_known_unit",

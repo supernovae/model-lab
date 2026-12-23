@@ -6,6 +6,13 @@ uses the byte-identical zero-fallback Python kernel otherwise.
 
 from __future__ import annotations
 
+from klab.ir.ambiguity import (
+    AmbiguityKind,
+    AmbiguityReport,
+    DivergenceDetail,
+    analyze_ssa_ambiguity,
+    render_ambiguity_clarification,
+)
 from klab.ir.ast import (
     VALID_CALC_FUNCS,
     VALID_OP_NAMES,
@@ -53,6 +60,7 @@ from klab.ir.backends import (
     backend_spec,
     build_backend,
     builtin_backend_names,
+    canonical_backend_params,
     discover_backends,
     is_builtin_backend,
     is_known_unit,
@@ -144,6 +152,8 @@ __all__ = [
     "BUILTIN_BACKENDS",
     "VALID_CALC_FUNCS",
     "VALID_OP_NAMES",
+    "AmbiguityKind",
+    "AmbiguityReport",
     "BackendBuilder",
     "BackendRegistry",
     "BackendSpec",
@@ -155,6 +165,7 @@ __all__ = [
     "ColumnSpec",
     "CommittedReceipt",
     "CrystallizedMacro",
+    "DivergenceDetail",
     "Emit",
     "ExecutionError",
     "FabricBackend",
@@ -188,9 +199,11 @@ __all__ = [
     "UnboundVar",
     "UnitsBackend",
     "VerifiedTrace",
+    "analyze_ssa_ambiguity",
     "backend_spec",
     "build_backend",
     "builtin_backend_names",
+    "canonical_backend_params",
     "check_zero_identity_lexicon",
     "crystallize_from_program",
     "discover_backends",
@@ -205,6 +218,7 @@ __all__ = [
     "parse_ir",
     "parse_schema_capabilities",
     "parse_schema_header",
+    "render_ambiguity_clarification",
     "render_canonical_egress",
     "require_zero_identity",
     "serialize_ir",

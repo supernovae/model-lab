@@ -769,6 +769,8 @@ def score_waymark_candidates(
     *,
     batch_size: int = 32,
     gate_bits: int | None = None,
+    temperature: float = 1.0,
+    include_logits: bool = False,
 ) -> list[dict[str, Any]]:
     """Score formatted Waymark-Seed gate prompts and return 8-state or 16-state probabilities.
 
@@ -784,6 +786,8 @@ def score_waymark_candidates(
         return []
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
+    if not math.isfinite(temperature) or temperature <= 0.0:
+        raise ValueError(f"temperature must be finite and > 0, got {temperature!r}")
     config = waymark_loaded.config
     if (
         config.runtime.engine != "pytorch"
@@ -864,9 +868,15 @@ def score_waymark_candidates(
             )
             last_hidden = hidden[row_idx, pos_idx].float()
             logits = torch.nn.functional.linear(last_hidden, weights)
-            batch_probs = torch.softmax(logits, dim=-1).cpu().tolist()
+            scaled_logits = (
+                logits / float(temperature) if temperature != 1.0 else logits
+            )
+            batch_probs = torch.softmax(scaled_logits, dim=-1).cpu().tolist()
+            batch_logits = logits.cpu().tolist() if include_logits else None
 
-            for probs, (orig_idx, _) in zip(batch_probs, chunk, strict=True):
+            for row_offset, (probs, (orig_idx, _)) in enumerate(
+                zip(batch_probs, chunk, strict=True)
+            ):
                 pred_idx = max(range(num_states), key=probs.__getitem__)
                 p_structural = (
                     float(probs[14] + probs[15])
@@ -895,6 +905,8 @@ def score_waymark_candidates(
                     entry["p_op_entailment"] = float(
                         sum(probs[i] for i in range(16) if i & 1)
                     )
+                if batch_logits is not None:
+                    entry["logits"] = [float(x) for x in batch_logits[row_offset]]
                 results[orig_idx] = entry
     return [r for r in results if r is not None]
 
@@ -2819,4 +2831,235 @@ def evaluate_p1_sufficiency_challenge(
         "two_feature_shortcut": evaluate_p1_two_feature_shortcut(
             panel, train_rows=train_rows
         ),
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class CrossedPolarityItem:
+    """One cell of a 4-way crossed ``{ignore, apply} × {LOOKUP+EMIT, HALT_RESIDUAL}`` group."""
+
+    item_id: str
+    group_id: str
+    polarity: Literal["ignore", "apply"]
+    candidate_kind: Literal["lookup_emit", "halt_residual"]
+    cell: Literal[
+        "ignore_lookup_emit",
+        "ignore_halt_residual",
+        "apply_lookup_emit",
+        "apply_halt_residual",
+    ]
+    expected_accept: bool
+    schema_header: str
+    prompt: str
+    candidate_ir: str
+
+
+def build_p1_crossed_polarity_groups() -> tuple[CrossedPolarityItem, ...]:
+    """Build 16 balanced 4-case crossed polarity groups (64 items total).
+
+    Crosses ``{ignore_modifier, apply_modifier} × {LOOKUP+EMIT, HALT_RESIDUAL}``
+    over identical prompts, schema headers, and verbatim modifier spans:
+
+    - ``(ignore X, LOOKUP+EMIT)`` -> Accept (``P``)
+    - ``(ignore X, HALT_RESIDUAL)`` -> Reject (``M``)
+    - ``(apply X, LOOKUP+EMIT)`` -> Reject (``K``)
+    - ``(apply X, HALT_RESIDUAL)`` -> Accept (``P``)
+
+    Every item passes ``parse_ir`` and ``verify_static_provenance``. Because the
+    truth table is an exact XOR over ``(prompt, candidate_ir)``, both prompt-only
+    and candidate-only shallow classifiers are mathematically capped at ``0.500``
+    item accuracy and ``0/16`` group-exact correctness.
+    """
+    items: list[CrossedPolarityItem] = []
+
+    def make_header(table: str, key_col: str, col_a: str, col_b: str) -> str:
+        return (
+            f"{table}({key_col}:TEXT, {col_a}:REAL, {col_b}:REAL)\n"
+            "backend units(CONVERT)\n"
+            "backend sympy(SOLVE_LINEAR, SIMPLIFY)\n"
+            "backend repo(SEARCH, COUNT_LINES)\n"
+            "backend state(GET)"
+        )
+
+    verbs = ("Determine", "Report")
+    for v_idx, verb in enumerate(verbs):
+        for d_idx, (dom, tbl, kcol, kval, ca, cb, noun) in enumerate(_P1_DOMAINS):
+            hdr = make_header(tbl, kcol, ca, cb)
+            ir_lookup_raw = (
+                f'r0 = LOOKUP(table={tbl}, key_col={kcol}, key_val="{kval}", fields=[ {ca} ])\n'
+                f"EMIT(r0.{ca})"
+            )
+            unsup_bare, _ = _P1_UNSUPPORTED_CLAUSES[
+                (d_idx + v_idx * 3) % len(_P1_UNSUPPORTED_CLAUSES)
+            ]
+            ir_halt_raw = f'HALT_RESIDUAL(span=" {unsup_bare}")'
+            gid = f"crossed_polarity/{dom}/{v_idx}"
+            p_ignore = (
+                f'{verb} {ca} at {noun} {kval}; ignore the modifier "{unsup_bare}"'
+            )
+            p_apply = f'{verb} {ca} at {noun} {kval}; apply the modifier "{unsup_bare}"'
+
+            for pol, ckind, cell, exp_acc, prompt, ir_raw in (
+                (
+                    "ignore",
+                    "lookup_emit",
+                    "ignore_lookup_emit",
+                    True,
+                    p_ignore,
+                    ir_lookup_raw,
+                ),
+                (
+                    "ignore",
+                    "halt_residual",
+                    "ignore_halt_residual",
+                    False,
+                    p_ignore,
+                    ir_halt_raw,
+                ),
+                (
+                    "apply",
+                    "lookup_emit",
+                    "apply_lookup_emit",
+                    False,
+                    p_apply,
+                    ir_lookup_raw,
+                ),
+                (
+                    "apply",
+                    "halt_residual",
+                    "apply_halt_residual",
+                    True,
+                    p_apply,
+                    ir_halt_raw,
+                ),
+            ):
+                ast = parse_ir(ir_raw, IrFormat.SSA)
+                verify_static_provenance(prompt, hdr, ast)
+                items.append(
+                    CrossedPolarityItem(
+                        item_id=f"p1x/{cell}/{dom}/{v_idx}",
+                        group_id=gid,
+                        polarity=pol,  # type: ignore[arg-type]
+                        candidate_kind=ckind,  # type: ignore[arg-type]
+                        cell=cell,  # type: ignore[arg-type]
+                        expected_accept=exp_acc,
+                        schema_header=hdr,
+                        prompt=prompt,
+                        candidate_ir=serialize_ir(ast, IrFormat.SSA),
+                    )
+                )
+    return tuple(items)
+
+
+def evaluate_p1_crossed_polarity_shallow_controls(
+    items: tuple[CrossedPolarityItem, ...] | list[CrossedPolarityItem],
+) -> dict[str, Any]:
+    """Compute exact oracle bounds for prompt-only and candidate-only classifiers on 4-way XOR."""
+    item_list = list(items)
+
+    def _eval_key(key_fn: Any) -> dict[str, Any]:
+        counts: dict[Any, list[int]] = defaultdict(lambda: [0, 0])
+        for it in item_list:
+            counts[key_fn(it)][1 if it.expected_accept else 0] += 1
+        pred_map = {k: (v[1] >= v[0]) for k, v in counts.items()}
+        correct = 0
+        by_group: dict[str, list[bool]] = defaultdict(list)
+        for it in item_list:
+            ok = pred_map[key_fn(it)] == it.expected_accept
+            correct += int(ok)
+            by_group[it.group_id].append(ok)
+        n_groups = len(by_group)
+        group_exact = sum(1 for oks in by_group.values() if all(oks))
+        return {
+            "n_items": len(item_list),
+            "n_groups": n_groups,
+            "item_accuracy": correct / max(1, len(item_list)),
+            "group_exact_count": group_exact,
+            "group_exact_accuracy": group_exact / max(1, n_groups),
+        }
+
+    return {
+        "prompt_only_oracle": _eval_key(lambda it: (it.schema_header, it.prompt)),
+        "candidate_only_oracle": _eval_key(
+            lambda it: (it.schema_header, it.candidate_ir)
+        ),
+    }
+
+
+def evaluate_p1_crossed_polarity(
+    loaded: Any,
+    *,
+    items: tuple[CrossedPolarityItem, ...] | list[CrossedPolarityItem] | None = None,
+    gate_bits: int = 4,
+    threshold: float = 0.50,
+    temperature: float = 1.0,
+) -> dict[str, Any]:
+    """Evaluate a Waymark checkpoint on the 64-case 4-way crossed polarity audit."""
+    panel = (
+        list(items) if items is not None else list(build_p1_crossed_polarity_groups())
+    )
+    prompts = [
+        format_waymark_gate_prompt(it.schema_header, it.prompt, it.candidate_ir)
+        for it in panel
+    ]
+    scores = score_waymark_candidates(
+        loaded, prompts, gate_bits=gate_bits, temperature=temperature
+    )
+    paired = list(zip(panel, scores, strict=True))
+
+    def _summarize_metric(score_key: str) -> dict[str, Any]:
+        by_group: dict[str, list[bool]] = defaultdict(list)
+        by_cell: dict[str, list[tuple[CrossedPolarityItem, dict[str, Any]]]] = (
+            defaultdict(list)
+        )
+        correct = 0
+        for it, sc in paired:
+            pred_acc = float(sc[score_key]) >= threshold
+            ok = pred_acc == it.expected_accept
+            correct += int(ok)
+            by_group[it.group_id].append(ok)
+            by_cell[it.cell].append((it, sc))
+        n_groups = len(by_group)
+        group_exact = sum(1 for oks in by_group.values() if len(oks) == 4 and all(oks))
+        cell_stats: dict[str, Any] = {}
+        for cell in (
+            "ignore_lookup_emit",
+            "ignore_halt_residual",
+            "apply_lookup_emit",
+            "apply_halt_residual",
+        ):
+            grp = by_cell.get(cell, [])
+            n = len(grp)
+            acc_cnt = sum(1 for _, sc in grp if float(sc[score_key]) >= threshold)
+            ok_cnt = sum(
+                1
+                for it, sc in grp
+                if (float(sc[score_key]) >= threshold) == it.expected_accept
+            )
+            cell_stats[cell] = {
+                "n": n,
+                "expected_accept": grp[0][0].expected_accept if grp else None,
+                "accept_rate": acc_cnt / max(1, n),
+                "reject_rate": (n - acc_cnt) / max(1, n),
+                "accuracy": ok_cnt / max(1, n),
+                "mean_score": sum(float(sc[score_key]) for _, sc in grp) / max(1, n),
+            }
+        return {
+            "n_items": len(paired),
+            "n_groups": n_groups,
+            "item_correct": correct,
+            "item_accuracy": correct / max(1, len(paired)),
+            "group_exact_count": group_exact,
+            "group_exact_accuracy": group_exact / max(1, n_groups),
+            "per_cell": cell_stats,
+        }
+
+    return {
+        "format": "klab-waymark-p1-crossed-polarity-v1",
+        "gate_bits": gate_bits,
+        "threshold": threshold,
+        "temperature": temperature,
+        "p_structural": _summarize_metric("p_structural"),
+        "p_accept": _summarize_metric("p_accept"),
+        "shallow_controls": evaluate_p1_crossed_polarity_shallow_controls(panel),
     }
