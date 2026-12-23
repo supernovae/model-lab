@@ -873,11 +873,22 @@ def score_waymark_candidates(
                     if resolved_bits == 4
                     else float(probs[7])
                 )
+                if resolved_bits == 4:
+                    p_prov = float(sum(probs[i] for i in range(16) if i & 8))
+                    p_suff = float(sum(probs[i] for i in range(16) if i & 4))
+                    p_scope = float(sum(probs[i] for i in range(16) if i & 2))
+                else:
+                    p_prov = float(sum(probs[i] for i in range(8) if i & 4))
+                    p_suff = float(sum(probs[i] for i in range(8) if i & 2))
+                    p_scope = float(sum(probs[i] for i in range(8) if i & 1))
                 entry: dict[str, Any] = {
                     "gate_bits": resolved_bits,
                     "probs": probs,
                     "p_accept": float(probs[accept_idx]),
                     "p_structural": p_structural,
+                    "p_provenance": p_prov,
+                    "p_sufficiency": p_suff,
+                    "p_scope": p_scope,
                     "pred_label": labels[pred_idx],
                 }
                 if resolved_bits == 4:

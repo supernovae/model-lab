@@ -790,3 +790,29 @@ def test_p1_semantic_sufficiency_challenge_panel_and_two_feature_shortcut() -> N
     # On the balanced 2×2 matrix, the 2-feature shortcut scores EXACT 50.0% chance!
     assert shortcut["in_panel_optimal_2x2"]["accuracy"] == pytest.approx(0.50)
     assert shortcut["in_panel_optimal_all"]["accuracy"] < 0.70
+
+    # End-to-end smoke of evaluate_p1_sufficiency_challenge with mock scores
+    from klab.probes import concordance as conc_mod
+
+    monkeypatch_orig = conc_mod.score_waymark_candidates
+    try:
+        conc_mod.score_waymark_candidates = lambda _loaded, prompts, gate_bits=4: [
+            {
+                "gate_bits": gate_bits,
+                "probs": [0.0] * 15 + [1.0],
+                "p_accept": 0.9 if it.sufficient else 0.1,
+                "p_structural": 0.9 if it.sufficient else 0.1,
+                "p_provenance": 1.0,
+                "p_sufficiency": 0.9 if it.sufficient else 0.1,
+                "p_scope": 1.0,
+                "p_op_entailment": 1.0,
+                "pred_label": "P" if it.sufficient else "L",
+            }
+            for it in panel
+        ]
+        res = conc_mod.evaluate_p1_sufficiency_challenge(object(), items=panel)
+        assert res["overall"]["acc_p_structural"] == pytest.approx(1.0)
+        assert res["overall"]["false_accept_rate_structural"] == pytest.approx(0.0)
+        assert res["overall"]["omission_recall_structural"] == pytest.approx(1.0)
+    finally:
+        conc_mod.score_waymark_candidates = monkeypatch_orig
