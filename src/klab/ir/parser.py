@@ -647,16 +647,19 @@ def parse_ir(text: str, fmt: IrFormat | str) -> IrProgram:
 def lint_ir_bytelevel_alignment(program: IrProgram, ssa_text: str) -> tuple[str, ...]:
     """Check serialized SSA text for ByteLevel ``Ġ`` delimiter-gluing regressions.
 
-    Verifies that copied identifiers and verbatim string spans carry a leading
-    space boundary (``fields=[ col ]``, ``missing=[ sym ]``, ``span=" ..."``,
-    ``CALL`` string args ``" ..."``, and ``PROPOSE_WRITE(..., field= col, ...)``).
-    Returns an empty tuple when fully aligned.
+    Verifies that copied identifiers, bracketed argument lists, and verbatim
+    string spans carry a leading space boundary (``fields=[ col ]``,
+    ``missing=[ sym ]``, ``span=" ..."``, ``CALL`` ``args=[ ... ]`` brackets and
+    string args ``" ..."``, and ``PROPOSE_WRITE(..., field= col, ...)``).
+    Uses the strict SSA lexer so quoted string literals cannot mask unaligned
+    fields. Returns an empty tuple when fully aligned.
     """
     warnings: list[str] = []
     lines = [line.strip() for line in ssa_text.strip().splitlines() if line.strip()]
     if len(lines) != len(program.ops):
         return ("LINE_COUNT_MISMATCH",)
     for idx, (op, line) in enumerate(zip(program.ops, lines, strict=True)):
+        toks = _lex(line, allow_hyphen_ident=False)
         match op:
             case Lookup(fields=fields):
                 expected = f"fields=[ {', '.join(fields)} ]"
@@ -671,13 +674,61 @@ def lint_ir_bytelevel_alignment(program: IrProgram, ssa_text: str) -> tuple[str,
                 if expected not in line:
                     warnings.append(f"op[{idx}]:HALT_RESIDUAL_SPAN_UNALIGNED")
             case Call(args=args):
-                for arg_i, arg in enumerate(args):
-                    if isinstance(arg, BoundLiteral) and isinstance(arg.value, str):
-                        expected = format_string(" " + arg.value.strip())
-                        if expected not in line:
-                            warnings.append(f"op[{idx}]:CALL_ARG_{arg_i}_UNALIGNED")
+                lbrack_i = next(
+                    (
+                        i
+                        for i in range(len(toks) - 2)
+                        if toks[i].kind == "IDENT"
+                        and toks[i].text == "args"
+                        and toks[i + 1].kind == "="
+                        and toks[i + 2].kind == "["
+                    ),
+                    None,
+                )
+                rbrack_i = (
+                    next(
+                        (
+                            i
+                            for i in range(lbrack_i + 3, len(toks))
+                            if toks[i].kind == "]"
+                        ),
+                        None,
+                    )
+                    if lbrack_i is not None
+                    else None
+                )
+                if lbrack_i is None or rbrack_i is None:
+                    warnings.append(f"op[{idx}]:CALL_ARGS_BRACKET_UNALIGNED")
+                elif args:
+                    first_tok = toks[lbrack_i + 3]
+                    last_tok = toks[rbrack_i - 1]
+                    lbrack_pos = toks[lbrack_i + 2].pos
+                    rbrack_pos = toks[rbrack_i].pos
+                    has_open_space = " " in line[lbrack_pos + 1 : first_tok.pos]
+                    last_end = last_tok.pos + len(last_tok.text)
+                    has_close_space = " " in line[last_end:rbrack_pos]
+                    if not (has_open_space and has_close_space):
+                        warnings.append(f"op[{idx}]:CALL_ARGS_BRACKET_UNALIGNED")
+                    arg_slice = line[lbrack_pos:rbrack_pos]
+                    for arg_i, arg in enumerate(args):
+                        if isinstance(arg, BoundLiteral) and isinstance(arg.value, str):
+                            expected = format_string(" " + arg.value.strip())
+                            if expected not in arg_slice:
+                                warnings.append(f"op[{idx}]:CALL_ARG_{arg_i}_UNALIGNED")
             case ProposeWrite(field=field):
-                if f"field= {field}," not in line:
+                field_aligned = False
+                for i in range(len(toks) - 2):
+                    if (
+                        toks[i].kind == "IDENT"
+                        and toks[i].text == "field"
+                        and toks[i + 1].kind == "="
+                        and toks[i + 2].kind == "IDENT"
+                        and toks[i + 2].text == field
+                    ):
+                        gap = line[toks[i + 1].pos + 1 : toks[i + 2].pos]
+                        field_aligned = " " in gap
+                        break
+                if not field_aligned:
                     warnings.append(f"op[{idx}]:PROPOSE_WRITE_FIELD_UNALIGNED")
             case _:
                 continue

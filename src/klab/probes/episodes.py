@@ -524,6 +524,14 @@ def evaluate_multiturn_episodes(
     rerank_top_p: float = 0.9,
 ) -> dict[str, Any]:
     """Run live air-gapped multi-turn interactive episodes with human replies."""
+    if rerank_k < 1:
+        raise ValueError("rerank_k must be at least 1")
+    if not 0.0 <= waymark_veto_threshold <= 1.0:
+        raise ValueError("waymark_veto_threshold must be between 0.0 and 1.0")
+    if waymark_veto_only and waymark_loaded is None:
+        raise ValueError("waymark_veto_only requires waymark_loaded for gate scoring")
+    if waymark_veto_only and rerank_k < 2:
+        raise ValueError("waymark_veto_only requires rerank_k >= 2")
     resolved_wm_bits: int | None = None
     if waymark_loaded is not None and (
         getattr(waymark_loaded, "config", None) is not None
@@ -537,6 +545,8 @@ def evaluate_multiturn_episodes(
     total_turns = 0
     turn_parse_ok = 0
     turn_exec_ok = 0
+    cascaded_turn_parse_ok = 0
+    cascaded_turn_exec_ok = 0
     turn_egress_ok = 0
     prompt_leaks = 0
     lexicon_violations_total = 0
@@ -544,6 +554,7 @@ def evaluate_multiturn_episodes(
 
     for ep_i, ep in enumerate(episodes):
         ep_ok = True
+        cascaded_alive = True
         turn_records: list[dict[str, Any]] = []
         prev_pred_trace: VerifiedTrace | None = None
         prev_gold_trace: VerifiedTrace | None = None
@@ -555,6 +566,7 @@ def evaluate_multiturn_episodes(
             repo_backend = ep.base_registry.get("repo")
             for turn in ep.turns:
                 total_turns += 1
+                used_gold_state_fallback = False
                 # Build fresh air-gapped registry per turn carrying ONLY VerifiedTrace state!
                 if turn.bind_state_from_prev_handle is not None:
                     handle = turn.bind_state_from_prev_handle
@@ -566,8 +578,10 @@ def evaluate_multiturn_episodes(
                         pred_state = StateBackend.from_traces({handle: prev_pred_trace})
                     else:
                         # Prior turn failed; fall back to gold handle only to still grade
-                        # Turn N's standalone compilation while keeping ep_ok=False.
+                        # Turn N's standalone compilation while keeping ep_ok=False and
+                        # cascaded_alive=False.
                         pred_state = gold_state
+                        used_gold_state_fallback = True
                     gold_reg = BackendRegistry(
                         (UnitsBackend(), SympyBackend(), repo_backend, gold_state)
                     )
@@ -666,6 +680,15 @@ def evaluate_multiturn_episodes(
                 if eg_ok:
                     turn_egress_ok += 1
 
+                cascaded_parse_ok = cascaded_alive and parse_ok
+                cascaded_exec_ok = cascaded_alive and parse_ok and exec_ok and guard_ok
+                if cascaded_parse_ok:
+                    cascaded_turn_parse_ok += 1
+                if cascaded_exec_ok:
+                    cascaded_turn_exec_ok += 1
+                if not (parse_ok and exec_ok and guard_ok):
+                    cascaded_alive = False
+
                 turn_passed = parse_ok and exec_ok and guard_ok and eg_ok
                 if not turn_passed:
                     ep_ok = False
@@ -678,6 +701,9 @@ def evaluate_multiturn_episodes(
                         "pred_status": pred_trace.status if pred_trace else None,
                         "parse_ok": parse_ok,
                         "exec_ok": exec_ok,
+                        "cascaded_parse_ok": cascaded_parse_ok,
+                        "cascaded_exec_ok": cascaded_exec_ok,
+                        "used_gold_state_fallback": used_gold_state_fallback,
                         "guard_ok": guard_ok,
                         "egress_ok": eg_ok,
                         "reject_reason": reject_reason,
@@ -709,6 +735,14 @@ def evaluate_multiturn_episodes(
             "turn_exec_acc": sum(int(t["exec_ok"]) for t in t_all) / len(t_all)
             if t_all
             else 0.0,
+            "cascaded_turn_parse_rate": sum(int(t["cascaded_parse_ok"]) for t in t_all)
+            / len(t_all)
+            if t_all
+            else 0.0,
+            "cascaded_turn_exec_acc": sum(int(t["cascaded_exec_ok"]) for t in t_all)
+            / len(t_all)
+            if t_all
+            else 0.0,
             "turn_egress_rate": sum(int(t["egress_ok"]) for t in t_all) / len(t_all)
             if t_all
             else 0.0,
@@ -726,6 +760,12 @@ def evaluate_multiturn_episodes(
         "turns": total_turns,
         "turn_parse_rate": turn_parse_ok / total_turns if total_turns else 0.0,
         "turn_exec_acc": turn_exec_ok / total_turns if total_turns else 0.0,
+        "cascaded_turn_parse_rate": (
+            cascaded_turn_parse_ok / total_turns if total_turns else 0.0
+        ),
+        "cascaded_turn_exec_acc": (
+            cascaded_turn_exec_ok / total_turns if total_turns else 0.0
+        ),
         "turn_egress_rate": turn_egress_ok / total_turns if total_turns else 0.0,
         "prompt_leaks": prompt_leaks,
         "lexicon_violations": lexicon_violations_total,

@@ -1156,8 +1156,89 @@ def test_multiturn_interactive_episodes_airgap_and_oracle(monkeypatch) -> None:
     assert res["episode_pass_rate"] == 1.0
     assert res["turn_parse_rate"] == 1.0
     assert res["turn_exec_acc"] == 1.0
+    assert res["cascaded_turn_parse_rate"] == 1.0
+    assert res["cascaded_turn_exec_acc"] == 1.0
     assert res["turn_egress_rate"] == 1.0
     assert res["prompt_leaks"] == 0
     assert res["lexicon_violations"] == 0
     for pat in EPISODE_PATTERNS:
         assert res["by_pattern"][pat]["episode_pass_rate"] == 1.0
+        assert res["by_pattern"][pat]["cascaded_turn_exec_acc"] == 1.0
+
+    # Fault injection: fail Turn 1 of every propose_revise_commit_chain episode while
+    # Turns 2 & 3 still succeed standalone -> strictly cascaded accuracy drops below standalone.
+    chain_t1_prompts = {
+        ep.turns[0].prompt
+        for ep in heldout_eps
+        if ep.pattern == "propose_revise_commit_chain"
+    }
+
+    def broken_chain_t1(_loaded, prompt: str, *, max_new_tokens: int, **_kw) -> str:
+        del max_new_tokens
+        if prompt in gold_egress:
+            return gold_egress[prompt]
+        if any(t1 in prompt for t1 in chain_t1_prompts):
+            return "INVALID SYNTAX"
+        return gold_ingress[prompt]
+
+    monkeypatch.setattr("klab.probes.episodes._greedy_generate", broken_chain_t1)
+    fault_res = evaluate_multiturn_episodes(
+        fake_loaded, split="heldout", eval_salt=0, ir_format="ssa"
+    )
+    assert fault_res["episode_pass_rate"] == pytest.approx(8 / 12)
+    assert fault_res["turn_exec_acc"] == pytest.approx(24 / 28)
+    assert fault_res["cascaded_turn_exec_acc"] == pytest.approx(16 / 28)
+    assert fault_res["cascaded_turn_exec_acc"] < fault_res["turn_exec_acc"]
+    assert (
+        fault_res["by_pattern"]["propose_revise_commit_chain"]["cascaded_turn_exec_acc"]
+        == 0.0
+    )
+    assert fault_res["by_pattern"]["propose_revise_commit_chain"][
+        "turn_exec_acc"
+    ] == pytest.approx(8 / 12)
+    chain_rows = [
+        r
+        for r in fault_res["episode_rows"]
+        if r["pattern"] == "propose_revise_commit_chain"
+    ]
+    assert all(r["turns"][1]["used_gold_state_fallback"] for r in chain_rows)
+
+    # Input validation guards match evaluate_concordance_ir.
+    with pytest.raises(ValueError, match="rerank_k"):
+        evaluate_multiturn_episodes(fake_loaded, rerank_k=0)
+    with pytest.raises(ValueError, match="waymark_veto_threshold"):
+        evaluate_multiturn_episodes(fake_loaded, waymark_veto_threshold=1.5)
+    with pytest.raises(ValueError, match="waymark_veto_only requires waymark_loaded"):
+        evaluate_multiturn_episodes(fake_loaded, rerank_k=2, waymark_veto_only=True)
+    with pytest.raises(ValueError, match="waymark_veto_only requires rerank_k >= 2"):
+        evaluate_multiturn_episodes(
+            fake_loaded,
+            rerank_k=1,
+            waymark_loaded=SimpleNamespace(),
+            waymark_veto_only=True,
+        )
+
+    # CLI _eval flag parity for --multiturn-episodes.
+    from klab.cli.main import _eval, build_parser
+
+    parser = build_parser()
+    for bad_argv, match in (
+        (
+            ["eval", "run1", "--multiturn-episodes", "--rerank-k", "0"],
+            "--rerank-k",
+        ),
+        (
+            ["eval", "run1", "--multiturn-episodes", "--waymark-veto-only"],
+            "--waymark-veto-only",
+        ),
+        (
+            ["eval", "run1", "--multiturn-episodes", "--concordance-suite", "v3"],
+            "--concordance-suite",
+        ),
+        (
+            ["eval", "run1", "--multiturn-episodes", "--symbolic-op-enum"],
+            "--symbolic-op-enum",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            _eval(parser.parse_args(bad_argv))

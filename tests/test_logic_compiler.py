@@ -555,6 +555,10 @@ def test_v3_step_fabric_corpus_parity_disjointness_and_waymark_4bit(
     assert "backend state(GET)" in train_text
     assert "PROPOSE_WRITE(" in train_text
     assert "status=PLAN_READY" in train_text
+    # Even small 192-skeleton smoke corpora include train-only interactive follow-ups.
+    assert "units_residual_drop:" in str(manifest["branch_counts"])
+    assert "clarify_bind_followup" in manifest["branch_counts"]
+    assert "propose_write_revise_state" in manifest["branch_counts"]
 
     # Unseen val/final SQLite tables, repo paths, and state handles must never leak into train.
     for dom in (*v2_unseen_domains("validation"), *v2_unseen_domains("final")):

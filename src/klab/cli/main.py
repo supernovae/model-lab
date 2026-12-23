@@ -1232,6 +1232,19 @@ def _eval(args: argparse.Namespace) -> None:
         raise ValueError("--engram-off requires --answers and a named --checkpoint")
     if args.memory_ablation != "full" and not args.concordance_ir:
         raise ValueError("--memory-ablation requires --concordance-ir")
+    if args.concordance_suite is not None and not args.concordance_ir:
+        raise ValueError("--concordance-suite requires --concordance-ir")
+    if args.symbolic_op_enum and not args.concordance_ir:
+        raise ValueError("--symbolic-op-enum requires --concordance-ir")
+    if args.concordance_ir or args.multiturn_episodes:
+        if args.rerank_k < 1:
+            raise ValueError("--rerank-k must be at least 1")
+        if not 0.0 <= args.waymark_veto_threshold <= 1.0:
+            raise ValueError("--waymark-veto-threshold must be between 0.0 and 1.0")
+        if args.waymark_veto_only and args.waymark_rerank is None:
+            raise ValueError("--waymark-veto-only requires --waymark-rerank")
+        if args.waymark_veto_only and args.rerank_k < 2:
+            raise ValueError("--waymark-veto-only requires --rerank-k >= 2")
     if args.decision_calibration is not None and args.decisions is None:
         raise ValueError("--decision-calibration requires --decisions")
     if args.gradient_against is not None and args.panel is None:
@@ -1327,7 +1340,7 @@ def _eval(args: argparse.Namespace) -> None:
             split=args.concordance_split,
             eval_salt=args.concordance_salt,
             ir_format=args.ir_format,
-            suite_version=args.concordance_suite,
+            suite_version=args.concordance_suite or "v1",
             rerank_k=args.rerank_k,
             waymark_loaded=waymark_loaded,
             waymark_gate_bits=(
@@ -3862,8 +3875,8 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     evaluation.add_argument(
         "--concordance-suite",
         choices=("v1", "v2", "v3"),
-        default="v1",
-        help="Concordance IR probe suite version: v1 (16 items/salt, 4 regimes), v2 (24 items/salt, 6 capability slices), or v3 (24 items/salt, 6 multi-backend Step-Function Fabric slices incl. units, sympy, repo, state, and PROPOSE_WRITE)",
+        default=None,
+        help="Concordance IR probe suite version (requires --concordance-ir; default v1): v1 (16 items/salt, 4 regimes), v2 (24 items/salt, 6 capability slices), or v3 (24 items/salt, 6 multi-backend Step-Function Fabric slices incl. units, sympy, repo, state, and PROPOSE_WRITE)",
     )
     evaluation.add_argument(
         "--memory-ablation",

@@ -622,7 +622,8 @@ def build_v3_regime(
     if regime == "fabric_units_sqlite":
         (key,) = sample_split_keys(domain, split, rng, k=1)
         src_u, dst_u = domain_unit_pair(domain, rng)
-        if split == "train" and branch_idx % 8 == 6:
+        followup_roll = rng.randrange(8) if split == "train" else -1
+        if split == "train" and followup_roll == 6:
             # Interactive multi-turn follow-up: residual-drop -> execute units conversion.
             for _ in range(8):
                 fam, span = sample_train_residual_span(rng)
@@ -655,7 +656,7 @@ def build_v3_regime(
                 )
             )
             return prompt, prog, f"units_residual_drop:{src_u}_{dst_u}", (key,)
-        if split == "train" and branch_idx % 8 == 7:
+        if split == "train" and followup_roll == 7:
             # Interactive multi-turn follow-up: clarify-bind -> LOOKUP + CALC(ADD, r0.col_a, val) -> EMIT.
             from klab.corpus.logic_compiler import sample_train_missing_symbol
 
@@ -896,7 +897,7 @@ def build_v3_regime(
 
     if regime == "fabric_propose_write":
         (key,) = sample_split_keys(domain, split, rng, k=1)
-        if split == "train" and branch_idx % 4 == 3:
+        if split == "train" and rng.randrange(4) == 3:
             # Interactive multi-turn follow-up: revise prior PLAN_READY handle by scaling factor.
             factor = rng.choice((0.75, 0.8, 0.85, 0.9, 1.1, 1.15, 1.25))
             tpl = rng.choice(_TRAIN_PROPOSE_REVISE_TPLS)

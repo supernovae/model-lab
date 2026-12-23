@@ -538,6 +538,36 @@ def test_call_and_propose_write_roundtrip_provenance_and_step_fabric() -> None:
         assert "op[2]:PROPOSE_WRITE_FIELD_UNALIGNED" in lint_ir_bytelevel_alignment(
             write_prog, compact_write
         )
+        # A quoted key_val containing "field= limit_c," must NOT mask a compact field=limit_c.
+        tricky_write_ssa = 'PROPOSE_WRITE(table=thermal_nodes, key_col=node_id, key_val="field= limit_c,", field=limit_c, value=50)'
+        tricky_write_prog = parse_ir(tricky_write_ssa, IrFormat.SSA)
+        assert "op[0]:PROPOSE_WRITE_FIELD_UNALIGNED" in lint_ir_bytelevel_alignment(
+            tricky_write_prog, tricky_write_ssa
+        )
+        # Compact CALL args brackets (args=[r0 or missing space before ]) must be flagged.
+        compact_call_open = (
+            'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[ temp_c ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[r0.temp_c, " C", " K" ])\n'
+            "EMIT(r1)"
+        )
+        compact_call_close = (
+            'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[ temp_c ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ r0.temp_c, " C", " K"])\n'
+            "EMIT(r1)"
+        )
+        call_prog = parse_ir(compact_call_open, IrFormat.SSA)
+        assert "op[1]:CALL_ARGS_BRACKET_UNALIGNED" in lint_ir_bytelevel_alignment(
+            call_prog, compact_call_open
+        )
+        assert "op[1]:CALL_ARGS_BRACKET_UNALIGNED" in lint_ir_bytelevel_alignment(
+            call_prog, compact_call_close
+        )
+        assert (
+            lint_ir_bytelevel_alignment(
+                call_prog, serialize_ir(call_prog, IrFormat.SSA)
+            )
+            == ()
+        )
         assert (
             parse_ir(serialize_ir(write_prog, IrFormat.SEXPR), IrFormat.SEXPR)
             == write_prog
