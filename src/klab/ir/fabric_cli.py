@@ -94,16 +94,22 @@ class WaymarkCalibration:
             raise ValueError(
                 "WaymarkCalibration requires a non-empty checkpoint_identity"
             )
+        if isinstance(self.temperature, bool):
+            raise TypeError("WaymarkCalibration temperature cannot be bool")
         if not math.isfinite(self.temperature) or self.temperature <= 0.0:
             raise ValueError(
                 f"WaymarkCalibration temperature must be finite and > 0, got {self.temperature!r}"
             )
+        if isinstance(self.veto_threshold, bool):
+            raise TypeError("WaymarkCalibration veto_threshold cannot be bool")
         if not math.isfinite(self.veto_threshold) or not (
             0.0 <= self.veto_threshold <= 1.0
         ):
             raise ValueError(
                 f"WaymarkCalibration veto_threshold must be in [0.0, 1.0], got {self.veto_threshold!r}"
             )
+        if isinstance(self.gate_bits, bool):
+            raise TypeError("WaymarkCalibration gate_bits cannot be bool")
         if self.gate_bits not in (3, 4):
             raise ValueError(
                 f"WaymarkCalibration gate_bits must be 3 or 4, got {self.gate_bits!r}"
@@ -145,11 +151,20 @@ class WaymarkCalibration:
             raise ValueError(
                 "WaymarkCalibration checkpoint_identity disagrees with checkpoint_sha256"
             )
+        raw_temp = raw["temperature"]
+        raw_thresh = raw["veto_threshold"]
+        raw_bits = raw.get("gate_bits", 4)
+        if isinstance(raw_temp, bool):
+            raise TypeError("WaymarkCalibration temperature cannot be bool")
+        if isinstance(raw_thresh, bool):
+            raise TypeError("WaymarkCalibration veto_threshold cannot be bool")
+        if isinstance(raw_bits, bool):
+            raise TypeError("WaymarkCalibration gate_bits cannot be bool")
         return cls(
             checkpoint_identity=str(ident),
-            temperature=float(raw["temperature"]),
-            veto_threshold=float(raw["veto_threshold"]),
-            gate_bits=int(raw.get("gate_bits", 4)),
+            temperature=float(raw_temp),
+            veto_threshold=float(raw_thresh),
+            gate_bits=int(raw_bits),
             selection_policy=str(raw.get("selection_policy", "veto_then_joint")),  # type: ignore[arg-type]
             run_id=str(raw["run_id"]) if raw.get("run_id") is not None else None,
             checkpoint_relative_path=(
@@ -1001,7 +1016,7 @@ def run_fabric_step(
             if detect_ambiguity and len(surviving_asts) >= 2:
                 ambiguity_report = analyze_ssa_ambiguity(surviving_asts, runner=runner)
                 if ambiguity_report.is_ambiguous:
-                    return {
+                    amb_out: dict[str, Any] = {
                         "format": "klab-fabric-result-v1",
                         "mode": mode,
                         "status": "AMBIGUOUS",
@@ -1014,6 +1029,9 @@ def run_fabric_step(
                         "ambiguity": ambiguity_report.to_dict(),
                         "output": ambiguity_report.clarification_prompt or "",
                     }
+                    if active_cal is not None:
+                        amb_out["waymark_calibration"] = active_cal.to_dict()
+                    return amb_out
             ast = parse_ir(emitted_ir, IrFormat.SSA)
             verify_static_provenance(prompt, schema_header, ast)
 

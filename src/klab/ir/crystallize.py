@@ -560,11 +560,13 @@ class MacroStore:
                 deps=deps,
                 description=macro.description,
                 created_from_trace_hash=macro.created_from_trace_hash,
+                include_exact_digest=(macro.ast_exact_digest is not None),
             )
             if (
                 macro.effect != recomputed.effect
                 or macro.ast_shape_hash != recomputed.ast_shape_hash
                 or macro.dependency_digests != recomputed.dependency_digests
+                or macro.ast_exact_digest != recomputed.ast_exact_digest
                 or macro.macro_id != recomputed.macro_id
                 or macro.required_tables != recomputed.required_tables
                 or macro.required_backends != recomputed.required_backends
@@ -609,6 +611,7 @@ class MacroStore:
         deps: tuple[str, ...],
         description: str,
         created_from_trace_hash: str | None,
+        include_exact_digest: bool = True,
     ) -> CrystallizedMacro:
         sym_bindings: dict[str, Slot] = {
             p.name: UnboundVar(p.name, "param") for p in params
@@ -631,7 +634,17 @@ class MacroStore:
         )
         backends = sorted({op.backend for op in flat_prog.ops if isinstance(op, Call)})
         shape_hash = _compute_ast_shape_hash(flat_prog)
-        ast_exact_digest = _compute_exact_ast_digest(ast)
+        ast_exact_digest: str | None = None
+        if include_exact_digest:
+            ast_exact_digest = _compute_exact_ast_digest(ast)
+            roundtrip_digest = _compute_exact_ast_digest(
+                parse_ir(canonical_ssa, IrFormat.SSA)
+            )
+            if roundtrip_digest != ast_exact_digest:
+                raise ValueError(
+                    f"macro {name!r} contains literals that do not round-trip losslessly "
+                    "through serialized SSA"
+                )
         dep_digests = tuple((d, self._macros[d].macro_id) for d in sorted(deps))
         macro_id = _compute_macro_id(
             name=name,

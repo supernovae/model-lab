@@ -25,7 +25,7 @@ from klab.ir.ast import (
     Slot,
     SyntaxReject,
     UnboundVar,
-    format_number,
+    format_ir_number,
     format_string,
 )
 
@@ -35,7 +35,7 @@ from klab.ir.ast import (
 def _serialize_slot_ssa(slot: Slot) -> str:
     match slot:
         case BoundLiteral(value=val):
-            return format_string(val) if isinstance(val, str) else format_number(val)
+            return format_string(val) if isinstance(val, str) else format_ir_number(val)
         case ColumnRef(table=table, column=column):
             return f"col({table}.{column})"
         case RegRef():
@@ -107,7 +107,7 @@ def _serialize_op_ssa(op: Op) -> str:
 def _serialize_slot_sexpr(slot: Slot) -> str:
     match slot:
         case BoundLiteral(value=val):
-            return format_string(val) if isinstance(val, str) else format_number(val)
+            return format_string(val) if isinstance(val, str) else format_ir_number(val)
         case ColumnRef(table=table, column=column):
             return f"(col {table} {column})"
         case RegRef():

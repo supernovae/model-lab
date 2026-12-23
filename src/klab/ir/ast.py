@@ -6,6 +6,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import Enum
 from typing import Literal
 
@@ -92,6 +93,43 @@ def format_number(value: float) -> str:
     if rendered == "-0.0":
         return "0.0"
     return rendered
+
+
+def format_ir_number(value: float) -> str:
+    """Lossless decimal numeric serialization for IR syntax (Python/Rust parity).
+
+    Uses crisp ``.6f`` rendering whenever it round-trips bit-identically in
+    IEEE-754 float64, and falls back to exact fixed-decimal expansion otherwise
+    so high-precision literals like ``1.0000001`` or ``1e-7`` round-trip through
+    ``parse_ir`` without truncation.
+    """
+    if isinstance(value, bool):
+        raise SyntaxReject("boolean literals are not numeric values")
+    if isinstance(value, int):
+        return str(value)
+    if not math.isfinite(value):
+        raise SyntaxReject(f"non-finite numeric literal: {value!r}")
+    if value == 0.0:
+        return "0.0"
+    rendered = f"{value:.6f}".rstrip("0")
+    if rendered.endswith("."):
+        rendered += "0"
+    if rendered == "-0.0":
+        rendered = "0.0"
+    if float(rendered) == value:
+        return rendered
+    exact = format(Decimal(repr(value)), "f")
+    if "." in exact:
+        exact = exact.rstrip("0")
+        if exact.endswith("."):
+            exact += "0"
+    else:
+        exact += ".0"
+    if float(exact) != value:
+        raise SyntaxReject(
+            f"float literal {value!r} cannot be represented losslessly in IR decimal syntax"
+        )
+    return exact
 
 
 def canonical_scalar_key(

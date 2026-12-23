@@ -225,9 +225,16 @@ pub fn format_float(v: f64) -> Result<String, SyntaxReject> {
         s.push('0');
     }
     if s == "-0.0" {
-        return Ok("0.0".to_string());
+        s = "0.0".to_string();
     }
-    Ok(s)
+    if s.parse::<f64>().ok() == Some(v) {
+        return Ok(s);
+    }
+    let mut exact = v.to_string();
+    if !exact.contains('.') {
+        exact.push_str(".0");
+    }
+    Ok(exact)
 }
 
 pub fn escape_string(s: &str) -> String {

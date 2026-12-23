@@ -1733,10 +1733,47 @@ def test_exact_numeric_identity_decoupled_from_presentation(tmp_path: Path) -> N
     )
     assert rh1 != rh2
 
-    store = MacroStore(tmp_path / "exact_macros.json")
+    store_path = tmp_path / "exact_macros.json"
+    store = MacroStore(store_path)
     m1, _ = store.register("tiny_one", "r0 = CALC(ADD, 1, 1.0000001)\nEMIT(r0)")
     m2, _ = store.register("tiny_two", "r0 = CALC(ADD, 1, 1.0000002)\nEMIT(r0)")
     assert m1.macro_id != m2.macro_id
+    assert "1.0000001" in m1.template_ssa
+    assert "1.0000002" in m2.template_ssa
+
+    # B1a regression: reload persisted MacroStore & instantiate high-precision float losslessly
+    reloaded_store = MacroStore(store_path)
+    m1_reloaded = reloaded_store.get("tiny_one")
+    assert m1_reloaded.macro_id == m1.macro_id
+    inst_ast = reloaded_store.instantiate("tiny_one", {})
+    assert inst_ast.ops[0].rhs.value == pytest.approx(1.0000001, rel=0.0, abs=0.0)  # type: ignore[union-attr]
+
+    # B1b regression: pre-PR #925 legacy MacroStore JSON (without ast_exact_digest) loads cleanly
+    from klab.ir.crystallize import _compute_macro_id
+
+    legacy_path = tmp_path / "legacy_macros.json"
+    legacy_ssa = "r0 = CALC(ADD, 1, 2)\nEMIT(r0)"
+    legacy_tmp = MacroStore(tmp_path / "legacy_helper.json")
+    legacy_meta, _ = legacy_tmp.register("legacy_add", legacy_ssa)
+    legacy_id = _compute_macro_id(
+        name="legacy_add",
+        template_ssa=legacy_meta.template_ssa,
+        params=legacy_meta.params,
+        dependencies=legacy_meta.dependencies,
+        effect=legacy_meta.effect,
+        dependency_digests=legacy_meta.dependency_digests,
+        ast_exact_digest=None,
+    )
+    legacy_entry = legacy_meta.to_dict()
+    legacy_entry.pop("ast_exact_digest", None)
+    legacy_entry["macro_id"] = legacy_id
+    legacy_path.write_text(
+        json.dumps({"format": "klab-macro-store-v1", "macros": [legacy_entry]}),
+        encoding="utf-8",
+    )
+    legacy_reloaded = MacroStore(legacy_path)
+    assert legacy_reloaded.get("legacy_add").macro_id == legacy_id
+    assert legacy_reloaded.get("legacy_add").ast_exact_digest is None
 
 
 def test_waymark_calibration_sidecar_production_wiring(
@@ -1879,3 +1916,39 @@ def test_waymark_calibration_sidecar_production_wiring(
             waymark_loaded=fake_wm_updated,
             rerank_k=2,
         )
+
+    # 5. Non-blocking PR #925 fixes: bool rejected for temperature/veto_threshold/gate_bits
+    with pytest.raises(TypeError, match="cannot be bool"):
+        WaymarkCalibration(ckpt_sha, True, 0.5)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="cannot be bool"):
+        WaymarkCalibration(ckpt_sha, 1.0, False)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="cannot be bool"):
+        WaymarkCalibration.from_dict(
+            {
+                "checkpoint_identity": ckpt_sha,
+                "temperature": True,
+                "veto_threshold": 0.5,
+            }
+        )
+    with pytest.raises(TypeError, match="cannot be bool"):
+        WaymarkCalibration.from_dict(
+            {
+                "checkpoint_identity": ckpt_sha,
+                "temperature": 1.0,
+                "veto_threshold": False,
+            }
+        )
+
+    # 6. AMBIGUOUS early return preserves waymark_calibration provenance
+    res_amb = run_fabric_step(
+        mode="run",
+        prompt="convert 10 degC to degK or degF",
+        loaded=fake_gen,
+        waymark_loaded=fake_wm,
+        waymark_calibration=cal_path,
+        rerank_k=2,
+        detect_ambiguity=True,
+    )
+    assert res_amb["status"] == "AMBIGUOUS"
+    assert res_amb["waymark_calibration"]["checkpoint_identity"] == ckpt_sha
+    assert res_amb["waymark_calibration"]["temperature"] == pytest.approx(4.46)
