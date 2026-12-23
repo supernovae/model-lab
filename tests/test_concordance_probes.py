@@ -1072,3 +1072,92 @@ def test_concordance_v3_step_fabric_slices_and_counterfactual_reseed(
         assert sdata["n"] == 4
         assert sdata["counterfactual_exec_acc"] == 1.0
         assert sdata["zero_identity_pass_rate"] == 1.0
+
+
+def test_multiturn_interactive_episodes_airgap_and_oracle(monkeypatch) -> None:
+    from klab.ir import (
+        BackendRegistry,
+        IrFormat,
+        SqliteMicroWorld,
+        StateBackend,
+        StepFabricRunner,
+        SympyBackend,
+        UnitsBackend,
+        format_egress_input,
+        render_canonical_egress,
+        serialize_ir,
+    )
+    from klab.probes.episodes import (
+        EPISODE_PATTERNS,
+        build_multiturn_episodes,
+        evaluate_multiturn_episodes,
+    )
+
+    dev_eps = build_multiturn_episodes("dev", eval_salt=0)
+    heldout_eps = build_multiturn_episodes("heldout", eval_salt=0)
+    final_eps = build_multiturn_episodes("final", eval_salt=0)
+    for eps in (dev_eps, heldout_eps, final_eps):
+        assert len(eps) == 12
+        assert {ep.pattern for ep in eps} == set(EPISODE_PATTERNS)
+        for ep in eps:
+            assert ep.turn1_sentinel in ep.turns[0].prompt
+            for later in ep.turns[1:]:
+                assert ep.turn1_sentinel not in later.prompt
+
+    gold_ingress: dict[str, str] = {}
+    gold_egress: dict[str, str] = {}
+    for ep in heldout_eps:
+        prev_trace = None
+        with SqliteMicroWorld(ep.schema, ep.world_seed) as world:
+            repo_backend = ep.base_registry.get("repo")
+            for turn in ep.turns:
+                if turn.bind_state_from_prev_handle is not None:
+                    reg = BackendRegistry(
+                        (
+                            UnitsBackend(),
+                            SympyBackend(),
+                            repo_backend,
+                            StateBackend.from_traces(
+                                {turn.bind_state_from_prev_handle: prev_trace}
+                            ),
+                        )
+                    )
+                else:
+                    reg = ep.base_registry
+                runner = StepFabricRunner(world=world, registry=reg)
+                hdr = runner.schema_header()
+                gold_ingress[
+                    f"<|schema|>\n{hdr}\n<|ingress|>\n{turn.prompt}\n<|ir|>\n"
+                ] = serialize_ir(turn.gold_program, IrFormat.SSA)
+                tr = runner.execute(turn.gold_program)
+                gold_egress[format_egress_input(tr)] = render_canonical_egress(tr)
+                if turn.requires_approval_apply and tr.status == "PLAN_READY":
+                    runner.apply_plan(tr, approved=True)
+                prev_trace = tr
+
+    def perfect_oracle(_loaded, prompt: str, *, max_new_tokens: int, **_kw) -> str:
+        del max_new_tokens
+        if prompt in gold_ingress:
+            return gold_ingress[prompt]
+        return gold_egress[prompt]
+
+    monkeypatch.setattr("klab.probes.episodes._greedy_generate", perfect_oracle)
+    fake_loaded = SimpleNamespace(
+        config=SimpleNamespace(
+            name="darkmatter-rung5b-40m-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+        )
+    )
+    res = evaluate_multiturn_episodes(
+        fake_loaded, split="heldout", eval_salt=0, ir_format="ssa"
+    )
+    assert res["episodes"] == 12
+    assert res["turns"] == 28
+    assert res["episode_pass_rate"] == 1.0
+    assert res["turn_parse_rate"] == 1.0
+    assert res["turn_exec_acc"] == 1.0
+    assert res["turn_egress_rate"] == 1.0
+    assert res["prompt_leaks"] == 0
+    assert res["lexicon_violations"] == 0
+    for pat in EPISODE_PATTERNS:
+        assert res["by_pattern"][pat]["episode_pass_rate"] == 1.0

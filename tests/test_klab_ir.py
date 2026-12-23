@@ -521,14 +521,23 @@ def test_call_and_propose_write_roundtrip_provenance_and_step_fabric() -> None:
         assert exc_pk.value.code == "IMMUTABLE_KEY_COLUMN"
 
         # 4. Gated PROPOSE_WRITE: dry-run produces PLAN_READY without mutating DB!
+        from klab.ir import lint_ir_bytelevel_alignment
+
         before_row = world.fetch_row("thermal_nodes", "N04")
         write_ssa = (
             'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[ limit_c ])\n'
             "r1 = CALC(ADD, r0.limit_c, 10)\n"
-            'PROPOSE_WRITE(table=thermal_nodes, key_col=node_id, key_val="N04", field=limit_c, value=r1)'
+            'PROPOSE_WRITE(table=thermal_nodes, key_col=node_id, key_val="N04", field= limit_c, value=r1)'
         )
         write_prog = parse_ir(write_ssa, IrFormat.SSA)
         assert serialize_ir(write_prog, IrFormat.SSA) == write_ssa
+        assert lint_ir_bytelevel_alignment(write_prog, write_ssa) == ()
+        # Compact field=limit_c remains backward-compatible on parse and is flagged by the alignment linter.
+        compact_write = write_ssa.replace("field= limit_c", "field=limit_c")
+        assert parse_ir(compact_write, IrFormat.SSA) == write_prog
+        assert "op[2]:PROPOSE_WRITE_FIELD_UNALIGNED" in lint_ir_bytelevel_alignment(
+            write_prog, compact_write
+        )
         assert (
             parse_ir(serialize_ir(write_prog, IrFormat.SEXPR), IrFormat.SEXPR)
             == write_prog

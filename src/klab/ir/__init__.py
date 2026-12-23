@@ -51,6 +51,7 @@ from klab.ir.egress import (
     render_canonical_egress,
     require_zero_identity,
 )
+from klab.ir.parser import lint_ir_bytelevel_alignment
 from klab.ir.parser import parse_ir as _py_parse_ir
 from klab.ir.parser import serialize_ir as _py_serialize_ir
 from klab.ir.provenance import (
@@ -144,6 +145,7 @@ __all__ = [
     "format_egress_input",
     "format_number",
     "format_string",
+    "lint_ir_bytelevel_alignment",
     "native_backend_available",
     "parse_ir",
     "parse_schema_capabilities",

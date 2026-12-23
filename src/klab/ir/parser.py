@@ -88,7 +88,7 @@ def _serialize_op_ssa(op: Op) -> str:
         ):
             return (
                 f"PROPOSE_WRITE(table={table}, key_col={key_col}, "
-                f"key_val={_serialize_slot_ssa(key_val)}, field={field}, "
+                f"key_val={_serialize_slot_ssa(key_val)}, field= {field}, "
                 f"value={_serialize_slot_ssa(value)})"
             )
         case HaltClarify(missing=missing, candidate_ops=candidate_ops):
@@ -642,3 +642,43 @@ def parse_ir(text: str, fmt: IrFormat | str) -> IrProgram:
     if resolved is IrFormat.SSA:
         return _parse_ssa(text)
     return _parse_sexpr(text)
+
+
+def lint_ir_bytelevel_alignment(program: IrProgram, ssa_text: str) -> tuple[str, ...]:
+    """Check serialized SSA text for ByteLevel ``Ġ`` delimiter-gluing regressions.
+
+    Verifies that copied identifiers and verbatim string spans carry a leading
+    space boundary (``fields=[ col ]``, ``missing=[ sym ]``, ``span=" ..."``,
+    ``CALL`` string args ``" ..."``, and ``PROPOSE_WRITE(..., field= col, ...)``).
+    Returns an empty tuple when fully aligned.
+    """
+    warnings: list[str] = []
+    lines = [line.strip() for line in ssa_text.strip().splitlines() if line.strip()]
+    if len(lines) != len(program.ops):
+        return ("LINE_COUNT_MISMATCH",)
+    for idx, (op, line) in enumerate(zip(program.ops, lines, strict=True)):
+        match op:
+            case Lookup(fields=fields):
+                expected = f"fields=[ {', '.join(fields)} ]"
+                if expected not in line:
+                    warnings.append(f"op[{idx}]:LOOKUP_FIELDS_UNALIGNED")
+            case HaltClarify(missing=missing):
+                expected = f"missing=[ {', '.join(missing)} ]"
+                if expected not in line:
+                    warnings.append(f"op[{idx}]:HALT_CLARIFY_MISSING_UNALIGNED")
+            case HaltResidual(span=span):
+                expected = f"span={format_string(' ' + span.strip())}"
+                if expected not in line:
+                    warnings.append(f"op[{idx}]:HALT_RESIDUAL_SPAN_UNALIGNED")
+            case Call(args=args):
+                for arg_i, arg in enumerate(args):
+                    if isinstance(arg, BoundLiteral) and isinstance(arg.value, str):
+                        expected = format_string(" " + arg.value.strip())
+                        if expected not in line:
+                            warnings.append(f"op[{idx}]:CALL_ARG_{arg_i}_UNALIGNED")
+            case ProposeWrite(field=field):
+                if f"field= {field}," not in line:
+                    warnings.append(f"op[{idx}]:PROPOSE_WRITE_FIELD_UNALIGNED")
+            case _:
+                continue
+    return tuple(warnings)

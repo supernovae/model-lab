@@ -1345,6 +1345,56 @@ def _eval(args: argparse.Namespace) -> None:
         path = write_inference_result(loaded.run, "concordance_ir", result)
         print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
         return
+    if args.multiturn_episodes:
+        from klab.probes.episodes import evaluate_multiturn_episodes
+
+        loaded = load_run(
+            args.run_id,
+            Path(args.runs_dir),
+            args.checkpoint,
+            args.backend,
+            authorization=args.runtime_authorization,
+            quantized=args.quantized,
+            hash_training_state=False,
+            hash_run_data=False,
+        )
+        waymark_loaded = None
+        if args.waymark_rerank is not None:
+            wm_runs_dir = (
+                Path(args.waymark_runs_dir)
+                if args.waymark_runs_dir is not None
+                else Path(args.runs_dir)
+            )
+            waymark_loaded = load_run(
+                args.waymark_rerank,
+                wm_runs_dir,
+                args.waymark_checkpoint,
+                args.backend,
+                authorization=args.runtime_authorization,
+                quantized=None,
+                hash_training_state=False,
+                hash_run_data=False,
+            )
+        result = evaluate_multiturn_episodes(
+            loaded,
+            split=args.concordance_split,
+            eval_salt=args.concordance_salt,
+            ir_format=args.ir_format,
+            rerank_k=args.rerank_k,
+            waymark_loaded=waymark_loaded,
+            waymark_gate_bits=(
+                None
+                if args.waymark_gate_bits == "auto"
+                else int(args.waymark_gate_bits)
+            ),
+            waymark_veto_only=args.waymark_veto_only,
+            waymark_veto_threshold=args.waymark_veto_threshold,
+            rerank_temperature=args.rerank_temperature,
+            rerank_top_p=args.rerank_top_p,
+        )
+        path = write_inference_result(loaded.run, "multiturn_episodes", result)
+        print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
+        return
     if args.waymark_gate is not None:
         from klab.probes.concordance import evaluate_waymark_gate
 
@@ -3722,6 +3772,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         "--concordance-ir",
         action="store_true",
         help="Run the counterfactual zero-identity symbolic IR concordance probe suite",
+    )
+    evaluation_kind.add_argument(
+        "--multiturn-episodes",
+        action="store_true",
+        help="Run live air-gapped multi-turn interactive episodes (clarify->bind, propose->revise->commit->chain, residual->drop)",
     )
     evaluation_kind.add_argument(
         "--waymark-gate",

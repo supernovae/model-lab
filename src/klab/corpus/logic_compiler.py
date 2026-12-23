@@ -65,6 +65,7 @@ from klab.ir import (
     check_zero_identity_lexicon,
     format_egress_input,
     format_number,
+    lint_ir_bytelevel_alignment,
     parse_ir,
     render_canonical_egress,
     serialize_ir,
@@ -84,6 +85,9 @@ RegimeName = Literal[
     "fabric_repo_sqlite",
     "fabric_propose_write",
     "fabric_multiturn_state",
+    "fabric_halt_clarify",
+    "fabric_halt_residual",
+    "fabric_out_of_scope",
     "fabric_unseen_and_halt",
 ]
 
@@ -109,7 +113,9 @@ REGIMES_V3: tuple[RegimeName, ...] = (
     "fabric_repo_sqlite",
     "fabric_propose_write",
     "fabric_multiturn_state",
-    "fabric_unseen_and_halt",
+    "fabric_halt_clarify",
+    "fabric_halt_residual",
+    "fabric_out_of_scope",
 )
 
 # Closed canonical OUT_OF_SCOPE taxonomy shared across transducer and Waymark gate.
@@ -1947,6 +1953,11 @@ def _compile_one_skeleton(
         parsed_sexpr = parse_ir(sexpr_text, IrFormat.SEXPR)
         if parsed_ssa != prog or parsed_sexpr != prog:
             raise RuntimeError(f"IR round-trip mismatch on skeleton {skeleton_idx}")
+        align_warnings = lint_ir_bytelevel_alignment(parsed_ssa, ssa_text)
+        if align_warnings:
+            raise RuntimeError(
+                f"ByteLevel alignment lint failed on skeleton {skeleton_idx}: {align_warnings}"
+            )
         with SqliteMicroWorld(world_schema, world_seed) as world:
             runner = StepFabricRunner(world=world, registry=registry)
             schema_header = runner.schema_header()
@@ -2010,6 +2021,11 @@ def _compile_one_skeleton(
     parsed_sexpr = parse_ir(sexpr_text, IrFormat.SEXPR)
     if parsed_ssa != prog or parsed_sexpr != prog:
         raise RuntimeError(f"IR round-trip mismatch on skeleton {skeleton_idx}")
+    align_warnings = lint_ir_bytelevel_alignment(parsed_ssa, ssa_text)
+    if align_warnings:
+        raise RuntimeError(
+            f"ByteLevel alignment lint failed on skeleton {skeleton_idx}: {align_warnings}"
+        )
 
     verify_static_provenance(prompt, schema_header, parsed_ssa)
     verify_static_provenance(prompt, schema_header, parsed_sexpr)
@@ -2896,6 +2912,7 @@ def compile_logic_corpus(
         "domain_counts": dict(sorted(domain_counts.items())),
         "branch_counts": dict(sorted(branch_counts.items())),
         "parse_errors": 0,
+        "bytelevel_alignment_warnings": 0,
         "lexicon_violations": 0,
         "semantic_trace_parity_sha256": canonical_digest(trace_hashes),
         "files": files,

@@ -532,7 +532,7 @@ def test_v3_step_fabric_corpus_parity_disjointness_and_waymark_4bit(
     out_dir = tmp_path / "logic-v3"
     manifest = compile_logic_corpus(
         out_dir,
-        skeletons=180,
+        skeletons=192,
         seed=42,
         oov_byte_symbol_fraction=0.15,
         waymark_gate_bits=4,
@@ -540,8 +540,13 @@ def test_v3_step_fabric_corpus_parity_disjointness_and_waymark_4bit(
     )
     assert manifest["corpus_version"] == "v3"
     assert manifest["parse_errors"] == 0
+    assert manifest["bytelevel_alignment_warnings"] == 0
     assert manifest["lexicon_violations"] == 0
     assert set(manifest["regime_counts"]) == set(REGIMES_V3)
+    assert len(REGIMES_V3) == 8
+    assert manifest["regime_counts"]["fabric_halt_clarify"] == 24
+    assert manifest["regime_counts"]["fabric_halt_residual"] == 24
+    assert manifest["regime_counts"]["fabric_out_of_scope"] == 24
 
     train_text = (out_dir / "corpus_ssa.train.jsonl").read_text(encoding="utf-8")
     assert "backend units(CONVERT)" in train_text

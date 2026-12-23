@@ -259,11 +259,14 @@ mod tests {
         let ssa = serialize_ir(&program, IrFormat::Ssa).expect("ssa serialize");
         let sexpr = serialize_ir(&program, IrFormat::SExpr).expect("sexpr serialize");
         assert!(ssa.contains("r1 = CALL(backend=units, op=CONVERT, args=[ r0.temp_c, \" degC\", \" degK\" ])"));
-        assert!(ssa.contains("PROPOSE_WRITE(table=thermal_nodes, key_col=node_id, key_val=\"N04\", field=limit_c, value=r1)"));
+        assert!(ssa.contains("PROPOSE_WRITE(table=thermal_nodes, key_col=node_id, key_val=\"N04\", field= limit_c, value=r1)"));
         assert_eq!(parse_ir(&ssa, IrFormat::Ssa).expect("ssa parse"), program);
         assert_eq!(parse_ir(&sexpr, IrFormat::SExpr).expect("sexpr parse"), program);
-        // Compact CALL string args remain backward-compatible on parse.
-        let compact = ssa.replace("\" degC\"", "\"degC\"").replace("\" degK\"", "\"degK\"");
+        // Compact CALL string args and compact field=limit_c remain backward-compatible on parse.
+        let compact = ssa
+            .replace("\" degC\"", "\"degC\"")
+            .replace("\" degK\"", "\"degK\"")
+            .replace("field= limit_c", "field=limit_c");
         assert_eq!(parse_ir(&compact, IrFormat::Ssa).expect("compact call parse"), program);
 
         verify_static_provenance(prompt, schema, &program).expect("valid call + propose_write passes");

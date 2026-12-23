@@ -48,6 +48,9 @@ V3RegimeName = Literal[
     "fabric_repo_sqlite",
     "fabric_propose_write",
     "fabric_multiturn_state",
+    "fabric_halt_clarify",
+    "fabric_halt_residual",
+    "fabric_out_of_scope",
     "fabric_unseen_and_halt",
 ]
 
@@ -57,7 +60,9 @@ REGIMES_V3: tuple[V3RegimeName, ...] = (
     "fabric_repo_sqlite",
     "fabric_propose_write",
     "fabric_multiturn_state",
-    "fabric_unseen_and_halt",
+    "fabric_halt_clarify",
+    "fabric_halt_residual",
+    "fabric_out_of_scope",
 )
 
 V3_CAPABILITY_SLICES: tuple[str, ...] = (
@@ -281,6 +286,8 @@ _UNITS_CONVERT_TPLS: dict[str, tuple[str, ...]] = {
         "compute {col} for {noun} {key} converted from {src} to {dst}",
         "transform {tbl} entry {key} {col} from {src} to {dst}",
         "get {col} on {noun} {key} mapped from {src} to {dst}",
+        "convert {tbl} {noun} {key} {col} ({src} to {dst})",
+        "rescale {noun} {key} {col} ({src} to {dst})",
     ),
     "validation": (
         "express {tbl} {noun} {key} {col} in {dst} starting from {src}",
@@ -300,6 +307,8 @@ _UNITS_CONVERT_DELTA_TPLS: dict[str, tuple[str, ...]] = {
         "rescale {noun} {key} {col} from {src} to {dst} and compute difference minus {bound}",
         "convert {noun} {key} {col} from {src} to {dst}, then reduce by {bound}",
         "take {col} on {noun} {key} from {src} into {dst} and subtract {bound}",
+        "convert {tbl} {noun} {key} {col} ({src} to {dst}) minus {bound}",
+        "adjust converted {noun} {key} {col} ({src} to {dst}) down by {bound}",
     ),
     "validation": (
         "shift converted {tbl} {noun} {key} {col} ({src} to {dst}) down by {bound}",
@@ -433,6 +442,10 @@ _PROPOSE_WRITE_CALC_TPLS: dict[str, tuple[str, ...]] = {
         "propose raising {col} on {noun} {key} by {delta}",
         "create update plan for {tbl} entry {key}: set {col} to {col} + {delta}",
         "stage mutation adding {delta} to {col} of {noun} {key}",
+        "propose incrementing {tbl} {noun} {key} {col} by {delta}",
+        "stage dry-run write bumping {col} on {noun} {key} up by {delta}",
+        "prepare gated update increasing {col} at {tbl} {key} by {delta}",
+        "propose write plan: add {delta} to {noun} {key} {col}",
     ),
     "validation": (
         "formulate dry-run mutation bumping {tbl} {noun} {key} {col} up by {delta}",
@@ -452,6 +465,8 @@ _PROPOSE_WRITE_UNITS_TPLS: dict[str, tuple[str, ...]] = {
         "prepare dry-run update for {noun} {key} {col} using {val} converted from {src} to {dst}",
         "stage mutation setting {col} of {noun} {key} to {val} ({src} to {dst})",
         "propose setting {tbl} {col} on {noun} {key} after converting {val} from {src} to {dst}",
+        "stage gated update on {tbl} {key} {col} with {val} converted {src} to {dst}",
+        "propose assigning {noun} {key} {col} using {val} translated from {src} to {dst}",
     ),
     "validation": (
         "formulate write plan assigning {noun} {key} {col} from {val} converted {src} to {dst}",
@@ -471,6 +486,8 @@ _PROPOSE_WRITE_LITERAL_TPLS: dict[str, tuple[str, ...]] = {
         "stage mutation setting {noun} {key} {col} equal to {val}",
         "create gated write plan: set {col} of {noun} {key} to {val}",
         "propose updating {tbl} entry {key} {col} to {val}",
+        "stage dry-run overwrite of {col} on {noun} {key} with {val}",
+        "propose direct write replacing {tbl} {noun} {key} {col} with {val}",
     ),
     "validation": (
         "formulate approval-gated change setting {tbl} {noun} {key} {col} to {val}",
@@ -481,6 +498,27 @@ _PROPOSE_WRITE_LITERAL_TPLS: dict[str, tuple[str, ...]] = {
         "generate write proposal assigning {val} onto {tbl} record {key} {col}",
     ),
 }
+
+# Train-only interactive multi-turn follow-up phrasings (strictly disjoint from
+# episodes.py heldout/final phrasings).
+_TRAIN_CLARIFY_BIND_TPLS: tuple[str, ...] = (
+    "clarification supplied: bind {sym} to {val} and add {val} to {col} on {noun} {key}",
+    "missing input {sym} resolved as {val}; compute {col} plus {val} for {tbl} {noun} {key}",
+    "follow-up value {sym} = {val}: sum {col} of {noun} {key} and {val}",
+    "user supplied {sym} = {val}; calculate {col} + {val} at {tbl} entry {key}",
+)
+_TRAIN_PROPOSE_REVISE_TPLS: tuple[str, ...] = (
+    "revise prior plan {handle}: multiply {handle} by {factor} and propose setting {col} on {noun} {key}",
+    "follow-up on {handle}: scale {handle} by factor {factor} and draft write plan for {tbl} {noun} {key} {col}",
+    "adjust staged plan {handle} times {factor} and propose updating {col} of {noun} {key}",
+    "recalculate draft {handle} multiplied by {factor} then stage write to {tbl} {key} {col}",
+)
+_TRAIN_RESIDUAL_DROP_TPLS: tuple[str, ...] = (
+    'drop modifier "{span}" and convert {col} on {noun} {key} from {src} to {dst}',
+    'omit constraint "{span}"; fetch {tbl} {col} for {noun} {key} and convert {src} to {dst}',
+    'proceed without "{span}" and translate {noun} {key} {col} from {src} into {dst}',
+    'discard "{span}" then rescale {col} at {noun} {key} ({src} to {dst})',
+)
 
 _STATE_UNITS_TPLS: dict[str, tuple[str, ...]] = {
     "train": (
@@ -584,6 +622,64 @@ def build_v3_regime(
     if regime == "fabric_units_sqlite":
         (key,) = sample_split_keys(domain, split, rng, k=1)
         src_u, dst_u = domain_unit_pair(domain, rng)
+        if split == "train" and branch_idx % 8 == 6:
+            # Interactive multi-turn follow-up: residual-drop -> execute units conversion.
+            for _ in range(8):
+                fam, span = sample_train_residual_span(rng)
+                if fam not in {"unit_conversion", "proc_unit"}:
+                    break
+            else:
+                span = "excluding readings above 3 sigma"
+            tpl = rng.choice(_TRAIN_RESIDUAL_DROP_TPLS)
+            prompt = tpl.format(
+                span=span,
+                tbl=tbl.name,
+                noun=domain.entity_noun,
+                key=key,
+                col=col_a,
+                src=src_u,
+                dst=dst_u,
+            )
+            prog = IrProgram(
+                ops=(
+                    Lookup(
+                        RegRef("r0"), tbl.name, tbl.key_col, BoundLiteral(key), (col_a,)
+                    ),
+                    Call(
+                        RegRef("r1"),
+                        "units",
+                        "CONVERT",
+                        (RegRef("r0", col_a), BoundLiteral(src_u), BoundLiteral(dst_u)),
+                    ),
+                    Emit((RegRef("r1"),)),
+                )
+            )
+            return prompt, prog, f"units_residual_drop:{src_u}_{dst_u}", (key,)
+        if split == "train" and branch_idx % 8 == 7:
+            # Interactive multi-turn follow-up: clarify-bind -> LOOKUP + CALC(ADD, r0.col_a, val) -> EMIT.
+            from klab.corpus.logic_compiler import sample_train_missing_symbol
+
+            sym = sample_train_missing_symbol(domain, rng)
+            val = rng.choice((2.5, 4.5, 6.0, 8.5, 12.0, 15.5))
+            tpl = rng.choice(_TRAIN_CLARIFY_BIND_TPLS)
+            prompt = tpl.format(
+                sym=sym,
+                val=val,
+                tbl=tbl.name,
+                noun=domain.entity_noun,
+                key=key,
+                col=col_a,
+            )
+            prog = IrProgram(
+                ops=(
+                    Lookup(
+                        RegRef("r0"), tbl.name, tbl.key_col, BoundLiteral(key), (col_a,)
+                    ),
+                    Calc(RegRef("r1"), "ADD", RegRef("r0", col_a), BoundLiteral(val)),
+                    Emit((RegRef("r1"),)),
+                )
+            )
+            return prompt, prog, "clarify_bind_followup", (key,)
         sub_kind = branch_idx % 2
         if sub_kind == 0:
             tpl = rng.choice(_UNITS_CONVERT_TPLS[split])
@@ -800,6 +896,32 @@ def build_v3_regime(
 
     if regime == "fabric_propose_write":
         (key,) = sample_split_keys(domain, split, rng, k=1)
+        if split == "train" and branch_idx % 4 == 3:
+            # Interactive multi-turn follow-up: revise prior PLAN_READY handle by scaling factor.
+            factor = rng.choice((0.75, 0.8, 0.85, 0.9, 1.1, 1.15, 1.25))
+            tpl = rng.choice(_TRAIN_PROPOSE_REVISE_TPLS)
+            prompt = tpl.format(
+                handle=state_handle,
+                factor=factor,
+                tbl=tbl.name,
+                noun=domain.entity_noun,
+                key=key,
+                col=col_b,
+            )
+            prog = IrProgram(
+                ops=(
+                    Call(RegRef("r0"), "state", "GET", (BoundLiteral(state_handle),)),
+                    Calc(RegRef("r1"), "MUL", RegRef("r0"), BoundLiteral(factor)),
+                    ProposeWrite(
+                        table=tbl.name,
+                        key_col=tbl.key_col,
+                        key_val=BoundLiteral(key),
+                        field=col_b,
+                        value=RegRef("r1"),
+                    ),
+                )
+            )
+            return prompt, prog, "propose_write_revise_state", (key,)
         sub_kind = branch_idx % 3
         if sub_kind == 0:
             delta = rng.choice((5, 10, 12.5, 15, 20, 25))
@@ -934,10 +1056,7 @@ def build_v3_regime(
         )
         return prompt, prog, "state_sympy_linear", ()
 
-    # fabric_unseen_and_halt: balanced mix of HALT_CLARIFY, HALT_RESIDUAL (non-unit!),
-    # OUT_OF_SCOPE, and unseen-schema multi-backend CALL/PROPOSE_WRITE.
-    sub_kind = branch_idx % 4
-    if sub_kind == 0:
+    if regime == "fabric_halt_clarify":
         return _build_underspecified(
             domain,
             branch_idx,
@@ -945,10 +1064,10 @@ def build_v3_regime(
             split=split,
             oov_byte_symbol_fraction=oov_byte_symbol_fraction,
         )
-    if sub_kind == 1:
+
+    if regime == "fabric_halt_residual":
         (key,) = sample_split_keys(domain, split, rng, k=1)
         if split == "train":
-            # Exclude unit_conversion in v3 because backend units(CONVERT) is live!
             for _ in range(16):
                 fam, span = sample_train_residual_span(rng)
                 if fam not in {"unit_conversion", "proc_unit"}:
@@ -983,8 +1102,46 @@ def build_v3_regime(
         )
         prog = IrProgram(ops=(HaltResidual(span=span),))
         return prompt, prog, f"v3_halt_residual:{fam}", (key,)
-    if sub_kind == 2:
+
+    if regime == "fabric_out_of_scope":
         return _build_out_of_scope(domain, branch_idx, rng, split=split)
+
+    # fabric_unseen_and_halt: balanced mix of HALT_CLARIFY, HALT_RESIDUAL (non-unit!),
+    # OUT_OF_SCOPE, and unseen-schema multi-backend CALL/PROPOSE_WRITE (used by concordance_ir v3).
+    sub_kind = branch_idx % 4
+    if sub_kind == 0:
+        return build_v3_regime(
+            regime="fabric_halt_clarify",
+            domain=domain,
+            branch_idx=branch_idx,
+            rng=rng,
+            split=split,
+            repo_specs=repo_specs,
+            state_handle=state_handle,
+            oov_byte_symbol_fraction=oov_byte_symbol_fraction,
+        )
+    if sub_kind == 1:
+        return build_v3_regime(
+            regime="fabric_halt_residual",
+            domain=domain,
+            branch_idx=branch_idx,
+            rng=rng,
+            split=split,
+            repo_specs=repo_specs,
+            state_handle=state_handle,
+            oov_byte_symbol_fraction=oov_byte_symbol_fraction,
+        )
+    if sub_kind == 2:
+        return build_v3_regime(
+            regime="fabric_out_of_scope",
+            domain=domain,
+            branch_idx=branch_idx,
+            rng=rng,
+            split=split,
+            repo_specs=repo_specs,
+            state_handle=state_handle,
+            oov_byte_symbol_fraction=oov_byte_symbol_fraction,
+        )
     # sub_kind == 3: cross-backend units or propose_write (used on unseen schemas in heldout/final)
     return build_v3_regime(
         regime="fabric_units_sqlite"

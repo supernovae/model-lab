@@ -755,7 +755,7 @@ pub fn serialize_ir(program: &IrProgram, fmt: IrFormat) -> Result<String, Syntax
                         )
                     }
                     Op::ProposeWrite { table, key_col, key_val, field, value } => format!(
-                        "PROPOSE_WRITE(table={}, key_col={}, key_val={}, field={}, value={})",
+                        "PROPOSE_WRITE(table={}, key_col={}, key_val={}, field= {}, value={})",
                         table,
                         key_col,
                         serialize_slot_ssa(key_val)?,
