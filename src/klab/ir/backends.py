@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import hashlib
 import math
-from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from importlib.metadata import entry_points
+from typing import Any, Protocol, runtime_checkable
 
 import sympy as sp
 
@@ -583,6 +586,237 @@ class BackendRegistry:
         self, backend_name: str, op: str, args: tuple[int | float | str, ...]
     ) -> int | float | str:
         return self.get(backend_name).call(op, args)
+
+    @classmethod
+    def from_names(
+        cls,
+        names: Sequence[str],
+        *,
+        params: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> BackendRegistry:
+        """Construct a registry from built-in and ``klab.backends`` entry-point names."""
+        params_map = params or {}
+        instances = tuple(build_backend(name, params_map.get(name)) for name in names)
+        return cls(instances)
+
+
+# --- 5. Pluggable Entry-Point Registry (`klab.backends`) --------------------
+
+BACKEND_ENTRY_POINT_GROUP = "klab.backends"
+_BACKEND_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_BACKEND_OP_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+
+BackendBuilder = Callable[[Mapping[str, Any] | None], FabricBackend]
+
+
+@dataclass(frozen=True, slots=True)
+class BackendSpec:
+    """Typed declaration of one deterministic backend registered in ``klab.backends``.
+
+    External packages expose custom backends without modifying Lab core by
+    declaring an entry point in the ``klab.backends`` group whose name matches
+    ``BackendSpec.name``::
+
+        [project.entry-points."klab.backends"]
+        "duckdb" = "my_pkg.duckdb_backend:BACKEND_SPEC"
+    """
+
+    name: str
+    ops: tuple[str, ...]
+    build: BackendBuilder
+    mutating_ops: tuple[str, ...] = ()
+    description: str = ""
+    source: str = "klab"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not _BACKEND_NAME_RE.fullmatch(self.name):
+            raise ValueError(
+                f"backend name must be lowercase letters, digits and underscores: {self.name!r}"
+            )
+        if not self.ops:
+            raise ValueError(f"backend {self.name!r} must declare at least one op")
+        for op in self.ops:
+            if not isinstance(op, str) or not _BACKEND_OP_RE.fullmatch(op):
+                raise ValueError(
+                    f"backend {self.name!r} op must be UPPER_SNAKE_CASE: {op!r}"
+                )
+        for mop in self.mutating_ops:
+            if mop not in self.ops:
+                raise ValueError(
+                    f"mutating op {mop!r} on backend {self.name!r} must be listed in ops"
+                )
+        if not callable(self.build):
+            raise TypeError(f"backend {self.name!r} build must be callable")
+
+    def capability_line(self) -> str:
+        return f"backend {self.name}({', '.join(self.ops)})"
+
+
+def _build_units_backend(params: Mapping[str, Any] | None) -> FabricBackend:
+    if params:
+        raise ValueError("built-in 'units' backend accepts no parameters")
+    return UnitsBackend()
+
+
+def _build_sympy_backend(params: Mapping[str, Any] | None) -> FabricBackend:
+    if params:
+        raise ValueError("built-in 'sympy' backend accepts no parameters")
+    return SympyBackend()
+
+
+def _build_repo_backend(params: Mapping[str, Any] | None) -> FabricBackend:
+    cfg = dict(params or {})
+    if "files" in cfg:
+        raw_files = cfg["files"]
+        if not isinstance(raw_files, Mapping):
+            raise ValueError("repo backend 'files' param must map path -> lines")
+        files = {
+            str(path): tuple(str(line) for line in lines)
+            for path, lines in raw_files.items()
+        }
+        return RepoBackend(files)
+    if "seed" in cfg and "specs" in cfg:
+        specs = tuple(
+            s if isinstance(s, RepoFileSpec) else RepoFileSpec(**dict(s))
+            for s in cfg["specs"]
+        )
+        return RepoBackend.from_seed(int(cfg["seed"]), specs)
+    return RepoBackend({})
+
+
+def _build_state_backend(params: Mapping[str, Any] | None) -> FabricBackend:
+    cfg = dict(params or {})
+    handles = cfg.get("handles")
+    if handles is None:
+        return StateBackend({})
+    if not isinstance(handles, Mapping):
+        raise TypeError("state backend 'handles' param must be a mapping")
+    return StateBackend(dict(handles))
+
+
+BUILTIN_BACKENDS: Mapping[str, BackendSpec] = {
+    spec.name: spec
+    for spec in (
+        BackendSpec(
+            name="units",
+            ops=UnitsBackend.ops,
+            build=_build_units_backend,
+            description="Dimensional physics unit conversion (pint-compatible)",
+        ),
+        BackendSpec(
+            name="sympy",
+            ops=SympyBackend.ops,
+            build=_build_sympy_backend,
+            description="Exact rational symbolic algebra powered by SymPy",
+        ),
+        BackendSpec(
+            name="repo",
+            ops=RepoBackend.ops,
+            build=_build_repo_backend,
+            description="Deterministic ripgrep-style virtual codebase search",
+        ),
+        BackendSpec(
+            name="state",
+            ops=StateBackend.ops,
+            build=_build_state_backend,
+            description="Air-gapped multi-turn VerifiedTrace / CommittedReceipt handles",
+        ),
+    )
+}
+
+
+def builtin_backend_names() -> tuple[str, ...]:
+    """Return names of all deterministic backends shipped in Lab core."""
+    return tuple(BUILTIN_BACKENDS.keys())
+
+
+def is_builtin_backend(name: str) -> bool:
+    """Return True iff ``name`` is a built-in deterministic backend."""
+    return name in BUILTIN_BACKENDS
+
+
+def _load_external_backend(name: str) -> BackendSpec | None:
+    matches = [
+        entry
+        for entry in entry_points(group=BACKEND_ENTRY_POINT_GROUP)
+        if entry.name == name
+    ]
+    if not matches:
+        return None
+    if len(matches) > 1:
+        owners = sorted(
+            entry.dist.name if entry.dist is not None else entry.value
+            for entry in matches
+        )
+        raise ValueError(
+            f"backend {name!r} is registered by more than one package: "
+            + ", ".join(owners)
+        )
+    entry = matches[0]
+    loaded = entry.load()
+    if not isinstance(loaded, BackendSpec):
+        raise TypeError(
+            f"entry point {name!r} ({entry.value}) must name a klab.ir.backends.BackendSpec"
+        )
+    if loaded.name != name:
+        raise ValueError(
+            f"entry point {name!r} names backend {loaded.name!r}; the two must match"
+        )
+    source = (
+        f"{entry.dist.name} {entry.dist.version}"
+        if entry.dist is not None
+        else entry.value
+    )
+    return replace(loaded, source=source)
+
+
+def discover_backends(*, include_builtins: bool = True) -> dict[str, BackendSpec]:
+    """Discover all available built-in and installed ``klab.backends`` entry points."""
+    specs: dict[str, BackendSpec] = dict(BUILTIN_BACKENDS) if include_builtins else {}
+    by_name: dict[str, list[Any]] = {}
+    for entry in entry_points(group=BACKEND_ENTRY_POINT_GROUP):
+        by_name.setdefault(entry.name, []).append(entry)
+    for name in sorted(by_name):
+        if name in BUILTIN_BACKENDS:
+            raise ValueError(
+                f"external klab.backends entry point {name!r} collides with built-in backend"
+            )
+        loaded = _load_external_backend(name)
+        if loaded is not None:
+            specs[name] = loaded
+    return specs
+
+
+def backend_spec(name: str) -> BackendSpec:
+    """Resolve ``name`` from built-in backends or ``klab.backends`` entry points."""
+    found = BUILTIN_BACKENDS.get(name)
+    if found is None and isinstance(name, str) and _BACKEND_NAME_RE.fullmatch(name):
+        found = _load_external_backend(name)
+    if found is None:
+        raise ValueError(
+            f"unknown backend {name!r}: Lab ships {', '.join(builtin_backend_names())}; "
+            f"external backends must register a {BACKEND_ENTRY_POINT_GROUP!r} entry point named {name!r}"
+        )
+    return found
+
+
+def build_backend(name: str, params: Mapping[str, Any] | None = None) -> FabricBackend:
+    """Instantiate a validated :class:`FabricBackend` by registered name."""
+    spec = backend_spec(name)
+    instance = spec.build(params)
+    if not isinstance(instance, FabricBackend):
+        raise TypeError(
+            f"backend builder for {name!r} returned {type(instance).__name__}, expected FabricBackend"
+        )
+    if instance.name != spec.name:
+        raise ValueError(
+            f"backend builder for {name!r} returned backend named {instance.name!r}"
+        )
+    if tuple(instance.ops) != spec.ops:
+        raise ValueError(
+            f"backend builder for {name!r} returned ops {tuple(instance.ops)!r}, expected {spec.ops!r}"
+        )
+    return instance
 
 
 def _compute_plan_hash(
@@ -1187,7 +1421,11 @@ class StepFabricRunner:
 
 
 __all__ = [
+    "BACKEND_ENTRY_POINT_GROUP",
+    "BUILTIN_BACKENDS",
+    "BackendBuilder",
     "BackendRegistry",
+    "BackendSpec",
     "CommittedReceipt",
     "FabricBackend",
     "Quantity",
@@ -1197,6 +1435,11 @@ __all__ = [
     "StepFabricRunner",
     "SympyBackend",
     "UnitsBackend",
+    "backend_spec",
+    "build_backend",
+    "builtin_backend_names",
+    "discover_backends",
+    "is_builtin_backend",
     "is_known_unit",
     "make_quantity",
     "unit_dimension",

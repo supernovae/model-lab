@@ -4256,8 +4256,10 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
     )
     dashboard.set_defaults(handler=_dashboard)
     from klab.corpus.cli import add_commands as add_corpus_commands
+    from klab.ir.fabric_cli import add_commands as add_fabric_commands
 
     add_corpus_commands(commands)
+    add_fabric_commands(commands, runs_dir_default=runs_dir_default)
     from klab.workers.cli import add_commands
 
     add_commands(commands, default_store=Path(runs_dir_default))
