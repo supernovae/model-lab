@@ -1598,3 +1598,284 @@ def test_deterministic_ssa_ambiguity_engine_and_optin_cli(
     assert rep_pw.divergences[0].values == ("pack_id", "serial_id")
     assert rep_pw.clarification_prompt is not None
     assert "pack_id | serial_id" in rep_pw.clarification_prompt
+
+
+def test_exact_numeric_identity_decoupled_from_presentation(tmp_path: Path) -> None:
+    """Rung 7a.6 Gate 1: .6f presentation formatting never drives equality or hashing."""
+    import sqlite3
+
+    from klab.ir import (
+        IrFormat,
+        MacroStore,
+        StepFabricRunner,
+        SyntaxReject,
+        analyze_ssa_ambiguity,
+        canonical_scalar_key,
+        parse_ir,
+    )
+    from klab.ir.backends import _compute_plan_hash, _compute_receipt_hash
+    from klab.ir.fabric_cli import ExistingSqliteWorld
+
+    # 1. Exact canonical_scalar_key invariants
+    assert canonical_scalar_key(-0.0) == canonical_scalar_key(0.0)
+    assert canonical_scalar_key(1.0000001) != canonical_scalar_key(1.0000002)
+    assert canonical_scalar_key(1e-7) != canonical_scalar_key(2e-7)
+    assert canonical_scalar_key(5) != canonical_scalar_key(5.0)
+    assert canonical_scalar_key(
+        5, preserve_int_float_type=False
+    ) == canonical_scalar_key(5.0, preserve_int_float_type=False)
+    for bad in (float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(SyntaxReject):
+            canonical_scalar_key(bad)  # type: ignore[arg-type]
+
+    # 2. Ambiguity engine reports COLUMN_DIVERGENCE (NOT EQUIVALENT) for 1.0000001 vs 1.0000002 & 1e-7 vs 2e-7
+    db_path = tmp_path / "micro_precision.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE sensors ("
+        "sid TEXT PRIMARY KEY, "
+        "v_a REAL NOT NULL, v_b REAL NOT NULL, "
+        "tiny_a REAL NOT NULL, tiny_b REAL NOT NULL)"
+    )
+    conn.execute("INSERT INTO sensors VALUES ('S1', 1.0000001, 1.0000002, 1e-7, 2e-7)")
+    conn.commit()
+    conn.close()
+
+    with ExistingSqliteWorld(db_path, schema_id="precision_test") as world:
+        runner = StepFabricRunner(world=world)
+
+        ast_va = parse_ir(
+            'r0 = LOOKUP(table=sensors, key_col=sid, key_val="S1", fields=[ v_a ])\nEMIT(r0.v_a)',
+            IrFormat.SSA,
+        )
+        ast_vb = parse_ir(
+            'r0 = LOOKUP(table=sensors, key_col=sid, key_val="S1", fields=[ v_b ])\nEMIT(r0.v_b)',
+            IrFormat.SSA,
+        )
+        rep_v = analyze_ssa_ambiguity([ast_va, ast_vb], runner=runner)
+        assert rep_v.status == "COLUMN_DIVERGENCE"
+        assert rep_v.is_ambiguous is True
+
+        ast_ta = parse_ir(
+            'r0 = LOOKUP(table=sensors, key_col=sid, key_val="S1", fields=[ tiny_a ])\nEMIT(r0.tiny_a)',
+            IrFormat.SSA,
+        )
+        ast_tb = parse_ir(
+            'r0 = LOOKUP(table=sensors, key_col=sid, key_val="S1", fields=[ tiny_b ])\nEMIT(r0.tiny_b)',
+            IrFormat.SSA,
+        )
+        rep_t = analyze_ssa_ambiguity([ast_ta, ast_tb], runner=runner)
+        assert rep_t.status == "COLUMN_DIVERGENCE"
+        assert rep_t.is_ambiguous is True
+
+        # Trace hashes differ for sub-1e-6 output differences
+        tr_a = runner.execute(ast_va)
+        tr_b = runner.execute(ast_vb)
+        assert tr_a.trace_hash != tr_b.trace_hash
+        assert runner.execute(ast_ta).trace_hash != runner.execute(ast_tb).trace_hash
+
+        # Optimistic concurrency STALE_PLAN catches 1.0000001 -> 1.0000002 concurrent edit
+        with pytest.raises(ExecutionError) as exc_stale:
+            world.apply_checked_update(
+                table="sensors",
+                key_col="sid",
+                key_val="S1",
+                field="v_a",
+                expected_before=1.0000002,
+                new_value=2.0,
+            )
+        assert exc_stale.value.code == "STALE_PLAN"
+
+    # 3. Plan hash, receipt hash, and MacroStore macro_id preserve exact float64 identity
+    ph1 = _compute_plan_hash(
+        schema_id="s",
+        world_seed=1,
+        table="t",
+        key_col="k",
+        key_val="1",
+        field="v",
+        before=1.0000001,
+        after=2.0,
+    )
+    ph2 = _compute_plan_hash(
+        schema_id="s",
+        world_seed=1,
+        table="t",
+        key_col="k",
+        key_val="1",
+        field="v",
+        before=1.0000002,
+        after=2.0,
+    )
+    assert ph1 != ph2
+
+    rh1 = _compute_receipt_hash(
+        schema_id="s",
+        world_seed=1,
+        table="t",
+        key_col="k",
+        key_val="1",
+        field="v",
+        before=1e-7,
+        committed_value=2e-7,
+        plan_hash=ph1,
+    )
+    rh2 = _compute_receipt_hash(
+        schema_id="s",
+        world_seed=1,
+        table="t",
+        key_col="k",
+        key_val="1",
+        field="v",
+        before=1e-7,
+        committed_value=3e-7,
+        plan_hash=ph1,
+    )
+    assert rh1 != rh2
+
+    store = MacroStore(tmp_path / "exact_macros.json")
+    m1, _ = store.register("tiny_one", "r0 = CALC(ADD, 1, 1.0000001)\nEMIT(r0)")
+    m2, _ = store.register("tiny_two", "r0 = CALC(ADD, 1, 1.0000002)\nEMIT(r0)")
+    assert m1.macro_id != m2.macro_id
+
+
+def test_waymark_calibration_sidecar_production_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rung 7a.6 Gate 2: checkpoint-bound WaymarkCalibration reaches score_waymark_candidates and rejects mismatches."""
+    import math
+
+    from klab.ir.fabric_cli import WaymarkCalibration, run_fabric_step
+    from klab.probes import concordance as conc_mod
+
+    run_dir = tmp_path / "wm7_run"
+    ckpt_dir = run_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True)
+    ckpt_sha = "a" * 64
+    fake_wm = SimpleNamespace(
+        run=run_dir,
+        identity={
+            "run_id": "wm7-waymark-4bit-35m-s42-xpu",
+            "checkpoint_sha256": ckpt_sha,
+            "checkpoint_relative_path": "checkpoints/latest.pt",
+        },
+    )
+    fake_gen = SimpleNamespace()
+    ir_a = (
+        'r0 = CALL(backend=units, op=CONVERT, args=[ 10, " degC", " degK" ])\nEMIT(r0)'
+    )
+    ir_b = (
+        'r0 = CALL(backend=units, op=CONVERT, args=[ 10, " degC", " degF" ])\nEMIT(r0)'
+    )
+
+    # Synthetic raw 16-class logits where T=1.0 puts p_structural(ir_a) = 0.002 (< 0.50 -> exhausted),
+    # while calibrated T*=4.46 softens p_structural(ir_a) to ~0.18 (>= 0.05 -> accepted!).
+    raw_logits_a = [-6.0] * 16
+    raw_logits_a[10] = 0.0  # K (insufficient) slightly above P in raw logits
+    raw_logits_a[
+        15
+    ] = -6.2  # P: raw exp(-6.2) ~ 0.0020, scaled /4.46 -> exp(-1.39) ~ 0.17+
+
+    def _softmax_struct(logits: list[float], temp: float) -> dict[str, Any]:
+        scaled = [x / temp for x in logits]
+        m = max(scaled)
+        exps = [math.exp(x - m) for x in scaled]
+        z = sum(exps)
+        probs = [e / z for e in exps]
+        return {
+            "gate_bits": 4,
+            "probs": probs,
+            "p_accept": probs[15],
+            "p_structural": probs[14] + probs[15],
+            "pred_label": "P" if probs[15] >= probs[10] else "K",
+        }
+
+    captured_calls: list[dict[str, Any]] = []
+
+    def _fake_score(_wm: Any, prompts: list[str], **kw: Any) -> list[dict[str, Any]]:
+        captured_calls.append(dict(kw))
+        temp = float(kw.get("temperature", 1.0))
+        return [_softmax_struct(raw_logits_a, temp) for _ in prompts]
+
+    monkeypatch.setattr(conc_mod, "_greedy_generate", lambda *_a, **_kw: ir_a)
+    monkeypatch.setattr(conc_mod, "_generate_candidate", lambda *_a, **_kw: ir_b)
+    monkeypatch.setattr(conc_mod, "_resolve_waymark_gate_bits", lambda _w, b: b or 4)
+    monkeypatch.setattr(conc_mod, "score_waymark_candidates", _fake_score)
+
+    # 1. Explicit sidecar wired into run_fabric_step passes T*=4.46 and t=0.05 -> accepts (matches audit)
+    cal = WaymarkCalibration(
+        checkpoint_identity=ckpt_sha,
+        temperature=4.46,
+        veto_threshold=0.05,
+        gate_bits=4,
+        selection_policy="veto_then_joint",
+        run_id="wm7-waymark-4bit-35m-s42-xpu",
+        checkpoint_relative_path="checkpoints/latest.pt",
+    )
+    cal_path = ckpt_dir / "latest.waymark_calibration.json"
+    cal.save(cal_path)
+
+    res = run_fabric_step(
+        mode="run",
+        prompt="convert 10 degC to degK",
+        loaded=fake_gen,
+        waymark_loaded=fake_wm,
+        waymark_calibration=cal_path,
+        rerank_k=2,
+    )
+    assert res["status"] == "OK"
+    assert captured_calls[-1]["temperature"] == pytest.approx(4.46)
+    expected_ps = _softmax_struct(raw_logits_a, 4.46)["p_structural"]
+    assert res["p_structural"] == pytest.approx(expected_ps)
+    assert res["waymark_calibration"]["checkpoint_identity"] == ckpt_sha
+    assert res["waymark_calibration"]["temperature"] == pytest.approx(4.46)
+
+    # 2. Auto-discovery finds adjacent latest.waymark_calibration.json when waymark_calibration=None
+    captured_calls.clear()
+    res_auto = run_fabric_step(
+        mode="run",
+        prompt="convert 10 degC to degK",
+        loaded=fake_gen,
+        waymark_loaded=fake_wm,
+        rerank_k=2,
+    )
+    assert res_auto["status"] == "OK"
+    assert captured_calls[-1]["temperature"] == pytest.approx(4.46)
+    assert res_auto["p_structural"] == pytest.approx(expected_ps)
+
+    # 3. Mismatched checkpoint_identity raises loudly (prevents silent mis-calibrated replay)
+    bad_cal = WaymarkCalibration(
+        checkpoint_identity="b" * 64,
+        temperature=4.46,
+        veto_threshold=0.05,
+        gate_bits=4,
+    )
+    bad_path = tmp_path / "wrong_cal.json"
+    bad_cal.save(bad_path)
+    with pytest.raises(ValueError, match="does not match loaded checkpoint"):
+        run_fabric_step(
+            mode="run",
+            prompt="convert 10 degC to degK",
+            loaded=fake_gen,
+            waymark_loaded=fake_wm,
+            waymark_calibration=bad_path,
+            rerank_k=2,
+        )
+
+    # 4. Stale auto-discovered sidecar next to an updated checkpoint ALSO fails loudly
+    fake_wm_updated = SimpleNamespace(
+        run=run_dir,
+        identity={
+            "run_id": "wm7-waymark-4bit-35m-s42-xpu",
+            "checkpoint_sha256": "c" * 64,
+            "checkpoint_relative_path": "checkpoints/latest.pt",
+        },
+    )
+    with pytest.raises(ValueError, match="does not match loaded checkpoint"):
+        run_fabric_step(
+            mode="run",
+            prompt="convert 10 degC to degK",
+            loaded=fake_gen,
+            waymark_loaded=fake_wm_updated,
+            rerank_k=2,
+        )

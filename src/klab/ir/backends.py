@@ -39,6 +39,7 @@ from klab.ir.ast import (
     TraceStep,
     UnboundVar,
     VerifiedTrace,
+    canonical_scalar_key,
 )
 from klab.ir.world import SqliteMicroWorld, _build_trace_hash, _format_value
 
@@ -390,8 +391,8 @@ def _compute_receipt_hash(
         "key_col": key_col,
         "key_val": key_val,
         "field": field,
-        "before": _format_value(before),
-        "committed_value": _format_value(committed_value),
+        "before": canonical_scalar_key(before),
+        "committed_value": canonical_scalar_key(committed_value),
         "plan_hash": plan_hash,
     }
     if unit is not None:
@@ -445,9 +446,9 @@ class CommittedReceipt:
                 code="RECEIPT_HASH_MISMATCH",
             )
         row_val = self.get(self.field)
-        if row_val is None or _format_value(row_val) != _format_value(
-            self.committed_value
-        ):
+        if row_val is None or canonical_scalar_key(
+            row_val, preserve_int_float_type=False
+        ) != canonical_scalar_key(self.committed_value, preserve_int_float_type=False):
             raise ExecutionError(
                 "CommittedReceipt row value does not match committed_value",
                 code="RECEIPT_HASH_MISMATCH",
@@ -951,8 +952,8 @@ def _compute_plan_hash(
         "key_col": key_col,
         "key_val": key_val,
         "field": field,
-        "before": _format_value(before),
-        "after": _format_value(after),
+        "before": canonical_scalar_key(before),
+        "after": canonical_scalar_key(after),
     }
     if unit:
         payload["unit"] = unit
@@ -961,9 +962,7 @@ def _compute_plan_hash(
     if backend_name:
         payload["backend_name"] = backend_name
         payload["backend_op"] = backend_op
-        payload["backend_args"] = [
-            [type(a).__name__, _format_value(a)] for a in backend_args
-        ]
+        payload["backend_args"] = [canonical_scalar_key(a) for a in backend_args]
         if backend_params is not None:
             payload["backend_params"] = backend_params
         if backend_target_identity is not None:

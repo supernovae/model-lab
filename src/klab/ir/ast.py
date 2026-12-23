@@ -73,7 +73,11 @@ def _require_reg_name(value: str) -> str:
 
 
 def format_number(value: float) -> str:
-    """Canonical finite numeric formatting shared across SSA, SExpr, and traces."""
+    """Human-facing finite numeric presentation formatting (.6f max).
+
+    Presentation only: never use this for identity, equality, or hashing; use
+    :func:`canonical_scalar_key` instead.
+    """
     if isinstance(value, bool):
         raise SyntaxReject("boolean literals are not numeric values")
     if isinstance(value, int):
@@ -88,6 +92,37 @@ def format_number(value: float) -> str:
     if rendered == "-0.0":
         return "0.0"
     return rendered
+
+
+def canonical_scalar_key(
+    value: float | str, *, preserve_int_float_type: bool = True
+) -> str:
+    """Exact canonical identity key for IR scalars (decoupled from presentation formatting).
+
+    - Rejects booleans and non-finite floats (``NaN``, ``+Inf``, ``-Inf``) loudly.
+    - Normalizes ``-0.0`` to ``+0.0``.
+    - Preserves full arbitrary-precision ``int`` and full IEEE-754 ``float64``
+      bit identity via ``float.hex()`` so distinct numbers like ``1.0000001`` vs
+      ``1.0000002`` or ``1e-7`` vs ``2e-7`` never collide.
+    - When ``preserve_int_float_type=False``, mathematically equal ``int`` and
+      exact-integer ``float`` values (e.g. ``5`` and ``5.0``) share ``int:5``
+      while non-integer floats retain full ``float.hex()`` precision.
+    """
+    if isinstance(value, bool):
+        raise SyntaxReject("boolean literals are not valid IR scalars")
+    if isinstance(value, str):
+        return f"str:{value}"
+    if isinstance(value, int):
+        return f"int:{value}"
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise SyntaxReject(f"non-finite numeric value: {value!r}")
+        if value == 0.0:
+            return "float:0x0.0p+0" if preserve_int_float_type else "int:0"
+        if not preserve_int_float_type and value.is_integer():
+            return f"int:{int(value)}"
+        return f"float:{value.hex()}"
+    raise SyntaxReject(f"unsupported scalar type: {type(value).__name__}")
 
 
 def format_string(value: str) -> str:

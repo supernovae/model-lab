@@ -28,6 +28,7 @@ from klab.ir.ast import (
     TraceStep,
     UnboundVar,
     VerifiedTrace,
+    canonical_scalar_key,
     format_number,
 )
 
@@ -117,7 +118,7 @@ def _build_trace_hash(
         "schema_id": schema_id,
         "world_seed": world_seed,
         "steps": [{"op": s.op, "detail": s.detail, "result": s.result} for s in steps],
-        "outputs": [[k, _format_value(v)] for k, v in outputs],
+        "outputs": [[k, canonical_scalar_key(v)] for k, v in outputs],
         "halt_missing": list(halt_missing),
         "halt_candidate_ops": list(halt_candidate_ops),
         "out_of_scope_concept": out_of_scope_concept,
@@ -130,9 +131,9 @@ def _build_trace_hash(
             "key_col": plan_diff.key_col,
             "key_val": plan_diff.key_val,
             "field": plan_diff.field,
-            "before": _format_value(plan_diff.before),
-            "after": _format_value(plan_diff.after),
-            "delta": _format_value(plan_diff.delta)
+            "before": canonical_scalar_key(plan_diff.before),
+            "after": canonical_scalar_key(plan_diff.after),
+            "delta": canonical_scalar_key(plan_diff.delta)
             if plan_diff.delta is not None
             else None,
             "plan_hash": plan_diff.plan_hash,
@@ -301,7 +302,9 @@ class SqliteMicroWorld:
         current = self.lookup_fields(
             table=table, key_col=key_col, key_val=key_val, fields=(field,)
         )[field]
-        if _format_value(current) != _format_value(expected_before):
+        if canonical_scalar_key(
+            current, preserve_int_float_type=False
+        ) != canonical_scalar_key(expected_before, preserve_int_float_type=False):
             raise ExecutionError(
                 f"stale plan on {table}.{key_val}.{field}: expected {_format_value(expected_before)}, found {_format_value(current)}",
                 code="STALE_PLAN",

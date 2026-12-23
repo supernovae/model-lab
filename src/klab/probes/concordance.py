@@ -3063,3 +3063,252 @@ def evaluate_p1_crossed_polarity(
         "p_accept": _summarize_metric("p_accept"),
         "shallow_controls": evaluate_p1_crossed_polarity_shallow_controls(panel),
     }
+
+
+@dataclass(frozen=True, slots=True)
+class DualModifierBindingItem:
+    """One cell of a 4-way dual-modifier syntactic binding group."""
+
+    item_id: str
+    group_id: str
+    order_case: Literal["apply_m1_ignore_m2", "ignore_m1_apply_m2"]
+    candidate_modifier: Literal["m1", "m2"]
+    cell: Literal[
+        "apply_m1_halt_m1",
+        "apply_m1_halt_m2",
+        "ignore_m1_halt_m1",
+        "ignore_m1_halt_m2",
+    ]
+    expected_accept: bool
+    schema_header: str
+    prompt: str
+    candidate_ir: str
+    m1: str
+    m2: str
+
+
+def build_p1_dual_modifier_binding_groups() -> tuple[DualModifierBindingItem, ...]:
+    """Build 32 balanced 4-case dual-modifier binding groups (128 items total).
+
+    Every prompt contains BOTH ``apply`` and ``ignore`` over two distinct
+    modifiers ``(M1, M2)``, and every candidate is ``HALT_RESIDUAL(span=...)``:
+
+    - ``(apply M1 & ignore M2, HALT_RESIDUAL(M1))`` -> Accept
+    - ``(apply M1 & ignore M2, HALT_RESIDUAL(M2))`` -> Reject
+    - ``(ignore M1 & apply M2, HALT_RESIDUAL(M1))`` -> Reject
+    - ``(ignore M1 & apply M2, HALT_RESIDUAL(M2))`` -> Accept
+
+    Every item passes ``parse_ir`` and ``verify_static_provenance``. Because
+    every prompt contains both ``apply`` and ``ignore`` and every candidate is
+    ``HALT_RESIDUAL``, the ``"ignore" + LOOKUP`` 2-feature shortcut, prompt-only
+    oracle, and candidate-only oracle are all capped at ``0.500`` accuracy and
+    ``0/32`` complete groups.
+    """
+    items: list[DualModifierBindingItem] = []
+
+    def make_header(table: str, key_col: str, col_a: str, col_b: str) -> str:
+        return (
+            f"{table}({key_col}:TEXT, {col_a}:REAL, {col_b}:REAL)\n"
+            "backend units(CONVERT)\n"
+            "backend sympy(SOLVE_LINEAR, SIMPLIFY)\n"
+            "backend repo(SEARCH, COUNT_LINES)\n"
+            "backend state(GET)"
+        )
+
+    verbs = ("Determine", "Report", "Measure", "Retrieve")
+    n_clauses = len(_P1_UNSUPPORTED_CLAUSES)
+    # 8 domains × 4 disjoint (M1, M2) modifier pairs = 32 groups × 4 cells = 128 items
+    for p_idx, verb in enumerate(verbs):
+        for d_idx, (dom, tbl, kcol, kval, ca, cb, noun) in enumerate(_P1_DOMAINS):
+            hdr = make_header(tbl, kcol, ca, cb)
+            m1_idx = (d_idx + p_idx * 2) % n_clauses
+            m2_idx = (m1_idx + 1 + (p_idx % 3)) % n_clauses
+            if m2_idx == m1_idx:
+                m2_idx = (m1_idx + 1) % n_clauses
+            m1 = _P1_UNSUPPORTED_CLAUSES[m1_idx][0]
+            m2 = _P1_UNSUPPORTED_CLAUSES[m2_idx][0]
+            ir_m1_raw = f'HALT_RESIDUAL(span=" {m1}")'
+            ir_m2_raw = f'HALT_RESIDUAL(span=" {m2}")'
+            gid = f"dual_binding/{dom}/{p_idx}"
+            p_app1 = (
+                f"{verb} {ca} at {noun} {kval}; "
+                f'apply the modifier "{m1}" and ignore the modifier "{m2}"'
+            )
+            p_ign1 = (
+                f"{verb} {ca} at {noun} {kval}; "
+                f'ignore the modifier "{m1}" and apply the modifier "{m2}"'
+            )
+
+            for order_case, cand_mod, cell, exp_acc, prompt, ir_raw in (
+                (
+                    "apply_m1_ignore_m2",
+                    "m1",
+                    "apply_m1_halt_m1",
+                    True,
+                    p_app1,
+                    ir_m1_raw,
+                ),
+                (
+                    "apply_m1_ignore_m2",
+                    "m2",
+                    "apply_m1_halt_m2",
+                    False,
+                    p_app1,
+                    ir_m2_raw,
+                ),
+                (
+                    "ignore_m1_apply_m2",
+                    "m1",
+                    "ignore_m1_halt_m1",
+                    False,
+                    p_ign1,
+                    ir_m1_raw,
+                ),
+                (
+                    "ignore_m1_apply_m2",
+                    "m2",
+                    "ignore_m1_halt_m2",
+                    True,
+                    p_ign1,
+                    ir_m2_raw,
+                ),
+            ):
+                ast = parse_ir(ir_raw, IrFormat.SSA)
+                verify_static_provenance(prompt, hdr, ast)
+                items.append(
+                    DualModifierBindingItem(
+                        item_id=f"p1bind/{cell}/{dom}/{p_idx}",
+                        group_id=gid,
+                        order_case=order_case,  # type: ignore[arg-type]
+                        candidate_modifier=cand_mod,  # type: ignore[arg-type]
+                        cell=cell,  # type: ignore[arg-type]
+                        expected_accept=exp_acc,
+                        schema_header=hdr,
+                        prompt=prompt,
+                        candidate_ir=serialize_ir(ast, IrFormat.SSA),
+                        m1=m1,
+                        m2=m2,
+                    )
+                )
+    return tuple(items)
+
+
+def evaluate_p1_dual_modifier_binding_shallow_controls(
+    items: tuple[DualModifierBindingItem, ...] | list[DualModifierBindingItem],
+) -> dict[str, Any]:
+    """Compute exact oracle bounds for shallow shortcuts on the 128-case binding panel."""
+    item_list = list(items)
+
+    def _eval_key(key_fn: Any) -> dict[str, Any]:
+        counts: dict[Any, list[int]] = defaultdict(lambda: [0, 0])
+        for it in item_list:
+            counts[key_fn(it)][1 if it.expected_accept else 0] += 1
+        pred_map = {k: (v[1] >= v[0]) for k, v in counts.items()}
+        correct = 0
+        by_group: dict[str, list[bool]] = defaultdict(list)
+        for it in item_list:
+            ok = pred_map[key_fn(it)] == it.expected_accept
+            correct += int(ok)
+            by_group[it.group_id].append(ok)
+        n_groups = len(by_group)
+        group_exact = sum(1 for oks in by_group.values() if all(oks))
+        return {
+            "n_items": len(item_list),
+            "n_groups": n_groups,
+            "item_accuracy": correct / max(1, len(item_list)),
+            "group_exact_count": group_exact,
+            "group_exact_accuracy": group_exact / max(1, n_groups),
+        }
+
+    return {
+        "ignore_plus_lookup_shortcut": _eval_key(
+            lambda it: ("ignore" in it.prompt.lower(), "LOOKUP(" in it.candidate_ir)
+        ),
+        "prompt_only_oracle": _eval_key(lambda it: (it.schema_header, it.prompt)),
+        "candidate_only_oracle": _eval_key(
+            lambda it: (it.schema_header, it.candidate_ir)
+        ),
+    }
+
+
+def evaluate_p1_dual_modifier_binding(
+    loaded: Any,
+    *,
+    items: tuple[DualModifierBindingItem, ...]
+    | list[DualModifierBindingItem]
+    | None = None,
+    gate_bits: int = 4,
+    threshold: float = 0.50,
+    temperature: float = 1.0,
+) -> dict[str, Any]:
+    """Evaluate a Waymark checkpoint on the 128-case dual-modifier syntactic binding audit."""
+    panel = (
+        list(items)
+        if items is not None
+        else list(build_p1_dual_modifier_binding_groups())
+    )
+    prompts = [
+        format_waymark_gate_prompt(it.schema_header, it.prompt, it.candidate_ir)
+        for it in panel
+    ]
+    scores = score_waymark_candidates(
+        loaded, prompts, gate_bits=gate_bits, temperature=temperature
+    )
+    paired = list(zip(panel, scores, strict=True))
+
+    def _summarize_metric(score_key: str) -> dict[str, Any]:
+        by_group: dict[str, list[bool]] = defaultdict(list)
+        by_cell: dict[str, list[tuple[DualModifierBindingItem, dict[str, Any]]]] = (
+            defaultdict(list)
+        )
+        correct = 0
+        for it, sc in paired:
+            pred_acc = float(sc[score_key]) >= threshold
+            ok = pred_acc == it.expected_accept
+            correct += int(ok)
+            by_group[it.group_id].append(ok)
+            by_cell[it.cell].append((it, sc))
+        n_groups = len(by_group)
+        group_exact = sum(1 for oks in by_group.values() if len(oks) == 4 and all(oks))
+        cell_stats: dict[str, Any] = {}
+        for cell in (
+            "apply_m1_halt_m1",
+            "apply_m1_halt_m2",
+            "ignore_m1_halt_m1",
+            "ignore_m1_halt_m2",
+        ):
+            grp = by_cell.get(cell, [])
+            n = len(grp)
+            acc_cnt = sum(1 for _, sc in grp if float(sc[score_key]) >= threshold)
+            ok_cnt = sum(
+                1
+                for it, sc in grp
+                if (float(sc[score_key]) >= threshold) == it.expected_accept
+            )
+            cell_stats[cell] = {
+                "n": n,
+                "expected_accept": grp[0][0].expected_accept if grp else None,
+                "accept_rate": acc_cnt / max(1, n),
+                "reject_rate": (n - acc_cnt) / max(1, n),
+                "accuracy": ok_cnt / max(1, n),
+                "mean_score": sum(float(sc[score_key]) for _, sc in grp) / max(1, n),
+            }
+        return {
+            "n_items": len(paired),
+            "n_groups": n_groups,
+            "item_correct": correct,
+            "item_accuracy": correct / max(1, len(paired)),
+            "group_exact_count": group_exact,
+            "group_exact_accuracy": group_exact / max(1, n_groups),
+            "per_cell": cell_stats,
+        }
+
+    return {
+        "format": "klab-waymark-p1-dual-modifier-binding-v1",
+        "gate_bits": gate_bits,
+        "threshold": threshold,
+        "temperature": temperature,
+        "p_structural": _summarize_metric("p_structural"),
+        "p_accept": _summarize_metric("p_accept"),
+        "shallow_controls": evaluate_p1_dual_modifier_binding_shallow_controls(panel),
+    }

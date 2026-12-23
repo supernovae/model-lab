@@ -39,6 +39,7 @@ from klab.ir.ast import (
     TraceStep,
     UnboundVar,
     VerifiedTrace,
+    canonical_scalar_key,
     format_number,
     format_string,
 )
@@ -204,6 +205,7 @@ __all__ = [
     "build_backend",
     "builtin_backend_names",
     "canonical_backend_params",
+    "canonical_scalar_key",
     "check_zero_identity_lexicon",
     "crystallize_from_program",
     "discover_backends",

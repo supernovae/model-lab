@@ -1889,3 +1889,53 @@ def test_p1_crossed_polarity_64_case_audit_and_shallow_controls(monkeypatch) -> 
     cand_res = evaluate_p1_crossed_polarity(SimpleNamespace(), items=items)
     assert cand_res["p_structural"]["item_accuracy"] == pytest.approx(0.50)
     assert cand_res["p_structural"]["group_exact_count"] == 0
+
+
+def test_p1_dual_modifier_binding_128_case_audit_and_controls(monkeypatch) -> None:
+    """Rung 7a.6 Gate 3: 32 balanced 4-case binding groups cap ignore+LOOKUP & shallow oracles at 0.500 / 0/32."""
+    from klab.ir import IrFormat, parse_ir, verify_static_provenance
+    from klab.probes.concordance import (
+        build_p1_dual_modifier_binding_groups,
+        evaluate_p1_dual_modifier_binding,
+        evaluate_p1_dual_modifier_binding_shallow_controls,
+    )
+
+    items = build_p1_dual_modifier_binding_groups()
+    assert len(items) == 128
+    assert len({it.group_id for it in items}) == 32
+    assert sum(1 for it in items if it.expected_accept) == 64
+    assert sum(1 for it in items if not it.expected_accept) == 64
+
+    for it in items:
+        assert "apply" in it.prompt.lower()
+        assert "ignore" in it.prompt.lower()
+        assert it.candidate_ir.startswith("HALT_RESIDUAL(")
+        ast = parse_ir(it.candidate_ir, IrFormat.SSA)
+        verify_static_provenance(it.prompt, it.schema_header, ast)
+
+    controls = evaluate_p1_dual_modifier_binding_shallow_controls(items)
+    for key in (
+        "ignore_plus_lookup_shortcut",
+        "prompt_only_oracle",
+        "candidate_only_oracle",
+    ):
+        assert controls[key]["item_accuracy"] == pytest.approx(0.50)
+        assert controls[key]["group_exact_count"] == 0
+        assert controls[key]["group_exact_accuracy"] == pytest.approx(0.0)
+
+    def perfect_scorer(_loaded, prompts: list[str], **_kw):
+        return [
+            {
+                "p_structural": 0.95 if it.expected_accept else 0.05,
+                "p_accept": 0.95 if it.expected_accept else 0.05,
+            }
+            for it, _ in zip(items, prompts, strict=True)
+        ]
+
+    monkeypatch.setattr(
+        "klab.probes.concordance.score_waymark_candidates", perfect_scorer
+    )
+    perf = evaluate_p1_dual_modifier_binding(SimpleNamespace(), items=items)
+    assert perf["p_structural"]["item_accuracy"] == pytest.approx(1.0)
+    assert perf["p_structural"]["group_exact_count"] == 32
+    assert perf["p_accept"]["group_exact_count"] == 32

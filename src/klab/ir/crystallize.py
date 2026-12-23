@@ -41,6 +41,7 @@ from klab.ir.ast import (
     RegRef,
     Slot,
     UnboundVar,
+    canonical_scalar_key,
 )
 from klab.ir.backends import backend_spec, is_builtin_backend
 from klab.ir.parser import parse_ir, serialize_ir
@@ -97,11 +98,12 @@ class CrystallizedMacro:
     required_tables: tuple[str, ...]
     required_backends: tuple[str, ...]
     dependency_digests: tuple[tuple[str, str], ...] = ()
+    ast_exact_digest: str | None = None
     description: str = ""
     created_from_trace_hash: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "macro_id": self.macro_id,
             "name": self.name,
             "params": [p.to_dict() for p in self.params],
@@ -115,6 +117,9 @@ class CrystallizedMacro:
             "description": self.description,
             "created_from_trace_hash": self.created_from_trace_hash,
         }
+        if self.ast_exact_digest is not None:
+            payload["ast_exact_digest"] = self.ast_exact_digest
+        return payload
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CrystallizedMacro:
@@ -131,6 +136,11 @@ class CrystallizedMacro:
             dependency_digests=tuple(
                 (str(pair[0]), str(pair[1]))
                 for pair in raw.get("dependency_digests", ())
+            ),
+            ast_exact_digest=(
+                str(raw["ast_exact_digest"])
+                if raw.get("ast_exact_digest") is not None
+                else None
             ),
             description=str(raw.get("description", "")),
             created_from_trace_hash=(
@@ -256,6 +266,75 @@ def _compute_ast_shape_hash(program: IrProgram) -> str:
     return canonical_digest({"shape_version": 1, "ops": shape_ops})
 
 
+def _compute_exact_ast_digest(program: IrProgram) -> str:
+    """Exact AST identity digest preserving full IEEE-754 float64 / int literal bits."""
+
+    def exact_slot(slot: Slot) -> Any:
+        if isinstance(slot, RegRef):
+            return ["REG", slot.name, slot.field]
+        if isinstance(slot, BoundLiteral):
+            return ["LIT", canonical_scalar_key(slot.value)]
+        if isinstance(slot, UnboundVar):
+            return ["UNBOUND", slot.symbol, slot.reason]
+        return ["COL", slot.table, slot.column]
+
+    ops_payload: list[Any] = []
+    for op in program.ops:
+        if isinstance(op, Lookup):
+            ops_payload.append(
+                [
+                    "LOOKUP",
+                    op.dst.name,
+                    op.table,
+                    op.key_col,
+                    exact_slot(op.key_val),
+                    list(op.fields),
+                ]
+            )
+        elif isinstance(op, Calc):
+            ops_payload.append(
+                [
+                    "CALC",
+                    op.dst.name,
+                    op.func,
+                    exact_slot(op.lhs),
+                    exact_slot(op.rhs),
+                ]
+            )
+        elif isinstance(op, Call):
+            ops_payload.append(
+                [
+                    "CALL",
+                    op.dst.name,
+                    op.backend,
+                    op.op,
+                    [exact_slot(a) for a in op.args],
+                ]
+            )
+        elif isinstance(op, ProposeWrite):
+            ops_payload.append(
+                [
+                    "PROPOSE_WRITE",
+                    op.table,
+                    op.key_col,
+                    exact_slot(op.key_val),
+                    op.field,
+                    exact_slot(op.value),
+                ]
+            )
+        elif isinstance(op, Emit):
+            ops_payload.append(["EMIT", [exact_slot(f) for f in op.fields]])
+        elif isinstance(op, HaltClarify):
+            ops_payload.append(
+                ["HALT_CLARIFY", list(op.missing), list(op.candidate_ops)]
+            )
+        elif isinstance(op, HaltResidual):
+            ops_payload.append(["HALT_RESIDUAL", op.span])
+        elif isinstance(op, OutOfScope):
+            ops_payload.append(["OUT_OF_SCOPE", op.unknown_concept])
+    return canonical_digest({"exact_ast_version": 1, "ops": ops_payload})
+
+
 def _compute_macro_id(
     *,
     name: str,
@@ -264,6 +343,7 @@ def _compute_macro_id(
     dependencies: tuple[str, ...],
     effect: MacroEffect,
     dependency_digests: tuple[tuple[str, str], ...] = (),
+    ast_exact_digest: str | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "format": "klab-macro-v1",
@@ -273,6 +353,8 @@ def _compute_macro_id(
         "dependencies": list(dependencies),
         "effect": effect,
     }
+    if ast_exact_digest is not None:
+        payload["ast_exact_digest"] = ast_exact_digest
     if dependency_digests:
         payload["dependency_digests"] = [[d, h] for d, h in dependency_digests]
     return canonical_digest(payload)
@@ -451,6 +533,7 @@ class MacroStore:
                 dependencies=macro.dependencies,
                 effect=macro.effect,
                 dependency_digests=macro.dependency_digests,
+                ast_exact_digest=macro.ast_exact_digest,
             )
             if macro.macro_id != expected_id:
                 raise ValueError(
@@ -548,6 +631,7 @@ class MacroStore:
         )
         backends = sorted({op.backend for op in flat_prog.ops if isinstance(op, Call)})
         shape_hash = _compute_ast_shape_hash(flat_prog)
+        ast_exact_digest = _compute_exact_ast_digest(ast)
         dep_digests = tuple((d, self._macros[d].macro_id) for d in sorted(deps))
         macro_id = _compute_macro_id(
             name=name,
@@ -556,6 +640,7 @@ class MacroStore:
             dependencies=deps,
             effect=effect,
             dependency_digests=dep_digests,
+            ast_exact_digest=ast_exact_digest,
         )
         return CrystallizedMacro(
             macro_id=macro_id,
@@ -568,6 +653,7 @@ class MacroStore:
             required_tables=tuple(tables),
             required_backends=tuple(backends),
             dependency_digests=dep_digests,
+            ast_exact_digest=ast_exact_digest,
             description=description,
             created_from_trace_hash=created_from_trace_hash,
         )

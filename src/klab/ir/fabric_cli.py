@@ -28,8 +28,9 @@ import os
 import sqlite3
 import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from klab.ir.ambiguity import AmbiguityReport, analyze_ssa_ambiguity
 from klab.ir.ast import (
@@ -41,6 +42,7 @@ from klab.ir.ast import (
     SyntaxReject,
     TraceStep,
     VerifiedTrace,
+    canonical_scalar_key,
 )
 from klab.ir.backends import (
     BackendRegistry,
@@ -64,6 +66,160 @@ from klab.ir.world import (
     TableSpec,
     sqlite_world_identity,
 )
+
+_VALID_SELECTION_POLICIES: frozenset[str] = frozenset(
+    {"veto_then_joint", "veto_only", "4bit_joint"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class WaymarkCalibration:
+    """Checkpoint-bound calibration sidecar for production Waymark gating."""
+
+    checkpoint_identity: str
+    temperature: float
+    veto_threshold: float
+    gate_bits: int = 4
+    selection_policy: Literal["veto_then_joint", "veto_only", "4bit_joint"] = (
+        "veto_then_joint"
+    )
+    run_id: str | None = None
+    checkpoint_relative_path: str | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.checkpoint_identity, str)
+            or not self.checkpoint_identity.strip()
+        ):
+            raise ValueError(
+                "WaymarkCalibration requires a non-empty checkpoint_identity"
+            )
+        if not math.isfinite(self.temperature) or self.temperature <= 0.0:
+            raise ValueError(
+                f"WaymarkCalibration temperature must be finite and > 0, got {self.temperature!r}"
+            )
+        if not math.isfinite(self.veto_threshold) or not (
+            0.0 <= self.veto_threshold <= 1.0
+        ):
+            raise ValueError(
+                f"WaymarkCalibration veto_threshold must be in [0.0, 1.0], got {self.veto_threshold!r}"
+            )
+        if self.gate_bits not in (3, 4):
+            raise ValueError(
+                f"WaymarkCalibration gate_bits must be 3 or 4, got {self.gate_bits!r}"
+            )
+        if self.selection_policy not in _VALID_SELECTION_POLICIES:
+            raise ValueError(
+                f"WaymarkCalibration selection_policy must be one of {sorted(_VALID_SELECTION_POLICIES)}, "
+                f"got {self.selection_policy!r}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "format": "klab-waymark-calibration-v1",
+            "checkpoint_identity": self.checkpoint_identity,
+            "checkpoint_sha256": self.checkpoint_identity,
+            "temperature": float(self.temperature),
+            "veto_threshold": float(self.veto_threshold),
+            "gate_bits": int(self.gate_bits),
+            "selection_policy": self.selection_policy,
+        }
+        if self.run_id is not None:
+            payload["run_id"] = self.run_id
+        if self.checkpoint_relative_path is not None:
+            payload["checkpoint_relative_path"] = self.checkpoint_relative_path
+        return payload
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> WaymarkCalibration:
+        ident = raw.get("checkpoint_identity") or raw.get("checkpoint_sha256")
+        if not ident:
+            raise ValueError(
+                "WaymarkCalibration sidecar must include checkpoint_identity or checkpoint_sha256"
+            )
+        if (
+            raw.get("checkpoint_identity")
+            and raw.get("checkpoint_sha256")
+            and str(raw["checkpoint_identity"]) != str(raw["checkpoint_sha256"])
+        ):
+            raise ValueError(
+                "WaymarkCalibration checkpoint_identity disagrees with checkpoint_sha256"
+            )
+        return cls(
+            checkpoint_identity=str(ident),
+            temperature=float(raw["temperature"]),
+            veto_threshold=float(raw["veto_threshold"]),
+            gate_bits=int(raw.get("gate_bits", 4)),
+            selection_policy=str(raw.get("selection_policy", "veto_then_joint")),  # type: ignore[arg-type]
+            run_id=str(raw["run_id"]) if raw.get("run_id") is not None else None,
+            checkpoint_relative_path=(
+                str(raw["checkpoint_relative_path"])
+                if raw.get("checkpoint_relative_path") is not None
+                else None
+            ),
+        )
+
+    @classmethod
+    def from_file(cls, path: Path) -> WaymarkCalibration:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            raise TypeError(
+                f"WaymarkCalibration file must contain a JSON object: {path}"
+            )
+        return cls.from_dict(raw)
+
+    def save(self, path: Path) -> None:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+    def verify_against_loaded(self, waymark_loaded: Any) -> None:
+        """Fail loudly if the loaded Waymark checkpoint identity does not match."""
+        identity = getattr(waymark_loaded, "identity", None)
+        loaded_sha = (
+            identity.get("checkpoint_sha256")
+            if isinstance(identity, Mapping)
+            else getattr(waymark_loaded, "checkpoint_sha256", None)
+        )
+        if not loaded_sha:
+            raise ValueError(
+                "loaded Waymark checkpoint is missing identity['checkpoint_sha256']; "
+                "refusing unverified calibration replay"
+            )
+        if str(loaded_sha) != self.checkpoint_identity:
+            raise ValueError(
+                f"Waymark calibration checkpoint_identity {self.checkpoint_identity!r} "
+                f"does not match loaded checkpoint {str(loaded_sha)!r}"
+            )
+
+
+def discover_waymark_calibration(waymark_loaded: Any) -> WaymarkCalibration | None:
+    """Discover and verify an adjacent calibration sidecar for ``waymark_loaded`` if present."""
+    run_dir = getattr(waymark_loaded, "run", None)
+    if not isinstance(run_dir, Path) or not run_dir.is_dir():
+        return None
+    candidates: list[Path] = []
+    identity = getattr(waymark_loaded, "identity", None)
+    rel_path = (
+        identity.get("checkpoint_relative_path")
+        if isinstance(identity, Mapping)
+        else None
+    )
+    if rel_path:
+        ckpt_path = run_dir / str(rel_path)
+        candidates.append(
+            ckpt_path.with_name(f"{ckpt_path.stem}.waymark_calibration.json")
+        )
+    candidates.append(run_dir / "waymark_calibration.json")
+    for path in candidates:
+        if path.is_file():
+            cal = WaymarkCalibration.from_file(path)
+            cal.verify_against_loaded(waymark_loaded)
+            return cal
+    return None
 
 
 def _parse_scalar_arg(raw: str) -> int | float | str:
@@ -500,7 +656,9 @@ class ExistingSqliteWorld:
         current = self.lookup_fields(
             table=table, key_col=key_col, key_val=key_val, fields=(field,)
         )[field]
-        if _format_value(current) != _format_value(expected_before):
+        if canonical_scalar_key(
+            current, preserve_int_float_type=False
+        ) != canonical_scalar_key(expected_before, preserve_int_float_type=False):
             raise ExecutionError(
                 f"stale plan on {table}.{key_val}.{field}: expected {_format_value(expected_before)}, found {_format_value(current)}",
                 code="STALE_PLAN",
@@ -573,6 +731,7 @@ def _compile_neural_ir(
     waymark_veto_only: bool,
     waymark_veto_then_joint: bool,
     waymark_veto_threshold: float,
+    waymark_temperature: float = 1.0,
     rerank_temperature: float,
     rerank_top_p: float,
     max_ingress_tokens: int = 256,
@@ -658,7 +817,10 @@ def _compile_neural_ir(
         for _, ast in valid
     ]
     scores = score_waymark_candidates(
-        waymark_loaded, wm_prompts, gate_bits=resolved_bits
+        waymark_loaded,
+        wm_prompts,
+        gate_bits=resolved_bits,
+        temperature=waymark_temperature,
     )
     if waymark_veto_then_joint:
         passing = [
@@ -708,6 +870,7 @@ def run_fabric_step(
     waymark_veto_only: bool = True,
     waymark_veto_then_joint: bool = False,
     waymark_veto_threshold: float = 0.5,
+    waymark_calibration: WaymarkCalibration | Path | None = None,
     rerank_k: int = 1,
     rerank_temperature: float = 0.6,
     rerank_top_p: float = 0.9,
@@ -751,6 +914,34 @@ def run_fabric_step(
         p_structural: float | None = None
         macro_meta: dict[str, Any] | None = None
         ambiguity_report: AmbiguityReport | None = None
+        active_cal: WaymarkCalibration | None = None
+        waymark_temperature = 1.0
+
+        if waymark_calibration is not None and waymark_loaded is None:
+            raise ValueError(
+                "--waymark-calibration requires --waymark-rerank / waymark_loaded"
+            )
+        if waymark_loaded is not None:
+            if isinstance(waymark_calibration, WaymarkCalibration):
+                active_cal = waymark_calibration
+            elif waymark_calibration is not None:
+                active_cal = WaymarkCalibration.from_file(Path(waymark_calibration))
+            else:
+                active_cal = discover_waymark_calibration(waymark_loaded)
+            if active_cal is not None:
+                active_cal.verify_against_loaded(waymark_loaded)
+                waymark_temperature = active_cal.temperature
+                waymark_veto_threshold = active_cal.veto_threshold
+                waymark_gate_bits = active_cal.gate_bits
+                if active_cal.selection_policy == "veto_then_joint":
+                    waymark_veto_only = False
+                    waymark_veto_then_joint = True
+                elif active_cal.selection_policy == "veto_only":
+                    waymark_veto_only = True
+                    waymark_veto_then_joint = False
+                else:
+                    waymark_veto_only = False
+                    waymark_veto_then_joint = False
 
         if macro_name is not None:
             if macro_store_path is None:
@@ -779,6 +970,7 @@ def run_fabric_step(
                 waymark_veto_only=waymark_veto_only,
                 waymark_veto_then_joint=waymark_veto_then_joint,
                 waymark_veto_threshold=waymark_veto_threshold,
+                waymark_temperature=waymark_temperature,
                 rerank_temperature=rerank_temperature,
                 rerank_top_p=rerank_top_p,
                 return_survivors=detect_ambiguity,
@@ -790,7 +982,7 @@ def run_fabric_step(
                 surviving_asts = []
             compiled_via = "neural_transducer"
             if gate_exhausted:
-                return {
+                exh_out: dict[str, Any] = {
                     "format": "klab-fabric-result-v1",
                     "mode": mode,
                     "status": "GATE_EXHAUSTED",
@@ -803,6 +995,9 @@ def run_fabric_step(
                         f"Waymark structural threshold {waymark_veto_threshold:.2f}."
                     ),
                 }
+                if active_cal is not None:
+                    exh_out["waymark_calibration"] = active_cal.to_dict()
+                return exh_out
             if detect_ambiguity and len(surviving_asts) >= 2:
                 ambiguity_report = analyze_ssa_ambiguity(surviving_asts, runner=runner)
                 if ambiguity_report.is_ambiguous:
@@ -902,6 +1097,8 @@ def run_fabric_step(
             }
         if ambiguity_report is not None:
             out["ambiguity"] = ambiguity_report.to_dict()
+        if active_cal is not None:
+            out["waymark_calibration"] = active_cal.to_dict()
         return out
     finally:
         if world is not None:
@@ -1165,6 +1362,7 @@ def _handle_fabric_run_or_plan(args: Any, *, mode: str) -> None:
         ),
         waymark_veto_then_joint=args.waymark_veto_then_joint,
         waymark_veto_threshold=args.waymark_veto_threshold,
+        waymark_calibration=getattr(args, "waymark_calibration", None),
         rerank_k=args.rerank_k,
         rerank_temperature=args.rerank_temperature,
         rerank_top_p=args.rerank_top_p,
@@ -1398,6 +1596,12 @@ def _add_execution_args(parser: Any, *, runs_dir_default: str) -> None:
         help="Filter statically valid candidates by p_structural >= threshold (fail-closed GATE_EXHAUSTED if none survive), then rank survivors by 4-bit joint p_accept",
     )
     parser.add_argument("--waymark-veto-threshold", type=float, default=0.5)
+    parser.add_argument(
+        "--waymark-calibration",
+        type=Path,
+        default=None,
+        help="Path to checkpoint-bound WaymarkCalibration JSON sidecar (auto-discovered adjacent to checkpoint if omitted)",
+    )
     parser.add_argument("--rerank-k", type=int, default=1)
     parser.add_argument("--rerank-temperature", type=float, default=0.6)
     parser.add_argument("--rerank-top-p", type=float, default=0.9)
@@ -1584,8 +1788,10 @@ def add_commands(commands: Any, *, runs_dir_default: str) -> None:
 __all__ = [
     "ExistingSqliteWorld",
     "FabricSession",
+    "WaymarkCalibration",
     "add_commands",
     "apply_fabric_plan",
+    "discover_waymark_calibration",
     "list_fabric_backends",
     "parse_key_value_args",
     "run_fabric_step",

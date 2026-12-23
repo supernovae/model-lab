@@ -40,6 +40,7 @@ from klab.ir.ast import (
     ProposeWrite,
     RegRef,
     Slot,
+    canonical_scalar_key,
     format_number,
 )
 from klab.ir.backends import StepFabricRunner
@@ -161,9 +162,7 @@ def _is_readonly_emit(program: IrProgram, runner: StepFabricRunner | None) -> bo
 
 
 def _normalize_trace_value(val: float | str) -> str:
-    if isinstance(val, str):
-        return f"str:{val}"
-    return f"num:{format_number(val)}"
+    return canonical_scalar_key(val, preserve_int_float_type=False)
 
 
 def _diff_slot_list(
