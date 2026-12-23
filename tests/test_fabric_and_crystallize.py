@@ -1559,3 +1559,42 @@ def test_deterministic_ssa_ambiguity_engine_and_optin_cli(
     assert res_on["ambiguity"]["status"] == "BACKEND_DIVERGENCE"
     assert "units.CONVERT" in res_on["output"]
     assert check_zero_identity_lexicon(res_on["output"]) == ()
+
+    # 7. PR #924 review edge cases:
+    # (a) Data literals / verbatim HALT_RESIDUAL spans containing words like "my" must not crash
+    lit_pronoun_a = parse_ir(
+        'r0 = LOOKUP(table=packs, key_col=pack_id, key_val="my tag", fields=[ pack_v ])\nEMIT(r0.pack_v)',
+        IrFormat.SSA,
+    )
+    lit_pronoun_b = parse_ir(
+        'r0 = LOOKUP(table=packs, key_col=pack_id, key_val="your tag", fields=[ pack_v ])\nEMIT(r0.pack_v)',
+        IrFormat.SSA,
+    )
+    rep_lit_pronoun = analyze_ssa_ambiguity([lit_pronoun_a, lit_pronoun_b], runner=None)
+    assert rep_lit_pronoun.status == "LITERAL_DIVERGENCE"
+    assert rep_lit_pronoun.clarification_prompt is not None
+    assert "my tag" in rep_lit_pronoun.clarification_prompt
+    assert "your tag" in rep_lit_pronoun.clarification_prompt
+
+    res_pronoun_a = parse_ir('HALT_RESIDUAL(span=" using my discount")', IrFormat.SSA)
+    res_pronoun_b = parse_ir('HALT_RESIDUAL(span=" using your coupon")', IrFormat.SSA)
+    rep_res_pronoun = analyze_ssa_ambiguity([res_pronoun_a, res_pronoun_b], runner=None)
+    assert rep_res_pronoun.status == "STRUCTURAL_DIVERGENCE"
+    assert rep_res_pronoun.clarification_prompt is not None
+    assert "using my discount" in rep_res_pronoun.clarification_prompt
+
+    # (b) ProposeWrite differing only in key_col surfaces axis="write_key_col"
+    pw_a = parse_ir(
+        'PROPOSE_WRITE(table=packs, key_col=pack_id, key_val="PK01", field=pack_v, value=50)',
+        IrFormat.SSA,
+    )
+    pw_b = parse_ir(
+        'PROPOSE_WRITE(table=packs, key_col=serial_id, key_val="PK01", field=pack_v, value=50)',
+        IrFormat.SSA,
+    )
+    rep_pw = analyze_ssa_ambiguity([pw_a, pw_b], runner=None)
+    assert rep_pw.status == "STRUCTURAL_DIVERGENCE"
+    assert rep_pw.divergences[0].axis == "write_key_col"
+    assert rep_pw.divergences[0].values == ("pack_id", "serial_id")
+    assert rep_pw.clarification_prompt is not None
+    assert "pack_id | serial_id" in rep_pw.clarification_prompt

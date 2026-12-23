@@ -214,29 +214,29 @@ def render_ambiguity_clarification(report: AmbiguityReport) -> str:
     primary = report.divergences[0] if report.divergences else None
     if report.status == "COLUMN_DIVERGENCE" and primary is not None:
         opts = " | ".join(primary.values)
-        text = (
-            f"Ambiguity detected (COLUMN_DIVERGENCE): competing target columns "
-            f"[{opts}]. Specify the required column."
+        template = (
+            "Ambiguity detected (COLUMN_DIVERGENCE): competing target columns "
+            "[{opts}]. Specify the required column."
         )
     elif report.status == "OP_DIVERGENCE" and primary is not None:
         opts = " | ".join(primary.values)
-        text = (
-            f"Ambiguity detected (OP_DIVERGENCE): competing operations "
-            f"[{opts}] at step {primary.op_index} ({primary.op_name}). "
+        template = (
+            "Ambiguity detected (OP_DIVERGENCE): competing operations "
+            f"[{{opts}}] at step {primary.op_index} ({primary.op_name}). "
             "Specify the required operation."
         )
     elif report.status == "LITERAL_DIVERGENCE" and primary is not None:
         opts = " | ".join(primary.values)
-        text = (
-            f"Ambiguity detected (LITERAL_DIVERGENCE): competing constants "
-            f"[{opts}] at step {primary.op_index} ({primary.op_name}). "
+        template = (
+            "Ambiguity detected (LITERAL_DIVERGENCE): competing constants "
+            f"[{{opts}}] at step {primary.op_index} ({primary.op_name}). "
             "Specify the exact constant."
         )
     elif report.status == "BACKEND_DIVERGENCE" and primary is not None:
         opts = " | ".join(primary.values)
-        text = (
-            f"Ambiguity detected (BACKEND_DIVERGENCE): competing backend calls "
-            f"[{opts}] at step {primary.op_index} ({primary.op_name}). "
+        template = (
+            "Ambiguity detected (BACKEND_DIVERGENCE): competing backend calls "
+            f"[{{opts}}] at step {primary.op_index} ({primary.op_name}). "
             "Specify the required backend operation."
         )
     else:
@@ -245,12 +245,15 @@ def render_ambiguity_clarification(report: AmbiguityReport) -> str:
             if primary is not None
             else f"{report.distinct_ast_count} plans"
         )
-        text = (
-            f"Ambiguity detected (STRUCTURAL_DIVERGENCE): competing execution plans "
-            f"[{opts}]. Specify the intended constraint or operation."
+        template = (
+            "Ambiguity detected (STRUCTURAL_DIVERGENCE): competing execution plans "
+            "[{opts}]. Specify the intended constraint or operation."
         )
-    require_zero_identity(text)
-    return text
+    # Enforce zero-identity strictly on the compiler-authored wrapper so valid
+    # user/database data literals (e.g. key_val="my tag" or verbatim residual
+    # spans) never trigger false crashes.
+    require_zero_identity(template.replace("{opts}", "OPTION"))
+    return template.replace("{opts}", opts)
 
 
 def analyze_ssa_ambiguity(
@@ -470,6 +473,16 @@ def analyze_ssa_ambiguity(
                             op_index=i,
                             op_name=op_name,
                             values=_unique_ordered([op.table for op in wops]),
+                        )
+                    )
+                if len({op.key_col for op in wops}) > 1:
+                    divergences.append(
+                        DivergenceDetail(
+                            kind="STRUCTURAL_DIVERGENCE",
+                            axis="write_key_col",
+                            op_index=i,
+                            op_name=op_name,
+                            values=_unique_ordered([op.key_col for op in wops]),
                         )
                     )
                 if len({op.field for op in wops}) > 1:
