@@ -401,6 +401,7 @@ class PlanDiff:
     after: int | float | str
     delta: int | float | None
     plan_hash: str
+    unit: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -418,3 +419,4 @@ class VerifiedTrace:
     trace_hash: str
     halt_residual_span: str | None = None
     plan_diff: PlanDiff | None = None
+    output_units: tuple[tuple[str, str | None], ...] = ()

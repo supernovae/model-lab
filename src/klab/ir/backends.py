@@ -379,20 +379,22 @@ def _compute_receipt_hash(
     before: float | str,
     committed_value: float | str,
     plan_hash: str,
+    unit: str | None = None,
 ) -> str:
-    return canonical_digest(
-        {
-            "schema_id": schema_id,
-            "world_seed": world_seed,
-            "table": table,
-            "key_col": key_col,
-            "key_val": key_val,
-            "field": field,
-            "before": _format_value(before),
-            "committed_value": _format_value(committed_value),
-            "plan_hash": plan_hash,
-        }
-    )
+    payload: dict[str, Any] = {
+        "schema_id": schema_id,
+        "world_seed": world_seed,
+        "table": table,
+        "key_col": key_col,
+        "key_val": key_val,
+        "field": field,
+        "before": _format_value(before),
+        "committed_value": _format_value(committed_value),
+        "plan_hash": plan_hash,
+    }
+    if unit is not None:
+        payload["unit"] = unit
+    return canonical_digest(payload)
 
 
 @dataclass(frozen=True, slots=True)
@@ -415,6 +417,7 @@ class CommittedReceipt:
     plan_hash: str
     receipt_hash: str
     row: tuple[tuple[str, int | float | str], ...]
+    unit: str | None = None
 
     def verify_hash(self) -> None:
         """Recompute and verify ``receipt_hash`` and committed row consistency."""
@@ -428,6 +431,7 @@ class CommittedReceipt:
             before=self.before,
             committed_value=self.committed_value,
             plan_hash=self.plan_hash,
+            unit=self.unit,
         )
         if self.receipt_hash != expected:
             raise ExecutionError(
@@ -471,20 +475,33 @@ class CommittedReceipt:
 
 
 class StateBackend:
-    """Multi-turn state backend exposing ONLY verified prior-turn trace scalars."""
+    """Multi-turn state backend exposing ONLY verified prior-turn trace scalars & units."""
 
     name: str = "state"
     ops: tuple[str, ...] = ("GET",)
 
-    def __init__(self, handles: dict[str, int | float | str]) -> None:
+    def __init__(
+        self,
+        handles: dict[str, int | float | str],
+        *,
+        units: Mapping[str, str | None] | None = None,
+    ) -> None:
         self._handles = dict(handles)
+        self._units: dict[str, str | None] = {
+            h: (units.get(h) if units is not None else None) for h in self._handles
+        }
+
+    def unit_for(self, handle: str) -> str | None:
+        """Return the physical unit preserved for ``handle``, or ``None``."""
+        return self._units.get(handle)
 
     @classmethod
     def from_committed(
         cls, named_receipts: dict[str, CommittedReceipt]
     ) -> StateBackend:
-        """Bind post-commit database values strictly from :class:`CommittedReceipt`."""
+        """Bind post-commit database values & units strictly from :class:`CommittedReceipt`."""
         handles: dict[str, int | float | str] = {}
+        units: dict[str, str | None] = {}
         for handle, receipt in named_receipts.items():
             if not isinstance(receipt, CommittedReceipt):
                 raise ExecutionError(
@@ -493,7 +510,8 @@ class StateBackend:
                 )
             receipt.verify_hash()
             handles[handle] = receipt.committed_value
-        return cls(handles)
+            units[handle] = receipt.unit
+        return cls(handles, units=units)
 
     @classmethod
     def from_traces(
@@ -502,19 +520,22 @@ class StateBackend:
         *,
         allow_draft_plan: bool = False,
     ) -> StateBackend:
-        """Bind verified prior-turn outputs or post-commit receipts.
+        """Bind verified prior-turn outputs/units or post-commit receipts.
 
         Uncommitted ``PLAN_READY`` drafts are refused with
         ``UNCOMMITTED_PLAN_STATE`` unless ``allow_draft_plan=True`` is
         explicitly passed (for pre-commit draft revision turns).
         """
         handles: dict[str, int | float | str] = {}
+        units: dict[str, str | None] = {}
         for handle, item in named_traces.items():
             if isinstance(item, CommittedReceipt):
                 item.verify_hash()
                 handles[handle] = item.committed_value
+                units[handle] = item.unit
             elif item.status == "OK" and item.outputs:
                 handles[handle] = item.outputs[-1][1]
+                units[handle] = item.output_units[-1][1] if item.output_units else None
             elif item.status == "PLAN_READY" and item.plan_diff is not None:
                 if not allow_draft_plan:
                     raise ExecutionError(
@@ -523,12 +544,13 @@ class StateBackend:
                         code="UNCOMMITTED_PLAN_STATE",
                     )
                 handles[handle] = item.plan_diff.after
+                units[handle] = item.plan_diff.unit
             else:
                 raise ExecutionError(
                     f"cannot bind non-value trace status {item.status!r} to handle {handle!r}",
                     code="INVALID_STATE_TRACE",
                 )
-        return cls(handles)
+        return cls(handles, units=units)
 
     def capability_line(self) -> str:
         return f"backend {self.name}({', '.join(self.ops)})"
@@ -692,17 +714,20 @@ def _build_repo_backend(params: Mapping[str, Any] | None) -> FabricBackend:
 
 def _build_state_backend(params: Mapping[str, Any] | None) -> FabricBackend:
     cfg = dict(params or {})
-    extra = set(cfg) - {"handles"}
+    extra = set(cfg) - {"handles", "units"}
     if extra:
         raise ValueError(
-            f"built-in 'state' backend accepts only 'handles', got unexpected keys {sorted(extra)!r}"
+            f"built-in 'state' backend accepts only 'handles'/'units', got unexpected keys {sorted(extra)!r}"
         )
     handles = cfg.get("handles")
+    units = cfg.get("units")
     if handles is None:
         return StateBackend({})
     if not isinstance(handles, Mapping):
         raise TypeError("state backend 'handles' param must be a mapping")
-    return StateBackend(dict(handles))
+    if units is not None and not isinstance(units, Mapping):
+        raise TypeError("state backend 'units' param must be a mapping")
+    return StateBackend(dict(handles), units=dict(units) if units is not None else None)
 
 
 BUILTIN_BACKENDS: Mapping[str, BackendSpec] = {
@@ -1110,6 +1135,17 @@ class StepFabricRunner:
                         result_val = self.registry.call(
                             backend, backend_op, resolved_args
                         )
+                        if (
+                            backend == "state"
+                            and backend_op == "GET"
+                            and len(resolved_args) == 1
+                            and isinstance(resolved_args[0], str)
+                        ):
+                            state_b = self.registry.get("state")
+                            if isinstance(state_b, StateBackend):
+                                preserved_unit = state_b.unit_for(resolved_args[0])
+                                if preserved_unit:
+                                    reg_units[dst.name] = preserved_unit
                     regs[dst.name] = result_val
                     rendered_args = ",".join(_format_value(a) for a in resolved_args)
                     steps.append(
@@ -1205,6 +1241,11 @@ class StepFabricRunner:
                         before=before,
                         after=after,
                     )
+                    plan_unit = (
+                        target_col_spec.unit
+                        if (target_col_spec is not None and target_col_spec.unit)
+                        else val_unit
+                    )
                     diff = PlanDiff(
                         table=table,
                         key_col=key_col,
@@ -1214,6 +1255,7 @@ class StepFabricRunner:
                         after=after,
                         delta=delta,
                         plan_hash=plan_hash,
+                        unit=plan_unit,
                     )
                     steps.append(
                         TraceStep(
@@ -1302,6 +1344,9 @@ class StepFabricRunner:
                     outputs = tuple(
                         (ref.canonical(), resolve(ref)) for ref in emit_fields
                     )
+                    output_units = tuple(
+                        (ref.canonical(), resolve_unit(ref)) for ref in emit_fields
+                    )
                     step_tuple = tuple(steps)
                     trace_hash = _build_trace_hash(
                         status="OK",
@@ -1323,6 +1368,7 @@ class StepFabricRunner:
                         halt_candidate_ops=(),
                         out_of_scope_concept=None,
                         trace_hash=trace_hash,
+                        output_units=output_units,
                     )
         raise ExecutionError("program ended without terminal op")
 
@@ -1381,6 +1427,15 @@ class StepFabricRunner:
             new_value=diff.after,
         )
         committed_value = committed_row[diff.field]
+        tbl_spec = self.world.schema.table_map().get(diff.table)
+        col_unit = (
+            next(
+                (c.unit for c in tbl_spec.columns if c.name == diff.field and c.unit),
+                None,
+            )
+            if tbl_spec is not None
+            else None
+        ) or diff.unit
         receipt_hash = _compute_receipt_hash(
             schema_id=self.schema_id,
             world_seed=self.world_seed,
@@ -1391,6 +1446,7 @@ class StepFabricRunner:
             before=diff.before,
             committed_value=committed_value,
             plan_hash=diff.plan_hash,
+            unit=col_unit,
         )
         return CommittedReceipt(
             schema_id=self.schema_id,
@@ -1404,6 +1460,7 @@ class StepFabricRunner:
             plan_hash=diff.plan_hash,
             receipt_hash=receipt_hash,
             row=tuple(committed_row.items()),
+            unit=col_unit,
         )
 
     def _halt_clarify(

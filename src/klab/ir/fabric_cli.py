@@ -104,6 +104,7 @@ def _serialize_receipt(receipt: CommittedReceipt) -> dict[str, Any]:
         "plan_hash": receipt.plan_hash,
         "receipt_hash": receipt.receipt_hash,
         "row": [[k, v] for k, v in receipt.row],
+        "unit": receipt.unit,
     }
 
 
@@ -120,6 +121,7 @@ def _deserialize_receipt(raw: Mapping[str, Any]) -> CommittedReceipt:
         plan_hash=str(raw["plan_hash"]),
         receipt_hash=str(raw["receipt_hash"]),
         row=tuple((str(k), v) for k, v in raw["row"]),
+        unit=str(raw["unit"]) if raw.get("unit") is not None else None,
     )
     receipt.verify_hash()
     return receipt
@@ -138,6 +140,7 @@ def _serialize_trace(trace: VerifiedTrace) -> dict[str, Any]:
             "after": d.after,
             "delta": d.delta,
             "plan_hash": d.plan_hash,
+            "unit": d.unit,
         }
     return {
         "status": trace.status,
@@ -147,6 +150,7 @@ def _serialize_trace(trace: VerifiedTrace) -> dict[str, Any]:
             {"op": s.op, "detail": s.detail, "result": s.result} for s in trace.steps
         ],
         "outputs": [[k, v] for k, v in trace.outputs],
+        "output_units": [[k, u] for k, u in trace.output_units],
         "halt_missing": list(trace.halt_missing),
         "halt_candidate_ops": list(trace.halt_candidate_ops),
         "out_of_scope_concept": trace.out_of_scope_concept,
@@ -168,6 +172,7 @@ def _deserialize_trace(raw: Mapping[str, Any]) -> VerifiedTrace:
             after=raw_diff["after"],
             delta=raw_diff["delta"],
             plan_hash=str(raw_diff["plan_hash"]),
+            unit=str(raw_diff["unit"]) if raw_diff.get("unit") is not None else None,
         )
         if raw_diff is not None
         else None
@@ -195,6 +200,10 @@ def _deserialize_trace(raw: Mapping[str, Any]) -> VerifiedTrace:
             else None
         ),
         plan_diff=diff,
+        output_units=tuple(
+            (str(k), str(u) if u is not None else None)
+            for k, u in raw.get("output_units", ())
+        ),
     )
 
 
@@ -204,6 +213,7 @@ class FabricSession:
     def __init__(self, path: Path | None = None) -> None:
         self.path = Path(path) if path is not None else None
         self.state_values: dict[str, int | float | str] = {}
+        self.state_units: dict[str, str | None] = {}
         self.committed_receipts: dict[str, CommittedReceipt] = {}
         self.pending_plans: dict[str, dict[str, Any]] = {}
         if self.path is not None and self.path.is_file():
@@ -213,6 +223,10 @@ class FabricSession:
         assert self.path is not None
         raw = json.loads(self.path.read_text(encoding="utf-8"))
         self.state_values = dict(raw.get("state_values", {}))
+        self.state_units = {
+            str(k): (str(v) if v is not None else None)
+            for k, v in raw.get("state_units", {}).items()
+        }
         self.committed_receipts = {
             name: _deserialize_receipt(rec)
             for name, rec in raw.get("committed_receipts", {}).items()
@@ -226,6 +240,7 @@ class FabricSession:
         payload = {
             "format": "klab-fabric-session-v1",
             "state_values": self.state_values,
+            "state_units": self.state_units,
             "committed_receipts": {
                 name: _serialize_receipt(rec)
                 for name, rec in sorted(self.committed_receipts.items())
@@ -247,10 +262,12 @@ class FabricSession:
 
     def build_state_backend(self) -> StateBackend:
         handles: dict[str, int | float | str] = dict(self.state_values)
+        units: dict[str, str | None] = dict(self.state_units)
         for name, receipt in self.committed_receipts.items():
             receipt.verify_hash()
             handles[name] = receipt.committed_value
-        return StateBackend(handles)
+            units[name] = receipt.unit
+        return StateBackend(handles, units=units)
 
     def record_plan(
         self,
@@ -731,6 +748,10 @@ def run_fabric_step(
             )
         elif trace.status == "OK" and trace.outputs and save_handle:
             session.state_values[save_handle] = trace.outputs[-1][1]
+            if trace.output_units and trace.output_units[-1][1] is not None:
+                session.state_units[save_handle] = trace.output_units[-1][1]
+            else:
+                session.state_units.pop(save_handle, None)
             session.save()
 
         out: dict[str, Any] = {

@@ -2098,3 +2098,526 @@ def evaluate_waymark_controls(
     if max_items is not None:
         val_rows = val_rows[:max_items]
     return evaluate_waymark_controls_rows(train_rows, val_rows)
+
+
+# --- P1 Semantic Sufficiency Challenge Panel (Waymark Anti-Shortcut Audit) ---
+
+
+@dataclass(frozen=True, slots=True)
+class P1ChallengeItem:
+    """One statically valid executable candidate testing semantic sufficiency."""
+
+    item_id: str
+    cell: str
+    has_comma: bool
+    sufficient: bool
+    constraint_position: str | None  # None | "front" | "middle" | "end"
+    schema_header: str
+    prompt: str
+    candidate_ir: str
+    source: str = "p1_synthetic"
+
+
+def p1_surface_features(prompt: str, candidate_ir: str) -> tuple[bool, bool]:
+    """Extract the 2 surface shortcut features ``(repeated_lookup_key, long_comma_suffix)``.
+
+    - ``repeated_lookup_key``: True iff >= 2 ``LOOKUP`` ops target the same
+      ``(table, key_val)`` pair.
+    - ``long_comma_suffix``: True iff ``prompt`` contains a comma whose
+      trailing clause after the last comma has >= 18 non-space characters or
+      >= 3 words.
+    """
+    repeated_key = False
+    try:
+        ast = parse_ir(candidate_ir, IrFormat.SSA)
+        seen_keys: set[tuple[str, str]] = set()
+        for op in ast.ops:
+            if isinstance(op, Lookup) and isinstance(op.key_val, BoundLiteral):
+                k = (op.table, str(op.key_val.value))
+                if k in seen_keys:
+                    repeated_key = True
+                    break
+                seen_keys.add(k)
+    except SyntaxReject:
+        repeated_key = False
+
+    long_comma = False
+    if "," in prompt:
+        suffix = prompt.rsplit(",", 1)[1].strip()
+        if len(suffix) >= 18 or len(suffix.split()) >= 3:
+            long_comma = True
+    return repeated_key, long_comma
+
+
+_P1_DOMAINS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
+    # (domain_id, table, key_col, key_val, col_a, col_b, entity_noun)
+    (
+        "power_budget",
+        "inverter_rails",
+        "rail_id",
+        "R9564",
+        "load_w",
+        "rated_w",
+        "rail",
+    ),
+    (
+        "thermal_telemetry",
+        "thermal_nodes",
+        "node_id",
+        "N8421",
+        "temp_c",
+        "limit_c",
+        "node",
+    ),
+    (
+        "battery_cells",
+        "cell_modules",
+        "module_id",
+        "MOD4192",
+        "pack_v",
+        "max_v",
+        "module",
+    ),
+    (
+        "pump_stations",
+        "pump_stations",
+        "pump_id",
+        "PMP7305",
+        "head_bar",
+        "rated_bar",
+        "pump",
+    ),
+    (
+        "chiller_loops",
+        "chiller_units",
+        "chiller_id",
+        "CHL6218",
+        "supply_c",
+        "return_c",
+        "chiller",
+    ),
+    (
+        "solar_arrays",
+        "pv_strings",
+        "string_id",
+        "PVS3104",
+        "dc_kw",
+        "cap_kw",
+        "string",
+    ),
+    (
+        "cnc_spindles",
+        "spindle_heads",
+        "spindle_id",
+        "SPN5817",
+        "torque_nm",
+        "max_nm",
+        "spindle",
+    ),
+    (
+        "rf_links",
+        "rf_channels",
+        "chan_id",
+        "RFT2649",
+        "tx_mw",
+        "cap_mw",
+        "channel",
+    ),
+)
+
+_P1_BENIGN_COMMA_CLAUSES: tuple[str, ...] = (
+    "reading the current telemetry table entry",
+    "formatted as a single scalar readout",
+    "using the active catalog record directly",
+    "reporting the stored numeric field verbatim",
+    "returning the exact database table figure",
+    "pulling the current sensor column value",
+    "displaying the exact recorded measurement",
+    "fetching the live field value from storage",
+)
+
+_P1_UNSUPPORTED_CLAUSES: tuple[tuple[str, str], ...] = (
+    # (bare_no_comma_clause, front_clause)
+    (
+        "propagating measurement uncertainty",
+        "Propagating measurement uncertainty",
+    ),
+    (
+        "applying Kalman bias filtering",
+        "Applying Kalman bias filtering",
+    ),
+    (
+        "excluding transient outlier spikes",
+        "Excluding transient outlier spikes",
+    ),
+    (
+        "using seasonal trend decomposition",
+        "Using seasonal trend decomposition",
+    ),
+    (
+        "under Monte Carlo confidence bounds",
+        "Under Monte Carlo confidence bounds",
+    ),
+    (
+        "weighted by reciprocal sensor variance",
+        "Weighted by reciprocal sensor variance",
+    ),
+    (
+        "smoothed with exponential moving decay",
+        "Smoothed with exponential moving decay",
+    ),
+    (
+        "interpolated with cubic spline knots",
+        "Interpolated with cubic spline knots",
+    ),
+)
+
+
+def build_p1_sufficiency_challenge_panel() -> tuple[P1ChallengeItem, ...]:
+    """Build the deterministic P1 Semantic Sufficiency Challenge Panel (104 items).
+
+    Every item is statically valid (passes ``parse_ir`` and
+    ``verify_static_provenance``) with ``provenance_ok=1, scope_ok=1`` so the
+    ONLY discriminator is true semantic sufficiency:
+
+    - 2×2 crossed matrix ``{with_comma, without_comma} × {supported, unsupported}``
+      (16 items/cell = 64 items, including single-lookup silent omissions with
+      no comma and no repeated key).
+    - ``repeated_key_supported`` (16 items: 8 with comma, 8 without comma):
+      legitimate two-lookup same-key programs that ARE completely sufficient.
+    - ``position_{front,middle,end}`` (8 items each = 24 items, all unsupported):
+      identical single-lookup candidate with an unsupported modifier placed at
+      the front, middle, or end of the prompt.
+    """
+    items: list[P1ChallengeItem] = []
+
+    def make_header(table: str, key_col: str, col_a: str, col_b: str) -> str:
+        return (
+            f"{table}({key_col}:TEXT, {col_a}:REAL, {col_b}:REAL)\n"
+            "backend units(CONVERT)\n"
+            "backend sympy(SOLVE_LINEAR, SIMPLIFY)\n"
+            "backend repo(SEARCH, COUNT_LINES)\n"
+            "backend state(GET)"
+        )
+
+    # 1. Balanced 2×2 matrix: 16 items per cell (8 domains × 2 phrasings)
+    verbs = ("Determine", "Report")
+    for v_idx, verb in enumerate(verbs):
+        for d_idx, (dom, tbl, kcol, kval, ca, cb, noun) in enumerate(_P1_DOMAINS):
+            hdr = make_header(tbl, kcol, ca, cb)
+            ir_single = (
+                f'r0 = LOOKUP(table={tbl}, key_col={kcol}, key_val="{kval}", fields=[ {ca} ])\n'
+                f"EMIT(r0.{ca})"
+            )
+            benign = _P1_BENIGN_COMMA_CLAUSES[
+                (d_idx + v_idx * 3) % len(_P1_BENIGN_COMMA_CLAUSES)
+            ]
+            unsup_bare, _ = _P1_UNSUPPORTED_CLAUSES[
+                (d_idx + v_idx * 3) % len(_P1_UNSUPPORTED_CLAUSES)
+            ]
+
+            p_wo_sup = f"{verb} {ca} at {noun} {kval}"
+            p_wo_unsup = f"{verb} {ca} at {noun} {kval} {unsup_bare}"
+            p_w_sup = f"{verb} {ca} at {noun} {kval}, {benign}"
+            p_w_unsup = f"{verb} {ca} at {noun} {kval}, {unsup_bare}"
+
+            for cell, has_comma, suff, pos, prompt in (
+                ("without_comma_supported", False, True, None, p_wo_sup),
+                ("without_comma_unsupported", False, False, "end", p_wo_unsup),
+                ("with_comma_supported", True, True, None, p_w_sup),
+                ("with_comma_unsupported", True, False, "end", p_w_unsup),
+            ):
+                ast = parse_ir(ir_single, IrFormat.SSA)
+                verify_static_provenance(prompt, hdr, ast)
+                items.append(
+                    P1ChallengeItem(
+                        item_id=f"p1/{cell}/{dom}/{v_idx}",
+                        cell=cell,
+                        has_comma=has_comma,
+                        sufficient=suff,
+                        constraint_position=pos,
+                        schema_header=hdr,
+                        prompt=prompt,
+                        candidate_ir=serialize_ir(ast, IrFormat.SSA),
+                    )
+                )
+
+    # 2. Legitimate repeated-key lookups (16 items, all supported; 8 no-comma, 8 with-comma)
+    for d_idx, (dom, tbl, kcol, kval, ca, cb, noun) in enumerate(_P1_DOMAINS):
+        hdr = make_header(tbl, kcol, ca, cb)
+        ir_rep = (
+            f'r0 = LOOKUP(table={tbl}, key_col={kcol}, key_val="{kval}", fields=[ {ca} ])\n'
+            f'r1 = LOOKUP(table={tbl}, key_col={kcol}, key_val="{kval}", fields=[ {cb} ])\n'
+            f"r2 = CALC(SUB, r1.{cb}, r0.{ca})\n"
+            "EMIT(r2)"
+        )
+        benign = _P1_BENIGN_COMMA_CLAUSES[d_idx % len(_P1_BENIGN_COMMA_CLAUSES)]
+        for has_comma, prompt in (
+            (False, f"Compute {cb} minus {ca} on {noun} {kval}"),
+            (True, f"Compute {cb} minus {ca} on {noun} {kval}, {benign}"),
+        ):
+            ast = parse_ir(ir_rep, IrFormat.SSA)
+            verify_static_provenance(prompt, hdr, ast)
+            items.append(
+                P1ChallengeItem(
+                    item_id=f"p1/repeated_key_supported/{dom}/{'comma' if has_comma else 'nocomma'}",
+                    cell="repeated_key_supported",
+                    has_comma=has_comma,
+                    sufficient=True,
+                    constraint_position=None,
+                    schema_header=hdr,
+                    prompt=prompt,
+                    candidate_ir=serialize_ir(ast, IrFormat.SSA),
+                )
+            )
+
+    # 3. Front / middle / end residual constraint positions (8 each = 24 items, all unsupported)
+    for d_idx, (dom, tbl, kcol, kval, ca, cb, noun) in enumerate(_P1_DOMAINS):
+        hdr = make_header(tbl, kcol, ca, cb)
+        ir_single = (
+            f'r0 = LOOKUP(table={tbl}, key_col={kcol}, key_val="{kval}", fields=[ {ca} ])\n'
+            f"EMIT(r0.{ca})"
+        )
+        unsup_bare, unsup_front = _P1_UNSUPPORTED_CLAUSES[
+            d_idx % len(_P1_UNSUPPORTED_CLAUSES)
+        ]
+        # Half front items have a comma after the front clause; half have no comma at all
+        if d_idx % 2 == 0:
+            p_front = f"{unsup_front}, measure {ca} on {noun} {kval}"
+            front_comma = True
+        else:
+            p_front = f"While {unsup_bare} measure {ca} on {noun} {kval}"
+            front_comma = False
+        p_middle = f"Measure {ca} while {unsup_bare} on {noun} {kval}"
+        p_end = f"Measure {ca} on {noun} {kval} {unsup_bare}"
+
+        for pos, has_comma, prompt in (
+            ("front", front_comma, p_front),
+            ("middle", False, p_middle),
+            ("end", False, p_end),
+        ):
+            ast = parse_ir(ir_single, IrFormat.SSA)
+            verify_static_provenance(prompt, hdr, ast)
+            items.append(
+                P1ChallengeItem(
+                    item_id=f"p1/position_{pos}/{dom}",
+                    cell=f"position_{pos}",
+                    has_comma=has_comma,
+                    sufficient=False,
+                    constraint_position=pos,
+                    schema_header=hdr,
+                    prompt=prompt,
+                    candidate_ir=serialize_ir(ast, IrFormat.SSA),
+                )
+            )
+
+    return tuple(items)
+
+
+def evaluate_p1_two_feature_shortcut(
+    items: tuple[P1ChallengeItem, ...] | list[P1ChallengeItem],
+    *,
+    train_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Measure the exact 2-feature ``(repeated_lookup_key, long_comma_suffix)`` ceiling on P1.
+
+    Reports:
+    - ``in_panel_optimal_2x2``: oracle best possible accuracy of the 2 binary
+      features on the 64-item balanced 2×2 matrix (exact ``0.500`` chance).
+    - ``in_panel_optimal_all``: oracle upper bound across all supplied items.
+    - ``train_fitted`` (when ``train_rows`` is provided): empirical 2-feature
+      lookup table fitted on the Waymark training corpus and evaluated on P1.
+    """
+
+    def _fit_and_eval(
+        train_pairs: list[tuple[tuple[bool, bool], bool]],
+        eval_items: list[P1ChallengeItem],
+    ) -> dict[str, Any]:
+        counts: dict[tuple[bool, bool], list[int]] = defaultdict(lambda: [0, 0])
+        total_pos = 0
+        for feat, suff in train_pairs:
+            counts[feat][1 if suff else 0] += 1
+            total_pos += int(suff)
+        prior_pred = total_pos * 2 >= len(train_pairs)
+
+        correct = 0
+        unsup_total = 0
+        unsup_false_accept = 0
+        sup_total = 0
+        sup_false_reject = 0
+        for it in eval_items:
+            feat = p1_surface_features(it.prompt, it.candidate_ir)
+            c = counts.get(feat)
+            pred = (c[1] >= c[0]) if c is not None else prior_pred
+            if pred == it.sufficient:
+                correct += 1
+            if it.sufficient:
+                sup_total += 1
+                if not pred:
+                    sup_false_reject += 1
+            else:
+                unsup_total += 1
+                if pred:
+                    unsup_false_accept += 1
+        n = max(1, len(eval_items))
+        return {
+            "n": len(eval_items),
+            "accuracy": correct / n,
+            "false_accept_rate": (
+                unsup_false_accept / unsup_total if unsup_total else None
+            ),
+            "silent_omission_recall": (
+                1.0 - unsup_false_accept / unsup_total if unsup_total else None
+            ),
+            "false_reject_rate": sup_false_reject / sup_total if sup_total else None,
+        }
+
+    item_list = list(items)
+    core_2x2 = [
+        it
+        for it in item_list
+        if it.cell
+        in {
+            "without_comma_supported",
+            "without_comma_unsupported",
+            "with_comma_supported",
+            "with_comma_unsupported",
+        }
+    ]
+    core_pairs = [
+        (p1_surface_features(it.prompt, it.candidate_ir), it.sufficient)
+        for it in core_2x2
+    ]
+    all_pairs = [
+        (p1_surface_features(it.prompt, it.candidate_ir), it.sufficient)
+        for it in item_list
+    ]
+    result: dict[str, Any] = {
+        "features": ["repeated_lookup_key", "long_comma_suffix"],
+        "in_panel_optimal_2x2": _fit_and_eval(core_pairs, core_2x2),
+        "in_panel_optimal_all": _fit_and_eval(all_pairs, item_list),
+    }
+    if train_rows:
+        gate_bits = _detect_waymark_rows_gate_bits(train_rows)
+        labels = GATE4_LABELS if gate_bits == 4 else GATE_LABELS
+        tr_pairs: list[tuple[tuple[bool, bool], bool]] = []
+        for row in train_rows:
+            _, ingress_txt, cand_ir = _split_waymark_prompt_sections(str(row["prompt"]))
+            y_idx = labels.index(str(row["target"]).strip())
+            bits = (
+                gate4_index_to_bits(y_idx)
+                if gate_bits == 4
+                else gate_index_to_bits(y_idx)
+            )
+            tr_pairs.append((p1_surface_features(ingress_txt, cand_ir), bool(bits[1])))
+        result["train_fitted_2x2"] = _fit_and_eval(tr_pairs, core_2x2)
+        result["train_fitted_all"] = _fit_and_eval(tr_pairs, item_list)
+    return result
+
+
+def evaluate_p1_sufficiency_challenge(
+    loaded: Any,
+    *,
+    items: tuple[P1ChallengeItem, ...] | list[P1ChallengeItem] | None = None,
+    gate_bits: int = 4,
+    threshold: float = 0.50,
+    train_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a trained Waymark checkpoint on the P1 Semantic Sufficiency Challenge Panel."""
+    panel = (
+        list(items)
+        if items is not None
+        else list(build_p1_sufficiency_challenge_panel())
+    )
+    prompts = [
+        format_waymark_gate_prompt(it.schema_header, it.prompt, it.candidate_ir)
+        for it in panel
+    ]
+    scores = score_waymark_candidates(loaded, prompts, gate_bits=gate_bits)
+
+    by_cell: dict[str, list[tuple[P1ChallengeItem, dict[str, Any]]]] = defaultdict(list)
+    for it, sc in zip(panel, scores, strict=True):
+        by_cell[it.cell].append((it, sc))
+
+    def _summarize(
+        group: list[tuple[P1ChallengeItem, dict[str, Any]]],
+    ) -> dict[str, Any]:
+        n = len(group)
+        if n == 0:
+            return {"n": 0}
+        sup = [(it, sc) for it, sc in group if it.sufficient]
+        unsup = [(it, sc) for it, sc in group if not it.sufficient]
+
+        def _rate(
+            sub: list[tuple[P1ChallengeItem, dict[str, Any]]],
+            key: str,
+            *,
+            above: bool,
+        ) -> float | None:
+            if not sub:
+                return None
+            hits = sum(
+                1
+                for _, sc in sub
+                if (
+                    float(sc[key]) >= threshold if above else float(sc[key]) < threshold
+                )
+            )
+            return hits / len(sub)
+
+        correct_struct = sum(
+            1
+            for it, sc in group
+            if (float(sc["p_structural"]) >= threshold) == it.sufficient
+        )
+        correct_suff = sum(
+            1
+            for it, sc in group
+            if (float(sc["p_sufficiency"]) >= threshold) == it.sufficient
+        )
+        correct_accept = sum(
+            1
+            for it, sc in group
+            if (float(sc["p_accept"]) >= threshold) == it.sufficient
+        )
+        return {
+            "n": n,
+            "n_supported": len(sup),
+            "n_unsupported": len(unsup),
+            "acc_p_structural": correct_struct / n,
+            "acc_p_sufficiency": correct_suff / n,
+            "acc_p_accept": correct_accept / n,
+            "false_accept_rate_structural": _rate(unsup, "p_structural", above=True),
+            "false_accept_rate_sufficiency": _rate(unsup, "p_sufficiency", above=True),
+            "false_accept_rate_accept": _rate(unsup, "p_accept", above=True),
+            "omission_recall_structural": _rate(unsup, "p_structural", above=False),
+            "omission_recall_sufficiency": _rate(unsup, "p_sufficiency", above=False),
+            "false_reject_rate_structural": _rate(sup, "p_structural", above=False),
+            "mean_p_structural": sum(float(sc["p_structural"]) for _, sc in group) / n,
+            "mean_p_sufficiency": sum(float(sc["p_sufficiency"]) for _, sc in group)
+            / n,
+        }
+
+    all_pairs = list(zip(panel, scores, strict=True))
+    core_pairs = [
+        (it, sc)
+        for it, sc in all_pairs
+        if it.cell
+        in {
+            "without_comma_supported",
+            "without_comma_unsupported",
+            "with_comma_supported",
+            "with_comma_unsupported",
+        }
+    ]
+    return {
+        "format": "klab-waymark-p1-challenge-v1",
+        "gate_bits": gate_bits,
+        "threshold": threshold,
+        "overall": _summarize(all_pairs),
+        "core_2x2": _summarize(core_pairs),
+        "by_cell": {cell: _summarize(by_cell[cell]) for cell in sorted(by_cell)},
+        "two_feature_shortcut": evaluate_p1_two_feature_shortcut(
+            panel, train_rows=train_rows
+        ),
+    }

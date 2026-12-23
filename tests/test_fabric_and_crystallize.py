@@ -618,3 +618,175 @@ def test_repo_and_state_backend_reject_unknown_or_partial_params() -> None:
         build_backend("repo", {"unknown": 1})
     with pytest.raises(ValueError, match="state"):
         build_backend("state", {"unknown": 1})
+
+
+def test_state_backend_preserves_units_across_turns_and_blocks_cross_dimension_convert(
+    tmp_path: Path,
+) -> None:
+    """Follow-up #1: CommittedReceipt, VerifiedTrace, StateBackend & FabricSession preserve units."""
+    from dataclasses import replace
+
+    from klab.corpus.logic_v2 import v2_train_domains
+    from klab.ir import (
+        BackendRegistry,
+        IrFormat,
+        SqliteMicroWorld,
+        StateBackend,
+        StepFabricRunner,
+        UnitsBackend,
+        parse_ir,
+    )
+    from klab.ir.fabric_cli import apply_fabric_plan, run_fabric_step
+
+    battery = next(
+        d for d in v2_train_domains() if d.schema.schema_id == "battery_packs"
+    )
+    key_val = battery.schema.tables[0].row_keys[0]
+
+    with SqliteMicroWorld(battery.schema, seed=42) as world:
+        r1 = StepFabricRunner(world=world, registry=BackendRegistry((UnitsBackend(),)))
+        # 1. OK scalar trace preserves column unit ("V") into StateBackend.from_traces
+        t1_ast = parse_ir(
+            f'r0 = LOOKUP(table=cell_modules, key_col=module_id, key_val="{key_val}", fields=[ pack_v ])\n'
+            "EMIT(r0.pack_v)",
+            IrFormat.SSA,
+        )
+        t1 = r1.execute(t1_ast)
+        assert t1.output_units == (("r0.pack_v", "V"),)
+
+        sb_from_trace = StateBackend.from_traces({"saved_v": t1})
+        assert sb_from_trace.unit_for("saved_v") == "V"
+        r2 = StepFabricRunner(
+            world=world, registry=BackendRegistry((UnitsBackend(), sb_from_trace))
+        )
+        # Cross-dimension conversion (V -> kg to g) MUST fail with COLUMN_DIMENSION_MISMATCH
+        bad_conv = parse_ir(
+            'r0 = CALL(backend=state, op=GET, args=[ " saved_v" ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ r0, " kg", " g" ])\n'
+            "EMIT(r1)",
+            IrFormat.SSA,
+        )
+        with pytest.raises(
+            ExecutionError, match="dimensionally incompatible"
+        ) as exc_info:
+            r2.execute(bad_conv)
+        assert exc_info.value.code == "COLUMN_DIMENSION_MISMATCH"
+
+        # Same-dimension conversion (V -> mV) succeeds
+        good_conv = parse_ir(
+            'r0 = CALL(backend=state, op=GET, args=[ " saved_v" ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ r0, " V", " mV" ])\n'
+            "EMIT(r1)",
+            IrFormat.SSA,
+        )
+        t2_ok = r2.execute(good_conv)
+        assert t2_ok.status == "OK"
+        assert t2_ok.output_units == (("r1", "mV"),)
+        assert float(t2_ok.outputs[0][1]) == pytest.approx(
+            float(t1.outputs[0][1]) * 1000.0, abs=1e-2
+        )
+
+        # 2. CommittedReceipt carries target column unit ("V") and hashes it
+        pw_ast = parse_ir(
+            f'r0 = LOOKUP(table=cell_modules, key_col=module_id, key_val="{key_val}", fields=[ pack_v ])\n'
+            "r1 = CALC(ADD, r0.pack_v, 1.5)\n"
+            f'PROPOSE_WRITE(table=cell_modules, key_col=module_id, key_val="{key_val}", field=pack_v, value=r1)',
+            IrFormat.SSA,
+        )
+        plan_tr = r1.execute(pw_ast)
+        assert plan_tr.plan_diff is not None and plan_tr.plan_diff.unit == "V"
+        receipt = r1.apply_plan(plan_tr, approved=True)
+        assert receipt.unit == "V"
+        receipt.verify_hash()
+        # Tampering unit fails receipt_hash check
+        with pytest.raises(ExecutionError, match="receipt_hash") as tam_exc:
+            replace(receipt, unit="kg").verify_hash()
+        assert tam_exc.value.code == "RECEIPT_HASH_MISMATCH"
+
+        sb_from_commit = StateBackend.from_committed({"committed_v": receipt})
+        assert sb_from_commit.unit_for("committed_v") == "V"
+        r3 = StepFabricRunner(
+            world=world, registry=BackendRegistry((UnitsBackend(), sb_from_commit))
+        )
+        bad_conv2 = parse_ir(
+            'r0 = CALL(backend=state, op=GET, args=[ " committed_v" ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ r0, " kg", " g" ])\n'
+            "EMIT(r1)",
+            IrFormat.SSA,
+        )
+        with pytest.raises(ExecutionError) as exc2:
+            r3.execute(bad_conv2)
+        assert exc2.value.code == "COLUMN_DIMENSION_MISMATCH"
+
+    # 3. FabricSession disk round-trip preserves unit across CLI plan -> apply -> run
+    db_path = tmp_path / "battery_cli.sqlite"
+    sess_path = tmp_path / "battery_sess.json"
+    plan_res = run_fabric_step(
+        mode="plan",
+        ir_text=(
+            f'r0 = LOOKUP(table=cell_modules, key_col=module_id, key_val="{key_val}", fields=[ pack_v ])\n'
+            "r1 = CALC(ADD, r0.pack_v, 2.0)\n"
+            f'PROPOSE_WRITE(table=cell_modules, key_col=module_id, key_val="{key_val}", field=pack_v, value=r1)'
+        ),
+        db_path=db_path,
+        schema_domain="battery_packs",
+        world_seed=42,
+        session_path=sess_path,
+    )
+    apply_res = apply_fabric_plan(
+        session_path=sess_path,
+        plan_hash=plan_res["plan_hash"],
+        save_handle="cli_v",
+    )
+    assert apply_res["receipt"]["unit"] == "V"
+    with pytest.raises(ExecutionError) as cli_exc:
+        run_fabric_step(
+            mode="run",
+            ir_text=(
+                'r0 = CALL(backend=state, op=GET, args=[ " cli_v" ])\n'
+                'r1 = CALL(backend=units, op=CONVERT, args=[ r0, " kg", " g" ])\n'
+                "EMIT(r1)"
+            ),
+            db_path=db_path,
+            session_path=sess_path,
+        )
+    assert cli_exc.value.code == "COLUMN_DIMENSION_MISMATCH"
+
+
+def test_p1_semantic_sufficiency_challenge_panel_and_two_feature_shortcut() -> None:
+    """Follow-up #2: P1 panel is 100% statically valid and defeats the 2-feature shortcut."""
+    from klab.probes.concordance import (
+        build_p1_sufficiency_challenge_panel,
+        evaluate_p1_two_feature_shortcut,
+        p1_surface_features,
+    )
+
+    panel = build_p1_sufficiency_challenge_panel()
+    assert len(panel) == 104
+    by_cell: dict[str, int] = {}
+    for it in panel:
+        by_cell[it.cell] = by_cell.get(it.cell, 0) + 1
+    assert by_cell == {
+        "without_comma_supported": 16,
+        "without_comma_unsupported": 16,
+        "with_comma_supported": 16,
+        "with_comma_unsupported": 16,
+        "repeated_key_supported": 16,
+        "position_front": 8,
+        "position_middle": 8,
+        "position_end": 8,
+    }
+    # Confirm single-lookup silent omissions have NO comma and NO repeated key
+    for it in panel:
+        rep, comma = p1_surface_features(it.prompt, it.candidate_ir)
+        if it.cell == "without_comma_unsupported":
+            assert not rep and not comma
+        elif it.cell == "with_comma_supported":
+            assert not rep and comma
+        elif it.cell == "repeated_key_supported":
+            assert rep
+
+    shortcut = evaluate_p1_two_feature_shortcut(panel)
+    # On the balanced 2×2 matrix, the 2-feature shortcut scores EXACT 50.0% chance!
+    assert shortcut["in_panel_optimal_2x2"]["accuracy"] == pytest.approx(0.50)
+    assert shortcut["in_panel_optimal_all"]["accuracy"] < 0.70
