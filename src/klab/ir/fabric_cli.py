@@ -121,7 +121,7 @@ def _deserialize_receipt(raw: Mapping[str, Any]) -> CommittedReceipt:
         plan_hash=str(raw["plan_hash"]),
         receipt_hash=str(raw["receipt_hash"]),
         row=tuple((str(k), v) for k, v in raw["row"]),
-        unit=str(raw["unit"]) if raw.get("unit") is not None else None,
+        unit=str(raw["unit"]) if raw.get("unit") else None,
     )
     receipt.verify_hash()
     return receipt
@@ -172,7 +172,7 @@ def _deserialize_trace(raw: Mapping[str, Any]) -> VerifiedTrace:
             after=raw_diff["after"],
             delta=raw_diff["delta"],
             plan_hash=str(raw_diff["plan_hash"]),
-            unit=str(raw_diff["unit"]) if raw_diff.get("unit") is not None else None,
+            unit=str(raw_diff["unit"]) if raw_diff.get("unit") else None,
         )
         if raw_diff is not None
         else None
@@ -201,8 +201,7 @@ def _deserialize_trace(raw: Mapping[str, Any]) -> VerifiedTrace:
         ),
         plan_diff=diff,
         output_units=tuple(
-            (str(k), str(u) if u is not None else None)
-            for k, u in raw.get("output_units", ())
+            (str(k), str(u) if u else None) for k, u in raw.get("output_units", ())
         ),
     )
 
@@ -224,8 +223,7 @@ class FabricSession:
         raw = json.loads(self.path.read_text(encoding="utf-8"))
         self.state_values = dict(raw.get("state_values", {}))
         self.state_units = {
-            str(k): (str(v) if v is not None else None)
-            for k, v in raw.get("state_units", {}).items()
+            str(k): str(v) for k, v in raw.get("state_units", {}).items() if v
         }
         self.committed_receipts = {
             name: _deserialize_receipt(rec)
@@ -748,8 +746,9 @@ def run_fabric_step(
             )
         elif trace.status == "OK" and trace.outputs and save_handle:
             session.state_values[save_handle] = trace.outputs[-1][1]
-            if trace.output_units and trace.output_units[-1][1] is not None:
-                session.state_units[save_handle] = trace.output_units[-1][1]
+            out_unit = trace.output_units[-1][1] if trace.output_units else None
+            if out_unit:
+                session.state_units[save_handle] = out_unit
             else:
                 session.state_units.pop(save_handle, None)
             session.save()

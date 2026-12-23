@@ -871,19 +871,21 @@ def _compute_plan_hash(
     field: str,
     before: float | str,
     after: float | str,
+    unit: str | None = None,
 ) -> str:
-    return canonical_digest(
-        {
-            "schema_id": schema_id,
-            "world_seed": world_seed,
-            "table": table,
-            "key_col": key_col,
-            "key_val": key_val,
-            "field": field,
-            "before": _format_value(before),
-            "after": _format_value(after),
-        }
-    )
+    payload: dict[str, Any] = {
+        "schema_id": schema_id,
+        "world_seed": world_seed,
+        "table": table,
+        "key_col": key_col,
+        "key_val": key_val,
+        "field": field,
+        "before": _format_value(before),
+        "after": _format_value(after),
+    }
+    if unit:
+        payload["unit"] = unit
+    return canonical_digest(payload)
 
 
 class StepFabricRunner:
@@ -1231,6 +1233,11 @@ class StepFabricRunner:
                     delta: int | float | None = None
                     if not isinstance(before, str) and not isinstance(after, str):
                         delta = round(float(after) - float(before), 4)
+                    plan_unit = (
+                        target_col_spec.unit
+                        if (target_col_spec is not None and target_col_spec.unit)
+                        else (val_unit or None)
+                    )
                     plan_hash = _compute_plan_hash(
                         schema_id=self.schema_id,
                         world_seed=self.world_seed,
@@ -1240,11 +1247,7 @@ class StepFabricRunner:
                         field=field,
                         before=before,
                         after=after,
-                    )
-                    plan_unit = (
-                        target_col_spec.unit
-                        if (target_col_spec is not None and target_col_spec.unit)
-                        else val_unit
+                        unit=plan_unit,
                     )
                     diff = PlanDiff(
                         table=table,
@@ -1345,7 +1348,8 @@ class StepFabricRunner:
                         (ref.canonical(), resolve(ref)) for ref in emit_fields
                     )
                     output_units = tuple(
-                        (ref.canonical(), resolve_unit(ref)) for ref in emit_fields
+                        (ref.canonical(), resolve_unit(ref) or None)
+                        for ref in emit_fields
                     )
                     step_tuple = tuple(steps)
                     trace_hash = _build_trace_hash(
@@ -1412,6 +1416,7 @@ class StepFabricRunner:
             field=diff.field,
             before=diff.before,
             after=diff.after,
+            unit=diff.unit or None,
         )
         if diff.plan_hash != expected_hash:
             raise ExecutionError(

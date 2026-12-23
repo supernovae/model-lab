@@ -2135,7 +2135,7 @@ def p1_surface_features(prompt: str, candidate_ir: str) -> tuple[bool, bool]:
     - ``repeated_lookup_key``: True iff >= 2 ``LOOKUP`` ops target the same
       ``(table, key_val)`` pair.
     - ``long_comma_suffix``: True iff ``prompt`` contains a comma whose
-      trailing clause after the last comma has >= 18 non-space characters or
+      stripped trailing clause after the last comma has >= 18 characters or
       >= 3 words.
     """
     repeated_key = False

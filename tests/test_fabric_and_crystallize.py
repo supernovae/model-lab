@@ -752,6 +752,53 @@ def test_state_backend_preserves_units_across_turns_and_blocks_cross_dimension_c
         )
     assert cli_exc.value.code == "COLUMN_DIMENSION_MISMATCH"
 
+    # 4. Tampering plan_diff.unit on disk fails PLAN_HASH_MISMATCH (even on untyped ExistingSqliteWorld)
+    import sqlite3
+
+    untyped_db = tmp_path / "untyped_units.sqlite"
+    conn = sqlite3.connect(str(untyped_db))
+    conn.execute("CREATE TABLE items (item_id TEXT PRIMARY KEY, val REAL)")
+    conn.execute("INSERT INTO items VALUES ('I1', 10.0)")
+    conn.commit()
+    conn.close()
+    untyped_sess = tmp_path / "untyped_sess.json"
+    p_untyped = run_fabric_step(
+        mode="plan",
+        ir_text=(
+            'r0 = CALL(backend=units, op=CONVERT, args=[ 5, " kg", " g" ])\n'
+            'PROPOSE_WRITE(table=items, key_col=item_id, key_val="I1", field=val, value=r0)'
+        ),
+        db_path=untyped_db,
+        session_path=untyped_sess,
+    )
+    raw_s = json.loads(untyped_sess.read_text(encoding="utf-8"))
+    raw_s["pending_plans"][p_untyped["plan_hash"]]["trace"]["plan_diff"]["unit"] = "m"
+    untyped_sess.write_text(json.dumps(raw_s, indent=2), encoding="utf-8")
+    with pytest.raises(ExecutionError) as tam_plan_exc:
+        apply_fabric_plan(session_path=untyped_sess, plan_hash=p_untyped["plan_hash"])
+    assert tam_plan_exc.value.code == "PLAN_HASH_MISMATCH"
+
+    # 5. Overwriting a unit-bearing save_handle with a unitless ExistingSqliteWorld trace pops state_units
+    run_fabric_step(
+        mode="run",
+        ir_text='r0 = CALL(backend=units, op=CONVERT, args=[ 1, " km", " m" ])\nEMIT(r0)',
+        session_path=untyped_sess,
+        save_handle="h1",
+    )
+    assert json.loads(untyped_sess.read_text(encoding="utf-8"))["state_units"] == {
+        "h1": "m"
+    }
+    run_fabric_step(
+        mode="run",
+        ir_text='r0 = LOOKUP(table=items, key_col=item_id, key_val="I1", fields=[ val ])\nEMIT(r0.val)',
+        db_path=untyped_db,
+        session_path=untyped_sess,
+        save_handle="h1",
+    )
+    assert (
+        "h1" not in json.loads(untyped_sess.read_text(encoding="utf-8"))["state_units"]
+    )
+
 
 def test_p1_semantic_sufficiency_challenge_panel_and_two_feature_shortcut() -> None:
     """Follow-up #2: P1 panel is 100% statically valid and defeats the 2-feature shortcut."""
