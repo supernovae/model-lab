@@ -292,8 +292,13 @@ class SqliteMicroWorld:
                 f"expected single-row update on {table}.{key_val}, matched {cur.rowcount}",
                 code="NON_UNIQUE_WRITE",
             )
+        try:
+            updated = self.fetch_row(table, key_val)
+        except Exception:
+            self._conn.rollback()
+            raise
         self._conn.commit()
-        return self.fetch_row(table, key_val)
+        return updated
 
     def execute(self, program: IrProgram) -> VerifiedTrace:
         """Execute a validated IrProgram deterministically and return VerifiedTrace."""

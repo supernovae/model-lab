@@ -79,6 +79,18 @@ def native_backend_available() -> bool:
     return _native_backend is not None
 
 
+def _split_native_error(raw: str, default_code: str) -> tuple[str, str]:
+    """Parse ``CODE: message`` emitted by ``_klab_ir_native`` Display impls."""
+    if ": " in raw:
+        prefix, rest = raw.split(": ", 1)
+        if prefix and all(
+            ch.isascii() and (ch.isupper() or ch.isdigit() or ch == "_")
+            for ch in prefix
+        ):
+            return prefix, rest
+    return default_code, raw
+
+
 def parse_ir(text: str, fmt: IrFormat | str) -> IrProgram:
     """Strictly parse SSA or SExpr IR into an immutable ``IrProgram`` ADT."""
     resolved = IrFormat(fmt)
@@ -86,7 +98,8 @@ def parse_ir(text: str, fmt: IrFormat | str) -> IrProgram:
         try:
             _native_backend.validate_ir_syntax(text, resolved.value)
         except ValueError as err:
-            raise SyntaxReject(str(err)) from None
+            code, msg = _split_native_error(str(err), "SYNTAX_REJECT")
+            raise SyntaxReject(msg, code=code) from None
     return _py_parse_ir(text, resolved)
 
 
@@ -104,7 +117,8 @@ def verify_static_provenance(prompt: str, schema_header: str, ast: IrProgram) ->
                 prompt, schema_header, ssa_text
             )
         except ValueError as err:
-            raise ProvenanceError(str(err)) from None
+            code, msg = _split_native_error(str(err), "PROVENANCE_ERROR")
+            raise ProvenanceError(msg, code=code) from None
     _py_verify_static_provenance(prompt, schema_header, ast)
 
 

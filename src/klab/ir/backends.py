@@ -365,6 +365,33 @@ class RepoBackend:
 # --- 4. Air-Gapped Multi-Turn VerifiedTrace & CommittedReceipt State --------
 
 
+def _compute_receipt_hash(
+    *,
+    schema_id: str,
+    world_seed: int,
+    table: str,
+    key_col: str,
+    key_val: str,
+    field: str,
+    before: float | str,
+    committed_value: float | str,
+    plan_hash: str,
+) -> str:
+    return canonical_digest(
+        {
+            "schema_id": schema_id,
+            "world_seed": world_seed,
+            "table": table,
+            "key_col": key_col,
+            "key_val": key_val,
+            "field": field,
+            "before": _format_value(before),
+            "committed_value": _format_value(committed_value),
+            "plan_hash": plan_hash,
+        }
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CommittedReceipt:
     """Immutable post-commit database receipt returned by ``apply_plan``.
@@ -385,6 +412,33 @@ class CommittedReceipt:
     plan_hash: str
     receipt_hash: str
     row: tuple[tuple[str, int | float | str], ...]
+
+    def verify_hash(self) -> None:
+        """Recompute and verify ``receipt_hash`` and committed row consistency."""
+        expected = _compute_receipt_hash(
+            schema_id=self.schema_id,
+            world_seed=self.world_seed,
+            table=self.table,
+            key_col=self.key_col,
+            key_val=self.key_val,
+            field=self.field,
+            before=self.before,
+            committed_value=self.committed_value,
+            plan_hash=self.plan_hash,
+        )
+        if self.receipt_hash != expected:
+            raise ExecutionError(
+                "CommittedReceipt receipt_hash mismatch; refusing tampered receipt",
+                code="RECEIPT_HASH_MISMATCH",
+            )
+        row_val = self.get(self.field)
+        if row_val is None or _format_value(row_val) != _format_value(
+            self.committed_value
+        ):
+            raise ExecutionError(
+                "CommittedReceipt row value does not match committed_value",
+                code="RECEIPT_HASH_MISMATCH",
+            )
 
     def row_dict(self) -> dict[str, int | float | str]:
         return dict(self.row)
@@ -434,6 +488,7 @@ class StateBackend:
                     f"expected CommittedReceipt for handle {handle!r}, got {type(receipt).__name__}",
                     code="UNCOMMITTED_PLAN_STATE",
                 )
+            receipt.verify_hash()
             handles[handle] = receipt.committed_value
         return cls(handles)
 
@@ -453,6 +508,7 @@ class StateBackend:
         handles: dict[str, int | float | str] = {}
         for handle, item in named_traces.items():
             if isinstance(item, CommittedReceipt):
+                item.verify_hash()
                 handles[handle] = item.committed_value
             elif item.status == "OK" and item.outputs:
                 handles[handle] = item.outputs[-1][1]
@@ -725,19 +781,33 @@ class StepFabricRunner:
                         raise ExecutionError(
                             "non-finite CALC result", code="NON_FINITE"
                         )
-                    regs[dst.name] = out
                     lhs_u = resolve_unit(lhs)
                     rhs_u = resolve_unit(rhs)
                     if func in ("ADD", "SUB"):
-                        if lhs_u and (not rhs_u or rhs_u == lhs_u):
+                        if lhs_u and rhs_u and lhs_u != rhs_u:
+                            lhs_dim = unit_dimension(lhs_u)
+                            rhs_dim = unit_dimension(rhs_u)
+                            if lhs_dim != rhs_dim:
+                                raise ExecutionError(
+                                    f"CALC {func} cannot combine incompatible dimensions "
+                                    f"{lhs_u!r} ({lhs_dim}) and {rhs_u!r} ({rhs_dim})",
+                                    code="COLUMN_DIMENSION_MISMATCH",
+                                )
+                            raise ExecutionError(
+                                f"CALC {func} cannot combine mismatched units "
+                                f"{lhs_u!r} and {rhs_u!r} without explicit conversion",
+                                code="COLUMN_UNIT_MISMATCH",
+                            )
+                        if lhs_u:
                             reg_units[dst.name] = lhs_u
-                        elif rhs_u and not lhs_u:
+                        elif rhs_u:
                             reg_units[dst.name] = rhs_u
                     elif func in ("MUL", "DIV"):
                         if lhs_u and not rhs_u:
                             reg_units[dst.name] = lhs_u
                         elif func == "MUL" and rhs_u and not lhs_u:
                             reg_units[dst.name] = rhs_u
+                    regs[dst.name] = out
                     steps.append(
                         TraceStep(
                             op="CALC",
@@ -1060,18 +1130,16 @@ class StepFabricRunner:
             new_value=diff.after,
         )
         committed_value = committed_row[diff.field]
-        receipt_hash = canonical_digest(
-            {
-                "schema_id": self.schema_id,
-                "world_seed": self.world_seed,
-                "table": diff.table,
-                "key_col": diff.key_col,
-                "key_val": diff.key_val,
-                "field": diff.field,
-                "before": _format_value(diff.before),
-                "committed_value": _format_value(committed_value),
-                "plan_hash": diff.plan_hash,
-            }
+        receipt_hash = _compute_receipt_hash(
+            schema_id=self.schema_id,
+            world_seed=self.world_seed,
+            table=diff.table,
+            key_col=diff.key_col,
+            key_val=diff.key_val,
+            field=diff.field,
+            before=diff.before,
+            committed_value=committed_value,
+            plan_hash=diff.plan_hash,
         )
         return CommittedReceipt(
             schema_id=self.schema_id,

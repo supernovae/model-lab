@@ -775,3 +775,88 @@ def test_bounded_string_provenance_and_typed_column_dimensions() -> None:
         with pytest.raises(ExecutionError) as exc_wdim:
             runner.execute(bad_write_dim)
         assert exc_wdim.value.code == "COLUMN_DIMENSION_MISMATCH"
+
+        # Mixed-unit CALC(ADD|SUB) cannot drop units to bypass downstream checks.
+        bad_mixed_unit_add = parse_ir(
+            'r0 = LOOKUP(table=cell_modules, key_col=module_id, key_val="BAT0001", fields=[ pack_v ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ r0.pack_v, " V", " mV" ])\n'
+            "r2 = CALC(ADD, r0.pack_v, r1)\n"
+            "EMIT(r2)",
+            IrFormat.SSA,
+        )
+        with pytest.raises(ExecutionError) as exc_mixed_u:
+            runner.execute(bad_mixed_unit_add)
+        assert exc_mixed_u.value.code == "COLUMN_UNIT_MISMATCH"
+
+        bad_mixed_dim_add = parse_ir(
+            'r0 = LOOKUP(table=cell_modules, key_col=module_id, key_val="BAT0001", fields=[ pack_v ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ 50, " degF", " degC" ])\n'
+            "r2 = CALC(ADD, r0.pack_v, r1)\n"
+            "EMIT(r2)",
+            IrFormat.SSA,
+        )
+        with pytest.raises(ExecutionError) as exc_mixed_d:
+            runner.execute(bad_mixed_dim_add)
+        assert exc_mixed_d.value.code == "COLUMN_DIMENSION_MISMATCH"
+
+
+def test_committed_receipt_self_verification_and_atomic_readback_rollback(
+    monkeypatch,
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    from klab.ir import (
+        BackendRegistry,
+        StateBackend,
+        StepFabricRunner,
+        UnitsBackend,
+        _split_native_error,
+    )
+
+    schema = _thermal_schema()
+    reg = BackendRegistry((UnitsBackend(),))
+    with SqliteMicroWorld(schema, seed=42) as world:
+        runner = StepFabricRunner(world=world, registry=reg)
+        plan_prog = parse_ir(
+            'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[ limit_c ])\n'
+            "r1 = CALC(ADD, r0.limit_c, 3)\n"
+            'PROPOSE_WRITE(table=thermal_nodes, key_col=node_id, key_val="N04", field= limit_c, value=r1)',
+            IrFormat.SSA,
+        )
+        plan_trace = runner.execute(plan_prog)
+        before_val = world.fetch_row("thermal_nodes", "N04")["limit_c"]
+
+        # Inject a read-back failure inside apply_checked_update -> transaction rolls back cleanly.
+        orig_fetch = world.fetch_row
+
+        def fail_fetch(table: str, key_val: str):
+            raise RuntimeError("injected read-back fault")
+
+        monkeypatch.setattr(world, "fetch_row", fail_fetch)
+        with pytest.raises(RuntimeError, match="injected read-back fault"):
+            runner.apply_plan(plan_trace, approved=True)
+        monkeypatch.setattr(world, "fetch_row", orig_fetch)
+        assert world.fetch_row("thermal_nodes", "N04")["limit_c"] == before_val
+
+        # Clean commit succeeds after rollback and returns a self-verifying CommittedReceipt.
+        receipt = runner.apply_plan(plan_trace, approved=True)
+        receipt.verify_hash()
+
+        # Tampering committed_value must fail receipt_hash verification in StateBackend.
+        tampered = dc_replace(receipt, committed_value=999.0)
+        with pytest.raises(ExecutionError) as exc_c:
+            StateBackend.from_committed({"lim": tampered})
+        assert exc_c.value.code == "RECEIPT_HASH_MISMATCH"
+        with pytest.raises(ExecutionError) as exc_t:
+            StateBackend.from_traces({"lim": tampered})
+        assert exc_t.value.code == "RECEIPT_HASH_MISMATCH"
+
+    # Native Rust Display error-code extraction preserves exact ProvenanceError / SyntaxReject codes.
+    assert _split_native_error("FABRICATED_LITERAL: bad 'deg'", "PROVENANCE_ERROR") == (
+        "FABRICATED_LITERAL",
+        "bad 'deg'",
+    )
+    assert _split_native_error("plain error", "PROVENANCE_ERROR") == (
+        "PROVENANCE_ERROR",
+        "plain error",
+    )
