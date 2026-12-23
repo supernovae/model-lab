@@ -1097,6 +1097,13 @@ class TrainingConfig(StrictModel):
         allow_inf_nan=False,
         exclude_if=lambda value: value == 0.0,
     )
+    decision_label_smoothing: float = Field(
+        default=0.0,
+        ge=0.0,
+        lt=0.5,
+        allow_inf_nan=False,
+        exclude_if=lambda value: value == 0.0,
+    )
     token_loss_weighting: Literal["uniform", "rho1"] = Field(
         default="uniform", exclude_if=lambda value: value == "uniform"
     )
@@ -1157,6 +1164,10 @@ class TrainingConfig(StrictModel):
         if self.decision_brier_weight > 0 and self.objective != ObjectiveConfig():
             raise ValueError(
                 "training.decision_brier_weight requires the default next-token objective"
+            )
+        if self.decision_label_smoothing > 0 and self.objective != ObjectiveConfig():
+            raise ValueError(
+                "training.decision_label_smoothing requires the default next-token objective"
             )
         return self
 
@@ -1626,6 +1637,13 @@ class RunConfig(StrictModel):
         ):
             raise ValueError(
                 "training.decision_brier_weight requires runtime.engine=pytorch and "
+                "dataset.source=local_chat"
+            )
+        if self.training.decision_label_smoothing > 0 and (
+            self.dataset.source != "local_chat" or self.runtime.engine != "pytorch"
+        ):
+            raise ValueError(
+                "training.decision_label_smoothing requires runtime.engine=pytorch and "
                 "dataset.source=local_chat"
             )
         if objective.pairs != paired_data and (

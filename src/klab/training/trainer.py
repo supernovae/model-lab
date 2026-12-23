@@ -1273,11 +1273,11 @@ def _train_impl(
         routing_reader = None
         if (
             config.training.decision_brier_weight > 0
-            and data.decision_option_tokens is None
-        ):
+            or config.training.decision_label_smoothing > 0
+        ) and data.decision_option_tokens is None:
             raise ValueError(
-                "training.decision_brier_weight > 0 requires local_chat data "
-                "prepared with loss_mode='decision_kl'"
+                "training.decision_brier_weight / decision_label_smoothing > 0 requires "
+                "local_chat data prepared with loss_mode='decision_kl'"
             )
         isolated_pad_id: int | None = None
         if config.dataset.chat_packing == "isolated":

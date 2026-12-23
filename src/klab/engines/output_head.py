@@ -278,6 +278,7 @@ def decision_loss_from_opt_logits(
     dt: torch.Tensor,
     *,
     brier_weight: float = 0.0,
+    label_smoothing: float = 0.0,
     weighted: bool = True,
     per_position: bool = False,
 ) -> torch.Tensor:
@@ -289,7 +290,16 @@ def decision_loss_from_opt_logits(
     clean_targets = torch.where(
         legal_mask, target_probs, torch.zeros_like(target_probs)
     )
-    per_item = -(clean_targets * safe_diff).sum(dim=-1)
+    if label_smoothing > 0.0:
+        eps = float(label_smoothing)
+        n_legal = legal_mask.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
+        uniform = torch.where(
+            legal_mask, 1.0 / n_legal, torch.zeros_like(clean_targets)
+        )
+        ce_targets = (1.0 - eps) * clean_targets + eps * uniform
+    else:
+        ce_targets = clean_targets
+    per_item = -(ce_targets * safe_diff).sum(dim=-1)
     if brier_weight > 0.0:
         probs = torch.where(
             legal_mask, torch.exp(safe_diff), torch.zeros_like(safe_diff)
@@ -314,6 +324,7 @@ def decision_loss_from_logits(
     decision_targets: Any,
     *,
     brier_weight: float = 0.0,
+    label_smoothing: float = 0.0,
     weighted: bool = False,
     per_position: bool = False,
 ) -> torch.Tensor:
@@ -335,6 +346,7 @@ def decision_loss_from_logits(
         active,
         dt,
         brier_weight=brier_weight,
+        label_smoothing=label_smoothing,
         weighted=weighted,
         per_position=per_position,
     )
@@ -349,6 +361,7 @@ def decision_readout_loss(
     precision: Callable[[], Any],
     *,
     brier_weight: float = 0.0,
+    label_smoothing: float = 0.0,
     weighted: bool = True,
     per_position: bool = False,
 ) -> torch.Tensor:
@@ -379,6 +392,7 @@ def decision_readout_loss(
         active,
         dt,
         brier_weight=brier_weight,
+        label_smoothing=label_smoothing,
         weighted=weighted,
         per_position=per_position,
     )

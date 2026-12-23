@@ -253,6 +253,7 @@ def execute_replica_microbatches(
                 batch.decision_targets,
                 lambda: precision_context(config, device),
                 brier_weight=config.training.decision_brier_weight,
+                label_smoothing=config.training.decision_label_smoothing,
                 weighted=True,
             )
         elif batch.loss_weights is not None:

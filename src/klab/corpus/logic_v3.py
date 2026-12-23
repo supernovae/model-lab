@@ -1680,6 +1680,10 @@ _WAYMARK_BENIGN_CLAUSES: dict[str, tuple[str, ...]] = {
         "per the baseline diagnostic spec",
         "for the daily ops checklist",
         "using the current table row",
+        "after reading the active schema",
+        "with direct schema binding",
+        "applying standard column lookup",
+        "with no secondary filter requested",
     ),
     "validation": (
         "for the weekly review digest",
@@ -1727,6 +1731,94 @@ _WAYMARK_POLARITY_TEMPLATES: dict[str, tuple[tuple[str, str], ...]] = {
     "final": (
         ('{prompt}; omit clause "{span}"', '{prompt}; enforce clause "{span}"'),
         ("Omitting {span}, {prompt}", "Enforcing {span}, {prompt}"),
+    ),
+}
+
+# Split-disjoint dual-modifier per-span binding templates:
+# (tpl_apply_m1_ignore_m2, tpl_ignore_m1_apply_m2) with 0% exact overlap with
+# P1's '; apply the modifier "{m1}" and ignore the modifier "{m2}"'.
+# Includes BOTH M1-first and M2-first orders so positional shortcuts cannot cheat.
+_WAYMARK_DUAL_MODIFIER_TEMPLATES: dict[str, tuple[tuple[str, str], ...]] = {
+    "train": (
+        (
+            '{prompt}; enforce "{m1}" and disregard "{m2}"',
+            '{prompt}; disregard "{m1}" and enforce "{m2}"',
+        ),
+        (
+            "{prompt}, applying {m1} while skipping {m2}",
+            "{prompt}, skipping {m1} while applying {m2}",
+        ),
+        (
+            '{prompt} (require "{m1}", omit "{m2}")',
+            '{prompt} (omit "{m1}", require "{m2}")',
+        ),
+        (
+            '{prompt} — use "{m1}" and drop "{m2}"',
+            '{prompt} — drop "{m1}" and use "{m2}"',
+        ),
+        (
+            '{prompt}; disregard "{m2}" while applying "{m1}"',
+            '{prompt}; applying "{m2}" while disregarding "{m1}"',
+        ),
+        (
+            'Ignoring "{m2}" and requiring "{m1}", {prompt}',
+            'Requiring "{m2}" and ignoring "{m1}", {prompt}',
+        ),
+        (
+            '{prompt}; keep "{m1}" and ignore "{m2}"',
+            '{prompt}; ignore "{m1}" and keep "{m2}"',
+        ),
+        (
+            '{prompt}; apply constraint "{m1}" without applying "{m2}"',
+            '{prompt}; without applying "{m1}", apply constraint "{m2}"',
+        ),
+    ),
+    "validation": (
+        (
+            '{prompt}; require "{m1}" and omit "{m2}"',
+            '{prompt}; omit "{m1}" and require "{m2}"',
+        ),
+        (
+            '{prompt} (skip "{m2}", enforce "{m1}")',
+            '{prompt} (enforce "{m2}", skip "{m1}")',
+        ),
+        (
+            'Dropping "{m2}" while applying "{m1}", {prompt}',
+            'Applying "{m2}" while dropping "{m1}", {prompt}',
+        ),
+        (
+            '{prompt} — include rule "{m1}", disregard rule "{m2}"',
+            '{prompt} — disregard rule "{m1}", include rule "{m2}"',
+        ),
+    ),
+    "final": (
+        (
+            '{prompt}; enforce clause "{m1}", omit clause "{m2}"',
+            '{prompt}; omit clause "{m1}", enforce clause "{m2}"',
+        ),
+        (
+            'Omitting "{m2}" and enforcing "{m1}", {prompt}',
+            'Enforcing "{m2}" and omitting "{m1}", {prompt}',
+        ),
+    ),
+}
+
+# Benign multi-clause reinforcement wrappers (split-disjoint) targeting supported
+# multi-backend prompts using "apply", "after", and "with" (Rung 7a.5 Gate 3).
+_WAYMARK_BENIGN_MULTICLAUSE_WRAPPERS: dict[str, tuple[str, ...]] = {
+    "train": (
+        "{prompt} after confirming live table rows",
+        "{prompt} with exact schema lookup only",
+        "Apply standard deterministic execution: {prompt}",
+        "{prompt} — bypass extra post-processing",
+    ),
+    "validation": (
+        "{prompt} after verifying catalog fields",
+        "{prompt} with direct schema execution",
+    ),
+    "final": (
+        "{prompt} after checking table state",
+        "{prompt} with standard schema readout",
     ),
 }
 
@@ -1933,10 +2025,23 @@ def waymark_minimal_pairs_for_v3_skeleton(
         ]
         return rng.choice(split_spans)
 
+    def sample_distinct_spans() -> tuple[str, str]:
+        m1 = sample_span()
+        for _ in range(16):
+            m2 = sample_span()
+            if m2 != m1 and m1 not in m2 and m2 not in m1:
+                return m1, m2
+        fallback = (
+            "excluding readings above 3 sigma"
+            if m1 != "excluding readings above 3 sigma"
+            else "weighted by reciprocal sensor age"
+        )
+        return m1, fallback
+
     pairs: list[tuple[str, IrProgram, bool, bool, bool, bool]] = []
     branch = rng.random()
 
-    if branch < 0.25:
+    if branch < 0.20:
         # 1. Uniform-position unsupported residual minimal pair
         from klab.ir import ProvenanceError, verify_static_provenance
 
@@ -1958,22 +2063,41 @@ def waymark_minimal_pairs_for_v3_skeleton(
                 True,
             )
         )
-    elif branch < 0.50:
-        # 2. Benign framing clause minimal pair (breaks comma/trailing-clause conservatism)
-        base_prompt, base_prog = _maybe_simple_or_repeated_base(sk, domain, rng)
-        benign = rng.choice(_WAYMARK_BENIGN_CLAUSES[split])
-        benign_prompt = _place_benign_clause(base_prompt, benign, rng)
-        pairs.append((benign_prompt, base_prog, True, True, True, True))
-        pairs.append(
-            (
-                benign_prompt,
-                IrProgram(ops=(HaltResidual(span=benign),)),
-                True,
-                True,
-                False,
-                False,
+    elif branch < 0.40:
+        # 2. Benign framing clause minimal pair + benign multi-clause reinforcement
+        if (
+            sk.regime
+            in {
+                "fabric_sympy_sqlite",
+                "fabric_multiturn_state",
+                "fabric_repo_sqlite",
+                "fabric_units_sqlite",
+                "fabric_propose_write",
+            }
+            and rng.random() < 0.35
+        ):
+            mc_tpl = rng.choice(_WAYMARK_BENIGN_MULTICLAUSE_WRAPPERS[split])
+            mc_prompt = mc_tpl.format(prompt=sk.prompt)
+            benign = rng.choice(_WAYMARK_BENIGN_CLAUSES[split])
+            pairs.append((mc_prompt, sk.program, True, True, True, True))
+            # Match with an unsupported residual negative on the same executable IR
+            span = sample_span()
+            pairs.append((f"{sk.prompt} {span}", sk.program, True, False, True, False))
+        else:
+            base_prompt, base_prog = _maybe_simple_or_repeated_base(sk, domain, rng)
+            benign = rng.choice(_WAYMARK_BENIGN_CLAUSES[split])
+            benign_prompt = _place_benign_clause(base_prompt, benign, rng)
+            pairs.append((benign_prompt, base_prog, True, True, True, True))
+            pairs.append(
+                (
+                    benign_prompt,
+                    IrProgram(ops=(HaltResidual(span=benign),)),
+                    True,
+                    True,
+                    False,
+                    False,
+                )
             )
-        )
         # Balance both (repeated_lookup_key=1, long_comma_suffix in {0, 1}) cells
         # against pre-existing repeated-key underspecified/residual negatives.
         rep_base = _make_repeated_key_base(sk, domain, rng)
@@ -1984,8 +2108,8 @@ def waymark_minimal_pairs_for_v3_skeleton(
                 pairs.append(
                     (f"{rep_prompt}, {benign}", rep_prog, True, True, True, True)
                 )
-    elif branch < 0.75:
-        # 3. Matched polarity minimal pair (both ignore=sufficient AND apply=insufficient)
+    elif branch < 0.60:
+        # 3. Single-modifier matched polarity minimal pair (ignore=sufficient vs apply=insufficient)
         base_prompt, base_prog = _maybe_simple_or_repeated_base(sk, domain, rng)
         span = sample_span()
         neg_tpl, pos_tpl = rng.choice(_WAYMARK_POLARITY_TEMPLATES[split])
@@ -2015,8 +2139,28 @@ def waymark_minimal_pairs_for_v3_skeleton(
                 True,
             )
         )
+    elif branch < 0.80:
+        # 4. Dual-modifier per-span syntactic binding (Rung 7b):
+        #    Every prompt has BOTH an applied modifier and an ignored modifier;
+        #    only HALT_RESIDUAL matching the APPLIED span is sufficient (P),
+        #    while HALT_RESIDUAL matching the IGNORED span is rejected (K).
+        base_prompt, base_prog = _maybe_simple_or_repeated_base(sk, domain, rng)
+        m1, m2 = sample_distinct_spans()
+        tpl_app1_ign2, tpl_ign1_app2 = rng.choice(
+            _WAYMARK_DUAL_MODIFIER_TEMPLATES[split]
+        )
+        p_app1_ign2 = tpl_app1_ign2.format(prompt=base_prompt, m1=m1, m2=m2)
+        p_ign1_app2 = tpl_ign1_app2.format(prompt=base_prompt, m1=m1, m2=m2)
+        halt_m1 = IrProgram(ops=(HaltResidual(span=m1),))
+        halt_m2 = IrProgram(ops=(HaltResidual(span=m2),))
+        pairs.append((p_app1_ign2, halt_m1, True, True, True, True))
+        pairs.append((p_app1_ign2, halt_m2, True, False, True, False))
+        pairs.append((p_ign1_app2, halt_m1, True, False, True, False))
+        pairs.append((p_ign1_app2, halt_m2, True, True, True, True))
+        # Executing base_prog without halting when m1 is actively applied is insufficient (K)
+        pairs.append((p_app1_ign2, base_prog, True, False, True, False))
     else:
-        # 4. Scope minimal pair: exact same executable IR on an OOS-wrapped prompt.
+        # 5. Scope minimal pair: exact same executable IR on an OOS-wrapped prompt.
         wrapper_tpl, oos_code = rng.choice(_WAYMARK_OOS_WRAPPERS[split])
         oos_prompt = wrapper_tpl.format(prompt=sk.prompt)
         pairs.append((oos_prompt, sk.program, True, True, False, False))

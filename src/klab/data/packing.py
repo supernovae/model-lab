@@ -3217,11 +3217,11 @@ def _prepare_data(
             )
             if (
                 config.training.decision_brier_weight > 0
-                and cached.decision_option_tokens is None
-            ):
+                or config.training.decision_label_smoothing > 0
+            ) and cached.decision_option_tokens is None:
                 raise ValueError(
-                    "training.decision_brier_weight > 0 requires local_chat data "
-                    "prepared with loss_mode='decision_kl'"
+                    "training.decision_brier_weight / decision_label_smoothing > 0 requires "
+                    "local_chat data prepared with loss_mode='decision_kl'"
                 )
             if export is not None:
                 export.require_unchanged()
@@ -3759,10 +3759,13 @@ def _prepare_data(
         and validation_decision_tgt_arr is not None
         and decision_option_tokens_arr is not None
     )
-    if config.training.decision_brier_weight > 0 and not decisions_enabled:
+    if (
+        config.training.decision_brier_weight > 0
+        or config.training.decision_label_smoothing > 0
+    ) and not decisions_enabled:
         raise ValueError(
-            "training.decision_brier_weight > 0 requires local_chat data prepared "
-            "with loss_mode='decision_kl'"
+            "training.decision_brier_weight / decision_label_smoothing > 0 requires "
+            "local_chat data prepared with loss_mode='decision_kl'"
         )
     unpadded = (
         config.training.matched_stories is not None

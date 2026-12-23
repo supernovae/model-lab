@@ -696,3 +696,131 @@ def test_v3_debias_benign_position_polarity_disjoint_from_p1(tmp_path: Path) -> 
     )
     assert sc["train_fitted_2x2"]["accuracy"] == pytest.approx(0.50)
     assert sc["train_fitted_all"]["false_reject_rate"] == pytest.approx(0.0)
+
+
+def test_rung7b_dual_modifier_binding_disjoint_and_decision_label_smoothing(
+    tmp_path: Path,
+) -> None:
+    """Rung 7b Gate 1: dual-modifier binding pairs stay 0% disjoint from P1 & label smoothing bounds logits."""
+    import math
+
+    import torch
+
+    from klab.corpus.logic_v2 import RESIDUAL_MODIFIER_FAMILIES
+    from klab.corpus.logic_v3 import (
+        _WAYMARK_BENIGN_MULTICLAUSE_WRAPPERS,
+        _WAYMARK_DUAL_MODIFIER_TEMPLATES,
+    )
+    from klab.engines.output_head import decision_loss_from_opt_logits
+    from klab.probes.concordance import (
+        _P1_UNSUPPORTED_CLAUSES,
+        build_p1_crossed_polarity_groups,
+        build_p1_dual_modifier_binding_groups,
+    )
+
+    # 1. Zero lexical overlap between Rung 7b dual-modifier templates/spans and P1 eval panels
+    p1_unsup = {b.lower() for b, _ in _P1_UNSUPPORTED_CLAUSES}
+    p1_binding_prompts = {
+        it.prompt.lower() for it in build_p1_dual_modifier_binding_groups()
+    }
+    p1_crossed_prompts = {
+        it.prompt.lower() for it in build_p1_crossed_polarity_groups()
+    }
+    for split_fams in RESIDUAL_MODIFIER_FAMILIES["train"].values():
+        for span in split_fams:
+            assert span.lower() not in p1_unsup
+    for split_tpls in _WAYMARK_DUAL_MODIFIER_TEMPLATES.values():
+        first_applied = 0
+        second_applied = 0
+        for t1, t2 in split_tpls:
+            for tpl in (t1, t2):
+                assert "apply the modifier" not in tpl.lower()
+                assert "ignore the modifier" not in tpl.lower()
+                assert "{prompt}" in tpl and "{m1}" in tpl and "{m2}" in tpl
+            # Enforce exact 50/50 positional balance (applied span first vs second)
+            if t1.index("{m1}") < t1.index("{m2}"):
+                first_applied += 1
+            else:
+                second_applied += 1
+            if t2.index("{m2}") < t2.index("{m1}"):
+                first_applied += 1
+            else:
+                second_applied += 1
+        assert first_applied == second_applied, (
+            f"dual-modifier positional skew: first={first_applied}, second={second_applied}"
+        )
+    for split_wraps in _WAYMARK_BENIGN_MULTICLAUSE_WRAPPERS.values():
+        for w in split_wraps:
+            assert check_zero_identity_lexicon(w.replace("{prompt}", "report x")) == ()
+
+    # Compile v3 corpus and verify 0% prompt overlap with 128-case binding & 64-case XOR panels
+    out_dir = tmp_path / "logic_v3_r7b"
+    manifest = compile_logic_corpus(
+        out_dir,
+        skeletons=384,
+        seed=701,
+        validation_fraction=0.25,
+        waymark_gate_bits=4,
+        corpus_version="v3",
+    )
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    wc = manifest["waymark_controls"]
+    assert wc["prompt_blind_ir_only"]["joint_accuracy"] < 0.65
+    assert wc["candidate_blind_prompt_only"]["joint_accuracy"] < 0.65
+
+    train_rows = [
+        json.loads(line)
+        for line in (out_dir / "waymark_gate.train.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    dual_p = dual_k = 0
+    for r in train_rows:
+        p = str(r["prompt"]).lower()
+        assert not any(bp in p for bp in p1_binding_prompts)
+        assert not any(cp in p for cp in p1_crossed_prompts)
+        if "halt_residual(" in p and (
+            "disregard" in p
+            or "while skipping" in p
+            or "bypass rule" in p
+            or "omit" in p
+        ):
+            if r["target"] == "P":
+                dual_p += 1
+            elif r["target"] == "K":
+                dual_k += 1
+    assert dual_p >= 10 and dual_k >= 10
+
+    # 2. decision_label_smoothing keeps probabilities calibrated and finite with a finite optimal margin
+    dt = torch.full((1, 1, 27), -1.0, dtype=torch.float32)
+    dt[0, 0, :16] = 0.0
+    dt[0, 0, 15] = 1.0  # hard one-hot target at state P (index 15)
+    dt[0, 0, 26] = 1.0  # weight
+    targets = torch.tensor([[15]], dtype=torch.long)
+    active = torch.tensor([[True]])
+
+    eps = 0.03
+    opt_margin = math.log((1.0 - eps + eps / 16.0) / (eps / 16.0))
+    logits_opt = torch.zeros((1, 26), dtype=torch.float32)
+    logits_opt[0, 15] = opt_margin
+    logits_overconf = torch.zeros((1, 26), dtype=torch.float32)
+    logits_overconf[0, 15] = 20.0
+
+    loss_opt = decision_loss_from_opt_logits(
+        logits_opt, targets, active, dt, brier_weight=0.0, label_smoothing=eps
+    )
+    loss_over = decision_loss_from_opt_logits(
+        logits_overconf, targets, active, dt, brier_weight=0.0, label_smoothing=eps
+    )
+    loss_with_brier = decision_loss_from_opt_logits(
+        logits_opt, targets, active, dt, brier_weight=0.25, label_smoothing=eps
+    )
+    assert (
+        torch.isfinite(loss_opt)
+        and torch.isfinite(loss_over)
+        and torch.isfinite(loss_with_brier)
+    )
+    # Overconfident logits (margin=20) are strictly penalized vs optimal calibrated margin!
+    assert float(loss_over.item()) > float(loss_opt.item())
+    # Adding Brier increases loss strictly above pure smoothed CE (and stays finite)
+    assert float(loss_with_brier.item()) > float(loss_opt.item())
