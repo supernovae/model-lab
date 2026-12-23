@@ -632,3 +632,55 @@ def test_v3_matched_structure_waymark_blocks_prompt_blind_and_candidate_blind_sh
     assert cb["joint_accuracy"] < 0.65
     assert cb["sufficiency_ok"]["accuracy"] < 0.85
     assert cb["scope_ok"]["accuracy"] < 0.85
+
+
+def test_v3_debias_benign_position_polarity_disjoint_from_p1(tmp_path: Path) -> None:
+    """Rung 7a de-biasing pools keep 0% lexical overlap with P1 challenge panel."""
+    from klab.corpus.logic_v3 import (
+        _WAYMARK_BENIGN_CLAUSES,
+        _WAYMARK_POLARITY_TEMPLATES,
+    )
+    from klab.probes.concordance import (
+        _P1_BENIGN_COMMA_CLAUSES,
+        _P1_UNSUPPORTED_CLAUSES,
+        build_p1_sufficiency_challenge_panel,
+        evaluate_p1_two_feature_shortcut,
+    )
+
+    p1_benign = set(_P1_BENIGN_COMMA_CLAUSES)
+    p1_unsup = {b for b, _ in _P1_UNSUPPORTED_CLAUSES}
+    for split_clauses in _WAYMARK_BENIGN_CLAUSES.values():
+        assert set(split_clauses).isdisjoint(p1_benign)
+        assert set(split_clauses).isdisjoint(p1_unsup)
+        for clause in split_clauses:
+            assert check_zero_identity_lexicon(clause) == ()
+
+    # Polarity templates must not contain P1's exact '; ignore the modifier' / '; apply the modifier'
+    for split_tpls in _WAYMARK_POLARITY_TEMPLATES.values():
+        for neg_tpl, pos_tpl in split_tpls:
+            assert "ignore the modifier" not in neg_tpl.lower()
+            assert "apply the modifier" not in pos_tpl.lower()
+            assert "{prompt}" in neg_tpl and "{span}" in neg_tpl
+            assert "{prompt}" in pos_tpl and "{span}" in pos_tpl
+
+    # Compile a medium v3 corpus and verify 0 parse/lexicon errors + 2-feature shortcut stays at chance
+    out_dir = tmp_path / "logic_v3_debias"
+    manifest = compile_logic_corpus(
+        out_dir,
+        skeletons=256,
+        seed=701,
+        validation_fraction=0.25,
+        waymark_gate_bits=4,
+        corpus_version="v3",
+    )
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    train_rows = [
+        json.loads(line)
+        for line in (out_dir / "waymark_gate.train.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    sc = evaluate_p1_two_feature_shortcut(
+        build_p1_sufficiency_challenge_panel(), train_rows=train_rows
+    )
+    assert sc["train_fitted_2x2"]["accuracy"] == pytest.approx(0.50)

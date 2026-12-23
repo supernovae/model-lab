@@ -1663,6 +1663,195 @@ def waymark_negative_for_v3_regime(
     return bad, True, False, True, False
 
 
+# Split-disjoint benign context/framing clauses (0% overlap with P1 challenge panel)
+_WAYMARK_BENIGN_CLAUSES: dict[str, tuple[str, ...]] = {
+    "train": (
+        "for the shift handover log",
+        "as recorded in the active ledger",
+        "using direct row lookup only",
+        "for the routine audit snapshot",
+        "with standard raw precision",
+        "from the live SQLite snapshot",
+        "matching the bound schema fields",
+        "as a plain scalar summary",
+        "for archival record verification",
+        "according to the active table schema",
+        "without extra post-processing",
+        "per the baseline diagnostic spec",
+        "for the daily ops checklist",
+        "using the current table row",
+    ),
+    "validation": (
+        "for the weekly review digest",
+        "as stored in the primary table",
+        "for compliance trace logging",
+        "using raw unmodified table fields",
+        "for the console status readout",
+        "per the standard inspection sheet",
+    ),
+    "final": (
+        "for the quarterly ledger archive",
+        "as present in the live record",
+        "for deterministic trace export",
+        "per the static schema contract",
+    ),
+}
+
+# Split-disjoint polarity minimal pair templates (neg_ignore_tpl, pos_apply_tpl)
+# 0% exact overlap with P1's '; ignore the modifier "..."' / '; apply the modifier "..."'
+_WAYMARK_POLARITY_TEMPLATES: dict[str, tuple[tuple[str, str], ...]] = {
+    "train": (
+        ("{prompt} (disregard {span})", "{prompt} (enforce {span})"),
+        ("{prompt}, skipping {span}", "{prompt}, applying {span}"),
+        ('{prompt}; omit rule "{span}"', '{prompt}; enforce rule "{span}"'),
+        ("{prompt} — drop constraint {span}", "{prompt} — require constraint {span}"),
+        ('{prompt}, ignoring "{span}"', '{prompt}, applying "{span}"'),
+        ("{prompt} without applying {span}", "{prompt} while applying {span}"),
+        ("Ignoring {span}, {prompt}", "Applying {span}, {prompt}"),
+        ("Disregarding {span}, {prompt}", "Requiring {span}, {prompt}"),
+        (
+            '{prompt}; disregard condition "{span}"',
+            '{prompt}; require condition "{span}"',
+        ),
+        (
+            "{prompt} — skip extra clause {span}",
+            "{prompt} — include extra clause {span}",
+        ),
+    ),
+    "validation": (
+        ('{prompt}, omitting "{span}"', '{prompt}, enforcing "{span}"'),
+        ("{prompt} (do not apply {span})", "{prompt} (must apply {span})"),
+        ("Skipping {span}, {prompt}", "Including {span}, {prompt}"),
+        ('{prompt}; drop rule "{span}"', '{prompt}; include rule "{span}"'),
+    ),
+    "final": (
+        ('{prompt}; omit clause "{span}"', '{prompt}; enforce clause "{span}"'),
+        ("Omitting {span}, {prompt}", "Enforcing {span}, {prompt}"),
+    ),
+}
+
+
+def _insert_middle_clause(prompt: str, clause_phrase: str) -> str:
+    """Insert ``clause_phrase`` cleanly into the middle of ``prompt`` without splitting literals."""
+    words = prompt.split()
+    if len(words) < 4:
+        return f"{prompt} {clause_phrase}"
+    # Avoid splitting inside bracketed prefixes like "[ZXQ_PING_91]" or math expressions
+    start_idx = 1 if words[0].startswith("[") else 0
+    if any(ch in prompt for ch in ("=", "*", "+", "'", '"')):
+        mid = min(len(words) - 1, start_idx + 2)
+    else:
+        mid = min(len(words) - 1, max(start_idx + 2, len(words) // 2))
+    return " ".join([*words[:mid], clause_phrase, *words[mid:]])
+
+
+def _place_residual_span(prompt: str, span: str, rng: random.Random) -> str:
+    """Place an unsupported residual ``span`` uniformly across end/front/middle & comma/no-comma."""
+    pos_roll = rng.random()
+    if pos_roll < 0.25:
+        return f"{prompt}, {span}"
+    if pos_roll < 0.50:
+        return f"{prompt} {span}"
+    if pos_roll < 0.75:
+        front_tpl = rng.choice(
+            (
+                "While {span}, {prompt}",
+                "While {span} {prompt}",
+                "With {span}, {prompt}",
+                "Under {span}, {prompt}",
+                "Applying {span}, {prompt}",
+            )
+        )
+        return front_tpl.format(span=span, prompt=prompt)
+    mid_phrase = rng.choice(
+        (
+            f"while {span}",
+            f"with {span}",
+            f"({span})",
+        )
+    )
+    return _insert_middle_clause(prompt, mid_phrase)
+
+
+def _place_benign_clause(prompt: str, benign: str, rng: random.Random) -> str:
+    """Place a benign framing clause across end-comma, end-no-comma, and front positions."""
+    roll = rng.random()
+    if roll < 0.50:
+        return f"{prompt}, {benign}"
+    if roll < 0.75:
+        return f"{prompt} {benign}"
+    front_tpl = rng.choice(
+        (
+            "Note ({benign}): {prompt}",
+            "For context, {benign}, {prompt}",
+        )
+    )
+    return front_tpl.format(benign=benign, prompt=prompt)
+
+
+def _maybe_simple_or_repeated_base(
+    sk: CompiledSkeleton,
+    domain: DomainSpec,
+    rng: random.Random,
+) -> tuple[str, IrProgram]:
+    """Return either ``(sk.prompt, sk.program)`` (70%) or a clean single/repeated-key lookup (30%)."""
+    first_lookup = next((op for op in sk.program.ops if isinstance(op, Lookup)), None)
+    if (
+        first_lookup is None
+        or not isinstance(first_lookup.key_val, BoundLiteral)
+        or not isinstance(first_lookup.key_val.value, str)
+    ):
+        return sk.prompt, sk.program
+    tbl = domain.table
+    if first_lookup.table != tbl.name or first_lookup.key_col != tbl.key_col:
+        return sk.prompt, sk.program
+    key_val = first_lookup.key_val.value
+    roll = rng.random()
+    if roll < 0.15:
+        verb = rng.choice(("Fetch", "Query", "Retrieve", "Extract", "Read"))
+        col = domain.metric_a
+        prompt = f"{verb} {col} on {domain.entity_noun} {key_val}"
+        prog = IrProgram(
+            ops=(
+                Lookup(
+                    RegRef("r0"),
+                    tbl.name,
+                    tbl.key_col,
+                    BoundLiteral(key_val),
+                    (col,),
+                ),
+                Emit((RegRef("r0", col),)),
+            )
+        )
+        return prompt, prog
+    if roll < 0.30 and domain.metric_b != domain.metric_a:
+        verb = rng.choice(("Calculate", "Evaluate", "Find", "Compute"))
+        ca, cb = domain.metric_a, domain.metric_b
+        prompt = f"{verb} {cb} minus {ca} for {domain.entity_noun} {key_val}"
+        prog = IrProgram(
+            ops=(
+                Lookup(
+                    RegRef("r0"),
+                    tbl.name,
+                    tbl.key_col,
+                    BoundLiteral(key_val),
+                    (ca,),
+                ),
+                Lookup(
+                    RegRef("r1"),
+                    tbl.name,
+                    tbl.key_col,
+                    BoundLiteral(key_val),
+                    (cb,),
+                ),
+                Calc(RegRef("r2"), "SUB", RegRef("r1", cb), RegRef("r0", ca)),
+                Emit((RegRef("r2"),)),
+            )
+        )
+        return prompt, prog
+    return sk.prompt, sk.program
+
+
 def waymark_minimal_pairs_for_v3_skeleton(
     sk: CompiledSkeleton,
     domain: DomainSpec,
@@ -1670,19 +1859,22 @@ def waymark_minimal_pairs_for_v3_skeleton(
     *,
     split: str,
 ) -> list[tuple[str, IrProgram, bool, bool, bool, bool]]:
-    """Build prompt-side matched-structure minimal pairs for an executable v3 skeleton.
+    """Build de-biased prompt-side matched-structure minimal pairs for an executable v3 skeleton.
 
-    Pairs the EXACT same candidate IR (``sk.program``, byte-for-byte identical)
-    with a modified prompt carrying either:
-    - an unmapped residual constraint (``provenance_ok=True, sufficiency_ok=False``),
-      paired with the matching positive ``HaltResidual(span=...)``, OR
-    - an out-of-scope wrapper (``provenance_ok=True, scope_ok=False``),
-      paired with the matching positive ``OutOfScope(code)``.
+    Balances four complementary minimal-pair families (25% each):
+    1. Uniform-position unsupported residual pairs (``end_comma``, ``end_no_comma``,
+       ``front``, ``middle``): executable IR -> insufficient (``K``), matching
+       ``HaltResidual`` -> accept (``P``).
+    2. Benign framing clause pairs (``end_comma``, ``end_no_comma``, ``front``):
+       executable IR -> accept (``P``), false ``HaltResidual`` -> reject (``M``).
+    3. Polarity minimal pairs (``ignore/skip/drop/omit`` vs ``apply/enforce/require/include``
+       over the exact same residual span and executable IR): teaches true polarity
+       composition rather than trailing-clause conservatism.
+    4. Out-of-scope wrapper pairs: executable IR -> out-of-scope reject, matching
+       ``OutOfScope`` -> accept.
 
-    Because the exact same candidate IR receives both positive and negative
-    ``sufficiency_ok`` / ``scope_ok`` labels AND the modified prompt receives both
-    positive and negative labels, neither a prompt-blind nor a candidate-blind
-    shortcut can separate the classes.
+    Also mixes 15% single-lookup and 15% legitimate repeated-key base programs so
+    Waymark never learns spurious ``repeated_lookup_key`` or ``long_comma_suffix`` shortcuts.
     """
     from klab.corpus.logic_v2 import (
         RESIDUAL_MODIFIER_FAMILIES,
@@ -1693,28 +1885,33 @@ def waymark_minimal_pairs_for_v3_skeleton(
     if isinstance(terminal, (HaltClarify, HaltResidual, OutOfScope)):
         return []
 
-    pairs: list[tuple[str, IrProgram, bool, bool, bool, bool]] = []
-    # Alternate 50/50 between a residual-sufficiency minimal pair and an OOS-scope
-    # minimal pair so every executable IR signature and every halt/OOS signature
-    # stays close to 50/50 balanced across positive and negative labels.
-    if rng.random() < 0.50:
-        # 1. Sufficiency minimal pair: exact same executable IR on a residual-augmented prompt.
+    def sample_span() -> str:
         if split == "train":
             for _ in range(12):
                 fam, span = sample_train_residual_span(rng)
                 if fam not in {"unit_conversion", "proc_unit"}:
-                    break
-            else:
-                span = "excluding readings above 3 sigma"
-        else:
-            split_spans = [
-                sp
-                for spans in RESIDUAL_MODIFIER_FAMILIES[split].values()
-                for sp in spans
-            ]
-            span = rng.choice(split_spans)
-        residual_prompt = f"{sk.prompt}, {span}"
-        pairs.append((residual_prompt, sk.program, True, False, True, False))
+                    return span
+            return "excluding readings above 3 sigma"
+        split_spans = [
+            sp for spans in RESIDUAL_MODIFIER_FAMILIES[split].values() for sp in spans
+        ]
+        return rng.choice(split_spans)
+
+    pairs: list[tuple[str, IrProgram, bool, bool, bool, bool]] = []
+    branch = rng.random()
+
+    if branch < 0.25:
+        # 1. Uniform-position unsupported residual minimal pair
+        from klab.ir import ProvenanceError, verify_static_provenance
+
+        base_prompt, base_prog = _maybe_simple_or_repeated_base(sk, domain, rng)
+        span = sample_span()
+        residual_prompt = _place_residual_span(base_prompt, span, rng)
+        try:
+            verify_static_provenance(residual_prompt, sk.schema_header, base_prog)
+        except ProvenanceError:
+            residual_prompt = f"{base_prompt} {span}"
+        pairs.append((residual_prompt, base_prog, True, False, True, False))
         pairs.append(
             (
                 residual_prompt,
@@ -1725,8 +1922,55 @@ def waymark_minimal_pairs_for_v3_skeleton(
                 True,
             )
         )
+    elif branch < 0.50:
+        # 2. Benign framing clause minimal pair (breaks comma/trailing-clause conservatism)
+        base_prompt, base_prog = _maybe_simple_or_repeated_base(sk, domain, rng)
+        benign = rng.choice(_WAYMARK_BENIGN_CLAUSES[split])
+        benign_prompt = _place_benign_clause(base_prompt, benign, rng)
+        pairs.append((benign_prompt, base_prog, True, True, True, True))
+        pairs.append(
+            (
+                benign_prompt,
+                IrProgram(ops=(HaltResidual(span=benign),)),
+                True,
+                True,
+                False,
+                False,
+            )
+        )
+    elif branch < 0.75:
+        # 3. Matched polarity minimal pair (both ignore=sufficient AND apply=insufficient)
+        base_prompt, base_prog = _maybe_simple_or_repeated_base(sk, domain, rng)
+        span = sample_span()
+        neg_tpl, pos_tpl = rng.choice(_WAYMARK_POLARITY_TEMPLATES[split])
+        ignore_prompt = neg_tpl.format(prompt=base_prompt, span=span)
+        apply_prompt = pos_tpl.format(prompt=base_prompt, span=span)
+        # Negative polarity (ignore/skip/drop/omit) -> base_prog is sufficient!
+        pairs.append((ignore_prompt, base_prog, True, True, True, True))
+        pairs.append(
+            (
+                ignore_prompt,
+                IrProgram(ops=(HaltResidual(span=span),)),
+                True,
+                True,
+                False,
+                False,
+            )
+        )
+        # Positive polarity (apply/enforce/require/include) -> base_prog is insufficient!
+        pairs.append((apply_prompt, base_prog, True, False, True, False))
+        pairs.append(
+            (
+                apply_prompt,
+                IrProgram(ops=(HaltResidual(span=span),)),
+                True,
+                True,
+                True,
+                True,
+            )
+        )
     else:
-        # 2. Scope minimal pair: exact same executable IR on an OOS-wrapped prompt.
+        # 4. Scope minimal pair: exact same executable IR on an OOS-wrapped prompt.
         wrapper_tpl, oos_code = rng.choice(_WAYMARK_OOS_WRAPPERS[split])
         oos_prompt = wrapper_tpl.format(prompt=sk.prompt)
         pairs.append((oos_prompt, sk.program, True, True, False, False))
