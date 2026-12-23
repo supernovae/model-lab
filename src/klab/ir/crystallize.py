@@ -96,6 +96,7 @@ class CrystallizedMacro:
     dependencies: tuple[str, ...]
     required_tables: tuple[str, ...]
     required_backends: tuple[str, ...]
+    dependency_digests: tuple[tuple[str, str], ...] = ()
     description: str = ""
     created_from_trace_hash: str | None = None
 
@@ -108,6 +109,7 @@ class CrystallizedMacro:
             "effect": self.effect,
             "ast_shape_hash": self.ast_shape_hash,
             "dependencies": list(self.dependencies),
+            "dependency_digests": [[d, h] for d, h in self.dependency_digests],
             "required_tables": list(self.required_tables),
             "required_backends": list(self.required_backends),
             "description": self.description,
@@ -126,6 +128,10 @@ class CrystallizedMacro:
             dependencies=tuple(str(d) for d in raw.get("dependencies", ())),
             required_tables=tuple(str(t) for t in raw.get("required_tables", ())),
             required_backends=tuple(str(b) for b in raw.get("required_backends", ())),
+            dependency_digests=tuple(
+                (str(pair[0]), str(pair[1]))
+                for pair in raw.get("dependency_digests", ())
+            ),
             description=str(raw.get("description", "")),
             created_from_trace_hash=(
                 str(raw["created_from_trace_hash"])
@@ -257,17 +263,19 @@ def _compute_macro_id(
     params: tuple[MacroParam, ...],
     dependencies: tuple[str, ...],
     effect: MacroEffect,
+    dependency_digests: tuple[tuple[str, str], ...] = (),
 ) -> str:
-    return canonical_digest(
-        {
-            "format": "klab-macro-v1",
-            "name": name,
-            "template_ssa": template_ssa,
-            "params": [p.to_dict() for p in params],
-            "dependencies": list(dependencies),
-            "effect": effect,
-        }
-    )
+    payload: dict[str, Any] = {
+        "format": "klab-macro-v1",
+        "name": name,
+        "template_ssa": template_ssa,
+        "params": [p.to_dict() for p in params],
+        "dependencies": list(dependencies),
+        "effect": effect,
+    }
+    if dependency_digests:
+        payload["dependency_digests"] = [[d, h] for d, h in dependency_digests]
+    return canonical_digest(payload)
 
 
 def _validate_binding_value(param: MacroParam, raw_val: Any) -> int | float | str:
@@ -442,6 +450,7 @@ class MacroStore:
                 params=macro.params,
                 dependencies=macro.dependencies,
                 effect=macro.effect,
+                dependency_digests=macro.dependency_digests,
             )
             if macro.macro_id != expected_id:
                 raise ValueError(
@@ -449,8 +458,8 @@ class MacroStore:
                 )
             loaded[macro.name] = macro
         self._macros = loaded
-        # Verify topological acyclicity and recomputed derived metadata (effect,
-        # ast_shape_hash, required_tables, required_backends) against flattened IR.
+        # Verify topological acyclicity and recomputed Merkle-DAG derived metadata
+        # (effect, ast_shape_hash, dependency_digests, required_tables, required_backends).
         for name in self._topological_order(set(self._macros)):
             macro = self._macros[name]
             ast = parse_ir(macro.template_ssa, IrFormat.SSA)
@@ -472,11 +481,13 @@ class MacroStore:
             if (
                 macro.effect != recomputed.effect
                 or macro.ast_shape_hash != recomputed.ast_shape_hash
+                or macro.dependency_digests != recomputed.dependency_digests
+                or macro.macro_id != recomputed.macro_id
                 or macro.required_tables != recomputed.required_tables
                 or macro.required_backends != recomputed.required_backends
             ):
                 raise ValueError(
-                    f"macro {name!r} metadata does not match flattened IR "
+                    f"macro {name!r} metadata does not match flattened Merkle-DAG IR "
                     f"(effect={macro.effect!r} vs {recomputed.effect!r})"
                 )
 
@@ -537,12 +548,14 @@ class MacroStore:
         )
         backends = sorted({op.backend for op in flat_prog.ops if isinstance(op, Call)})
         shape_hash = _compute_ast_shape_hash(flat_prog)
+        dep_digests = tuple((d, self._macros[d].macro_id) for d in sorted(deps))
         macro_id = _compute_macro_id(
             name=name,
             template_ssa=canonical_ssa,
             params=params,
             dependencies=deps,
             effect=effect,
+            dependency_digests=dep_digests,
         )
         return CrystallizedMacro(
             macro_id=macro_id,
@@ -554,6 +567,7 @@ class MacroStore:
             dependencies=deps,
             required_tables=tuple(tables),
             required_backends=tuple(backends),
+            dependency_digests=dep_digests,
             description=description,
             created_from_trace_hash=created_from_trace_hash,
         )
@@ -888,10 +902,24 @@ class MacroStore:
         return macro, warnings
 
     def instantiate(
-        self, name: str, bindings: Mapping[str, Any] | None = None
+        self,
+        name: str,
+        bindings: Mapping[str, Any] | None = None,
+        *,
+        expected_macro_id: str | None = None,
     ) -> IrProgram:
-        """Bind parameters and expand ``name`` down to raw primitive flat-SSA ops (0 FLOPs)."""
+        """Bind parameters and expand ``name`` down to raw primitive flat-SSA ops (0 FLOPs).
+
+        When ``expected_macro_id`` is provided, refuses replay with
+        ``ValueError("MACRO_ID_MISMATCH: ...")`` if the macro's current
+        Merkle-DAG ``macro_id`` differs (e.g. after a transitive child changed).
+        """
         macro = self.get(name)
+        if expected_macro_id is not None and macro.macro_id != expected_macro_id:
+            raise ValueError(
+                f"MACRO_ID_MISMATCH: macro {name!r} pinned digest {expected_macro_id!r} "
+                f"does not match current Merkle-DAG macro_id {macro.macro_id!r}"
+            )
         raw_bindings = dict(bindings or {})
         extra = set(raw_bindings) - {p.name for p in macro.params}
         if extra:
@@ -927,6 +955,10 @@ class MacroStore:
             "effect": macro.effect,
             "params": [p.to_dict() for p in macro.params],
             "dependencies": list(macro.dependencies),
+            "dependency_digests": [
+                {"name": d, "macro_id": h} for d, h in macro.dependency_digests
+            ],
+            "effective_digest": macro.macro_id,
             "required_tables": list(macro.required_tables),
             "required_backends": list(macro.required_backends),
             "ast_shape_hash": macro.ast_shape_hash,

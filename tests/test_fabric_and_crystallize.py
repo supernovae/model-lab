@@ -809,7 +809,7 @@ def test_p1_semantic_sufficiency_challenge_panel_and_two_feature_shortcut() -> N
     )
 
     panel = build_p1_sufficiency_challenge_panel()
-    assert len(panel) == 104
+    assert len(panel) == 136
     by_cell: dict[str, int] = {}
     for it in panel:
         by_cell[it.cell] = by_cell.get(it.cell, 0) + 1
@@ -822,6 +822,8 @@ def test_p1_semantic_sufficiency_challenge_panel_and_two_feature_shortcut() -> N
         "position_front": 8,
         "position_middle": 8,
         "position_end": 8,
+        "polarity_ignore_supported": 16,
+        "polarity_apply_unsupported": 16,
     }
     # Confirm single-lookup silent omissions have NO comma and NO repeated key
     for it in panel:
@@ -861,5 +863,355 @@ def test_p1_semantic_sufficiency_challenge_panel_and_two_feature_shortcut() -> N
         assert res["overall"]["acc_p_structural"] == pytest.approx(1.0)
         assert res["overall"]["false_accept_rate_structural"] == pytest.approx(0.0)
         assert res["overall"]["omission_recall_structural"] == pytest.approx(1.0)
+        assert res["paired_correctness"]["polarity"]["p_structural"][
+            "paired_correctness"
+        ] == pytest.approx(1.0)
+
+        # Blindly conservative verifier (rejects everything) MUST score 0.0 paired correctness
+        conc_mod.score_waymark_candidates = lambda _loaded, prompts, gate_bits=4: [
+            {
+                "gate_bits": gate_bits,
+                "probs": [1.0] + [0.0] * 15,
+                "p_accept": 0.01,
+                "p_structural": 0.01,
+                "p_provenance": 1.0,
+                "p_sufficiency": 0.01,
+                "p_scope": 1.0,
+                "p_op_entailment": 0.5,
+                "pred_label": "L",
+            }
+            for _ in panel
+        ]
+        blind = conc_mod.evaluate_p1_sufficiency_challenge(object(), items=panel)
+        pol = blind["paired_correctness"]["polarity"]["p_structural"]
+        assert pol["n_pairs"] == 16
+        assert pol["paired_correctness"] == pytest.approx(0.0)
+        assert pol["both_rejected"] == 16
     finally:
         conc_mod.score_waymark_candidates = monkeypatch_orig
+
+
+def test_p0_plan_bound_to_durable_db_identity_blocks_retargeting(
+    tmp_path: Path,
+) -> None:
+    """Rung 6c Gate 1.1 (P0): plan on DB A cannot be retargeted to DB B."""
+    import sqlite3
+
+    from klab.ir.fabric_cli import apply_fabric_plan, run_fabric_step
+
+    db_a = tmp_path / "db_a.sqlite"
+    db_b = tmp_path / "db_b.sqlite"
+    for p in (db_a, db_b):
+        conn = sqlite3.connect(str(p))
+        conn.execute("CREATE TABLE racks (rack_id TEXT PRIMARY KEY, limit_c REAL)")
+        conn.execute("INSERT INTO racks VALUES ('RK01', 60.0)")
+        conn.commit()
+        conn.close()
+
+    sess = tmp_path / "retarget_session.json"
+    plan = run_fabric_step(
+        mode="plan",
+        ir_text=(
+            'r0 = LOOKUP(table=racks, key_col=rack_id, key_val="RK01", fields=[ limit_c ])\n'
+            "r1 = CALC(ADD, r0.limit_c, 10)\n"
+            'PROPOSE_WRITE(table=racks, key_col=rack_id, key_val="RK01", field=limit_c, value=r1)'
+        ),
+        db_path=db_a,
+        session_path=sess,
+    )
+    assert plan["status"] == "PLAN_READY"
+    assert plan["trace"]["plan_diff"]["world_identity"] is not None
+
+    # 1. Explicit CLI retarget (--db db_b) rejected with WORLD_MISMATCH
+    with pytest.raises(ExecutionError) as exc1:
+        apply_fabric_plan(session_path=sess, plan_hash=plan["plan_hash"], db_path=db_b)
+    assert exc1.value.code == "WORLD_MISMATCH"
+
+    # 2. Tampering session db_path + resolved_db_path to db_b also fails WORLD_MISMATCH
+    raw = json.loads(sess.read_text(encoding="utf-8"))
+    raw["pending_plans"][plan["plan_hash"]]["db_path"] = str(db_b)
+    raw["pending_plans"][plan["plan_hash"]]["resolved_db_path"] = str(db_b.resolve())
+    sess.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    with pytest.raises(ExecutionError) as exc2:
+        apply_fabric_plan(session_path=sess, plan_hash=plan["plan_hash"])
+    assert exc2.value.code == "WORLD_MISMATCH"
+
+    # Verify DB B remained completely untouched
+    conn_b = sqlite3.connect(str(db_b))
+    assert float(
+        conn_b.execute("SELECT limit_c FROM racks WHERE rack_id='RK01'").fetchone()[0]
+    ) == pytest.approx(60.0)
+    conn_b.close()
+
+
+def test_p0_mutating_plugin_op_enforced_before_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rung 6c Gate 1.2 (P0): MUTATING plugin op has 0 execute calls in run & plan."""
+    from klab.ir.backends import BackendRegistry, BackendSpec, StepFabricRunner
+    from klab.ir.fabric_cli import apply_fabric_plan, run_fabric_step
+
+    state: dict[str, int | float | str] = {"flag_a": 10}
+    counters = {"call": 0, "propose": 0, "apply": 0}
+
+    class MockMutatingPlugin:
+        name = "cfgstore"
+        ops = ("GET_FLAG", "SET_FLAG")
+        mutating_ops = ("SET_FLAG",)
+
+        def capability_line(self) -> str:
+            return "backend cfgstore(GET_FLAG, SET_FLAG)"
+
+        def call(
+            self, op: str, args: tuple[int | float | str, ...]
+        ) -> int | float | str:
+            counters["call"] += 1
+            if op == "GET_FLAG":
+                return state[str(args[0])]
+            raise AssertionError("MUTATING op SET_FLAG must never dispatch to call()")
+
+        def propose(
+            self, op: str, args: tuple[int | float | str, ...]
+        ) -> dict[str, Any]:
+            assert op == "SET_FLAG"
+            counters["propose"] += 1
+            k = str(args[0])
+            new_v = args[1]
+            return {
+                "table": "cfgstore",
+                "key_col": "flag",
+                "key_val": k,
+                "field": "value",
+                "before": state[k],
+                "after": new_v,
+            }
+
+        def apply(
+            self,
+            op: str,
+            args: tuple[int | float | str, ...],
+            diff: Any,
+        ) -> int | float | str:
+            assert op == "SET_FLAG"
+            counters["apply"] += 1
+            k = str(args[0])
+            state[k] = args[1]
+            return state[k]
+
+    plugin_instance = MockMutatingPlugin()
+    plugin_spec = BackendSpec(
+        name="cfgstore",
+        ops=("GET_FLAG", "SET_FLAG"),
+        mutating_ops=("SET_FLAG",),
+        build=lambda _params: plugin_instance,
+        description="Mock mutating config store",
+    )
+
+    class _FakeEP:
+        name = "cfgstore"
+        value = "mock:cfgstore"
+        dist = None
+
+        def load(self) -> BackendSpec:
+            return plugin_spec
+
+    monkeypatch.setattr(
+        "klab.ir.backends.entry_points",
+        lambda *, group: [_FakeEP()] if group == "klab.backends" else [],
+    )
+
+    mut_ir = (
+        'r0 = CALL(backend=cfgstore, op=SET_FLAG, args=[ " flag_a", 42 ])\nEMIT(r0)'
+    )
+    sess = tmp_path / "plugin_sess.json"
+
+    # 1. Ordinary `run` MUST refuse MUTATING plugin op BEFORE dispatch (0 calls!)
+    with pytest.raises(ExecutionError) as run_exc:
+        run_fabric_step(
+            mode="run",
+            ir_text=mut_ir,
+            backend_names=("cfgstore",),
+            session_path=sess,
+        )
+    assert run_exc.value.code == "MUTATING_OP_REQUIRES_PLAN"
+    assert counters == {"call": 0, "propose": 0, "apply": 0}
+    assert state["flag_a"] == 10
+
+    # Also verify direct StepFabricRunner.execute(ast) fails closed before dispatch
+    runner = StepFabricRunner(registry=BackendRegistry.from_names(("cfgstore",)))
+    with pytest.raises(ExecutionError) as direct_exc:
+        runner.execute(parse_ir(mut_ir, IrFormat.SSA))
+    assert direct_exc.value.code == "MUTATING_OP_REQUIRES_PLAN"
+    assert counters == {"call": 0, "propose": 0, "apply": 0}
+
+    # 2. `plan` routes strictly to dry-run propose() -> PLAN_READY (0 execute/apply calls!)
+    plan_res = run_fabric_step(
+        mode="plan",
+        ir_text=mut_ir,
+        backend_names=("cfgstore",),
+        session_path=sess,
+    )
+    assert plan_res["status"] == "PLAN_READY"
+    assert counters == {"call": 0, "propose": 1, "apply": 0}
+    assert state["flag_a"] == 10
+
+    # 3. Explicit `apply --plan-hash` invokes apply() and commits
+    applied = apply_fabric_plan(
+        session_path=sess,
+        plan_hash=plan_res["plan_hash"],
+        backend_names=("cfgstore",),
+    )
+    assert applied["status"] == "COMMITTED"
+    assert counters == {"call": 0, "propose": 1, "apply": 1}
+    assert state["flag_a"] == 42
+
+
+def test_p1_merkle_dag_transitive_macro_identity_and_pinned_replay(
+    tmp_path: Path,
+) -> None:
+    """Rung 6c Gate 1.3 (P1): child calculation change updates parent/grandparent macro_id."""
+    store_path = tmp_path / "merkle_macros.json"
+    store = MacroStore(store_path)
+    store.register(
+        "leaf_calc",
+        (
+            'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val=?nid("param"), fields=[ limit_c ])\n'
+            "r1 = CALC(ADD, r0.limit_c, 1)\n"
+            "EMIT(r1)"
+        ),
+        params=(MacroParam("nid", "str"),),
+    )
+    parent, _ = store.register(
+        "parent_calc",
+        (
+            'r0 = CALL(backend=macro, op=LEAF_CALC, args=[ ?nid("param") ])\n'
+            "r1 = CALC(MUL, r0, 2)\n"
+            "EMIT(r1)"
+        ),
+        params=(MacroParam("nid", "str"),),
+    )
+    gp, _ = store.register(
+        "gp_calc",
+        ('r0 = CALL(backend=macro, op=PARENT_CALC, args=[ ?nid("param") ])\nEMIT(r0)'),
+        params=(MacroParam("nid", "str"),),
+    )
+    old_parent_id = parent.macro_id
+    old_gp_id = gp.macro_id
+
+    # Modify leaf calculation (still READ_ONLY!) -> parent & grandparent IDs MUST change
+    store.register(
+        "leaf_calc",
+        (
+            'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val=?nid("param"), fields=[ limit_c ])\n'
+            "r1 = CALC(ADD, r0.limit_c, 10)\n"
+            "EMIT(r1)"
+        ),
+        params=(MacroParam("nid", "str"),),
+        overwrite=True,
+    )
+    new_parent = store.get("parent_calc")
+    new_gp = store.get("gp_calc")
+    assert new_parent.macro_id != old_parent_id
+    assert new_gp.macro_id != old_gp_id
+    assert new_parent.dependency_digests == (
+        ("leaf_calc", store.get("leaf_calc").macro_id),
+    )
+
+    # Pinned-hash replay against stale parent ID MUST fail loudly
+    with pytest.raises(ValueError, match="MACRO_ID_MISMATCH"):
+        store.instantiate("parent_calc", {"nid": "N1"}, expected_macro_id=old_parent_id)
+    # Pinned-hash replay against updated Merkle parent ID succeeds
+    prog = store.instantiate(
+        "parent_calc", {"nid": "N1"}, expected_macro_id=new_parent.macro_id
+    )
+    assert len(prog.ops) == 4
+    # Reloading from disk verifies full Merkle DAG integrity
+    reloaded = MacroStore(store_path)
+    assert reloaded.get("gp_calc").macro_id == new_gp.macro_id
+
+
+def test_waymark_veto_then_joint_exhaustion_and_survivor_ranking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rung 6c Gate 2.1: --waymark-veto-then-joint fails closed AND ranks survivors by p_accept."""
+    from klab.probes import episodes as ep_mod
+
+    hdr = "thermal_nodes(node_id:TEXT, temp_c:REAL, limit_c:REAL)"
+    prompt = "get temp_c and limit_c on node N1000"
+    ir0 = 'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N1000", fields=[ temp_c ])\nEMIT(r0.temp_c)'
+    ir1 = 'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N1000", fields=[ limit_c ])\nEMIT(r0.limit_c)'
+    ir2 = (
+        'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N1000", fields=[ temp_c, limit_c ])\n'
+        "r1 = CALC(SUB, r0.limit_c, r0.temp_c)\n"
+        "EMIT(r1)"
+    )
+
+    monkeypatch.setattr(ep_mod, "_greedy_generate", lambda *_a, **_kw: ir0)
+    sampled = iter([ir1, ir2])
+    monkeypatch.setattr(ep_mod, "_generate_candidate", lambda *_a, **_kw: next(sampled))
+
+    # Case A: Candidate 1 has highest p_accept (0.99) but fails p_structural (0.20);
+    # among survivors (0 and 2), candidate 2 wins by p_accept (0.92 > 0.55).
+    monkeypatch.setattr(
+        ep_mod,
+        "score_waymark_candidates",
+        lambda *_a, **_kw: [
+            {"p_structural": 0.90, "p_accept": 0.55},
+            {"p_structural": 0.20, "p_accept": 0.99},
+            {"p_structural": 0.85, "p_accept": 0.92},
+        ],
+    )
+    chosen, exhausted, p_s, indiv_v = ep_mod._select_candidate_ir(
+        object(),
+        schema_header=hdr,
+        prompt=prompt,
+        fmt=IrFormat.SSA,
+        max_ingress_tokens=128,
+        rerank_k=3,
+        waymark_loaded=object(),
+        resolved_wm_bits=4,
+        waymark_veto_only=False,
+        waymark_veto_then_joint=True,
+        waymark_veto_threshold=0.50,
+        rerank_temperature=0.6,
+        rerank_top_p=0.9,
+        sample_seed_base=7,
+    )
+    assert chosen == ir2
+    assert exhausted is False
+    assert p_s == pytest.approx(0.85)
+    assert indiv_v == 1
+
+    # Case B: All candidates fail p_structural < 0.50 -> fail closed GATE_EXHAUSTED
+    sampled2 = iter([ir1, ir2])
+    monkeypatch.setattr(
+        ep_mod, "_generate_candidate", lambda *_a, **_kw: next(sampled2)
+    )
+    monkeypatch.setattr(
+        ep_mod,
+        "score_waymark_candidates",
+        lambda *_a, **_kw: [
+            {"p_structural": 0.12, "p_accept": 0.10},
+            {"p_structural": 0.35, "p_accept": 0.30},
+            {"p_structural": 0.49, "p_accept": 0.45},
+        ],
+    )
+    _, exhausted2, p_s2, indiv_v2 = ep_mod._select_candidate_ir(
+        object(),
+        schema_header=hdr,
+        prompt=prompt,
+        fmt=IrFormat.SSA,
+        max_ingress_tokens=128,
+        rerank_k=3,
+        waymark_loaded=object(),
+        resolved_wm_bits=4,
+        waymark_veto_only=False,
+        waymark_veto_then_joint=True,
+        waymark_veto_threshold=0.50,
+        rerank_temperature=0.6,
+        rerank_top_p=0.9,
+        sample_seed_base=7,
+    )
+    assert exhausted2 is True
+    assert p_s2 == pytest.approx(0.49)
+    assert indiv_v2 == 3

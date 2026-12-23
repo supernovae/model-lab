@@ -440,23 +440,26 @@ def _select_candidate_ir(
     waymark_loaded: Any | None,
     resolved_wm_bits: int | None,
     waymark_veto_only: bool,
+    waymark_veto_then_joint: bool,
     waymark_veto_threshold: float,
     rerank_temperature: float,
     rerank_top_p: float,
     sample_seed_base: int,
-) -> tuple[str, bool, float | None]:
-    """Return ``(emitted_ir, gate_exhausted, selected_p_structural)``.
+) -> tuple[str, bool, float | None, int]:
+    """Return ``(emitted_ir, gate_exhausted, selected_p_structural, individual_vetoes)``.
 
-    Under ``waymark_veto_only=True``, if NO statically valid candidate meets
-    ``waymark_veto_threshold``, returns ``gate_exhausted=True`` (fail-closed)
-    so the runner never executes a veto-rejected AST.
+    Under ``waymark_veto_only=True`` or ``waymark_veto_then_joint=True``, if NO
+    statically valid candidate meets ``waymark_veto_threshold``, returns
+    ``gate_exhausted=True`` (fail-closed) so the runner never executes a
+    veto-rejected AST. Under ``waymark_veto_then_joint=True``, surviving
+    candidates are ranked by highest 4-bit joint ``p_accept``.
     """
     ingress_prompt = format_ingress_prompt(schema_header, prompt)
     greedy_ir = _greedy_generate(
         loaded, ingress_prompt, max_new_tokens=max_ingress_tokens
     )
     if rerank_k <= 1:
-        return greedy_ir, False, None
+        return greedy_ir, False, None, 0
     candidates: list[str] = [greedy_ir]
     seen = {greedy_ir}
     for cand_idx in range(1, rerank_k):
@@ -483,9 +486,9 @@ def _select_candidate_ir(
             seen_asts.add(ast)
             valid.append((cand_ir, ast))
     if not valid:
-        return greedy_ir, False, None
+        return greedy_ir, False, None, 0
     if waymark_loaded is None:
-        return valid[0][0], False, None
+        return valid[0][0], False, None, 0
     wm_prompts = [
         format_waymark_gate_prompt(
             schema_header, prompt, serialize_ir(ast, IrFormat.SSA)
@@ -495,6 +498,23 @@ def _select_candidate_ir(
     scores = score_waymark_candidates(
         waymark_loaded, wm_prompts, gate_bits=resolved_wm_bits
     )
+    indiv_vetoes = sum(
+        1
+        for sc in scores
+        if float(sc.get("p_structural", sc["p_accept"])) < waymark_veto_threshold
+    )
+    if waymark_veto_then_joint:
+        passing = [
+            i
+            for i, sc in enumerate(scores)
+            if float(sc.get("p_structural", sc["p_accept"])) >= waymark_veto_threshold
+        ]
+        if passing:
+            best = max(passing, key=lambda i: float(scores[i]["p_accept"]))
+            p_struct = float(scores[best].get("p_structural", scores[best]["p_accept"]))
+            return valid[best][0], False, p_struct, indiv_vetoes
+        max_struct = max(float(sc.get("p_structural", sc["p_accept"])) for sc in scores)
+        return valid[0][0], True, max_struct, indiv_vetoes
     if waymark_veto_only:
         first_ok = next(
             (
@@ -509,12 +529,12 @@ def _select_candidate_ir(
             p_struct = float(
                 scores[first_ok].get("p_structural", scores[first_ok]["p_accept"])
             )
-            return valid[first_ok][0], False, p_struct
+            return valid[first_ok][0], False, p_struct, indiv_vetoes
         max_struct = max(float(sc.get("p_structural", sc["p_accept"])) for sc in scores)
-        return valid[0][0], True, max_struct
+        return valid[0][0], True, max_struct, indiv_vetoes
     best = max(range(len(valid)), key=lambda i: float(scores[i]["p_accept"]))
     p_struct = float(scores[best].get("p_structural", scores[best]["p_accept"]))
-    return valid[best][0], False, p_struct
+    return valid[best][0], False, p_struct, indiv_vetoes
 
 
 def evaluate_multiturn_episodes(
@@ -529,6 +549,7 @@ def evaluate_multiturn_episodes(
     waymark_loaded: Any | None = None,
     waymark_gate_bits: int | None = None,
     waymark_veto_only: bool = False,
+    waymark_veto_then_joint: bool = False,
     waymark_veto_threshold: float = 0.5,
     rerank_temperature: float = 0.6,
     rerank_top_p: float = 0.9,
@@ -538,10 +559,20 @@ def evaluate_multiturn_episodes(
         raise ValueError("rerank_k must be at least 1")
     if not 0.0 <= waymark_veto_threshold <= 1.0:
         raise ValueError("waymark_veto_threshold must be between 0.0 and 1.0")
+    if waymark_veto_only and waymark_veto_then_joint:
+        raise ValueError(
+            "waymark_veto_only and waymark_veto_then_joint are mutually exclusive"
+        )
     if waymark_veto_only and waymark_loaded is None:
         raise ValueError("waymark_veto_only requires waymark_loaded for gate scoring")
     if waymark_veto_only and rerank_k < 2:
         raise ValueError("waymark_veto_only requires rerank_k >= 2")
+    if waymark_veto_then_joint and waymark_loaded is None:
+        raise ValueError(
+            "waymark_veto_then_joint requires waymark_loaded for gate scoring"
+        )
+    if waymark_veto_then_joint and rerank_k < 2:
+        raise ValueError("waymark_veto_then_joint requires rerank_k >= 2")
     resolved_wm_bits: int | None = None
     if waymark_loaded is not None and (
         getattr(waymark_loaded, "config", None) is not None
@@ -553,6 +584,7 @@ def evaluate_multiturn_episodes(
 
     ep_passed = 0
     total_turns = 0
+    individual_candidate_vetoes = 0
     turn_parse_ok = 0
     turn_exec_ok = 0
     cascaded_turn_parse_ok = 0
@@ -641,7 +673,7 @@ def evaluate_multiturn_episodes(
                 verify_static_provenance(turn.prompt, schema_header, turn.gold_program)
                 gold_trace = gold_runner.execute(turn.gold_program)
 
-                emitted_ir, gate_exhausted, selected_p_structural = (
+                emitted_ir, gate_exhausted, selected_p_structural, turn_indiv_vetoes = (
                     _select_candidate_ir(
                         loaded,
                         schema_header=schema_header,
@@ -652,6 +684,7 @@ def evaluate_multiturn_episodes(
                         waymark_loaded=waymark_loaded,
                         resolved_wm_bits=resolved_wm_bits,
                         waymark_veto_only=waymark_veto_only,
+                        waymark_veto_then_joint=waymark_veto_then_joint,
                         waymark_veto_threshold=waymark_veto_threshold,
                         rerank_temperature=rerank_temperature,
                         rerank_top_p=rerank_top_p,
@@ -660,6 +693,7 @@ def evaluate_multiturn_episodes(
                         + turn.turn_idx * 19,
                     )
                 )
+                individual_candidate_vetoes += turn_indiv_vetoes
 
                 parse_ok = False
                 exec_ok = False
@@ -835,11 +869,14 @@ def evaluate_multiturn_episodes(
         "eval_salt": eval_salt,
         "ir_format": fmt.value,
         "rerank_k": rerank_k,
+        "waymark_veto_only": waymark_veto_only,
+        "waymark_veto_then_joint": waymark_veto_then_joint,
         "episodes": n_ep,
         "episode_pass_rate": ep_passed / n_ep if n_ep else 0.0,
         "turns": total_turns,
         "turn_parse_rate": turn_parse_ok / total_turns if total_turns else 0.0,
         "turn_exec_acc": turn_exec_ok / total_turns if total_turns else 0.0,
+        "individual_candidate_vetoes": individual_candidate_vetoes,
         "gate_exhausted_count": gate_exhausted_count,
         "gate_exhausted_rate": (
             gate_exhausted_count / total_turns if total_turns else 0.0

@@ -55,7 +55,13 @@ from klab.ir.egress import (
     format_egress_input,
     render_canonical_egress,
 )
-from klab.ir.world import ColumnSpec, SchemaSpec, SqliteMicroWorld, TableSpec
+from klab.ir.world import (
+    ColumnSpec,
+    SchemaSpec,
+    SqliteMicroWorld,
+    TableSpec,
+    sqlite_world_identity,
+)
 
 
 def _parse_scalar_arg(raw: str) -> int | float | str:
@@ -105,6 +111,7 @@ def _serialize_receipt(receipt: CommittedReceipt) -> dict[str, Any]:
         "receipt_hash": receipt.receipt_hash,
         "row": [[k, v] for k, v in receipt.row],
         "unit": receipt.unit,
+        "world_identity": receipt.world_identity,
     }
 
 
@@ -122,6 +129,9 @@ def _deserialize_receipt(raw: Mapping[str, Any]) -> CommittedReceipt:
         receipt_hash=str(raw["receipt_hash"]),
         row=tuple((str(k), v) for k, v in raw["row"]),
         unit=str(raw["unit"]) if raw.get("unit") else None,
+        world_identity=(
+            str(raw["world_identity"]) if raw.get("world_identity") else None
+        ),
     )
     receipt.verify_hash()
     return receipt
@@ -141,6 +151,10 @@ def _serialize_trace(trace: VerifiedTrace) -> dict[str, Any]:
             "delta": d.delta,
             "plan_hash": d.plan_hash,
             "unit": d.unit,
+            "world_identity": d.world_identity,
+            "backend_name": d.backend_name,
+            "backend_op": d.backend_op,
+            "backend_args": list(d.backend_args),
         }
     return {
         "status": trace.status,
@@ -173,6 +187,18 @@ def _deserialize_trace(raw: Mapping[str, Any]) -> VerifiedTrace:
             delta=raw_diff["delta"],
             plan_hash=str(raw_diff["plan_hash"]),
             unit=str(raw_diff["unit"]) if raw_diff.get("unit") else None,
+            world_identity=(
+                str(raw_diff["world_identity"])
+                if raw_diff.get("world_identity")
+                else None
+            ),
+            backend_name=(
+                str(raw_diff["backend_name"]) if raw_diff.get("backend_name") else None
+            ),
+            backend_op=(
+                str(raw_diff["backend_op"]) if raw_diff.get("backend_op") else None
+            ),
+            backend_args=tuple(raw_diff.get("backend_args", ())),
         )
         if raw_diff is not None
         else None
@@ -285,6 +311,10 @@ class FabricSession:
             "canonical_diff": render_canonical_egress(trace),
             "trace": _serialize_trace(trace),
             "db_path": str(db_path) if db_path is not None else None,
+            "resolved_db_path": (
+                str(Path(db_path).resolve()) if db_path is not None else None
+            ),
+            "world_identity": trace.plan_diff.world_identity,
             "schema_domain": schema_domain,
             "world_seed": world_seed,
         }
@@ -325,6 +355,7 @@ class ExistingSqliteWorld:
         self.seed = 0
         self.schema = self._introspect(schema_id or self._db_path.stem)
         self._tables = self.schema.table_map()
+        self.world_identity: str = sqlite_world_identity(self._conn, self._db_path)
 
     def _introspect(self, schema_id: str) -> SchemaSpec:
         rows = self._conn.execute(
@@ -517,6 +548,7 @@ def _compile_neural_ir(
     waymark_loaded: Any | None,
     waymark_gate_bits: int | None,
     waymark_veto_only: bool,
+    waymark_veto_then_joint: bool,
     waymark_veto_threshold: float,
     rerank_temperature: float,
     rerank_top_p: float,
@@ -584,6 +616,18 @@ def _compile_neural_ir(
     scores = score_waymark_candidates(
         waymark_loaded, wm_prompts, gate_bits=resolved_bits
     )
+    if waymark_veto_then_joint:
+        passing = [
+            i
+            for i, sc in enumerate(scores)
+            if float(sc.get("p_structural", sc["p_accept"])) >= waymark_veto_threshold
+        ]
+        if passing:
+            best = max(passing, key=lambda i: float(scores[i]["p_accept"]))
+            p_struct = float(scores[best].get("p_structural", scores[best]["p_accept"]))
+            return valid[best][0], False, p_struct
+        max_struct = max(float(sc.get("p_structural", sc["p_accept"])) for sc in scores)
+        return valid[0][0], True, max_struct
     if waymark_veto_only:
         first_ok = next(
             (
@@ -613,11 +657,13 @@ def run_fabric_step(
     macro_name: str | None = None,
     macro_store_path: Path | None = None,
     macro_args: Mapping[str, Any] | None = None,
+    expected_macro_id: str | None = None,
     prompt: str | None = None,
     loaded: Any | None = None,
     waymark_loaded: Any | None = None,
     waymark_gate_bits: int | None = None,
     waymark_veto_only: bool = True,
+    waymark_veto_then_joint: bool = False,
     waymark_veto_threshold: float = 0.5,
     rerank_k: int = 1,
     rerank_temperature: float = 0.6,
@@ -665,7 +711,9 @@ def run_fabric_step(
             if macro_store_path is None:
                 raise ValueError("--macro requires --macro-store PATH")
             store = MacroStore(macro_store_path)
-            ast = store.instantiate(macro_name, macro_args or {})
+            ast = store.instantiate(
+                macro_name, macro_args or {}, expected_macro_id=expected_macro_id
+            )
             emitted_ir = serialize_ir(ast, IrFormat.SSA)
             compiled_via = "crystallized_macro_0flop"
             macro_meta = store.explain(macro_name, flatten=False)
@@ -684,6 +732,7 @@ def run_fabric_step(
                 waymark_loaded=waymark_loaded,
                 waymark_gate_bits=waymark_gate_bits,
                 waymark_veto_only=waymark_veto_only,
+                waymark_veto_then_joint=waymark_veto_then_joint,
                 waymark_veto_threshold=waymark_veto_threshold,
                 rerank_temperature=rerank_temperature,
                 rerank_top_p=rerank_top_p,
@@ -706,7 +755,9 @@ def run_fabric_step(
             ast = parse_ir(emitted_ir, IrFormat.SSA)
             verify_static_provenance(prompt, schema_header, ast)
 
-        trace = runner.execute(ast)
+        trace = runner.execute(
+            ast, execution_mode=("plan" if mode == "plan" else "run")
+        )
 
         # Mandatory deterministic canonical rendering for PLAN_READY write-approval diffs!
         if trace.status == "PLAN_READY":
@@ -792,6 +843,8 @@ def apply_fabric_plan(
     plan_hash: str,
     save_handle: str | None = None,
     db_path: Path | None = None,
+    backend_names: Sequence[str] = (),
+    backend_params: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Explicitly approve and commit a pending ``PLAN_READY`` plan by exact ``plan_hash``."""
     session = FabricSession(session_path)
@@ -814,26 +867,85 @@ def apply_fabric_plan(
             f"pending plan world_seed {recorded_seed!r} disagrees with trace world_seed {trace.world_seed!r}",
             code="WORLD_MISMATCH",
         )
-    resolved_db = (
-        db_path
-        if db_path is not None
-        else (Path(entry["db_path"]) if entry.get("db_path") else None)
-    )
-    if resolved_db is None:
+    recorded_wid = entry.get("world_identity")
+    if recorded_wid is not None and recorded_wid != trace.plan_diff.world_identity:
         raise ExecutionError(
-            "apply requires a persistent SQLite --db file (ephemeral in-memory plans cannot be applied across CLI invocations)",
-            code="EPHEMERAL_PLAN_WORLD",
+            f"pending plan world_identity {recorded_wid!r} disagrees with trace world_identity {trace.plan_diff.world_identity!r}",
+            code="WORLD_MISMATCH",
         )
     world_seed = trace.world_seed
-    with ExistingSqliteWorld(resolved_db, schema_id=trace.schema_id) as world:
-        world.seed = world_seed
-        runner = StepFabricRunner(
-            world=world,
-            registry=BackendRegistry(),
-            schema_id=trace.schema_id,
-            world_seed=world_seed,
+
+    # Mutating plugin plan path (optional DB, routes via registered backend.apply)
+    if trace.plan_diff.backend_name is not None:
+        names = list(backend_names) or [trace.plan_diff.backend_name]
+        if trace.plan_diff.backend_name not in names:
+            names.append(trace.plan_diff.backend_name)
+        registry = _build_registry(
+            names, session=session, backend_params=backend_params
         )
-        receipt = runner.apply_plan(trace, approved=True)
+        recorded_resolved_db = entry.get("resolved_db_path")
+        resolved_db = (
+            db_path
+            if db_path is not None
+            else (Path(entry["db_path"]) if entry.get("db_path") else None)
+        )
+        if (
+            db_path is not None
+            and recorded_resolved_db is not None
+            and str(Path(db_path).resolve()) != str(recorded_resolved_db)
+        ):
+            raise ExecutionError(
+                f"plan was generated for DB {recorded_resolved_db!r}, refusing retarget to {str(Path(db_path).resolve())!r}",
+                code="WORLD_MISMATCH",
+            )
+        if resolved_db is not None:
+            with ExistingSqliteWorld(resolved_db, schema_id=trace.schema_id) as world:
+                world.seed = world_seed
+                runner = StepFabricRunner(
+                    world=world,
+                    registry=registry,
+                    schema_id=trace.schema_id,
+                    world_seed=world_seed,
+                )
+                receipt = runner.apply_plan(trace, approved=True)
+        else:
+            runner = StepFabricRunner(
+                world=None,
+                registry=registry,
+                schema_id=trace.schema_id,
+                world_seed=world_seed,
+            )
+            receipt = runner.apply_plan(trace, approved=True)
+    else:
+        recorded_resolved_db = entry.get("resolved_db_path")
+        if (
+            db_path is not None
+            and recorded_resolved_db is not None
+            and str(Path(db_path).resolve()) != str(recorded_resolved_db)
+        ):
+            raise ExecutionError(
+                f"plan was generated for DB {recorded_resolved_db!r}, refusing retarget to {str(Path(db_path).resolve())!r}",
+                code="WORLD_MISMATCH",
+            )
+        resolved_db = (
+            db_path
+            if db_path is not None
+            else (Path(entry["db_path"]) if entry.get("db_path") else None)
+        )
+        if resolved_db is None:
+            raise ExecutionError(
+                "apply requires a persistent SQLite --db file (ephemeral in-memory plans cannot be applied across CLI invocations)",
+                code="EPHEMERAL_PLAN_WORLD",
+            )
+        with ExistingSqliteWorld(resolved_db, schema_id=trace.schema_id) as world:
+            world.seed = world_seed
+            runner = StepFabricRunner(
+                world=world,
+                registry=BackendRegistry(),
+                schema_id=trace.schema_id,
+                world_seed=world_seed,
+            )
+            receipt = runner.apply_plan(trace, approved=True)
 
     handle_name = save_handle or f"commit_{plan_hash[:12]}"
     session.committed_receipts[handle_name] = receipt
@@ -932,13 +1044,17 @@ def _handle_fabric_run_or_plan(args: Any, *, mode: str) -> None:
         macro_name=args.macro,
         macro_store_path=args.macro_store,
         macro_args=parse_key_value_args(args.arg),
+        expected_macro_id=getattr(args, "macro_id", None),
         prompt=args.prompt,
         loaded=loaded,
         waymark_loaded=waymark_loaded,
         waymark_gate_bits=(
             None if args.waymark_gate_bits == "auto" else int(args.waymark_gate_bits)
         ),
-        waymark_veto_only=args.waymark_veto_only,
+        waymark_veto_only=(
+            False if args.waymark_veto_then_joint else args.waymark_veto_only
+        ),
+        waymark_veto_then_joint=args.waymark_veto_then_joint,
         waymark_veto_threshold=args.waymark_veto_threshold,
         rerank_k=args.rerank_k,
         rerank_temperature=args.rerank_temperature,
@@ -1113,6 +1229,12 @@ def _add_execution_args(parser: Any, *, runs_dir_default: str) -> None:
         "--macro-store", type=Path, default=None, help="Path to MacroStore JSON file"
     )
     parser.add_argument(
+        "--macro-id",
+        type=str,
+        default=None,
+        help="Pin exact Merkle-DAG macro_id for 0-FLOP replay (fails on child drift)",
+    )
+    parser.add_argument(
         "--arg",
         action="append",
         default=[],
@@ -1152,6 +1274,11 @@ def _add_execution_args(parser: Any, *, runs_dir_default: str) -> None:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enforce fail-closed structural veto gating (GATE_EXHAUSTED when all K fail)",
+    )
+    parser.add_argument(
+        "--waymark-veto-then-joint",
+        action="store_true",
+        help="Filter statically valid candidates by p_structural >= threshold (fail-closed GATE_EXHAUSTED if none survive), then rank survivors by 4-bit joint p_accept",
     )
     parser.add_argument("--waymark-veto-threshold", type=float, default=0.5)
     parser.add_argument("--rerank-k", type=int, default=1)

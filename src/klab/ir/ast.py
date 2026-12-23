@@ -391,7 +391,7 @@ class TraceStep:
 
 @dataclass(frozen=True, slots=True)
 class PlanDiff:
-    """Dry-run mutation plan emitted by PROPOSE_WRITE; never auto-applied."""
+    """Dry-run mutation plan emitted by PROPOSE_WRITE or mutating backend CALL; never auto-applied."""
 
     table: str
     key_col: str
@@ -402,6 +402,10 @@ class PlanDiff:
     delta: int | float | None
     plan_hash: str
     unit: str | None = None
+    world_identity: str | None = None
+    backend_name: str | None = None
+    backend_op: str | None = None
+    backend_args: tuple[int | float | str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

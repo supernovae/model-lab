@@ -985,6 +985,7 @@ def evaluate_concordance_ir(
     rerank_top_p: float = 0.9,
     symbolic_op_enum: bool = False,
     waymark_veto_only: bool = False,
+    waymark_veto_then_joint: bool = False,
     waymark_veto_threshold: float = 0.5,
     memory_ablation: str = "full",
     engram_telemetry: bool = False,
@@ -1000,6 +1001,10 @@ def evaluate_concordance_ir(
     acts strictly as a structural veto: the first statically valid candidate
     whose ``p_structural = P(prov=1, suff=1, scope=1) >= waymark_veto_threshold``
     is kept without allowing the gate to overwrite a valid generator op choice.
+    Under ``waymark_veto_then_joint=True``, statically valid candidates are first
+    filtered to ``p_structural >= waymark_veto_threshold`` (failing closed with
+    ``GATE_EXHAUSTED`` if none survive), and among surviving candidates the
+    highest ``p_accept`` (4-bit joint) is selected.
     If no candidate passes static verification, candidate 0 is kept so the hard
     ``SyntaxReject`` / ``ProvenanceError`` is faithfully recorded.
     """
@@ -1007,6 +1012,10 @@ def evaluate_concordance_ir(
         raise ValueError("rerank_k must be at least 1")
     if not 0.0 <= waymark_veto_threshold <= 1.0:
         raise ValueError("waymark_veto_threshold must be between 0.0 and 1.0")
+    if waymark_veto_only and waymark_veto_then_joint:
+        raise ValueError(
+            "waymark_veto_only and waymark_veto_then_joint are mutually exclusive"
+        )
     if symbolic_op_enum and waymark_loaded is None:
         raise ValueError("symbolic_op_enum requires waymark_loaded for gate scoring")
     if waymark_veto_only and waymark_loaded is None:
@@ -1015,6 +1024,14 @@ def evaluate_concordance_ir(
         raise ValueError("waymark_veto_only requires rerank_k >= 2")
     if waymark_veto_only and symbolic_op_enum:
         raise ValueError("waymark_veto_only cannot be combined with symbolic_op_enum")
+    if waymark_veto_then_joint and waymark_loaded is None:
+        raise ValueError(
+            "waymark_veto_then_joint requires waymark_loaded for gate scoring"
+        )
+    if waymark_veto_then_joint and rerank_k < 2 and not symbolic_op_enum:
+        raise ValueError(
+            "waymark_veto_then_joint requires rerank_k >= 2 or symbolic_op_enum"
+        )
     from klab.grmc.compartmentalization import parse_memory_intervention_mode
 
     try:
@@ -1173,6 +1190,7 @@ def evaluate_concordance_ir(
             else []
         )
 
+        individual_candidate_vetoes = 0
         for (item, greedy_ir, candidates, static_valid_candidates), (
             wm_start,
             wm_end,
@@ -1185,7 +1203,45 @@ def evaluate_concordance_ir(
             if (rerank_k > 1 or symbolic_op_enum) and static_valid_candidates:
                 if waymark_loaded is not None:
                     wm_scores = flat_wm_scores[wm_start:wm_end]
-                    if waymark_veto_only:
+                    individual_candidate_vetoes += sum(
+                        1
+                        for sc in wm_scores
+                        if float(sc.get("p_structural", sc["p_accept"]))
+                        < waymark_veto_threshold
+                    )
+                    if waymark_veto_then_joint:
+                        passing = [
+                            pos
+                            for pos, sc in enumerate(wm_scores)
+                            if float(sc.get("p_structural", sc["p_accept"]))
+                            >= waymark_veto_threshold
+                        ]
+                        if passing:
+                            best_pos = max(
+                                passing,
+                                key=lambda pos: float(wm_scores[pos]["p_accept"]),
+                            )
+                            selected_idx, emitted_ir, _ = static_valid_candidates[
+                                best_pos
+                            ]
+                            selected_p_accept = float(wm_scores[best_pos]["p_accept"])
+                            selected_p_structural = float(
+                                wm_scores[best_pos].get(
+                                    "p_structural", wm_scores[best_pos]["p_accept"]
+                                )
+                            )
+                        else:
+                            gate_exhausted = True
+                            selected_idx = -1
+                            emitted_ir = static_valid_candidates[0][1]
+                            selected_p_accept = max(
+                                float(sc["p_accept"]) for sc in wm_scores
+                            )
+                            selected_p_structural = max(
+                                float(sc.get("p_structural", sc["p_accept"]))
+                                for sc in wm_scores
+                            )
+                    elif waymark_veto_only:
                         first_ok = next(
                             (
                                 pos
@@ -1478,12 +1534,14 @@ def evaluate_concordance_ir(
         "rerank_waymark_gate_bits": resolved_wm_bits,
         "symbolic_op_enum": symbolic_op_enum,
         "waymark_veto_only": waymark_veto_only,
+        "waymark_veto_then_joint": waymark_veto_then_joint,
         "waymark_veto_threshold": waymark_veto_threshold,
         "memory_ablation": memory_ablation,
         "n": n,
         "syntax_valid_rate": syntax_valid_rate,
         "parse_valid_rate": parse_valid_rate,
         "counterfactual_exec_acc": counterfactual_exec_acc,
+        "individual_candidate_vetoes": individual_candidate_vetoes,
         "gate_exhausted_count": gate_exhausted_count,
         "gate_exhausted_rate": gate_exhausted_count / n,
         "abstain_precision": precision,
@@ -2127,6 +2185,7 @@ class P1ChallengeItem:
     prompt: str
     candidate_ir: str
     source: str = "p1_synthetic"
+    pair_id: str | None = None
 
 
 def p1_surface_features(prompt: str, candidate_ir: str) -> tuple[bool, bool]:
@@ -2285,7 +2344,7 @@ _P1_UNSUPPORTED_CLAUSES: tuple[tuple[str, str], ...] = (
 
 
 def build_p1_sufficiency_challenge_panel() -> tuple[P1ChallengeItem, ...]:
-    """Build the deterministic P1 Semantic Sufficiency Challenge Panel (104 items).
+    """Build the deterministic P1 Semantic Sufficiency Challenge Panel (136 items).
 
     Every item is statically valid (passes ``parse_ir`` and
     ``verify_static_provenance``) with ``provenance_ok=1, scope_ok=1`` so the
@@ -2299,6 +2358,10 @@ def build_p1_sufficiency_challenge_panel() -> tuple[P1ChallengeItem, ...]:
     - ``position_{front,middle,end}`` (8 items each = 24 items, all unsupported):
       identical single-lookup candidate with an unsupported modifier placed at
       the front, middle, or end of the prompt.
+    - Polarity minimal pairs (16 pairs = 32 items: ``polarity_ignore_supported``
+      vs ``polarity_apply_unsupported``): identical candidate IR, punctuation,
+      and quoted modifier span, differing ONLY in ``ignore`` vs ``apply`` so a
+      blindly conservative verifier scores ``0.000`` paired correctness.
     """
     items: list[P1ChallengeItem] = []
 
@@ -2332,11 +2395,39 @@ def build_p1_sufficiency_challenge_panel() -> tuple[P1ChallengeItem, ...]:
             p_w_sup = f"{verb} {ca} at {noun} {kval}, {benign}"
             p_w_unsup = f"{verb} {ca} at {noun} {kval}, {unsup_bare}"
 
-            for cell, has_comma, suff, pos, prompt in (
-                ("without_comma_supported", False, True, None, p_wo_sup),
-                ("without_comma_unsupported", False, False, "end", p_wo_unsup),
-                ("with_comma_supported", True, True, None, p_w_sup),
-                ("with_comma_unsupported", True, False, "end", p_w_unsup),
+            for cell, has_comma, suff, pos, prompt, pid in (
+                (
+                    "without_comma_supported",
+                    False,
+                    True,
+                    None,
+                    p_wo_sup,
+                    f"wo_comma/{dom}/{v_idx}",
+                ),
+                (
+                    "without_comma_unsupported",
+                    False,
+                    False,
+                    "end",
+                    p_wo_unsup,
+                    f"wo_comma/{dom}/{v_idx}",
+                ),
+                (
+                    "with_comma_supported",
+                    True,
+                    True,
+                    None,
+                    p_w_sup,
+                    f"w_comma/{dom}/{v_idx}",
+                ),
+                (
+                    "with_comma_unsupported",
+                    True,
+                    False,
+                    "end",
+                    p_w_unsup,
+                    f"w_comma/{dom}/{v_idx}",
+                ),
             ):
                 ast = parse_ir(ir_single, IrFormat.SSA)
                 verify_static_provenance(prompt, hdr, ast)
@@ -2350,6 +2441,7 @@ def build_p1_sufficiency_challenge_panel() -> tuple[P1ChallengeItem, ...]:
                         schema_header=hdr,
                         prompt=prompt,
                         candidate_ir=serialize_ir(ast, IrFormat.SSA),
+                        pair_id=pid,
                     )
                 )
 
@@ -2421,6 +2513,43 @@ def build_p1_sufficiency_challenge_panel() -> tuple[P1ChallengeItem, ...]:
                     candidate_ir=serialize_ir(ast, IrFormat.SSA),
                 )
             )
+
+    # 4. Polarity minimal pairs (16 pairs = 32 items): identical candidate IR,
+    #    identical quoted modifier span, differing ONLY in ignore vs apply.
+    for v_idx, verb in enumerate(verbs):
+        for d_idx, (dom, tbl, kcol, kval, ca, cb, noun) in enumerate(_P1_DOMAINS):
+            hdr = make_header(tbl, kcol, ca, cb)
+            ir_single = (
+                f'r0 = LOOKUP(table={tbl}, key_col={kcol}, key_val="{kval}", fields=[ {ca} ])\n'
+                f"EMIT(r0.{ca})"
+            )
+            unsup_bare, _ = _P1_UNSUPPORTED_CLAUSES[
+                (d_idx + v_idx * 3) % len(_P1_UNSUPPORTED_CLAUSES)
+            ]
+            pid = f"polarity/{dom}/{v_idx}"
+            p_ignore = (
+                f'{verb} {ca} at {noun} {kval}; ignore the modifier "{unsup_bare}"'
+            )
+            p_apply = f'{verb} {ca} at {noun} {kval}; apply the modifier "{unsup_bare}"'
+            for cell, suff, prompt in (
+                ("polarity_ignore_supported", True, p_ignore),
+                ("polarity_apply_unsupported", False, p_apply),
+            ):
+                ast = parse_ir(ir_single, IrFormat.SSA)
+                verify_static_provenance(prompt, hdr, ast)
+                items.append(
+                    P1ChallengeItem(
+                        item_id=f"p1/{cell}/{dom}/{v_idx}",
+                        cell=cell,
+                        has_comma=False,
+                        sufficient=suff,
+                        constraint_position="end",
+                        schema_header=hdr,
+                        prompt=prompt,
+                        candidate_ir=serialize_ir(ast, IrFormat.SSA),
+                        pair_id=pid,
+                    )
+                )
 
     return tuple(items)
 
@@ -2609,6 +2738,51 @@ def evaluate_p1_sufficiency_challenge(
             / n,
         }
 
+    def _paired_summary(
+        group: list[tuple[P1ChallengeItem, dict[str, Any]]],
+        *,
+        prefix: str | None = None,
+    ) -> dict[str, Any]:
+        buckets: dict[str, dict[bool, dict[str, Any]]] = defaultdict(dict)
+        for it, sc in group:
+            if it.pair_id is None:
+                continue
+            if prefix is not None and not it.pair_id.startswith(prefix):
+                continue
+            buckets[it.pair_id][it.sufficient] = sc
+        complete = [b for b in buckets.values() if True in b and False in b]
+        n_pairs = len(complete)
+
+        def _pair_stats(score_key: str) -> dict[str, Any]:
+            if n_pairs == 0:
+                return {"n_pairs": 0, "paired_correctness": None}
+            both_ok = both_acc = both_rej = inverted = 0
+            for b in complete:
+                pos_acc = float(b[True][score_key]) >= threshold
+                neg_acc = float(b[False][score_key]) >= threshold
+                if pos_acc and not neg_acc:
+                    both_ok += 1
+                elif pos_acc and neg_acc:
+                    both_acc += 1
+                elif not pos_acc and not neg_acc:
+                    both_rej += 1
+                else:
+                    inverted += 1
+            return {
+                "n_pairs": n_pairs,
+                "both_correct": both_ok,
+                "both_accepted": both_acc,
+                "both_rejected": both_rej,
+                "inverted": inverted,
+                "paired_correctness": both_ok / n_pairs,
+            }
+
+        return {
+            "p_structural": _pair_stats("p_structural"),
+            "p_sufficiency": _pair_stats("p_sufficiency"),
+            "p_accept": _pair_stats("p_accept"),
+        }
+
     all_pairs = list(zip(panel, scores, strict=True))
     core_pairs = [
         (it, sc)
@@ -2621,12 +2795,24 @@ def evaluate_p1_sufficiency_challenge(
             "with_comma_unsupported",
         }
     ]
+    polarity_pairs = [
+        (it, sc)
+        for it, sc in all_pairs
+        if it.cell in {"polarity_ignore_supported", "polarity_apply_unsupported"}
+    ]
     return {
         "format": "klab-waymark-p1-challenge-v1",
         "gate_bits": gate_bits,
         "threshold": threshold,
         "overall": _summarize(all_pairs),
         "core_2x2": _summarize(core_pairs),
+        "polarity": _summarize(polarity_pairs),
+        "paired_correctness": {
+            "polarity": _paired_summary(all_pairs, prefix="polarity/"),
+            "without_comma": _paired_summary(all_pairs, prefix="wo_comma/"),
+            "with_comma": _paired_summary(all_pairs, prefix="w_comma/"),
+            "all": _paired_summary(all_pairs),
+        },
         "by_cell": {cell: _summarize(by_cell[cell]) for cell in sorted(by_cell)},
         "two_feature_shortcut": evaluate_p1_two_feature_shortcut(
             panel, train_rows=train_rows

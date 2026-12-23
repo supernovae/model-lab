@@ -14,7 +14,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from importlib.metadata import entry_points
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import sympy as sp
 
@@ -380,6 +380,7 @@ def _compute_receipt_hash(
     committed_value: float | str,
     plan_hash: str,
     unit: str | None = None,
+    world_identity: str | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "schema_id": schema_id,
@@ -394,6 +395,8 @@ def _compute_receipt_hash(
     }
     if unit is not None:
         payload["unit"] = unit
+    if world_identity:
+        payload["world_identity"] = world_identity
     return canonical_digest(payload)
 
 
@@ -418,6 +421,7 @@ class CommittedReceipt:
     receipt_hash: str
     row: tuple[tuple[str, int | float | str], ...]
     unit: str | None = None
+    world_identity: str | None = None
 
     def verify_hash(self) -> None:
         """Recompute and verify ``receipt_hash`` and committed row consistency."""
@@ -432,6 +436,7 @@ class CommittedReceipt:
             committed_value=self.committed_value,
             plan_hash=self.plan_hash,
             unit=self.unit,
+            world_identity=self.world_identity,
         )
         if self.receipt_hash != expected:
             raise ExecutionError(
@@ -581,17 +586,39 @@ class StateBackend:
 class BackendRegistry:
     """Ordered registry of deterministic backends attached to a StepFabricRunner."""
 
-    def __init__(self, backends: tuple[FabricBackend, ...] = ()) -> None:
+    def __init__(
+        self,
+        backends: tuple[FabricBackend, ...] = (),
+        *,
+        mutating_ops: Mapping[str, tuple[str, ...]] | None = None,
+    ) -> None:
         self._backends: dict[str, FabricBackend] = {}
+        self._mutating_ops: dict[str, frozenset[str]] = {}
+        explicit_mut = dict(mutating_ops or {})
         for backend in backends:
-            if backend.name in self._backends:
-                raise ValueError(f"duplicate backend registration: {backend.name!r}")
-            self._backends[backend.name] = backend
+            self.register(backend, mutating_ops=explicit_mut.get(backend.name))
 
-    def register(self, backend: FabricBackend) -> None:
+    def register(
+        self,
+        backend: FabricBackend,
+        *,
+        mutating_ops: Sequence[str] | None = None,
+    ) -> None:
         if backend.name in self._backends:
             raise ValueError(f"duplicate backend registration: {backend.name!r}")
         self._backends[backend.name] = backend
+        declared: set[str] = set(getattr(backend, "mutating_ops", ()) or ())
+        if mutating_ops is not None:
+            declared.update(mutating_ops)
+        try:
+            declared.update(backend_spec(backend.name).mutating_ops)
+        except ValueError:
+            pass
+        self._mutating_ops[backend.name] = frozenset(declared)
+
+    def is_mutating_op(self, backend_name: str, op: str) -> bool:
+        """Return True iff ``backend_name.op`` is declared MUTATING."""
+        return op in self._mutating_ops.get(backend_name, frozenset())
 
     def capability_lines(self) -> tuple[str, ...]:
         return tuple(b.capability_line() for b in self._backends.values())
@@ -618,8 +645,14 @@ class BackendRegistry:
     ) -> BackendRegistry:
         """Construct a registry from built-in and ``klab.backends`` entry-point names."""
         params_map = params or {}
-        instances = tuple(build_backend(name, params_map.get(name)) for name in names)
-        return cls(instances)
+        instances = []
+        mut_map: dict[str, tuple[str, ...]] = {}
+        for name in names:
+            spec = backend_spec(name)
+            instances.append(build_backend(name, params_map.get(name)))
+            if spec.mutating_ops:
+                mut_map[name] = spec.mutating_ops
+        return cls(tuple(instances), mutating_ops=mut_map)
 
 
 # --- 5. Pluggable Entry-Point Registry (`klab.backends`) --------------------
@@ -872,6 +905,10 @@ def _compute_plan_hash(
     before: float | str,
     after: float | str,
     unit: str | None = None,
+    world_identity: str | None = None,
+    backend_name: str | None = None,
+    backend_op: str | None = None,
+    backend_args: tuple[int | float | str, ...] = (),
 ) -> str:
     payload: dict[str, Any] = {
         "schema_id": schema_id,
@@ -885,6 +922,12 @@ def _compute_plan_hash(
     }
     if unit:
         payload["unit"] = unit
+    if world_identity:
+        payload["world_identity"] = world_identity
+    if backend_name:
+        payload["backend_name"] = backend_name
+        payload["backend_op"] = backend_op
+        payload["backend_args"] = [_format_value(a) for a in backend_args]
     return canonical_digest(payload)
 
 
@@ -903,6 +946,7 @@ class StepFabricRunner:
         registry: BackendRegistry | None = None,
         schema_id: str | None = None,
         world_seed: int | None = None,
+        world_identity: str | None = None,
     ) -> None:
         self.world = world
         self.registry = registry or BackendRegistry()
@@ -916,6 +960,11 @@ class StepFabricRunner:
             if world_seed is not None
             else (world.seed if world is not None else 0)
         )
+        self.world_identity: str | None = (
+            world_identity
+            if world_identity is not None
+            else getattr(world, "world_identity", None)
+        )
 
     def schema_header(self) -> str:
         lines: list[str] = []
@@ -924,7 +973,12 @@ class StepFabricRunner:
         lines.extend(self.registry.capability_lines())
         return "\n".join(line for line in lines if line)
 
-    def execute(self, program: IrProgram) -> VerifiedTrace:
+    def execute(
+        self,
+        program: IrProgram,
+        *,
+        execution_mode: Literal["run", "plan"] = "run",
+    ) -> VerifiedTrace:
         """Execute ``program`` across SQLite + all registered backends without side effects."""
         regs: dict[str, dict[str, int | float | str] | int | float | str] = {}
         reg_units: dict[str, dict[str, str] | str] = {}
@@ -1102,6 +1156,113 @@ class StepFabricRunner:
                             candidate_ops=("CALL",),
                         )
                     resolved_args = tuple(resolve(arg) for arg in args)
+                    # P0 effect enforcement BEFORE any plugin dispatch!
+                    if self.registry.is_mutating_op(backend, backend_op):
+                        if execution_mode != "plan":
+                            raise ExecutionError(
+                                f"mutating backend op {backend}.{backend_op} is forbidden in 'run' mode; "
+                                "use 'klab fabric plan' -> 'klab fabric apply --plan-hash'",
+                                code="MUTATING_OP_REQUIRES_PLAN",
+                            )
+                        backend_obj = self.registry.get(backend)
+                        propose_fn = getattr(backend_obj, "propose", None)
+                        if not callable(propose_fn):
+                            raise ExecutionError(
+                                f"mutating backend {backend!r} does not implement dry-run propose() for {backend_op!r}",
+                                code="MUTATING_OP_NO_DRY_RUN",
+                            )
+                        proposal = propose_fn(backend_op, resolved_args)
+                        if not isinstance(proposal, Mapping):
+                            raise ExecutionError(
+                                f"mutating backend {backend!r}.propose() must return a mapping describing the diff",
+                                code="INVALID_PROPOSAL",
+                            )
+                        p_table = str(proposal.get("table", backend))
+                        p_key_col = str(proposal.get("key_col", "target"))
+                        p_key_val = str(
+                            proposal.get(
+                                "key_val",
+                                resolved_args[0] if resolved_args else backend_op,
+                            )
+                        )
+                        p_field = str(proposal.get("field", backend_op))
+                        p_before: int | float | str = proposal.get("before", "")
+                        p_after: int | float | str = proposal.get(
+                            "after",
+                            resolved_args[-1] if resolved_args else "",
+                        )
+                        p_delta: int | float | None = proposal.get("delta")
+                        if (
+                            p_delta is None
+                            and not isinstance(p_before, str)
+                            and not isinstance(p_after, str)
+                        ):
+                            p_delta = round(float(p_after) - float(p_before), 4)
+                        p_unit = str(proposal["unit"]) if proposal.get("unit") else None
+                        plan_hash = _compute_plan_hash(
+                            schema_id=self.schema_id,
+                            world_seed=self.world_seed,
+                            table=p_table,
+                            key_col=p_key_col,
+                            key_val=p_key_val,
+                            field=p_field,
+                            before=p_before,
+                            after=p_after,
+                            unit=p_unit,
+                            world_identity=self.world_identity,
+                            backend_name=backend,
+                            backend_op=backend_op,
+                            backend_args=resolved_args,
+                        )
+                        diff = PlanDiff(
+                            table=p_table,
+                            key_col=p_key_col,
+                            key_val=p_key_val,
+                            field=p_field,
+                            before=p_before,
+                            after=p_after,
+                            delta=p_delta,
+                            plan_hash=plan_hash,
+                            unit=p_unit,
+                            world_identity=self.world_identity,
+                            backend_name=backend,
+                            backend_op=backend_op,
+                            backend_args=resolved_args,
+                        )
+                        rendered_args = ",".join(
+                            _format_value(a) for a in resolved_args
+                        )
+                        steps.append(
+                            TraceStep(
+                                op="PROPOSE_CALL",
+                                detail=f"{backend}.{backend_op}:{rendered_args}",
+                                result=f"{_format_value(p_before)}->{_format_value(p_after)}",
+                            )
+                        )
+                        step_tuple = tuple(steps)
+                        trace_hash = _build_trace_hash(
+                            status="PLAN_READY",
+                            schema_id=self.schema_id,
+                            world_seed=self.world_seed,
+                            steps=step_tuple,
+                            outputs=(),
+                            halt_missing=(),
+                            halt_candidate_ops=(),
+                            out_of_scope_concept=None,
+                            plan_diff=diff,
+                        )
+                        return VerifiedTrace(
+                            status="PLAN_READY",
+                            schema_id=self.schema_id,
+                            world_seed=self.world_seed,
+                            steps=step_tuple,
+                            outputs=(),
+                            halt_missing=(),
+                            halt_candidate_ops=(),
+                            out_of_scope_concept=None,
+                            trace_hash=trace_hash,
+                            plan_diff=diff,
+                        )
                     if (
                         backend == "units"
                         and backend_op == "CONVERT"
@@ -1248,6 +1409,7 @@ class StepFabricRunner:
                         before=before,
                         after=after,
                         unit=plan_unit,
+                        world_identity=self.world_identity,
                     )
                     diff = PlanDiff(
                         table=table,
@@ -1259,6 +1421,7 @@ class StepFabricRunner:
                         delta=delta,
                         plan_hash=plan_hash,
                         unit=plan_unit,
+                        world_identity=self.world_identity,
                     )
                     steps.append(
                         TraceStep(
@@ -1395,18 +1558,19 @@ class StepFabricRunner:
                 f"expected PLAN_READY trace with plan_diff, got status={trace.status!r}",
                 code="INVALID_PLAN_TRACE",
             )
-        if self.world is None:
-            raise ExecutionError(
-                "apply_plan requires an attached SqliteMicroWorld",
-                code="NO_SQLITE_WORLD",
-            )
+        diff = trace.plan_diff
         if trace.schema_id != self.schema_id or trace.world_seed != self.world_seed:
             raise ExecutionError(
                 f"plan trace world ({trace.schema_id}, seed={trace.world_seed}) "
                 f"does not match runner ({self.schema_id}, seed={self.world_seed})",
                 code="WORLD_MISMATCH",
             )
-        diff = trace.plan_diff
+        if diff.world_identity != self.world_identity:
+            raise ExecutionError(
+                f"plan target world_identity {diff.world_identity!r} does not match "
+                f"runner world_identity {self.world_identity!r}",
+                code="WORLD_MISMATCH",
+            )
         expected_hash = _compute_plan_hash(
             schema_id=self.schema_id,
             world_seed=self.world_seed,
@@ -1417,11 +1581,65 @@ class StepFabricRunner:
             before=diff.before,
             after=diff.after,
             unit=diff.unit or None,
+            world_identity=self.world_identity,
+            backend_name=diff.backend_name,
+            backend_op=diff.backend_op,
+            backend_args=diff.backend_args,
         )
         if diff.plan_hash != expected_hash:
             raise ExecutionError(
                 "plan_hash verification failed; refusing to mutate database",
                 code="PLAN_HASH_MISMATCH",
+            )
+        # Mutating plugin plan path (apply via backend.apply after explicit approval)
+        if diff.backend_name is not None:
+            if not diff.backend_op:
+                raise ExecutionError(
+                    "mutating plugin plan is missing backend_op",
+                    code="INVALID_PLAN_TRACE",
+                )
+            backend_obj = self.registry.get(diff.backend_name)
+            apply_fn = getattr(backend_obj, "apply", None)
+            if not callable(apply_fn):
+                raise ExecutionError(
+                    f"mutating backend {diff.backend_name!r} does not implement apply()",
+                    code="MUTATING_OP_NO_APPLY",
+                )
+            committed_value = apply_fn(diff.backend_op, diff.backend_args, diff)
+            col_unit = diff.unit or None
+            receipt_hash = _compute_receipt_hash(
+                schema_id=self.schema_id,
+                world_seed=self.world_seed,
+                table=diff.table,
+                key_col=diff.key_col,
+                key_val=diff.key_val,
+                field=diff.field,
+                before=diff.before,
+                committed_value=committed_value,
+                plan_hash=diff.plan_hash,
+                unit=col_unit,
+                world_identity=self.world_identity,
+            )
+            return CommittedReceipt(
+                schema_id=self.schema_id,
+                world_seed=self.world_seed,
+                table=diff.table,
+                key_col=diff.key_col,
+                key_val=diff.key_val,
+                field=diff.field,
+                before=diff.before,
+                committed_value=committed_value,
+                plan_hash=diff.plan_hash,
+                receipt_hash=receipt_hash,
+                row=((diff.key_col, diff.key_val), (diff.field, committed_value)),
+                unit=col_unit,
+                world_identity=self.world_identity,
+            )
+
+        if self.world is None:
+            raise ExecutionError(
+                "apply_plan requires an attached SqliteMicroWorld",
+                code="NO_SQLITE_WORLD",
             )
         committed_row = self.world.apply_checked_update(
             table=diff.table,
@@ -1452,6 +1670,7 @@ class StepFabricRunner:
             committed_value=committed_value,
             plan_hash=diff.plan_hash,
             unit=col_unit,
+            world_identity=self.world_identity,
         )
         return CommittedReceipt(
             schema_id=self.schema_id,
@@ -1466,6 +1685,7 @@ class StepFabricRunner:
             receipt_hash=receipt_hash,
             row=tuple(committed_row.items()),
             unit=col_unit,
+            world_identity=self.world_identity,
         )
 
     def _halt_clarify(

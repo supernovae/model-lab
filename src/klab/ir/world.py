@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -139,6 +140,26 @@ def _build_trace_hash(
     return canonical_digest(payload)
 
 
+def sqlite_world_identity(conn: sqlite3.Connection, db_path: Path) -> str:
+    """Compute a durable identity digest binding a SQLite DB file path, inode, and schema DDL."""
+    resolved = Path(db_path).resolve()
+    st = os.stat(resolved)
+    ddl_rows = conn.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master "
+        "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+    ).fetchall()
+    schema_ddl = [[str(r[0]), str(r[1]), str(r[2]), str(r[3] or "")] for r in ddl_rows]
+    return canonical_digest(
+        {
+            "kind": "sqlite_file_v1",
+            "resolved_path": str(resolved),
+            "dev": int(st.st_dev),
+            "ino": int(st.st_ino),
+            "schema_ddl": schema_ddl,
+        }
+    )
+
+
 class SqliteMicroWorld:
     """Ephemeral seeded SQLite state machine executing validated IR programs."""
 
@@ -160,6 +181,9 @@ class SqliteMicroWorld:
         self._conn = sqlite3.connect(target)
         self._conn.row_factory = sqlite3.Row
         self._populate(row_overrides or {})
+        self.world_identity: str | None = (
+            sqlite_world_identity(self._conn, db_path) if db_path is not None else None
+        )
 
     def _populate(
         self,

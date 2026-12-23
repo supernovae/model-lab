@@ -1253,10 +1253,22 @@ def _eval(args: argparse.Namespace) -> None:
             raise ValueError("--rerank-k must be at least 1")
         if not 0.0 <= args.waymark_veto_threshold <= 1.0:
             raise ValueError("--waymark-veto-threshold must be between 0.0 and 1.0")
+        if args.waymark_veto_only and args.waymark_veto_then_joint:
+            raise ValueError(
+                "--waymark-veto-only and --waymark-veto-then-joint are mutually exclusive"
+            )
         if args.waymark_veto_only and args.waymark_rerank is None:
             raise ValueError("--waymark-veto-only requires --waymark-rerank")
         if args.waymark_veto_only and args.rerank_k < 2:
             raise ValueError("--waymark-veto-only requires --rerank-k >= 2")
+        if args.waymark_veto_then_joint and args.waymark_rerank is None:
+            raise ValueError("--waymark-veto-then-joint requires --waymark-rerank")
+        if (
+            args.waymark_veto_then_joint
+            and args.rerank_k < 2
+            and not args.symbolic_op_enum
+        ):
+            raise ValueError("--waymark-veto-then-joint requires --rerank-k >= 2")
     if args.waymark_controls and args.waymark_gate is None:
         raise ValueError("--waymark-controls requires --waymark-gate")
     if args.waymark_controls_train is not None and not args.waymark_controls:
@@ -1368,6 +1380,7 @@ def _eval(args: argparse.Namespace) -> None:
             rerank_top_p=args.rerank_top_p,
             symbolic_op_enum=args.symbolic_op_enum,
             waymark_veto_only=args.waymark_veto_only,
+            waymark_veto_then_joint=args.waymark_veto_then_joint,
             waymark_veto_threshold=args.waymark_veto_threshold,
             memory_ablation=args.memory_ablation,
             engram_telemetry=args.engram_telemetry,
@@ -1418,6 +1431,7 @@ def _eval(args: argparse.Namespace) -> None:
                 else int(args.waymark_gate_bits)
             ),
             waymark_veto_only=args.waymark_veto_only,
+            waymark_veto_then_joint=args.waymark_veto_then_joint,
             waymark_veto_threshold=args.waymark_veto_threshold,
             rerank_temperature=args.rerank_temperature,
             rerank_top_p=args.rerank_top_p,
@@ -3918,6 +3932,11 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         "--waymark-veto-only",
         action="store_true",
         help="Use --waymark-rerank only as a structural veto on P(prov=1, suff=1, scope=1), keeping the first valid candidate without overwriting generator ops",
+    )
+    evaluation.add_argument(
+        "--waymark-veto-then-joint",
+        action="store_true",
+        help="Filter statically valid candidates to p_structural >= threshold (fail-closed GATE_EXHAUSTED if none survive), then select highest 4-bit joint p_accept among survivors",
     )
     evaluation.add_argument(
         "--waymark-veto-threshold",
