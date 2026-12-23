@@ -1206,8 +1206,10 @@ def evaluate_concordance_ir(
                     individual_candidate_vetoes += sum(
                         1
                         for sc in wm_scores
-                        if float(sc.get("p_structural", sc["p_accept"]))
-                        < waymark_veto_threshold
+                        if not (
+                            float(sc.get("p_structural", sc["p_accept"]))
+                            >= waymark_veto_threshold
+                        )
                     )
                     if waymark_veto_then_joint:
                         passing = [

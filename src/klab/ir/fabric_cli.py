@@ -301,6 +301,8 @@ class FabricSession:
         db_path: Path | None,
         schema_domain: str | None,
         world_seed: int,
+        backend_names: Sequence[str] = (),
+        backend_params: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> str:
         if trace.status != "PLAN_READY" or trace.plan_diff is None:
             raise ValueError("record_plan requires a PLAN_READY trace")
@@ -317,6 +319,10 @@ class FabricSession:
             "world_identity": trace.plan_diff.world_identity,
             "schema_domain": schema_domain,
             "world_seed": world_seed,
+            "backend_names": list(backend_names),
+            "backend_params": {
+                str(k): dict(v) for k, v in (backend_params or {}).items()
+            },
         }
         self.save()
         return plan_hash
@@ -794,6 +800,8 @@ def run_fabric_step(
                 db_path=db_path,
                 schema_domain=schema_domain,
                 world_seed=trace.world_seed,
+                backend_names=backend_names,
+                backend_params=backend_params,
             )
         elif trace.status == "OK" and trace.outputs and save_handle:
             session.state_values[save_handle] = trace.outputs[-1][1]
@@ -877,12 +885,17 @@ def apply_fabric_plan(
 
     # Mutating plugin plan path (optional DB, routes via registered backend.apply)
     if trace.plan_diff.backend_name is not None:
-        names = list(backend_names) or [trace.plan_diff.backend_name]
+        recorded_names = [str(n) for n in entry.get("backend_names", ())]
+        names = list(backend_names) or recorded_names or [trace.plan_diff.backend_name]
         if trace.plan_diff.backend_name not in names:
             names.append(trace.plan_diff.backend_name)
-        registry = _build_registry(
-            names, session=session, backend_params=backend_params
-        )
+        merged_params: dict[str, dict[str, Any]] = {
+            str(k): dict(v) for k, v in (entry.get("backend_params") or {}).items()
+        }
+        if backend_params:
+            for k, v in backend_params.items():
+                merged_params[str(k)] = dict(v)
+        registry = _build_registry(names, session=session, backend_params=merged_params)
         recorded_resolved_db = entry.get("resolved_db_path")
         resolved_db = (
             db_path
@@ -1080,11 +1093,18 @@ def _handle_fabric_plan(args: Any) -> None:
 
 
 def _handle_fabric_apply(args: Any) -> None:
+    backend_names = (
+        tuple(part.strip() for part in str(args.backends).split(",") if part.strip())
+        if args.backends
+        else ()
+    )
     result = apply_fabric_plan(
         session_path=args.session,
         plan_hash=args.plan_hash,
         save_handle=args.save_handle,
         db_path=args.db,
+        backend_names=backend_names,
+        backend_params=_parse_backend_params_arg(args.backend_params),
     )
     print(json.dumps(result, indent=2, allow_nan=False))
 
@@ -1375,6 +1395,18 @@ def add_commands(commands: Any, *, runs_dir_default: str) -> None:
     )
     fb_apply.add_argument(
         "--db", type=Path, default=None, help="Override SQLite database path if needed"
+    )
+    fb_apply.add_argument(
+        "--backends",
+        type=str,
+        default=None,
+        help="Optional comma-separated backend names for mutating plugin apply",
+    )
+    fb_apply.add_argument(
+        "--backend-params",
+        type=str,
+        default=None,
+        help="Optional JSON mapping backend_name -> params dict for mutating plugin apply",
     )
     fb_apply.set_defaults(handler=_handle_fabric_apply)
 

@@ -927,7 +927,9 @@ def _compute_plan_hash(
     if backend_name:
         payload["backend_name"] = backend_name
         payload["backend_op"] = backend_op
-        payload["backend_args"] = [_format_value(a) for a in backend_args]
+        payload["backend_args"] = [
+            [type(a).__name__, _format_value(a)] for a in backend_args
+        ]
     return canonical_digest(payload)
 
 

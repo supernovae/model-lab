@@ -1055,11 +1055,26 @@ def test_p0_mutating_plugin_op_enforced_before_dispatch(
     assert counters == {"call": 0, "propose": 1, "apply": 0}
     assert state["flag_a"] == 10
 
-    # 3. Explicit `apply --plan-hash` invokes apply() and commits
+    # 2b. Tampering backend_args scalar type (42 -> "42") fails PLAN_HASH_MISMATCH
+    raw_plugin_sess = json.loads(sess.read_text(encoding="utf-8"))
+    raw_plugin_sess["pending_plans"][plan_res["plan_hash"]]["trace"]["plan_diff"][
+        "backend_args"
+    ] = ["flag_a", "42"]
+    tampered_sess = tmp_path / "plugin_sess_tampered.json"
+    tampered_sess.write_text(json.dumps(raw_plugin_sess, indent=2), encoding="utf-8")
+    with pytest.raises(ExecutionError) as type_tamper_exc:
+        apply_fabric_plan(
+            session_path=tampered_sess,
+            plan_hash=plan_res["plan_hash"],
+            backend_names=("cfgstore",),
+        )
+    assert type_tamper_exc.value.code == "PLAN_HASH_MISMATCH"
+    assert state["flag_a"] == 10
+
+    # 3. Explicit `apply --plan-hash` invokes apply() and commits (using persisted backend_names!)
     applied = apply_fabric_plan(
         session_path=sess,
         plan_hash=plan_res["plan_hash"],
-        backend_names=("cfgstore",),
     )
     assert applied["status"] == "COMMITTED"
     assert counters == {"call": 0, "propose": 1, "apply": 1}
@@ -1215,3 +1230,37 @@ def test_waymark_veto_then_joint_exhaustion_and_survivor_ranking(
     assert exhausted2 is True
     assert p_s2 == pytest.approx(0.49)
     assert indiv_v2 == 3
+
+    # Case C: NaN p_structural fails closed AND is counted in individual_candidate_vetoes
+    sampled3 = iter([ir1, ir2])
+    monkeypatch.setattr(
+        ep_mod, "_generate_candidate", lambda *_a, **_kw: next(sampled3)
+    )
+    monkeypatch.setattr(
+        ep_mod,
+        "score_waymark_candidates",
+        lambda *_a, **_kw: [
+            {"p_structural": float("nan"), "p_accept": 0.99},
+            {"p_structural": 0.90, "p_accept": 0.80},
+            {"p_structural": float("nan"), "p_accept": 0.95},
+        ],
+    )
+    chosen3, exhausted3, _ps3, indiv_v3 = ep_mod._select_candidate_ir(
+        object(),
+        schema_header=hdr,
+        prompt=prompt,
+        fmt=IrFormat.SSA,
+        max_ingress_tokens=128,
+        rerank_k=3,
+        waymark_loaded=object(),
+        resolved_wm_bits=4,
+        waymark_veto_only=False,
+        waymark_veto_then_joint=True,
+        waymark_veto_threshold=0.50,
+        rerank_temperature=0.6,
+        rerank_top_p=0.9,
+        sample_seed_base=7,
+    )
+    assert chosen3 == ir1
+    assert exhausted3 is False
+    assert indiv_v3 == 2
