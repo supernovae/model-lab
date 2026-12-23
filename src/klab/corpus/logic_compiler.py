@@ -340,10 +340,14 @@ def default_domains() -> tuple[DomainSpec, ...]:
         key_col="node_id",
         columns=(
             ColumnSpec("node_id", "TEXT"),
-            ColumnSpec("temp_c", "REAL", low=32.0, high=96.0, precision=2),
-            ColumnSpec("limit_c", "REAL", low=78.0, high=112.0, precision=2),
+            ColumnSpec("temp_c", "REAL", low=32.0, high=96.0, precision=2, unit="degC"),
+            ColumnSpec(
+                "limit_c", "REAL", low=78.0, high=112.0, precision=2, unit="degC"
+            ),
             ColumnSpec("fan_rpm", "INTEGER", low=1200, high=5200),
-            ColumnSpec("coolant_lpm", "REAL", low=1.2, high=9.5, precision=2),
+            ColumnSpec(
+                "coolant_lpm", "REAL", low=1.2, high=9.5, precision=2, unit="lpm"
+            ),
         ),
         row_keys=("N1000", "N1001", "N1002"),
     )
@@ -352,10 +356,10 @@ def default_domains() -> tuple[DomainSpec, ...]:
         key_col="rail_id",
         columns=(
             ColumnSpec("rail_id", "TEXT"),
-            ColumnSpec("load_w", "REAL", low=120.0, high=980.0, precision=2),
-            ColumnSpec("cap_w", "REAL", low=600.0, high=1400.0, precision=2),
-            ColumnSpec("voltage_v", "REAL", low=11.4, high=48.6, precision=2),
-            ColumnSpec("eff_pct", "REAL", low=78.0, high=97.5, precision=2),
+            ColumnSpec("load_w", "REAL", low=120.0, high=980.0, precision=2, unit="W"),
+            ColumnSpec("cap_w", "REAL", low=600.0, high=1400.0, precision=2, unit="W"),
+            ColumnSpec("voltage_v", "REAL", low=11.4, high=48.6, precision=2, unit="V"),
+            ColumnSpec("eff_pct", "REAL", low=78.0, high=97.5, precision=2, unit="pct"),
         ),
         row_keys=("R1000", "R1001", "R1002"),
     )
@@ -366,7 +370,9 @@ def default_domains() -> tuple[DomainSpec, ...]:
             ColumnSpec("sku_id", "TEXT"),
             ColumnSpec("qty_units", "INTEGER", low=5, high=420),
             ColumnSpec("reorder_min", "INTEGER", low=20, high=180),
-            ColumnSpec("unit_mass_kg", "REAL", low=0.25, high=18.5, precision=2),
+            ColumnSpec(
+                "unit_mass_kg", "REAL", low=0.25, high=18.5, precision=2, unit="kg"
+            ),
             ColumnSpec("unit_cost", "REAL", low=4.5, high=240.0, precision=2),
         ),
         row_keys=("SKU1000", "SKU1001", "SKU1002"),
@@ -378,7 +384,9 @@ def default_domains() -> tuple[DomainSpec, ...]:
             ColumnSpec("sensor_id", "TEXT"),
             ColumnSpec("gain_db", "REAL", low=1.0, high=24.0, precision=2),
             ColumnSpec("offset_px", "REAL", low=-12.5, high=12.5, precision=2),
-            ColumnSpec("exposure_ms", "REAL", low=2.0, high=65.0, precision=2),
+            ColumnSpec(
+                "exposure_ms", "REAL", low=2.0, high=65.0, precision=2, unit="ms"
+            ),
             ColumnSpec("ref_lux", "REAL", low=50.0, high=1200.0, precision=2),
         ),
         row_keys=("CAM1000", "CAM1001", "CAM1002"),
@@ -2248,10 +2256,12 @@ def _waymark_records_for_skeleton(
         sufficiency_ok: bool,
         scope_ok: bool,
         op_entailment_ok: bool = True,
+        prompt_text: str | None = None,
     ) -> None:
+        effective_prompt = sk.prompt if prompt_text is None else prompt_text
         if candidate_prog is not None:
             actual_prov = _is_provenance_valid(
-                sk.prompt, sk.schema_header, candidate_prog
+                effective_prompt, sk.schema_header, candidate_prog
             )
             if actual_prov != provenance_ok:
                 raise RuntimeError(
@@ -2271,7 +2281,7 @@ def _waymark_records_for_skeleton(
                 "format_version": 2,
                 "loss_mode": "decision_kl",
                 "prompt": format_waymark_gate_prompt(
-                    sk.schema_header, sk.prompt, candidate_ir
+                    sk.schema_header, effective_prompt, candidate_ir
                 ),
                 "target": label,
                 "decision_target": dist,
@@ -2456,7 +2466,10 @@ def _waymark_records_for_skeleton(
             op_entailment_ok=op_ok,
         )
     elif sk.regime in REGIMES_V3:
-        from klab.corpus.logic_v3 import waymark_negative_for_v3_regime
+        from klab.corpus.logic_v3 import (
+            waymark_minimal_pairs_for_v3_skeleton,
+            waymark_negative_for_v3_regime,
+        )
 
         bad_prog, prov_ok, suff_ok, scope_ok, op_ok = waymark_negative_for_v3_regime(
             sk,
@@ -2473,6 +2486,23 @@ def _waymark_records_for_skeleton(
             scope_ok=scope_ok,
             op_entailment_ok=op_ok,
         )
+        for (
+            pair_prompt,
+            pair_prog,
+            p_ok,
+            s_ok,
+            sc_ok,
+            o_ok,
+        ) in waymark_minimal_pairs_for_v3_skeleton(sk, domain, rng, split=split):
+            add_record(
+                pair_prog,
+                serialize_ir(pair_prog, ir_fmt),
+                provenance_ok=p_ok,
+                sufficiency_ok=s_ok,
+                scope_ok=sc_ok,
+                op_entailment_ok=o_ok,
+                prompt_text=pair_prompt,
+            )
     else:  # out_of_scope
         if waymark_gate_bits == 4:
             roll = rng.random()
@@ -2887,6 +2917,9 @@ def compile_logic_corpus(
         ),
     }
 
+    from klab.probes.concordance import evaluate_waymark_controls_rows
+
+    waymark_controls = evaluate_waymark_controls_rows(waymark_train, waymark_val)
     manifest = {
         "format": "klab-logic-corpus-v1",
         "corpus_version": corpus_version,
@@ -2915,6 +2948,7 @@ def compile_logic_corpus(
         "bytelevel_alignment_warnings": 0,
         "lexicon_violations": 0,
         "semantic_trace_parity_sha256": canonical_digest(trace_hashes),
+        "waymark_controls": waymark_controls,
         "files": files,
     }
     manifest_path = output_dir / "manifest.json"

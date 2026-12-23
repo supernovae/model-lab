@@ -110,7 +110,46 @@ _UNIT_DEFS: dict[str, tuple[str, float, float]] = {
     "N": ("force", 1.0, 0.0),
     "kN": ("force", 1_000.0, 0.0),
     "lbf": ("force", 4.4482216152605, 0.0),
+    # Electric potential / voltage (base: V)
+    "mV": ("voltage", 0.001, 0.0),
+    "V": ("voltage", 1.0, 0.0),
+    "kV": ("voltage", 1_000.0, 0.0),
+    # Torque (base: Nm)
+    "Nm": ("torque", 1.0, 0.0),
+    "kNm": ("torque", 1_000.0, 0.0),
+    "lbf_ft": ("torque", 1.3558179483314004, 0.0),
+    # Concentration / fraction (base: ppm)
+    "ppb": ("concentration", 0.001, 0.0),
+    "ppm": ("concentration", 1.0, 0.0),
+    "pct": ("concentration", 10_000.0, 0.0),
 }
+
+
+@dataclass(frozen=True, slots=True)
+class Quantity:
+    """Typed scalar carrying explicit physical dimension and unit metadata."""
+
+    value: int | float
+    dimension: str
+    unit: str
+
+
+def is_known_unit(unit: str) -> bool:
+    """Return True iff ``unit`` is registered in the dimensional physics table."""
+    return unit in _UNIT_DEFS
+
+
+def unit_dimension(unit: str) -> str:
+    """Return the physical dimension name for ``unit`` or raise ``UNKNOWN_UNIT``."""
+    entry = _UNIT_DEFS.get(unit)
+    if entry is None:
+        raise ExecutionError(f"unknown unit {unit!r}", code="UNKNOWN_UNIT")
+    return entry[0]
+
+
+def make_quantity(value: float, unit: str) -> Quantity:
+    """Construct a validated :class:`Quantity` for ``(value, unit)``."""
+    return Quantity(value=value, dimension=unit_dimension(unit), unit=unit)
 
 
 class UnitsBackend:
@@ -323,7 +362,55 @@ class RepoBackend:
         raise ExecutionError(f"unsupported repo op {op!r}", code="UNKNOWN_BACKEND_OP")
 
 
-# --- 4. Air-Gapped Multi-Turn VerifiedTrace State Backend -------------------
+# --- 4. Air-Gapped Multi-Turn VerifiedTrace & CommittedReceipt State --------
+
+
+@dataclass(frozen=True, slots=True)
+class CommittedReceipt:
+    """Immutable post-commit database receipt returned by ``apply_plan``.
+
+    Separates verified post-commit DB state (read back from SQLite after
+    ``COMMIT``) from unapplied ``PLAN_READY`` drafts. Implements mapping-style
+    read access (``receipt[col]``) to the committed row for compatibility.
+    """
+
+    schema_id: str
+    world_seed: int
+    table: str
+    key_col: str
+    key_val: str
+    field: str
+    before: int | float | str
+    committed_value: int | float | str
+    plan_hash: str
+    receipt_hash: str
+    row: tuple[tuple[str, int | float | str], ...]
+
+    def row_dict(self) -> dict[str, int | float | str]:
+        return dict(self.row)
+
+    def __getitem__(self, col: str) -> int | float | str:
+        for k, v in self.row:
+            if k == col:
+                return v
+        raise KeyError(col)
+
+    def __contains__(self, col: object) -> bool:
+        return any(k == col for k, _ in self.row)
+
+    def get(
+        self, col: str, default: float | str | None = None
+    ) -> int | float | str | None:
+        for k, v in self.row:
+            if k == col:
+                return v
+        return default
+
+    def keys(self) -> tuple[str, ...]:
+        return tuple(k for k, _ in self.row)
+
+    def items(self) -> tuple[tuple[str, int | float | str], ...]:
+        return self.row
 
 
 class StateBackend:
@@ -336,17 +423,50 @@ class StateBackend:
         self._handles = dict(handles)
 
     @classmethod
-    def from_traces(cls, named_traces: dict[str, VerifiedTrace]) -> StateBackend:
-        """Bind each named VerifiedTrace's final emitted scalar output."""
+    def from_committed(
+        cls, named_receipts: dict[str, CommittedReceipt]
+    ) -> StateBackend:
+        """Bind post-commit database values strictly from :class:`CommittedReceipt`."""
         handles: dict[str, int | float | str] = {}
-        for handle, trace in named_traces.items():
-            if trace.status == "OK" and trace.outputs:
-                handles[handle] = trace.outputs[-1][1]
-            elif trace.status == "PLAN_READY" and trace.plan_diff is not None:
-                handles[handle] = trace.plan_diff.after
+        for handle, receipt in named_receipts.items():
+            if not isinstance(receipt, CommittedReceipt):
+                raise ExecutionError(
+                    f"expected CommittedReceipt for handle {handle!r}, got {type(receipt).__name__}",
+                    code="UNCOMMITTED_PLAN_STATE",
+                )
+            handles[handle] = receipt.committed_value
+        return cls(handles)
+
+    @classmethod
+    def from_traces(
+        cls,
+        named_traces: dict[str, VerifiedTrace | CommittedReceipt],
+        *,
+        allow_draft_plan: bool = False,
+    ) -> StateBackend:
+        """Bind verified prior-turn outputs or post-commit receipts.
+
+        Uncommitted ``PLAN_READY`` drafts are refused with
+        ``UNCOMMITTED_PLAN_STATE`` unless ``allow_draft_plan=True`` is
+        explicitly passed (for pre-commit draft revision turns).
+        """
+        handles: dict[str, int | float | str] = {}
+        for handle, item in named_traces.items():
+            if isinstance(item, CommittedReceipt):
+                handles[handle] = item.committed_value
+            elif item.status == "OK" and item.outputs:
+                handles[handle] = item.outputs[-1][1]
+            elif item.status == "PLAN_READY" and item.plan_diff is not None:
+                if not allow_draft_plan:
+                    raise ExecutionError(
+                        f"cannot bind uncommitted PLAN_READY draft to handle {handle!r}; "
+                        "commit via apply_plan and pass CommittedReceipt (or set allow_draft_plan=True for draft revision)",
+                        code="UNCOMMITTED_PLAN_STATE",
+                    )
+                handles[handle] = item.plan_diff.after
             else:
                 raise ExecutionError(
-                    f"cannot bind non-value trace status {trace.status!r} to handle {handle!r}",
+                    f"cannot bind non-value trace status {item.status!r} to handle {handle!r}",
                     code="INVALID_STATE_TRACE",
                 )
         return cls(handles)
@@ -473,7 +593,22 @@ class StepFabricRunner:
     def execute(self, program: IrProgram) -> VerifiedTrace:
         """Execute ``program`` across SQLite + all registered backends without side effects."""
         regs: dict[str, dict[str, int | float | str] | int | float | str] = {}
+        reg_units: dict[str, dict[str, str] | str] = {}
         steps: list[TraceStep] = []
+
+        def resolve_unit(slot: Slot) -> str:
+            if not isinstance(slot, RegRef):
+                return ""
+            stored = reg_units.get(slot.name)
+            if stored is None:
+                return ""
+            if isinstance(stored, dict):
+                if slot.field is not None:
+                    return stored.get(slot.field, "")
+                if len(stored) == 1:
+                    return next(iter(stored.values()))
+                return ""
+            return stored if slot.field is None else ""
 
         def resolve(slot: Slot) -> int | float | str:
             match slot:
@@ -532,6 +667,12 @@ class StepFabricRunner:
                         fields=fields,
                     )
                     regs[dst.name] = record
+                    tbl_spec = self.world.schema.table_map().get(table)
+                    if tbl_spec is not None:
+                        col_units = {c.name: c.unit for c in tbl_spec.columns if c.unit}
+                        reg_units[dst.name] = {
+                            f: col_units[f] for f in fields if f in col_units
+                        }
                     rendered_vals = ",".join(
                         f"{f}={_format_value(record[f])}" for f in fields
                     )
@@ -585,6 +726,18 @@ class StepFabricRunner:
                             "non-finite CALC result", code="NON_FINITE"
                         )
                     regs[dst.name] = out
+                    lhs_u = resolve_unit(lhs)
+                    rhs_u = resolve_unit(rhs)
+                    if func in ("ADD", "SUB"):
+                        if lhs_u and (not rhs_u or rhs_u == lhs_u):
+                            reg_units[dst.name] = lhs_u
+                        elif rhs_u and not lhs_u:
+                            reg_units[dst.name] = rhs_u
+                    elif func in ("MUL", "DIV"):
+                        if lhs_u and not rhs_u:
+                            reg_units[dst.name] = lhs_u
+                        elif func == "MUL" and rhs_u and not lhs_u:
+                            reg_units[dst.name] = rhs_u
                     steps.append(
                         TraceStep(
                             op="CALC",
@@ -601,7 +754,41 @@ class StepFabricRunner:
                             candidate_ops=("CALL",),
                         )
                     resolved_args = tuple(resolve(arg) for arg in args)
-                    result_val = self.registry.call(backend, backend_op, resolved_args)
+                    if (
+                        backend == "units"
+                        and backend_op == "CONVERT"
+                        and len(args) == 3
+                    ):
+                        val_unit = resolve_unit(args[0])
+                        src_unit_val = resolved_args[1]
+                        dst_unit_val = resolved_args[2]
+                        if val_unit and isinstance(src_unit_val, str):
+                            # Validate src_unit first so UNKNOWN_UNIT keeps precedence.
+                            src_dim = unit_dimension(src_unit_val)
+                            val_dim = unit_dimension(val_unit)
+                            if val_dim != src_dim:
+                                raise ExecutionError(
+                                    f"column/register unit {val_unit!r} ({val_dim}) is dimensionally "
+                                    f"incompatible with units.CONVERT source unit {src_unit_val!r} ({src_dim})",
+                                    code="COLUMN_DIMENSION_MISMATCH",
+                                )
+                            if val_unit != src_unit_val:
+                                raise ExecutionError(
+                                    f"column/register unit {val_unit!r} does not match "
+                                    f"units.CONVERT source unit {src_unit_val!r}",
+                                    code="COLUMN_UNIT_MISMATCH",
+                                )
+                        result_val = self.registry.call(
+                            backend, backend_op, resolved_args
+                        )
+                        if isinstance(dst_unit_val, str) and is_known_unit(
+                            dst_unit_val
+                        ):
+                            reg_units[dst.name] = dst_unit_val
+                    else:
+                        result_val = self.registry.call(
+                            backend, backend_op, resolved_args
+                        )
                     regs[dst.name] = result_val
                     rendered_args = ",".join(_format_value(a) for a in resolved_args)
                     steps.append(
@@ -647,6 +834,29 @@ class StepFabricRunner:
                             f"cannot mutate key column {field!r} on {table!r}",
                             code="IMMUTABLE_KEY_COLUMN",
                         )
+                    target_col_spec = next(
+                        (c for c in spec.columns if c.name == field), None
+                    )
+                    val_unit = resolve_unit(value)
+                    if (
+                        target_col_spec is not None
+                        and target_col_spec.unit
+                        and val_unit
+                    ):
+                        target_dim = unit_dimension(target_col_spec.unit)
+                        val_dim = unit_dimension(val_unit)
+                        if target_dim != val_dim:
+                            raise ExecutionError(
+                                f"PROPOSE_WRITE value unit {val_unit!r} ({val_dim}) is dimensionally "
+                                f"incompatible with {table}.{field} unit {target_col_spec.unit!r} ({target_dim})",
+                                code="COLUMN_DIMENSION_MISMATCH",
+                            )
+                        if val_unit != target_col_spec.unit:
+                            raise ExecutionError(
+                                f"PROPOSE_WRITE value unit {val_unit!r} does not match "
+                                f"{table}.{field} unit {target_col_spec.unit!r}",
+                                code="COLUMN_UNIT_MISMATCH",
+                            )
                     resolved_key = str(resolve(key_val))
                     resolved_val = resolve(value)
                     row = self.world.lookup_fields(
@@ -797,11 +1007,12 @@ class StepFabricRunner:
 
     def apply_plan(
         self, trace: VerifiedTrace, *, approved: bool = False
-    ) -> dict[str, int | float | str]:
+    ) -> CommittedReceipt:
         """Apply a ``PLAN_READY`` trace to SQLite ONLY after explicit approval.
 
         Verifies optimistic concurrency (current value == ``diff.before``) and
-        ``plan_hash`` integrity before committing.
+        ``plan_hash`` integrity before committing, then returns an immutable
+        :class:`CommittedReceipt` read back from SQLite after ``COMMIT``.
         """
         if not approved:
             raise ExecutionError(
@@ -840,13 +1051,40 @@ class StepFabricRunner:
                 "plan_hash verification failed; refusing to mutate database",
                 code="PLAN_HASH_MISMATCH",
             )
-        return self.world.apply_checked_update(
+        committed_row = self.world.apply_checked_update(
             table=diff.table,
             key_col=diff.key_col,
             key_val=diff.key_val,
             field=diff.field,
             expected_before=diff.before,
             new_value=diff.after,
+        )
+        committed_value = committed_row[diff.field]
+        receipt_hash = canonical_digest(
+            {
+                "schema_id": self.schema_id,
+                "world_seed": self.world_seed,
+                "table": diff.table,
+                "key_col": diff.key_col,
+                "key_val": diff.key_val,
+                "field": diff.field,
+                "before": _format_value(diff.before),
+                "committed_value": _format_value(committed_value),
+                "plan_hash": diff.plan_hash,
+            }
+        )
+        return CommittedReceipt(
+            schema_id=self.schema_id,
+            world_seed=self.world_seed,
+            table=diff.table,
+            key_col=diff.key_col,
+            key_val=diff.key_val,
+            field=diff.field,
+            before=diff.before,
+            committed_value=committed_value,
+            plan_hash=diff.plan_hash,
+            receipt_hash=receipt_hash,
+            row=tuple(committed_row.items()),
         )
 
     def _halt_clarify(
@@ -882,11 +1120,16 @@ class StepFabricRunner:
 
 __all__ = [
     "BackendRegistry",
+    "CommittedReceipt",
     "FabricBackend",
+    "Quantity",
     "RepoBackend",
     "RepoFileSpec",
     "StateBackend",
     "StepFabricRunner",
     "SympyBackend",
     "UnitsBackend",
+    "is_known_unit",
+    "make_quantity",
+    "unit_dimension",
 ]

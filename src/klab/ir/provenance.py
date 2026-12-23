@@ -100,6 +100,37 @@ def parse_schema_header(schema_header: str) -> dict[str, frozenset[str]]:
     return {table: frozenset(cols) for table, cols in tables.items()}
 
 
+def _is_ident_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch == "_")
+
+
+def _contains_bounded_literal(text: str, lit: str) -> bool:
+    """Return True iff ``lit`` appears in ``text`` respecting identifier boundaries.
+
+    Prevents partial word/unit fragments like ``"deg"`` matching ``"degC"`` or
+    ``"in"`` matching ``"spindle"``/``"into"`` while allowing exact unit tokens,
+    entity keys, and punctuation-delimited paths like ``"src/core/engine.py"``.
+    """
+    if not lit:
+        return False
+    check_left = _is_ident_char(lit[0])
+    check_right = _is_ident_char(lit[-1])
+    start = 0
+    n = len(text)
+    m = len(lit)
+    while start <= n - m:
+        pos = text.find(lit, start)
+        if pos == -1:
+            return False
+        end = pos + m
+        prev_ok = (not check_left) or pos == 0 or not _is_ident_char(text[pos - 1])
+        next_ok = (not check_right) or end == n or not _is_ident_char(text[end])
+        if prev_ok and next_ok:
+            return True
+        start = pos + 1
+    return False
+
+
 def _contains_identifier(text: str, sym: str) -> bool:
     return (
         bool(sym)
@@ -124,7 +155,7 @@ def _check_literal(
     haystack_numbers: tuple[float, ...],
 ) -> None:
     if isinstance(lit.value, str):
-        if lit.value not in haystack:
+        if not _contains_bounded_literal(haystack, lit.value):
             raise ProvenanceError(
                 f"fabricated string literal {lit.value!r} absent from prompt and schema",
                 code="FABRICATED_LITERAL",

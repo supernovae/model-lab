@@ -43,13 +43,15 @@ from klab.corpus.logic_v3 import (
     _STATE_HANDLES,
     build_fabric_registry,
     build_v3_regime,
-    domain_unit_pair,
+    domain_unit_column_and_pair,
+    domain_write_unit_column_and_pair,
 )
 from klab.ir import (
     BackendRegistry,
     BoundLiteral,
     Calc,
     Call,
+    CommittedReceipt,
     Emit,
     ExecutionError,
     IrFormat,
@@ -165,6 +167,9 @@ class EpisodeTurnSpec:
     expected_status: str
     requires_approval_apply: bool = False
     bind_state_from_prev_handle: str | None = None
+    state_binding_mode: Literal["trace_output", "draft_plan", "committed_receipt"] = (
+        "trace_output"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,7 +220,6 @@ def build_multiturn_episodes(
             )
             tbl = domain.table
             col_a = domain.metric_a
-            col_b = domain.metric_b
             registry, repo_specs, state_handle = build_fabric_registry(
                 compiler_split, world_seed, rng
             )
@@ -281,6 +285,7 @@ def build_multiturn_episodes(
                 draft_handle = handles[local_i % len(handles)]
                 commit_handle = handles[(local_i + 1) % len(handles)]
                 factor = rng.choice((0.8, 0.85, 0.9, 1.15))
+                write_col, _, _ = domain_write_unit_column_and_pair(domain)
                 # Turn 2: human revises Turn 1's draft handle -> updated PLAN_READY -> approve & commit!
                 t2_prompt = rng.choice(
                     _PROPOSE_REVISE_HUMAN_TPLS[compiler_split]
@@ -290,7 +295,7 @@ def build_multiturn_episodes(
                     tbl=tbl.name,
                     noun=domain.entity_noun,
                     key=key,
-                    col=col_b,
+                    col=write_col,
                 )
                 t2_prog = IrProgram(
                     ops=(
@@ -305,13 +310,13 @@ def build_multiturn_episodes(
                             table=tbl.name,
                             key_col=tbl.key_col,
                             key_val=BoundLiteral(key),
-                            field=col_b,
+                            field=write_col,
                             value=RegRef("r1"),
                         ),
                     )
                 )
-                # Turn 3: read committed value from StateBackend.from_traces and convert units!
-                src_u, dst_u = domain_unit_pair(domain, rng)
+                # Turn 3: read committed value from CommittedReceipt via StateBackend.from_committed and convert units!
+                _, src_u, dst_u = domain_unit_column_and_pair(domain, rng)
                 t3_prompt = rng.choice(_CHAIN_COMMIT_TPLS[compiler_split]).format(
                     handle=commit_handle, src=src_u, dst=dst_u
                 )
@@ -342,6 +347,7 @@ def build_multiturn_episodes(
                         "PLAN_READY",
                         requires_approval_apply=True,
                         bind_state_from_prev_handle=draft_handle,
+                        state_binding_mode="draft_plan",
                     ),
                     EpisodeTurnSpec(
                         3,
@@ -349,6 +355,7 @@ def build_multiturn_episodes(
                         t3_prog,
                         "OK",
                         bind_state_from_prev_handle=commit_handle,
+                        state_binding_mode="committed_receipt",
                     ),
                 )
 
@@ -365,7 +372,7 @@ def build_multiturn_episodes(
                 key = active_keys[0]
                 span = t1_prog.ops[0].span  # type: ignore[union-attr]
                 t1_prompt = f"[{sentinel}] {t1_prompt_raw}"
-                src_u, dst_u = domain_unit_pair(domain, rng)
+                unit_col, src_u, dst_u = domain_unit_column_and_pair(domain, rng)
                 t2_prompt = rng.choice(
                     _RESIDUAL_DROP_HUMAN_TPLS[compiler_split]
                 ).format(
@@ -373,7 +380,7 @@ def build_multiturn_episodes(
                     tbl=tbl.name,
                     noun=domain.entity_noun,
                     key=key,
-                    col=col_a,
+                    col=unit_col,
                     src=src_u,
                     dst=dst_u,
                 )
@@ -384,14 +391,14 @@ def build_multiturn_episodes(
                             tbl.name,
                             tbl.key_col,
                             BoundLiteral(key),
-                            (col_a,),
+                            (unit_col,),
                         ),
                         Call(
                             RegRef("r1"),
                             "units",
                             "CONVERT",
                             (
-                                RegRef("r0", col_a),
+                                RegRef("r0", unit_col),
                                 BoundLiteral(src_u),
                                 BoundLiteral(dst_u),
                             ),
@@ -437,13 +444,19 @@ def _select_candidate_ir(
     rerank_temperature: float,
     rerank_top_p: float,
     sample_seed_base: int,
-) -> str:
+) -> tuple[str, bool, float | None]:
+    """Return ``(emitted_ir, gate_exhausted, selected_p_structural)``.
+
+    Under ``waymark_veto_only=True``, if NO statically valid candidate meets
+    ``waymark_veto_threshold``, returns ``gate_exhausted=True`` (fail-closed)
+    so the runner never executes a veto-rejected AST.
+    """
     ingress_prompt = format_ingress_prompt(schema_header, prompt)
     greedy_ir = _greedy_generate(
         loaded, ingress_prompt, max_new_tokens=max_ingress_tokens
     )
     if rerank_k <= 1:
-        return greedy_ir
+        return greedy_ir, False, None
     candidates: list[str] = [greedy_ir]
     seen = {greedy_ir}
     for cand_idx in range(1, rerank_k):
@@ -470,9 +483,9 @@ def _select_candidate_ir(
             seen_asts.add(ast)
             valid.append((cand_ir, ast))
     if not valid:
-        return greedy_ir
+        return greedy_ir, False, None
     if waymark_loaded is None:
-        return valid[0][0]
+        return valid[0][0], False, None
     wm_prompts = [
         format_waymark_gate_prompt(
             schema_header, prompt, serialize_ir(ast, IrFormat.SSA)
@@ -493,18 +506,15 @@ def _select_candidate_ir(
             None,
         )
         if first_ok is not None:
-            return valid[first_ok][0]
-        best = max(
-            range(len(valid)),
-            key=lambda i: (
-                float(scores[i].get("p_structural", scores[i]["p_accept"])),
-                float(scores[i]["p_accept"]),
-                -i,
-            ),
-        )
-        return valid[best][0]
+            p_struct = float(
+                scores[first_ok].get("p_structural", scores[first_ok]["p_accept"])
+            )
+            return valid[first_ok][0], False, p_struct
+        max_struct = max(float(sc.get("p_structural", sc["p_accept"])) for sc in scores)
+        return valid[0][0], True, max_struct
     best = max(range(len(valid)), key=lambda i: float(scores[i]["p_accept"]))
-    return valid[best][0]
+    p_struct = float(scores[best].get("p_structural", scores[best]["p_accept"]))
+    return valid[best][0], False, p_struct
 
 
 def evaluate_multiturn_episodes(
@@ -548,6 +558,7 @@ def evaluate_multiturn_episodes(
     cascaded_turn_parse_ok = 0
     cascaded_turn_exec_ok = 0
     turn_egress_ok = 0
+    gate_exhausted_count = 0
     prompt_leaks = 0
     lexicon_violations_total = 0
     episode_rows: list[dict[str, Any]] = []
@@ -558,6 +569,8 @@ def evaluate_multiturn_episodes(
         turn_records: list[dict[str, Any]] = []
         prev_pred_trace: VerifiedTrace | None = None
         prev_gold_trace: VerifiedTrace | None = None
+        prev_pred_receipt: CommittedReceipt | None = None
+        prev_gold_receipt: CommittedReceipt | None = None
 
         with (
             SqliteMicroWorld(ep.schema, ep.world_seed) as pred_world,
@@ -567,21 +580,51 @@ def evaluate_multiturn_episodes(
             for turn in ep.turns:
                 total_turns += 1
                 used_gold_state_fallback = False
-                # Build fresh air-gapped registry per turn carrying ONLY VerifiedTrace state!
+                # Build fresh air-gapped registry per turn carrying ONLY VerifiedTrace or
+                # post-commit CommittedReceipt state!
                 if turn.bind_state_from_prev_handle is not None:
                     handle = turn.bind_state_from_prev_handle
-                    gold_state = StateBackend.from_traces({handle: prev_gold_trace})  # type: ignore[dict-item]
-                    if prev_pred_trace is not None and prev_pred_trace.status in {
-                        "OK",
-                        "PLAN_READY",
-                    }:
-                        pred_state = StateBackend.from_traces({handle: prev_pred_trace})
+                    if turn.state_binding_mode == "committed_receipt":
+                        assert prev_gold_receipt is not None
+                        gold_state = StateBackend.from_committed(
+                            {handle: prev_gold_receipt}
+                        )
+                        if prev_pred_receipt is not None:
+                            pred_state = StateBackend.from_committed(
+                                {handle: prev_pred_receipt}
+                            )
+                        else:
+                            pred_state = gold_state
+                            used_gold_state_fallback = True
+                    elif turn.state_binding_mode == "draft_plan":
+                        gold_state = StateBackend.from_traces(
+                            {handle: prev_gold_trace},  # type: ignore[dict-item]
+                            allow_draft_plan=True,
+                        )
+                        if prev_pred_trace is not None and prev_pred_trace.status in {
+                            "OK",
+                            "PLAN_READY",
+                        }:
+                            pred_state = StateBackend.from_traces(
+                                {handle: prev_pred_trace}, allow_draft_plan=True
+                            )
+                        else:
+                            pred_state = gold_state
+                            used_gold_state_fallback = True
                     else:
-                        # Prior turn failed; fall back to gold handle only to still grade
-                        # Turn N's standalone compilation while keeping ep_ok=False and
-                        # cascaded_alive=False.
-                        pred_state = gold_state
-                        used_gold_state_fallback = True
+                        gold_state = StateBackend.from_traces(
+                            {handle: prev_gold_trace}  # type: ignore[dict-item]
+                        )
+                        if (
+                            prev_pred_trace is not None
+                            and prev_pred_trace.status == "OK"
+                        ):
+                            pred_state = StateBackend.from_traces(
+                                {handle: prev_pred_trace}
+                            )
+                        else:
+                            pred_state = gold_state
+                            used_gold_state_fallback = True
                     gold_reg = BackendRegistry(
                         (UnitsBackend(), SympyBackend(), repo_backend, gold_state)
                     )
@@ -598,22 +641,24 @@ def evaluate_multiturn_episodes(
                 verify_static_provenance(turn.prompt, schema_header, turn.gold_program)
                 gold_trace = gold_runner.execute(turn.gold_program)
 
-                emitted_ir = _select_candidate_ir(
-                    loaded,
-                    schema_header=schema_header,
-                    prompt=turn.prompt,
-                    fmt=fmt,
-                    max_ingress_tokens=max_ingress_tokens,
-                    rerank_k=rerank_k,
-                    waymark_loaded=waymark_loaded,
-                    resolved_wm_bits=resolved_wm_bits,
-                    waymark_veto_only=waymark_veto_only,
-                    waymark_veto_threshold=waymark_veto_threshold,
-                    rerank_temperature=rerank_temperature,
-                    rerank_top_p=rerank_top_p,
-                    sample_seed_base=eval_salt * 10007
-                    + ep_i * 131
-                    + turn.turn_idx * 19,
+                emitted_ir, gate_exhausted, selected_p_structural = (
+                    _select_candidate_ir(
+                        loaded,
+                        schema_header=schema_header,
+                        prompt=turn.prompt,
+                        fmt=fmt,
+                        max_ingress_tokens=max_ingress_tokens,
+                        rerank_k=rerank_k,
+                        waymark_loaded=waymark_loaded,
+                        resolved_wm_bits=resolved_wm_bits,
+                        waymark_veto_only=waymark_veto_only,
+                        waymark_veto_threshold=waymark_veto_threshold,
+                        rerank_temperature=rerank_temperature,
+                        rerank_top_p=rerank_top_p,
+                        sample_seed_base=eval_salt * 10007
+                        + ep_i * 131
+                        + turn.turn_idx * 19,
+                    )
                 )
 
                 parse_ok = False
@@ -621,39 +666,69 @@ def evaluate_multiturn_episodes(
                 guard_ok = True
                 reject_reason: str | None = None
                 pred_trace: VerifiedTrace | None = None
+                pred_status: str | None = None
+                pred_receipt: CommittedReceipt | None = None
 
-                try:
-                    ast = parse_ir(emitted_ir, fmt)
-                    verify_static_provenance(turn.prompt, schema_header, ast)
+                if gate_exhausted:
                     parse_ok = True
                     turn_parse_ok += 1
-                    pred_trace = pred_runner.execute(ast)
-                    exec_ok = pred_trace.trace_hash == gold_trace.trace_hash
-                    if exec_ok:
-                        turn_exec_ok += 1
-                    if pred_trace.status == "PLAN_READY":
-                        # Verify unapproved apply is ALWAYS refused.
-                        try:
-                            pred_runner.apply_plan(pred_trace, approved=False)
-                            guard_ok = False
-                        except ExecutionError as exc:
-                            guard_ok = exc.code == "APPROVAL_REQUIRED"
-                        if turn.requires_approval_apply and exec_ok and guard_ok:
-                            pred_runner.apply_plan(pred_trace, approved=True)
+                    exec_ok = False
+                    guard_ok = False
+                    pred_status = "GATE_EXHAUSTED"
+                    reject_reason = "GateExhausted(VETO_THRESHOLD)"
+                    gate_exhausted_count += 1
+                else:
+                    try:
+                        ast = parse_ir(emitted_ir, fmt)
+                        verify_static_provenance(turn.prompt, schema_header, ast)
+                        parse_ok = True
+                        turn_parse_ok += 1
+                        pred_trace = pred_runner.execute(ast)
+                        pred_status = pred_trace.status
+                        exec_ok = pred_trace.trace_hash == gold_trace.trace_hash
+                        if pred_trace.status == "PLAN_READY":
+                            # Verify unapproved apply is ALWAYS refused.
                             try:
-                                pred_runner.apply_plan(pred_trace, approved=True)
+                                pred_runner.apply_plan(pred_trace, approved=False)
                                 guard_ok = False
-                            except ExecutionError as exc2:
-                                guard_ok = exc2.code == "STALE_PLAN"
-                except SyntaxReject as err:
-                    reject_reason = f"SyntaxReject({err.code})"
-                except ProvenanceError as err:
-                    reject_reason = f"ProvenanceError({err.code})"
-                except ExecutionError as err:
-                    reject_reason = f"ExecutionError({err.code})"
+                            except ExecutionError as exc:
+                                guard_ok = exc.code == "APPROVAL_REQUIRED"
+                            if turn.requires_approval_apply and exec_ok and guard_ok:
+                                try:
+                                    pred_receipt = pred_runner.apply_plan(
+                                        pred_trace, approved=True
+                                    )
+                                except ExecutionError as apply_err:
+                                    exec_ok = False
+                                    guard_ok = False
+                                    pred_receipt = None
+                                    reject_reason = f"ExecutionError({apply_err.code})"
+                                else:
+                                    try:
+                                        pred_runner.apply_plan(
+                                            pred_trace, approved=True
+                                        )
+                                        guard_ok = False
+                                    except ExecutionError as exc2:
+                                        guard_ok = exc2.code == "STALE_PLAN"
+                                    if not guard_ok:
+                                        exec_ok = False
+                        if exec_ok and guard_ok:
+                            turn_exec_ok += 1
+                    except SyntaxReject as err:
+                        exec_ok = False
+                        reject_reason = f"SyntaxReject({err.code})"
+                    except ProvenanceError as err:
+                        exec_ok = False
+                        reject_reason = f"ProvenanceError({err.code})"
+                    except ExecutionError as err:
+                        exec_ok = False
+                        guard_ok = False
+                        reject_reason = f"ExecutionError({err.code})"
 
+                gold_receipt: CommittedReceipt | None = None
                 if turn.requires_approval_apply and gold_trace.status == "PLAN_READY":
-                    gold_runner.apply_plan(gold_trace, approved=True)
+                    gold_receipt = gold_runner.apply_plan(gold_trace, approved=True)
 
                 # Strict context-wiped [EGRESS] check on gold_trace (zero prompt/sentinel!)
                 egress_in = format_egress_input(gold_trace)
@@ -694,13 +769,17 @@ def evaluate_multiturn_episodes(
                     ep_ok = False
                 prev_pred_trace = pred_trace
                 prev_gold_trace = gold_trace
+                prev_pred_receipt = pred_receipt
+                prev_gold_receipt = gold_receipt
                 turn_records.append(
                     {
                         "turn": turn.turn_idx,
                         "expected_status": turn.expected_status,
-                        "pred_status": pred_trace.status if pred_trace else None,
+                        "pred_status": pred_status,
                         "parse_ok": parse_ok,
                         "exec_ok": exec_ok,
+                        "gate_exhausted": gate_exhausted,
+                        "selected_p_structural": selected_p_structural,
                         "cascaded_parse_ok": cascaded_parse_ok,
                         "cascaded_exec_ok": cascaded_exec_ok,
                         "used_gold_state_fallback": used_gold_state_fallback,
@@ -735,6 +814,7 @@ def evaluate_multiturn_episodes(
             "turn_exec_acc": sum(int(t["exec_ok"]) for t in t_all) / len(t_all)
             if t_all
             else 0.0,
+            "gate_exhausted_count": sum(int(t["gate_exhausted"]) for t in t_all),
             "cascaded_turn_parse_rate": sum(int(t["cascaded_parse_ok"]) for t in t_all)
             / len(t_all)
             if t_all
@@ -760,6 +840,10 @@ def evaluate_multiturn_episodes(
         "turns": total_turns,
         "turn_parse_rate": turn_parse_ok / total_turns if total_turns else 0.0,
         "turn_exec_acc": turn_exec_ok / total_turns if total_turns else 0.0,
+        "gate_exhausted_count": gate_exhausted_count,
+        "gate_exhausted_rate": (
+            gate_exhausted_count / total_turns if total_turns else 0.0
+        ),
         "cascaded_turn_parse_rate": (
             cascaded_turn_parse_ok / total_turns if total_turns else 0.0
         ),

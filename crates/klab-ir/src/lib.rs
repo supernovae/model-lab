@@ -321,4 +321,48 @@ mod tests {
         verify_static_provenance("node N04", backend_tbl_schema, &backend_tbl_prog)
             .expect("table starting with 'backend' must be allowed");
     }
+
+    #[test]
+    fn bounded_string_literal_provenance_rejects_partial_unit_or_word_fragments() {
+        let schema = "thermal_nodes(node_id:TEXT, temp_c:REAL)\nbackend units(CONVERT)\nbackend repo(GREP_COUNT)";
+        let prompt = "convert node N04 temp_c from degC into degK inside src/core/engine.py";
+
+        // Partial prefix "deg" must NOT match "degC".
+        let bad_deg = parse_ir(
+            "r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val=\"N04\", fields=[ temp_c ])\nr1 = CALL(backend=units, op=CONVERT, args=[ r0.temp_c, \" deg\", \" degK\" ])\nEMIT(r1)",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        let err_deg = verify_static_provenance(prompt, schema, &bad_deg)
+            .expect_err("partial unit fragment 'deg' must not match 'degC'");
+        assert_eq!(err_deg.code, "FABRICATED_LITERAL");
+
+        // Partial word fragment "in" must NOT match "into" or "inside".
+        let bad_in = parse_ir(
+            "r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val=\"N04\", fields=[ temp_c ])\nr1 = CALL(backend=units, op=CONVERT, args=[ r0.temp_c, \" degC\", \" in\" ])\nEMIT(r1)",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        let err_in = verify_static_provenance(prompt, schema, &bad_in)
+            .expect_err("partial word fragment 'in' must not match 'into'/'inside'");
+        assert_eq!(err_in.code, "FABRICATED_LITERAL");
+
+        // Exact token-bounded repo path and unit tokens must still pass.
+        let ok_path = parse_ir(
+            "r0 = CALL(backend=repo, op=GREP_COUNT, args=[ \" src/core/engine.py\", \" degC\" ])\nEMIT(r0)",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        verify_static_provenance(prompt, schema, &ok_path)
+            .expect("exact bounded path and unit literals must pass");
+
+        // Standalone "in" bounded by punctuation/spaces passes.
+        let ok_in = parse_ir(
+            "r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val=\"N04\", fields=[ temp_c ])\nr1 = CALL(backend=units, op=CONVERT, args=[ r0.temp_c, \" mm\", \" in\" ])\nEMIT(r1)",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        verify_static_provenance("convert node N04 (mm to in)", schema, &ok_in)
+            .expect("standalone 'in' bounded by parens/spaces must pass");
+    }
 }

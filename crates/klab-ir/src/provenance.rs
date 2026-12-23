@@ -104,6 +104,31 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn contains_bounded_literal(text: &str, lit: &str) -> bool {
+    if lit.is_empty() {
+        return false;
+    }
+    let haystack = text.as_bytes();
+    let needle = lit.as_bytes();
+    let check_left = is_ident_byte(needle[0]);
+    let check_right = is_ident_byte(needle[needle.len() - 1]);
+    let mut offset = 0usize;
+    while offset + needle.len() <= haystack.len() {
+        let Some(rel) = text[offset..].find(lit) else {
+            return false;
+        };
+        let start = offset + rel;
+        let end = start + needle.len();
+        let prev_ok = !check_left || start == 0 || !is_ident_byte(haystack[start - 1]);
+        let next_ok = !check_right || end == haystack.len() || !is_ident_byte(haystack[end]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = start + text[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 fn contains_identifier(text: &str, sym: &str) -> bool {
     if sym.is_empty() {
         return false;
@@ -177,7 +202,7 @@ fn check_slot(
 ) -> Result<(), ProvenanceError> {
     match slot {
         Slot::BoundLiteral(Literal::Str(s)) => {
-            if !haystack.contains(s.as_str()) {
+            if !contains_bounded_literal(haystack, s.as_str()) {
                 return Err(ProvenanceError::new(
                     "FABRICATED_LITERAL",
                     format!("fabricated string literal '{s}' absent from prompt and schema"),

@@ -516,10 +516,18 @@ def v2_extra_train_domains() -> tuple[DomainSpec, ...]:
             schema_id="hvac_chillers",
             table_name="chiller_units",
             key_col="chiller_id",
-            col_a=ColumnSpec("supply_c", "REAL", low=4.0, high=18.0, precision=2),
-            col_b=ColumnSpec("return_c", "REAL", low=12.0, high=32.0, precision=2),
-            col_c=ColumnSpec("flow_gpm", "REAL", low=20.0, high=450.0, precision=2),
-            col_d=ColumnSpec("kw_draw", "REAL", low=15.0, high=240.0, precision=2),
+            col_a=ColumnSpec(
+                "supply_c", "REAL", low=4.0, high=18.0, precision=2, unit="degC"
+            ),
+            col_b=ColumnSpec(
+                "return_c", "REAL", low=12.0, high=32.0, precision=2, unit="degC"
+            ),
+            col_c=ColumnSpec(
+                "flow_gpm", "REAL", low=20.0, high=450.0, precision=2, unit="gpm"
+            ),
+            col_d=ColumnSpec(
+                "kw_draw", "REAL", low=15.0, high=240.0, precision=2, unit="kW"
+            ),
             key_prefix="CHL",
             entity_noun="chiller",
             train_missing=("glycol_pct", "wetbulb_c", "fouling_factor"),
@@ -555,9 +563,15 @@ def v2_extra_train_domains() -> tuple[DomainSpec, ...]:
             schema_id="battery_packs",
             table_name="cell_modules",
             key_col="module_id",
-            col_a=ColumnSpec("pack_v", "REAL", low=32.0, high=54.0, precision=2),
-            col_b=ColumnSpec("max_v", "REAL", low=48.0, high=64.0, precision=2),
-            col_c=ColumnSpec("soc_pct", "REAL", low=10.0, high=98.0, precision=2),
+            col_a=ColumnSpec(
+                "pack_v", "REAL", low=32.0, high=54.0, precision=2, unit="V"
+            ),
+            col_b=ColumnSpec(
+                "max_v", "REAL", low=48.0, high=64.0, precision=2, unit="V"
+            ),
+            col_c=ColumnSpec(
+                "soc_pct", "REAL", low=10.0, high=98.0, precision=2, unit="pct"
+            ),
             col_d=ColumnSpec("cycle_cnt", "INTEGER", low=25, high=2400),
             key_prefix="BAT",
             entity_noun="module",
@@ -606,8 +620,12 @@ def v2_extra_train_domains() -> tuple[DomainSpec, ...]:
             schema_id="cnc_spindles",
             table_name="spindle_heads",
             key_col="spindle_id",
-            col_a=ColumnSpec("torque_nm", "REAL", low=5.0, high=95.0, precision=2),
-            col_b=ColumnSpec("limit_nm", "REAL", low=60.0, high=160.0, precision=2),
+            col_a=ColumnSpec(
+                "torque_nm", "REAL", low=5.0, high=95.0, precision=2, unit="Nm"
+            ),
+            col_b=ColumnSpec(
+                "limit_nm", "REAL", low=60.0, high=160.0, precision=2, unit="Nm"
+            ),
             col_c=ColumnSpec("rpm_val", "INTEGER", low=1500, high=24000),
             col_d=ColumnSpec("runout_um", "REAL", low=1.0, high=25.0, precision=2),
             key_prefix="SPN",
@@ -651,9 +669,15 @@ def v2_extra_train_domains() -> tuple[DomainSpec, ...]:
             schema_id="water_pumps",
             table_name="pump_stations",
             key_col="pump_id",
-            col_a=ColumnSpec("head_bar", "REAL", low=1.5, high=12.0, precision=2),
-            col_b=ColumnSpec("rated_bar", "REAL", low=8.0, high=22.0, precision=2),
-            col_c=ColumnSpec("flow_lps", "REAL", low=5.0, high=180.0, precision=2),
+            col_a=ColumnSpec(
+                "head_bar", "REAL", low=1.5, high=12.0, precision=2, unit="bar"
+            ),
+            col_b=ColumnSpec(
+                "rated_bar", "REAL", low=8.0, high=22.0, precision=2, unit="bar"
+            ),
+            col_c=ColumnSpec(
+                "flow_lps", "REAL", low=5.0, high=180.0, precision=2, unit="lps"
+            ),
             col_d=ColumnSpec("motor_amp", "REAL", low=4.0, high=95.0, precision=2),
             key_prefix="PMP",
             entity_noun="pump",
@@ -690,8 +714,12 @@ def v2_extra_train_domains() -> tuple[DomainSpec, ...]:
             schema_id="rf_transceivers",
             table_name="rf_channels",
             key_col="chan_id",
-            col_a=ColumnSpec("tx_mw", "REAL", low=10.0, high=250.0, precision=2),
-            col_b=ColumnSpec("cap_mw", "REAL", low=150.0, high=500.0, precision=2),
+            col_a=ColumnSpec(
+                "tx_mw", "REAL", low=10.0, high=250.0, precision=2, unit="mW"
+            ),
+            col_b=ColumnSpec(
+                "cap_mw", "REAL", low=150.0, high=500.0, precision=2, unit="mW"
+            ),
             col_c=ColumnSpec("snr_db", "REAL", low=8.0, high=42.0, precision=2),
             col_d=ColumnSpec("bw_mhz", "REAL", low=5.0, high=160.0, precision=2),
             key_prefix="RFC",
@@ -732,10 +760,16 @@ def v2_extra_train_domains() -> tuple[DomainSpec, ...]:
             schema_id="solar_arrays",
             table_name="pv_strings",
             key_col="string_id",
-            col_a=ColumnSpec("dc_kw", "REAL", low=4.0, high=85.0, precision=2),
-            col_b=ColumnSpec("cap_kw", "REAL", low=50.0, high=140.0, precision=2),
+            col_a=ColumnSpec(
+                "dc_kw", "REAL", low=4.0, high=85.0, precision=2, unit="kW"
+            ),
+            col_b=ColumnSpec(
+                "cap_kw", "REAL", low=50.0, high=140.0, precision=2, unit="kW"
+            ),
             col_c=ColumnSpec("irrad_wm2", "REAL", low=120.0, high=1050.0, precision=2),
-            col_d=ColumnSpec("panel_c", "REAL", low=18.0, high=74.0, precision=2),
+            col_d=ColumnSpec(
+                "panel_c", "REAL", low=18.0, high=74.0, precision=2, unit="degC"
+            ),
             key_prefix="PVS",
             entity_noun="string",
             train_missing=("soiling_loss_pct", "tilt_coeff", "shading_factor"),
@@ -792,14 +826,24 @@ def v2_unseen_domains(split: str) -> tuple[DomainSpec, ...]:
                 table_name="turbine_blades",
                 key_col="blade_id",
                 col_a=ColumnSpec(
-                    "tip_temp_k", "REAL", low=620.0, high=1180.0, precision=2
+                    "tip_temp_k",
+                    "REAL",
+                    low=620.0,
+                    high=1180.0,
+                    precision=2,
+                    unit="degK",
                 ),
                 col_b=ColumnSpec(
-                    "max_temp_k", "REAL", low=980.0, high=1450.0, precision=2
+                    "max_temp_k",
+                    "REAL",
+                    low=980.0,
+                    high=1450.0,
+                    precision=2,
+                    unit="degK",
                 ),
                 col_c=ColumnSpec("rpm_load", "INTEGER", low=3000, high=14500),
                 col_d=ColumnSpec(
-                    "blade_mass_g", "REAL", low=180.0, high=920.0, precision=2
+                    "blade_mass_g", "REAL", low=180.0, high=920.0, precision=2, unit="g"
                 ),
                 key_prefix="BLD",
                 entity_noun="blade",
@@ -819,12 +863,19 @@ def v2_unseen_domains(split: str) -> tuple[DomainSpec, ...]:
                 schema_id="maritime_freight",
                 table_name="freight_vessels",
                 key_col="vessel_id",
-                col_a=ColumnSpec("draft_m", "REAL", low=4.5, high=14.2, precision=2),
+                col_a=ColumnSpec(
+                    "draft_m", "REAL", low=4.5, high=14.2, precision=2, unit="m"
+                ),
                 col_b=ColumnSpec(
-                    "max_draft_m", "REAL", low=11.0, high=19.5, precision=2
+                    "max_draft_m", "REAL", low=11.0, high=19.5, precision=2, unit="m"
                 ),
                 col_c=ColumnSpec(
-                    "cargo_tons", "REAL", low=1200.0, high=65000.0, precision=1
+                    "cargo_tons",
+                    "REAL",
+                    low=1200.0,
+                    high=65000.0,
+                    precision=1,
+                    unit="t",
                 ),
                 col_d=ColumnSpec("fuel_tpd", "REAL", low=12.0, high=95.0, precision=2),
                 key_prefix="VSL",
@@ -849,15 +900,22 @@ def v2_unseen_domains(split: str) -> tuple[DomainSpec, ...]:
                 table_name="cryo_tanks",
                 key_col="tank_id",
                 col_a=ColumnSpec(
-                    "boiloff_lph", "REAL", low=1.5, high=24.0, precision=2
+                    "boiloff_lph", "REAL", low=1.5, high=24.0, precision=2, unit="lph"
                 ),
                 col_b=ColumnSpec(
-                    "max_boiloff_lph", "REAL", low=18.0, high=48.0, precision=2
+                    "max_boiloff_lph",
+                    "REAL",
+                    low=18.0,
+                    high=48.0,
+                    precision=2,
+                    unit="lph",
                 ),
                 col_c=ColumnSpec(
-                    "pressure_bar", "REAL", low=1.2, high=16.5, precision=2
+                    "pressure_bar", "REAL", low=1.2, high=16.5, precision=2, unit="bar"
                 ),
-                col_d=ColumnSpec("fill_pct", "REAL", low=15.0, high=95.0, precision=2),
+                col_d=ColumnSpec(
+                    "fill_pct", "REAL", low=15.0, high=95.0, precision=2, unit="pct"
+                ),
                 key_prefix="CRYO",
                 entity_noun="tank",
                 train_missing=("vacuum_leak_pa",),
@@ -886,13 +944,18 @@ def v2_unseen_domains(split: str) -> tuple[DomainSpec, ...]:
                 table_name="rail_bogies",
                 key_col="bogie_id",
                 col_a=ColumnSpec(
-                    "axle_load_kn", "REAL", low=80.0, high=220.0, precision=2
+                    "axle_load_kn", "REAL", low=80.0, high=220.0, precision=2, unit="kN"
                 ),
                 col_b=ColumnSpec(
-                    "rated_load_kn", "REAL", low=180.0, high=320.0, precision=2
+                    "rated_load_kn",
+                    "REAL",
+                    low=180.0,
+                    high=320.0,
+                    precision=2,
+                    unit="kN",
                 ),
                 col_c=ColumnSpec(
-                    "wheel_wear_mm", "REAL", low=1.0, high=18.0, precision=2
+                    "wheel_wear_mm", "REAL", low=1.0, high=18.0, precision=2, unit="mm"
                 ),
                 col_d=ColumnSpec(
                     "speed_kmh", "REAL", low=40.0, high=260.0, precision=1
@@ -922,15 +985,17 @@ def v2_unseen_domains(split: str) -> tuple[DomainSpec, ...]:
                 table_name="cleanroom_bays",
                 key_col="bay_id",
                 col_a=ColumnSpec(
-                    "particle_ppm", "REAL", low=2.0, high=45.0, precision=2
+                    "particle_ppm", "REAL", low=2.0, high=45.0, precision=2, unit="ppm"
                 ),
                 col_b=ColumnSpec(
-                    "limit_ppm", "REAL", low=30.0, high=100.0, precision=2
+                    "limit_ppm", "REAL", low=30.0, high=100.0, precision=2, unit="ppm"
                 ),
                 col_c=ColumnSpec(
                     "airflow_cfm", "REAL", low=400.0, high=4500.0, precision=1
                 ),
-                col_d=ColumnSpec("dp_pa", "REAL", low=8.0, high=55.0, precision=2),
+                col_d=ColumnSpec(
+                    "dp_pa", "REAL", low=8.0, high=55.0, precision=2, unit="Pa"
+                ),
                 key_prefix="CLN",
                 entity_noun="bay",
                 train_missing=("hepa_load_pa",),
@@ -952,11 +1017,15 @@ def v2_unseen_domains(split: str) -> tuple[DomainSpec, ...]:
                 schema_id="hydro_control",
                 table_name="hydro_sluices",
                 key_col="gate_id",
-                col_a=ColumnSpec("head_m", "REAL", low=6.0, high=48.0, precision=2),
-                col_b=ColumnSpec("crest_m", "REAL", low=35.0, high=85.0, precision=2),
+                col_a=ColumnSpec(
+                    "head_m", "REAL", low=6.0, high=48.0, precision=2, unit="m"
+                ),
+                col_b=ColumnSpec(
+                    "crest_m", "REAL", low=35.0, high=85.0, precision=2, unit="m"
+                ),
                 col_c=ColumnSpec("flow_cms", "REAL", low=15.0, high=420.0, precision=2),
                 col_d=ColumnSpec(
-                    "torque_knm", "REAL", low=25.0, high=310.0, precision=2
+                    "torque_knm", "REAL", low=25.0, high=310.0, precision=2, unit="kNm"
                 ),
                 key_prefix="HSL",
                 entity_noun="sluice",

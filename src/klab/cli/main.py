@@ -1257,6 +1257,10 @@ def _eval(args: argparse.Namespace) -> None:
             raise ValueError("--waymark-veto-only requires --waymark-rerank")
         if args.waymark_veto_only and args.rerank_k < 2:
             raise ValueError("--waymark-veto-only requires --rerank-k >= 2")
+    if args.waymark_controls and args.waymark_gate is None:
+        raise ValueError("--waymark-controls requires --waymark-gate")
+    if args.waymark_controls_train is not None and not args.waymark_controls:
+        raise ValueError("--waymark-controls-train requires --waymark-controls")
     if args.decision_calibration is not None and args.decisions is None:
         raise ValueError("--decision-calibration requires --decisions")
     if args.gradient_against is not None and args.panel is None:
@@ -1422,7 +1426,10 @@ def _eval(args: argparse.Namespace) -> None:
         print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
         return
     if args.waymark_gate is not None:
-        from klab.probes.concordance import evaluate_waymark_gate
+        from klab.probes.concordance import (
+            evaluate_waymark_controls,
+            evaluate_waymark_gate,
+        )
 
         loaded = load_run(
             args.run_id,
@@ -1435,6 +1442,28 @@ def _eval(args: argparse.Namespace) -> None:
             hash_run_data=False,
         )
         result = evaluate_waymark_gate(loaded, args.waymark_gate)
+        if args.waymark_controls:
+            train_path = args.waymark_controls_train
+            if train_path is None:
+                sibling = args.waymark_gate.with_name("waymark_gate.train.jsonl")
+                cfg_train = getattr(getattr(loaded, "config", None), "dataset", None)
+                cfg_train_path = (
+                    Path(cfg_train.train_path)
+                    if cfg_train is not None and cfg_train.train_path
+                    else None
+                )
+                if sibling.is_file():
+                    train_path = sibling
+                elif cfg_train_path is not None and cfg_train_path.is_file():
+                    train_path = cfg_train_path
+                else:
+                    raise ValueError(
+                        "--waymark-controls could not locate waymark_gate.train.jsonl; "
+                        "pass --waymark-controls-train explicitly"
+                    )
+            result["controls"] = evaluate_waymark_controls(
+                train_path, args.waymark_gate
+            )
         path = write_inference_result(loaded.run, "waymark_gate", result)
         print(json.dumps({**result, "output": str(path)}, indent=2, allow_nan=False))
         return
@@ -3808,6 +3837,17 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         "--waymark-gate",
         type=Path,
         help="Score a Waymark-Seed discriminative gate checkpoint on gate JSONL triples",
+    )
+    evaluation.add_argument(
+        "--waymark-controls",
+        action="store_true",
+        help="Include deterministic prompt-blind (IR-only) and candidate-blind (prompt-only) controls alongside --waymark-gate",
+    )
+    evaluation.add_argument(
+        "--waymark-controls-train",
+        type=Path,
+        default=None,
+        help="Training gate JSONL used to fit --waymark-controls (defaults to sibling waymark_gate.train.jsonl)",
     )
     evaluation.add_argument(
         "--concordance-split",

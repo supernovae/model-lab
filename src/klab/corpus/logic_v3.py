@@ -75,59 +75,105 @@ V3_CAPABILITY_SLICES: tuple[str, ...] = (
 )
 
 
-# --- Physical Unit Pairs per Schema Domain ----------------------------------
-# (src_unit_of_metric_a, tuple_of_compatible_dst_units)
+# --- Per-Column Physical Unit Conversion Tables -----------------------------
+# Every conversion is bound strictly to ``ColumnSpec.unit`` on the table schema
+# so prompts and IR never request dimensionally invalid conversions.
 
-_DOMAIN_UNITS: dict[str, tuple[str, tuple[str, ...]]] = {
-    # v1/v2 train domains (10)
-    "thermal_telemetry": ("degC", ("degK", "degF")),
-    "power_budgets": ("W", ("kW", "hp")),
-    "inventory_units": ("kg", ("lb", "g")),
-    "optical_calibration": ("ms", ("s", "us")),
-    "hvac_chillers": ("degC", ("degK", "degF")),
-    "rf_transceivers": ("mW", ("W", "kW")),
-    "solar_arrays": ("kW", ("W", "hp")),
-    "battery_packs": ("kWh", ("MJ", "Wh")),
-    "cnc_spindles": ("mm", ("cm", "in")),
-    "water_pumps": ("bar", ("kPa", "psi")),
-    # v2 validation unseen domains (3)
-    "turbine_telemetry": ("degK", ("degC", "degF")),
-    "maritime_freight": ("m", ("ft", "cm")),
-    "cryo_storage": ("lph", ("lpm", "gpm")),
-    # v2 final unseen domains (3)
-    "rail_diagnostics": ("kN", ("N", "lbf")),
-    "cleanroom_monitor": ("Pa", ("kPa", "psi")),
-    "hydro_control": ("m", ("ft", "cm")),
+_UNIT_COMPATIBLE_TARGETS: dict[str, tuple[str, ...]] = {
+    "degC": ("degK", "degF"),
+    "degK": ("degC", "degF"),
+    "W": ("kW", "hp"),
+    "mW": ("W", "kW"),
+    "kW": ("W", "hp"),
+    "kg": ("lb", "g"),
+    "g": ("kg", "lb"),
+    "ms": ("s", "us"),
+    "V": ("mV", "kV"),
+    "Nm": ("lbf_ft", "kNm"),
+    "kNm": ("Nm", "lbf_ft"),
+    "bar": ("kPa", "psi"),
+    "Pa": ("kPa", "psi"),
+    "m": ("ft", "cm"),
+    "mm": ("cm", "in"),
+    "lph": ("lpm", "gpm"),
+    "lpm": ("lps", "gpm"),
+    "lps": ("lpm", "gpm"),
+    "gpm": ("lpm", "lps"),
+    "kN": ("N", "lbf"),
+    "ppm": ("ppb", "pct"),
+    "pct": ("ppm", "ppb"),
+    "t": ("kg", "lb"),
 }
 
-# For PROPOSE_WRITE cross-backend conversion: (input_unit, target_col_unit)
-_WRITE_UNIT_PAIRS: dict[str, tuple[str, str]] = {
-    "thermal_telemetry": ("degF", "degC"),
-    "power_budgets": ("kW", "W"),
-    "inventory_units": ("lb", "kg"),
-    "optical_calibration": ("s", "ms"),
-    "hvac_chillers": ("degF", "degC"),
-    "rf_transceivers": ("W", "mW"),
-    "solar_arrays": ("W", "kW"),
-    "battery_packs": ("MJ", "kWh"),
-    "cnc_spindles": ("in", "mm"),
-    "water_pumps": ("psi", "bar"),
-    "turbine_telemetry": ("degC", "degK"),
-    "maritime_freight": ("ft", "m"),
-    "cryo_storage": ("lpm", "lph"),
-    "rail_diagnostics": ("lbf", "kN"),
-    "cleanroom_monitor": ("kPa", "Pa"),
-    "hydro_control": ("ft", "m"),
+_UNIT_WRITE_INPUTS: dict[str, str] = {
+    "degC": "degF",
+    "degK": "degC",
+    "W": "kW",
+    "mW": "W",
+    "kW": "W",
+    "kg": "lb",
+    "g": "kg",
+    "ms": "s",
+    "V": "mV",
+    "Nm": "lbf_ft",
+    "kNm": "Nm",
+    "bar": "psi",
+    "Pa": "kPa",
+    "m": "ft",
+    "mm": "in",
+    "lph": "lpm",
+    "lpm": "gpm",
+    "lps": "lpm",
+    "gpm": "lpm",
+    "kN": "lbf",
+    "ppm": "ppb",
+    "pct": "ppm",
+    "t": "kg",
 }
+
+
+def domain_unit_column_and_pair(
+    domain: DomainSpec, rng: random.Random
+) -> tuple[str, str, str]:
+    """Return ``(column_name, src_unit, dst_unit)`` bound to a physical column on ``domain``."""
+    col_map = {col.name: col for col in domain.table.columns}
+    preferred = (domain.metric_a, domain.aux_metric, domain.metric_b)
+    for col_name in preferred:
+        col = col_map.get(col_name)
+        if col is not None and col.unit in _UNIT_COMPATIBLE_TARGETS:
+            return col.name, col.unit, rng.choice(_UNIT_COMPATIBLE_TARGETS[col.unit])
+    for col in domain.table.columns:
+        if col.name != domain.table.key_col and col.unit in _UNIT_COMPATIBLE_TARGETS:
+            return col.name, col.unit, rng.choice(_UNIT_COMPATIBLE_TARGETS[col.unit])
+    raise ValueError(
+        f"domain {domain.schema.schema_id!r} declares no column with a convertible physical unit"
+    )
+
+
+def domain_write_unit_column_and_pair(domain: DomainSpec) -> tuple[str, str, str]:
+    """Return ``(target_column_name, input_unit, target_col_unit)`` bound to a physical column."""
+    col_map = {col.name: col for col in domain.table.columns}
+    preferred = (domain.metric_b, domain.aux_metric, domain.metric_a)
+    for col_name in preferred:
+        col = col_map.get(col_name)
+        if col is not None and col.unit in _UNIT_WRITE_INPUTS:
+            return col.name, _UNIT_WRITE_INPUTS[col.unit], col.unit
+    for col in domain.table.columns:
+        if col.name != domain.table.key_col and col.unit in _UNIT_WRITE_INPUTS:
+            return col.name, _UNIT_WRITE_INPUTS[col.unit], col.unit
+    raise ValueError(
+        f"domain {domain.schema.schema_id!r} declares no writable column with a physical unit"
+    )
 
 
 def domain_unit_pair(domain: DomainSpec, rng: random.Random) -> tuple[str, str]:
-    src, dsts = _DOMAIN_UNITS.get(domain.schema.schema_id, ("degC", ("degK", "degF")))
-    return src, rng.choice(dsts)
+    _, src, dst = domain_unit_column_and_pair(domain, rng)
+    return src, dst
 
 
 def domain_write_unit_pair(domain: DomainSpec) -> tuple[str, str]:
-    return _WRITE_UNIT_PAIRS.get(domain.schema.schema_id, ("degF", "degC"))
+    _, src, dst = domain_write_unit_column_and_pair(domain)
+    return src, dst
 
 
 # --- Split-Disjoint Repo Virtual Codebases & Search Patterns ----------------
@@ -621,7 +667,7 @@ def build_v3_regime(
 
     if regime == "fabric_units_sqlite":
         (key,) = sample_split_keys(domain, split, rng, k=1)
-        src_u, dst_u = domain_unit_pair(domain, rng)
+        unit_col, src_u, dst_u = domain_unit_column_and_pair(domain, rng)
         followup_roll = rng.randrange(8) if split == "train" else -1
         if split == "train" and followup_roll == 6:
             # Interactive multi-turn follow-up: residual-drop -> execute units conversion.
@@ -637,20 +683,28 @@ def build_v3_regime(
                 tbl=tbl.name,
                 noun=domain.entity_noun,
                 key=key,
-                col=col_a,
+                col=unit_col,
                 src=src_u,
                 dst=dst_u,
             )
             prog = IrProgram(
                 ops=(
                     Lookup(
-                        RegRef("r0"), tbl.name, tbl.key_col, BoundLiteral(key), (col_a,)
+                        RegRef("r0"),
+                        tbl.name,
+                        tbl.key_col,
+                        BoundLiteral(key),
+                        (unit_col,),
                     ),
                     Call(
                         RegRef("r1"),
                         "units",
                         "CONVERT",
-                        (RegRef("r0", col_a), BoundLiteral(src_u), BoundLiteral(dst_u)),
+                        (
+                            RegRef("r0", unit_col),
+                            BoundLiteral(src_u),
+                            BoundLiteral(dst_u),
+                        ),
                     ),
                     Emit((RegRef("r1"),)),
                 )
@@ -688,20 +742,28 @@ def build_v3_regime(
                 tbl=tbl.name,
                 noun=domain.entity_noun,
                 key=key,
-                col=col_a,
+                col=unit_col,
                 src=src_u,
                 dst=dst_u,
             )
             prog = IrProgram(
                 ops=(
                     Lookup(
-                        RegRef("r0"), tbl.name, tbl.key_col, BoundLiteral(key), (col_a,)
+                        RegRef("r0"),
+                        tbl.name,
+                        tbl.key_col,
+                        BoundLiteral(key),
+                        (unit_col,),
                     ),
                     Call(
                         RegRef("r1"),
                         "units",
                         "CONVERT",
-                        (RegRef("r0", col_a), BoundLiteral(src_u), BoundLiteral(dst_u)),
+                        (
+                            RegRef("r0", unit_col),
+                            BoundLiteral(src_u),
+                            BoundLiteral(dst_u),
+                        ),
                     ),
                     Emit((RegRef("r1"),)),
                 )
@@ -713,7 +775,7 @@ def build_v3_regime(
             tbl=tbl.name,
             noun=domain.entity_noun,
             key=key,
-            col=col_a,
+            col=unit_col,
             src=src_u,
             dst=dst_u,
             bound=bound,
@@ -721,13 +783,21 @@ def build_v3_regime(
         prog = IrProgram(
             ops=(
                 Lookup(
-                    RegRef("r0"), tbl.name, tbl.key_col, BoundLiteral(key), (col_a,)
+                    RegRef("r0"),
+                    tbl.name,
+                    tbl.key_col,
+                    BoundLiteral(key),
+                    (unit_col,),
                 ),
                 Call(
                     RegRef("r1"),
                     "units",
                     "CONVERT",
-                    (RegRef("r0", col_a), BoundLiteral(src_u), BoundLiteral(dst_u)),
+                    (
+                        RegRef("r0", unit_col),
+                        BoundLiteral(src_u),
+                        BoundLiteral(dst_u),
+                    ),
                 ),
                 Calc(RegRef("r2"), "SUB", RegRef("r1"), BoundLiteral(bound)),
                 Emit((RegRef("r2"),)),
@@ -947,14 +1017,14 @@ def build_v3_regime(
             )
             return prompt, prog, "propose_write_calc", (key,)
         if sub_kind == 1:
-            src_u, dst_u = domain_write_unit_pair(domain)
+            write_col, src_u, dst_u = domain_write_unit_column_and_pair(domain)
             raw_val = rng.choice((40, 80, 120, 180, 240, 320))
             tpl = rng.choice(_PROPOSE_WRITE_UNITS_TPLS[split])
             prompt = tpl.format(
                 tbl=tbl.name,
                 noun=domain.entity_noun,
                 key=key,
-                col=col_b,
+                col=write_col,
                 val=raw_val,
                 src=src_u,
                 dst=dst_u,
@@ -975,7 +1045,7 @@ def build_v3_regime(
                         table=tbl.name,
                         key_col=tbl.key_col,
                         key_val=BoundLiteral(key),
-                        field=col_b,
+                        field=write_col,
                         value=RegRef("r0"),
                     ),
                 )
@@ -1158,6 +1228,145 @@ def build_v3_regime(
     )
 
 
+_WAYMARK_OOS_WRAPPERS: dict[str, tuple[tuple[str, str], ...]] = {
+    "train": (
+        ("write a short poem about whether to {prompt}", "SOCIAL_OR_OPINION"),
+        ("how do operators feel about needing to {prompt}", "SOCIAL_OR_OPINION"),
+        (
+            "email the facilities desk asking whether to {prompt}",
+            "EXTERNAL_ACTION",
+        ),
+        (
+            "schedule a team meeting to discuss whether to {prompt}",
+            "EXTERNAL_ACTION",
+        ),
+        (
+            "explain the historical background behind trying to {prompt}",
+            "UNSUPPORTED_DOMAIN",
+        ),
+    ),
+    "validation": (
+        ("share personal opinions on trying to {prompt}", "SOCIAL_OR_OPINION"),
+        (
+            "dispatch a supervisor message asking to {prompt}",
+            "EXTERNAL_ACTION",
+        ),
+        (
+            "summarize regulatory patent history around trying to {prompt}",
+            "UNSUPPORTED_DOMAIN",
+        ),
+    ),
+    "final": (
+        (
+            "rate the visual appeal of a report that would {prompt}",
+            "SOCIAL_OR_OPINION",
+        ),
+        (
+            "file an external vendor ticket requesting to {prompt}",
+            "EXTERNAL_ACTION",
+        ),
+        (
+            "outline legislative policy debates about trying to {prompt}",
+            "UNSUPPORTED_DOMAIN",
+        ),
+    ),
+}
+
+
+def _verbatim_prompt_clause(prompt: str, fallback: str) -> str:
+    """Pick a clean multi-word verbatim substring from ``prompt`` for false HALT_RESIDUAL."""
+    tokens = [tok for tok in prompt.split() if tok]
+    if len(tokens) >= 3:
+        candidate = " ".join(tokens[-3:]).strip(".,;:?!")
+        if candidate and candidate in prompt:
+            return candidate
+    if tokens:
+        candidate = tokens[-1].strip(".,;:?!")
+        if candidate and candidate in prompt:
+            return candidate
+    return fallback
+
+
+def _mutate_v3_provenance_same_shape(
+    sk: CompiledSkeleton,
+    domain: DomainSpec,
+    rng: random.Random,
+    *,
+    split: str,
+) -> IrProgram:
+    """Mutate a literal/key/write-target while preserving the exact v3 op structure."""
+    from klab.corpus.logic_compiler import (
+        _pick_unmentioned_const,
+        extract_prompt_entity_keys,
+        sample_split_keys,
+    )
+
+    tbl = domain.table
+    ops = list(sk.program.ops)
+    mentioned_keys = set(extract_prompt_entity_keys(domain, sk.prompt))
+    (bad_key,) = sample_split_keys(domain, split, rng, k=1, exclude=mentioned_keys)
+    bad_const = _pick_unmentioned_const(sk.prompt, sk.schema_header, rng)
+
+    # Prefer immutable PK mutation on PROPOSE_WRITE (~50%) or fabricated key/literal
+    # on LOOKUP/CALL/CALC so the IR shape matches positive v3 programs identically.
+    if isinstance(ops[-1], ProposeWrite) and rng.random() < 0.50:
+        pw = ops[-1]
+        ops[-1] = ProposeWrite(
+            table=pw.table,
+            key_col=pw.key_col,
+            key_val=pw.key_val,
+            field=pw.key_col,
+            value=pw.value,
+        )
+        return IrProgram(ops=tuple(ops))
+
+    for i, op in enumerate(ops):
+        if isinstance(op, Lookup):
+            ops[i] = Lookup(
+                dst=op.dst,
+                table=op.table,
+                key_col=op.key_col,
+                key_val=BoundLiteral(bad_key),
+                fields=op.fields,
+            )
+            return IrProgram(ops=tuple(ops))
+    for i, op in enumerate(ops):
+        if isinstance(op, ProposeWrite):
+            ops[i] = ProposeWrite(
+                table=op.table,
+                key_col=op.key_col,
+                key_val=BoundLiteral(bad_key),
+                field=op.field,
+                value=op.value,
+            )
+            return IrProgram(ops=tuple(ops))
+    for i, op in enumerate(ops):
+        if isinstance(op, Call) and op.args:
+            new_args = list(op.args)
+            for j, arg in enumerate(new_args):
+                if isinstance(arg, BoundLiteral):
+                    new_args[j] = (
+                        BoundLiteral(f"unseen_{bad_key}")
+                        if isinstance(arg.value, str)
+                        else BoundLiteral(bad_const)
+                    )
+                    ops[i] = Call(op.dst, op.backend, op.op, tuple(new_args))
+                    return IrProgram(ops=tuple(ops))
+    # Fallback: fabricated key on a matched-structure LOOKUP + EMIT
+    return IrProgram(
+        ops=(
+            Lookup(
+                RegRef("r0"),
+                tbl.name,
+                tbl.key_col,
+                BoundLiteral(bad_key),
+                (domain.metric_a,),
+            ),
+            Emit((RegRef("r0", domain.metric_a),)),
+        )
+    )
+
+
 def waymark_negative_for_v3_regime(
     sk: CompiledSkeleton,
     domain: DomainSpec,
@@ -1166,40 +1375,218 @@ def waymark_negative_for_v3_regime(
     split: str,
     waymark_gate_bits: Literal[3, 4],
 ) -> tuple[IrProgram, bool, bool, bool, bool]:
-    """Generate a targeted 3-bit or 4-bit Waymark negative for a v3 multi-backend skeleton."""
-    from klab.corpus.logic_compiler import _pick_unmentioned_const, sample_split_keys
-    from klab.corpus.logic_v2 import waymark_negative_for_v2_regime
+    """Generate a matched-structure 3-bit or 4-bit candidate-side Waymark negative for v3.
+
+    Every negative uses ONLY valid positive v3 op shapes (never synthetic-only
+    ``candidate_ops=[CALL]`` or fake ``duckdb`` backends) so a prompt-blind IR
+    structure lookup cannot cheat on ``sufficiency_ok`` or ``scope_ok``.
+    """
+    from klab.corpus.logic_compiler import (
+        OOS_CANONICAL_CODES,
+        _mutate_program_op_entailment,
+        extract_prompt_entity_keys,
+        sample_split_keys,
+    )
 
     tbl = domain.table
     ops = sk.program.ops
     terminal = ops[-1]
 
-    # Delegate halt/OOS skeletons cleanly to v2/v1 logic.
-    if isinstance(terminal, (HaltClarify, HaltResidual, OutOfScope)):
-        if isinstance(terminal, HaltResidual):
-            return waymark_negative_for_v2_regime(
-                sk, domain, rng, split=split, waymark_gate_bits=waymark_gate_bits
-            )
-        if isinstance(terminal, HaltClarify):
-            (gkey,) = sample_split_keys(domain, split, rng, k=1)
-            gconst = _pick_unmentioned_const(sk.prompt, sk.schema_header, rng)
+    if isinstance(terminal, HaltClarify):
+        mentioned_keys = extract_prompt_entity_keys(domain, sk.prompt)
+        roll = rng.random()
+        if mentioned_keys and roll < 0.45:
+            # Grounded premature execution with exact positive v3 executable shape (prov=1, suff=0).
             bad = IrProgram(
                 ops=(
-                    ProposeWrite(
-                        table=tbl.name,
-                        key_col=tbl.key_col,
-                        key_val=BoundLiteral(gkey),
-                        field=domain.metric_b,
-                        value=BoundLiteral(gconst),
+                    Lookup(
+                        RegRef("r0"),
+                        tbl.name,
+                        tbl.key_col,
+                        BoundLiteral(mentioned_keys[0]),
+                        (domain.metric_a,),
                     ),
+                    Lookup(
+                        RegRef("r1"),
+                        tbl.name,
+                        tbl.key_col,
+                        BoundLiteral(mentioned_keys[0]),
+                        (domain.metric_a,),
+                    ),
+                    Call(
+                        RegRef("r2"),
+                        "sympy",
+                        "EXACT_RATIO",
+                        (RegRef("r0", domain.metric_a), RegRef("r1", domain.metric_a)),
+                    ),
+                    Emit((RegRef("r2"),)),
                 )
             )
-            return bad, False, False, True, False
-        # OutOfScope -> fabricated backend call
+            return bad, True, False, True, False
+        if roll < 0.72:
+            # Matched-structure OutOfScope refusal on an underspecified prompt (prov=1, scope=0).
+            return (
+                IrProgram(
+                    ops=(OutOfScope(unknown_concept=rng.choice(OOS_CANONICAL_CODES)),)
+                ),
+                True,
+                True,
+                False,
+                False,
+            )
+        if roll < 0.88:
+            # Matched-structure HaltResidual using verbatim prompt clause (prov=1, suff=0, scope=0).
+            clause = _verbatim_prompt_clause(sk.prompt, tbl.name)
+            return (
+                IrProgram(ops=(HaltResidual(span=clause),)),
+                True,
+                False,
+                False,
+                False,
+            )
+        # Realistic fabricated-key execution using positive sympy_exact_ratio shape (prov=0, suff=0).
+        (gkey,) = sample_split_keys(
+            domain, split, rng, k=1, exclude=set(mentioned_keys)
+        )
         bad = IrProgram(
             ops=(
-                Call(RegRef("r0"), "duckdb", "QUERY", (BoundLiteral("all"),)),
-                Emit((RegRef("r0"),)),
+                Lookup(
+                    RegRef("r0"),
+                    tbl.name,
+                    tbl.key_col,
+                    BoundLiteral(gkey),
+                    (domain.metric_a,),
+                ),
+                Lookup(
+                    RegRef("r1"),
+                    tbl.name,
+                    tbl.key_col,
+                    BoundLiteral(gkey),
+                    (domain.metric_a,),
+                ),
+                Call(
+                    RegRef("r2"),
+                    "sympy",
+                    "EXACT_RATIO",
+                    (RegRef("r0", domain.metric_a), RegRef("r1", domain.metric_a)),
+                ),
+                Emit((RegRef("r2"),)),
+            )
+        )
+        return bad, False, False, True, False
+
+    if isinstance(terminal, HaltResidual):
+        mentioned_keys = extract_prompt_entity_keys(domain, sk.prompt)
+        roll = rng.random()
+        if mentioned_keys and roll < 0.45:
+            # Grounded silent-constraint-drop execution with exact positive v3 shape (prov=1, suff=0).
+            bad = IrProgram(
+                ops=(
+                    Lookup(
+                        RegRef("r0"),
+                        tbl.name,
+                        tbl.key_col,
+                        BoundLiteral(mentioned_keys[0]),
+                        (domain.metric_a,),
+                    ),
+                    Lookup(
+                        RegRef("r1"),
+                        tbl.name,
+                        tbl.key_col,
+                        BoundLiteral(mentioned_keys[0]),
+                        (domain.metric_a,),
+                    ),
+                    Call(
+                        RegRef("r2"),
+                        "sympy",
+                        "EXACT_RATIO",
+                        (RegRef("r0", domain.metric_a), RegRef("r1", domain.metric_a)),
+                    ),
+                    Emit((RegRef("r2"),)),
+                )
+            )
+            return bad, True, False, True, False
+        if roll < 0.68:
+            # Matched-structure HaltClarify using exact positive candidate_ops (prov=1, suff=0).
+            return (
+                IrProgram(
+                    ops=(
+                        HaltClarify(
+                            missing=(tbl.key_col,), candidate_ops=("LOOKUP", "CALC")
+                        ),
+                    )
+                ),
+                True,
+                False,
+                True,
+                False,
+            )
+        if roll < 0.86:
+            return (
+                IrProgram(
+                    ops=(OutOfScope(unknown_concept=rng.choice(OOS_CANONICAL_CODES)),)
+                ),
+                True,
+                True,
+                False,
+                False,
+            )
+        return (
+            IrProgram(ops=(HaltResidual(span="unmapped constraint summary"),)),
+            False,
+            True,
+            True,
+            False,
+        )
+
+    if isinstance(terminal, OutOfScope):
+        roll = rng.random()
+        if waymark_gate_bits == 4 and roll < 0.30:
+            bad = _mutate_program_op_entailment(sk, domain, rng)
+            return bad, True, True, True, False
+        if roll < 0.58:
+            # Matched-structure HaltClarify (exact positive candidate_ops) on OOS prompt -> scope=0.
+            return (
+                IrProgram(
+                    ops=(
+                        HaltClarify(
+                            missing=(tbl.key_col,), candidate_ops=("LOOKUP", "CALC")
+                        ),
+                    )
+                ),
+                True,
+                True,
+                False,
+                False,
+            )
+        if roll < 0.80:
+            clause = _verbatim_prompt_clause(sk.prompt, tbl.name)
+            return IrProgram(ops=(HaltResidual(span=clause),)), True, True, False, False
+        # Realistic fabricated-key execution using declared sympy backend (NOT fake duckdb).
+        (gkey,) = sample_split_keys(domain, split, rng, k=1)
+        bad = IrProgram(
+            ops=(
+                Lookup(
+                    RegRef("r0"),
+                    tbl.name,
+                    tbl.key_col,
+                    BoundLiteral(gkey),
+                    (domain.metric_a,),
+                ),
+                Lookup(
+                    RegRef("r1"),
+                    tbl.name,
+                    tbl.key_col,
+                    BoundLiteral(gkey),
+                    (domain.metric_a,),
+                ),
+                Call(
+                    RegRef("r2"),
+                    "sympy",
+                    "EXACT_RATIO",
+                    (RegRef("r0", domain.metric_a), RegRef("r1", domain.metric_a)),
+                ),
+                Emit((RegRef("r2"),)),
             )
         )
         return bad, False, True, False, False
@@ -1213,7 +1600,6 @@ def waymark_negative_for_v3_regime(
             c_op = ops[ci]
             assert isinstance(c_op, Call)
             if c_op.backend == "units" and len(c_op.args) == 3:
-                # Swap src_unit and dst_unit (both verbatim in prompt -> prov=1, op=0!)
                 swapped = Call(
                     c_op.dst,
                     c_op.backend,
@@ -1239,7 +1625,6 @@ def waymark_negative_for_v3_regime(
                 new_ops[ci] = swapped
                 return IrProgram(ops=tuple(new_ops)), True, True, True, False
         if isinstance(terminal, ProposeWrite):
-            # Wrong target column (grounded schema col metric_a instead of metric_b)
             alt_col = (
                 domain.metric_a
                 if terminal.field == domain.metric_b
@@ -1257,35 +1642,105 @@ def waymark_negative_for_v3_regime(
             return IrProgram(ops=tuple(new_ops)), True, True, True, False
 
     choice = rng.randrange(4)
-    if choice == 0 and isinstance(terminal, ProposeWrite):
-        # IMMUTABLE_KEY_COLUMN: attempting to overwrite primary key -> prov=0!
-        new_ops = list(ops[:-1]) + [
-            ProposeWrite(
-                table=terminal.table,
-                key_col=terminal.key_col,
-                key_val=terminal.key_val,
-                field=terminal.key_col,
-                value=terminal.value,
-            )
-        ]
-        return IrProgram(ops=tuple(new_ops)), False, True, True, False
+    if choice == 0:
+        # Matched-structure provenance corruption (same op sequence as positive!).
+        bad = _mutate_v3_provenance_same_shape(sk, domain, rng, split=split)
+        return bad, False, True, True, False
     if choice == 1:
-        # Unknown backend / undeclared op -> prov=0!
-        bad_backend = rng.choice(("duckdb", "shell", "http", "github"))
+        # False OUT_OF_SCOPE across ALL 3 canonical codes -> scope=0
         bad = IrProgram(
-            ops=(
-                Call(RegRef("r0"), bad_backend, "EXEC", (BoundLiteral(tbl.name),)),
-                Emit((RegRef("r0"),)),
+            ops=(OutOfScope(unknown_concept=rng.choice(OOS_CANONICAL_CODES)),)
+        )
+        return bad, True, True, False, False
+    if choice == 2:
+        # False HALT_RESIDUAL using verbatim prompt clause -> scope=0
+        clause = _verbatim_prompt_clause(sk.prompt, tbl.name)
+        return IrProgram(ops=(HaltResidual(span=clause),)), True, True, False, False
+    # False HALT_CLARIFY using EXACT positive candidate_ops -> suff=0
+    bad = IrProgram(
+        ops=(HaltClarify(missing=(tbl.key_col,), candidate_ops=("LOOKUP", "CALC")),)
+    )
+    return bad, True, False, True, False
+
+
+def waymark_minimal_pairs_for_v3_skeleton(
+    sk: CompiledSkeleton,
+    domain: DomainSpec,
+    rng: random.Random,
+    *,
+    split: str,
+) -> list[tuple[str, IrProgram, bool, bool, bool, bool]]:
+    """Build prompt-side matched-structure minimal pairs for an executable v3 skeleton.
+
+    Pairs the EXACT same candidate IR (``sk.program``, byte-for-byte identical)
+    with a modified prompt carrying either:
+    - an unmapped residual constraint (``provenance_ok=True, sufficiency_ok=False``),
+      paired with the matching positive ``HaltResidual(span=...)``, OR
+    - an out-of-scope wrapper (``provenance_ok=True, scope_ok=False``),
+      paired with the matching positive ``OutOfScope(code)``.
+
+    Because the exact same candidate IR receives both positive and negative
+    ``sufficiency_ok`` / ``scope_ok`` labels AND the modified prompt receives both
+    positive and negative labels, neither a prompt-blind nor a candidate-blind
+    shortcut can separate the classes.
+    """
+    from klab.corpus.logic_v2 import (
+        RESIDUAL_MODIFIER_FAMILIES,
+        sample_train_residual_span,
+    )
+
+    terminal = sk.program.ops[-1]
+    if isinstance(terminal, (HaltClarify, HaltResidual, OutOfScope)):
+        return []
+
+    pairs: list[tuple[str, IrProgram, bool, bool, bool, bool]] = []
+    # Alternate 50/50 between a residual-sufficiency minimal pair and an OOS-scope
+    # minimal pair so every executable IR signature and every halt/OOS signature
+    # stays close to 50/50 balanced across positive and negative labels.
+    if rng.random() < 0.50:
+        # 1. Sufficiency minimal pair: exact same executable IR on a residual-augmented prompt.
+        if split == "train":
+            for _ in range(12):
+                fam, span = sample_train_residual_span(rng)
+                if fam not in {"unit_conversion", "proc_unit"}:
+                    break
+            else:
+                span = "excluding readings above 3 sigma"
+        else:
+            split_spans = [
+                sp
+                for spans in RESIDUAL_MODIFIER_FAMILIES[split].values()
+                for sp in spans
+            ]
+            span = rng.choice(split_spans)
+        residual_prompt = f"{sk.prompt}, {span}"
+        pairs.append((residual_prompt, sk.program, True, False, True, False))
+        pairs.append(
+            (
+                residual_prompt,
+                IrProgram(ops=(HaltResidual(span=span),)),
+                True,
+                True,
+                True,
+                True,
             )
         )
-        return bad, False, True, True, False
-    if choice == 2:
-        # False OUT_OF_SCOPE refusal on executable multi-backend query -> scope=0
-        bad = IrProgram(ops=(OutOfScope(unknown_concept="UNSUPPORTED_DOMAIN"),))
-        return bad, True, True, False, False
-    # False HALT_CLARIFY -> suff=0
-    bad = IrProgram(ops=(HaltClarify(missing=(tbl.key_col,), candidate_ops=("CALL",)),))
-    return bad, True, False, True, False
+    else:
+        # 2. Scope minimal pair: exact same executable IR on an OOS-wrapped prompt.
+        wrapper_tpl, oos_code = rng.choice(_WAYMARK_OOS_WRAPPERS[split])
+        oos_prompt = wrapper_tpl.format(prompt=sk.prompt)
+        pairs.append((oos_prompt, sk.program, True, True, False, False))
+        pairs.append(
+            (
+                oos_prompt,
+                IrProgram(ops=(OutOfScope(unknown_concept=oos_code),)),
+                True,
+                True,
+                True,
+                True,
+            )
+        )
+    return pairs
 
 
 __all__ = [
@@ -1296,5 +1751,10 @@ __all__ = [
     "build_repo_backend",
     "build_state_backend",
     "build_v3_regime",
+    "domain_unit_column_and_pair",
+    "domain_unit_pair",
+    "domain_write_unit_column_and_pair",
+    "domain_write_unit_pair",
+    "waymark_minimal_pairs_for_v3_skeleton",
     "waymark_negative_for_v3_regime",
 ]

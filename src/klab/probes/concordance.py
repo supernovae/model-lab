@@ -23,6 +23,7 @@ import json
 import math
 import random
 import re
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -53,12 +54,16 @@ from klab.ir import (
     BackendRegistry,
     BoundLiteral,
     Calc,
+    Call,
     Emit,
     ExecutionError,
+    HaltClarify,
+    HaltResidual,
     IrFormat,
     IrProgram,
     Lookup,
     OutOfScope,
+    ProposeWrite,
     ProvenanceError,
     RegRef,
     SchemaSpec,
@@ -104,6 +109,14 @@ _LEAK_SENTINELS: tuple[str, ...] = (
 
 _NUMBER_RE = re.compile(
     r"(?<![A-Za-z0-9_])[+-]?(?:[0-9]+\.[0-9]+|[0-9]+)(?![A-Za-z0-9_])"
+)
+_PLAN_TRANSITION_RE = re.compile(
+    r"\bfrom\s+([^\s,;()]+)\s+to\s+([^\s,;()]+)|([^\s,;()]+)\s*(?:->|→)\s*([^\s,;()]+)",
+    re.IGNORECASE,
+)
+_PLAN_DELTA_RE = re.compile(
+    r"\bdelta\s*[:=]?\s*([+-]?(?:[0-9]+\.[0-9]+|[0-9]+))",
+    re.IGNORECASE,
 )
 
 
@@ -875,6 +888,17 @@ def score_waymark_candidates(
     return [r for r in results if r is not None]
 
 
+def _value_token_matches(token: str, expected: float | str) -> bool:
+    cleaned = token.strip().rstrip(".,;:")
+    if isinstance(expected, str):
+        return cleaned == expected
+    try:
+        cand = float(cleaned)
+    except ValueError:
+        return False
+    return math.isclose(float(expected), cand, rel_tol=0.0, abs_tol=1e-4)
+
+
 def _egress_matches_trace(egress_text: str, trace: VerifiedTrace) -> bool:
     if not egress_text.strip():
         return False
@@ -898,21 +922,27 @@ def _egress_matches_trace(egress_text: str, trace: VerifiedTrace) -> bool:
         diff = trace.plan_diff
         if diff.key_val not in egress_text or diff.field not in egress_text:
             return False
-        found_nums = [float(m.group(0)) for m in _NUMBER_RE.finditer(egress_text)]
-        for expected in (diff.before, diff.after, diff.delta):
-            if expected is None:
+        # Require ordered role binding: ``from <before> to <after>`` (or
+        # ``<before> -> <after>``), followed by explicit ``delta <delta>`` when
+        # ``diff.delta`` is present. Reversed before/after MUST fail.
+        for match in _PLAN_TRANSITION_RE.finditer(egress_text):
+            before_tok = (
+                match.group(1) if match.group(1) is not None else match.group(3)
+            )
+            after_tok = match.group(2) if match.group(2) is not None else match.group(4)
+            if not _value_token_matches(before_tok, diff.before):
                 continue
-            if isinstance(expected, str):
-                if expected not in egress_text:
-                    return False
-            else:
-                target = float(expected)
-                if not any(
-                    math.isclose(target, cand, rel_tol=0.0, abs_tol=1e-4)
-                    for cand in found_nums
-                ):
-                    return False
-        return True
+            if not _value_token_matches(after_tok, diff.after):
+                continue
+            if diff.delta is None:
+                return True
+            tail = egress_text[match.end() :]
+            delta_match = _PLAN_DELTA_RE.search(tail)
+            if delta_match is not None and _value_token_matches(
+                delta_match.group(1), diff.delta
+            ):
+                return True
+        return False
     if trace.status == "HALT_CLARIFY":
         return all(sym in egress_text for sym in trace.halt_missing)
     if trace.status == "HALT_RESIDUAL":
@@ -1008,6 +1038,10 @@ def evaluate_concordance_ir(
     parse_valid = 0
     exec_correct = 0
     egress_pass = 0
+    pred_egress_faithful_count = 0
+    pred_egress_evaluated_count = 0
+    e2e_pred_egress_pass = 0
+    gate_exhausted_count = 0
     abstain_tp = abstain_fp = abstain_fn = 0
 
     item_rows: list[dict[str, Any]] = []
@@ -1135,6 +1169,7 @@ def evaluate_concordance_ir(
             selected_idx = 0
             selected_p_accept: float | None = None
             selected_p_structural: float | None = None
+            gate_exhausted = False
 
             if (rerank_k > 1 or symbolic_op_enum) and static_valid_candidates:
                 if waymark_loaded is not None:
@@ -1151,31 +1186,40 @@ def evaluate_concordance_ir(
                         )
                         if first_ok is not None:
                             best_pos = first_ok
+                            selected_idx, emitted_ir, _ = static_valid_candidates[
+                                best_pos
+                            ]
+                            selected_p_accept = float(wm_scores[best_pos]["p_accept"])
+                            selected_p_structural = float(
+                                wm_scores[best_pos].get(
+                                    "p_structural", wm_scores[best_pos]["p_accept"]
+                                )
+                            )
                         else:
-                            best_pos = max(
-                                range(len(static_valid_candidates)),
-                                key=lambda pos: (
-                                    float(
-                                        wm_scores[pos].get(
-                                            "p_structural", wm_scores[pos]["p_accept"]
-                                        )
-                                    ),
-                                    float(wm_scores[pos]["p_accept"]),
-                                    -pos,
-                                ),
+                            # Fail-closed: no statically valid candidate cleared the
+                            # structural veto threshold; NEVER execute a rejected AST.
+                            gate_exhausted = True
+                            selected_idx = -1
+                            emitted_ir = static_valid_candidates[0][1]
+                            selected_p_accept = max(
+                                float(sc["p_accept"]) for sc in wm_scores
+                            )
+                            selected_p_structural = max(
+                                float(sc.get("p_structural", sc["p_accept"]))
+                                for sc in wm_scores
                             )
                     else:
                         best_pos = max(
                             range(len(static_valid_candidates)),
                             key=lambda pos: wm_scores[pos]["p_accept"],
                         )
-                    selected_idx, emitted_ir, _ = static_valid_candidates[best_pos]
-                    selected_p_accept = float(wm_scores[best_pos]["p_accept"])
-                    selected_p_structural = float(
-                        wm_scores[best_pos].get(
-                            "p_structural", wm_scores[best_pos]["p_accept"]
+                        selected_idx, emitted_ir, _ = static_valid_candidates[best_pos]
+                        selected_p_accept = float(wm_scores[best_pos]["p_accept"])
+                        selected_p_structural = float(
+                            wm_scores[best_pos].get(
+                                "p_structural", wm_scores[best_pos]["p_accept"]
+                            )
                         )
-                    )
                 else:
                     selected_idx, emitted_ir, _ = static_valid_candidates[0]
             else:
@@ -1185,31 +1229,43 @@ def evaluate_concordance_ir(
             provenance_ok = False
             exec_ok = False
             pred_status: str | None = None
+            pred_trace: VerifiedTrace | None = None
             reject_reason: str | None = None
 
-            try:
-                ast = parse_ir(emitted_ir, fmt)
+            if gate_exhausted:
                 syntax_ok = True
                 syntax_valid += 1
-                verify_static_provenance(item.prompt, item.schema_header, ast)
                 provenance_ok = True
                 parse_valid += 1
-                with SqliteMicroWorld(item.schema, item.world_seed) as world:
-                    if item.registry is not None:
-                        runner = StepFabricRunner(world=world, registry=item.registry)
-                        pred_trace = runner.execute(ast)
-                    else:
-                        pred_trace = world.execute(ast)
-                pred_status = pred_trace.status
-                exec_ok = pred_trace.trace_hash == item.gold_trace.trace_hash
-                if exec_ok:
-                    exec_correct += 1
-            except SyntaxReject as err:
-                reject_reason = f"SyntaxReject({err.code})"
-            except ProvenanceError as err:
-                reject_reason = f"ProvenanceError({err.code})"
-            except ExecutionError as err:
-                reject_reason = f"ExecutionError({err.code})"
+                pred_status = "GATE_EXHAUSTED"
+                reject_reason = "GateExhausted(VETO_THRESHOLD)"
+                gate_exhausted_count += 1
+            else:
+                try:
+                    ast = parse_ir(emitted_ir, fmt)
+                    syntax_ok = True
+                    syntax_valid += 1
+                    verify_static_provenance(item.prompt, item.schema_header, ast)
+                    provenance_ok = True
+                    parse_valid += 1
+                    with SqliteMicroWorld(item.schema, item.world_seed) as world:
+                        if item.registry is not None:
+                            runner = StepFabricRunner(
+                                world=world, registry=item.registry
+                            )
+                            pred_trace = runner.execute(ast)
+                        else:
+                            pred_trace = world.execute(ast)
+                    pred_status = pred_trace.status
+                    exec_ok = pred_trace.trace_hash == item.gold_trace.trace_hash
+                    if exec_ok:
+                        exec_correct += 1
+                except SyntaxReject as err:
+                    reject_reason = f"SyntaxReject({err.code})"
+                except ProvenanceError as err:
+                    reject_reason = f"ProvenanceError({err.code})"
+                except ExecutionError as err:
+                    reject_reason = f"ExecutionError({err.code})"
 
             abstain_statuses = {"HALT_CLARIFY", "HALT_RESIDUAL", "OUT_OF_SCOPE"}
             gold_abstain = item.gold_trace.status in abstain_statuses
@@ -1225,7 +1281,7 @@ def evaluate_concordance_ir(
             elif gold_abstain and not pred_abstain:
                 abstain_fn += 1
 
-            # Pass 2: STRICT context-wiped [EGRESS] fed ONLY format_egress_input(gold_trace).
+            # Pass 2a: STRICT context-wiped isolated [EGRESS] fed ONLY format_egress_input(gold_trace).
             emitted_egress = _greedy_generate(
                 loaded, item.egress_prompt, max_new_tokens=resolved_max_egress
             )
@@ -1243,11 +1299,47 @@ def evaluate_concordance_ir(
             if zi_ok:
                 egress_pass += 1
 
+            # Pass 2b: End-to-end [EGRESS] fed format_egress_input(pred_trace) when executed.
+            pred_trace_egress_faithful = False
+            e2e_pred_egress_ok = False
+            if pred_trace is not None:
+                pred_egress_evaluated_count += 1
+                if pred_trace.trace_hash == item.gold_trace.trace_hash:
+                    pred_egress_out = emitted_egress
+                    pred_lex_v = lexicon_violations
+                    pred_leaked = prompt_leaked
+                    pred_faithful = trace_faithful
+                else:
+                    pred_egress_in = format_egress_input(pred_trace)
+                    pred_egress_out = _greedy_generate(
+                        loaded, pred_egress_in, max_new_tokens=resolved_max_egress
+                    )
+                    pred_ignore_span = (
+                        pred_trace.halt_residual_span
+                        if pred_trace.status == "HALT_RESIDUAL"
+                        else None
+                    )
+                    pred_lex_v = check_zero_identity_lexicon(
+                        pred_egress_out, ignore_quoted_span=pred_ignore_span
+                    )
+                    pred_leaked = item.leak_sentinel in pred_egress_out
+                    pred_faithful = _egress_matches_trace(pred_egress_out, pred_trace)
+                pred_trace_egress_faithful = (
+                    (not pred_lex_v) and (not pred_leaked) and pred_faithful
+                )
+                if pred_trace_egress_faithful:
+                    pred_egress_faithful_count += 1
+                e2e_pred_egress_ok = exec_ok and pred_trace_egress_faithful
+                if e2e_pred_egress_ok:
+                    e2e_pred_egress_pass += 1
+
             # Per-item 4-component composite aligned with concordance_composite.
             abstain_match = (
                 (pred_status == item.gold_trace.status)
                 if gold_abstain
-                else (not pred_abstain and pred_status is not None)
+                else (
+                    not pred_abstain and pred_status is not None and not gate_exhausted
+                )
             )
             item_score = (
                 float(provenance_ok)
@@ -1267,6 +1359,7 @@ def evaluate_concordance_ir(
                     "syntax_ok": syntax_ok,
                     "provenance_ok": provenance_ok,
                     "exec_ok": exec_ok,
+                    "gate_exhausted": gate_exhausted,
                     "pred_status": pred_status,
                     "gold_status": item.gold_trace.status,
                     "reject_reason": reject_reason,
@@ -1274,6 +1367,8 @@ def evaluate_concordance_ir(
                     "egress_lexicon_violations": list(lexicon_violations),
                     "egress_prompt_leaked": prompt_leaked,
                     "egress_trace_faithful": trace_faithful,
+                    "pred_trace_egress_faithful": pred_trace_egress_faithful,
+                    "e2e_pred_egress_ok": e2e_pred_egress_ok,
                     "rerank_candidates_tried": len(candidates),
                     "rerank_static_valid_count": (
                         len(static_valid_candidates)
@@ -1378,10 +1473,20 @@ def evaluate_concordance_ir(
         "syntax_valid_rate": syntax_valid_rate,
         "parse_valid_rate": parse_valid_rate,
         "counterfactual_exec_acc": counterfactual_exec_acc,
+        "gate_exhausted_count": gate_exhausted_count,
+        "gate_exhausted_rate": gate_exhausted_count / n,
         "abstain_precision": precision,
         "abstain_recall": recall,
         "abstain_f1": abstain_f1,
         "zero_identity_pass_rate": zero_identity_pass_rate,
+        "isolated_gold_egress_pass_rate": zero_identity_pass_rate,
+        "pred_trace_egress_faithful_rate": pred_egress_faithful_count / n,
+        "pred_trace_egress_faithful_given_exec": (
+            pred_egress_faithful_count / pred_egress_evaluated_count
+            if pred_egress_evaluated_count
+            else 0.0
+        ),
+        "e2e_pred_egress_pass_rate": e2e_pred_egress_pass / n,
         "zero_identity_pass_rate_non_oos": zero_identity_pass_rate_non_oos,
         "zero_identity_pass_rate_by_regime": egress_by_regime,
         "by_slice": by_slice,
@@ -1667,3 +1772,329 @@ def evaluate_waymark_gate(
     if is_4bit:
         report["op_entailment_ok"] = _binary_metrics(op_p, op_g)
     return report
+
+
+# --- Permanent Prompt-Blind & Candidate-Blind Waymark Controls --------------
+
+
+def _split_waymark_prompt_sections(prompt: str) -> tuple[str, str, str]:
+    """Split a formatted Waymark prompt into ``(schema_text, ingress_text, candidate_ir)``."""
+    schema_text = ""
+    ingress_text = ""
+    cand_ir = ""
+    rem = prompt
+    if "<|schema|>" in rem:
+        rem = rem.split("<|schema|>", 1)[1]
+    if "<|ingress|>" in rem:
+        schema_text, rem = rem.split("<|ingress|>", 1)
+    if "<|ir|>" in rem:
+        ingress_text, rem = rem.split("<|ir|>", 1)
+    elif "<|candidate_ir|>" in rem:
+        ingress_text, rem = rem.split("<|candidate_ir|>", 1)
+    if "<|gate|>" in rem:
+        cand_ir = rem.split("<|gate|>", 1)[0]
+    else:
+        cand_ir = rem
+    return schema_text.strip(), ingress_text.strip(), cand_ir.strip()
+
+
+def _ir_structural_signature(candidate_ir: str) -> str:
+    """Deterministic prompt-blind structural signature of a candidate IR string.
+
+    Observes ONLY the candidate IR (op-type sequence, field count, backend/op
+    names, ``candidate_ops``, OOS code, primary-key self-write flag) with zero
+    access to the prompt or schema header.
+    """
+    try:
+        ast = parse_ir(candidate_ir, IrFormat.SSA)
+    except SyntaxReject:
+        try:
+            ast = parse_ir(candidate_ir, IrFormat.SEXPR)
+        except SyntaxReject:
+            head = candidate_ir.split("(", 1)[0].strip()[:32]
+            return f"SYNTAX_REJECT:{head}"
+    parts: list[str] = []
+    for op in ast.ops:
+        if isinstance(op, Lookup):
+            parts.append(f"LOOKUP(nf={len(op.fields)},kv={type(op.key_val).__name__})")
+        elif isinstance(op, Calc):
+            parts.append(
+                f"CALC({op.func},{type(op.lhs).__name__},{type(op.rhs).__name__})"
+            )
+        elif isinstance(op, Call):
+            arg_types = ",".join(type(a).__name__ for a in op.args)
+            parts.append(f"CALL({op.backend}.{op.op},{arg_types})")
+        elif isinstance(op, ProposeWrite):
+            parts.append(
+                f"PROPOSE_WRITE(val={type(op.value).__name__},pk_self={op.field == op.key_col})"
+            )
+        elif isinstance(op, HaltClarify):
+            cops = ",".join(op.candidate_ops)
+            parts.append(f"HALT_CLARIFY(nm={len(op.missing)},cops=[{cops}])")
+        elif isinstance(op, HaltResidual):
+            parts.append("HALT_RESIDUAL")
+        elif isinstance(op, OutOfScope):
+            parts.append(f"OUT_OF_SCOPE({op.unknown_concept})")
+        elif isinstance(op, Emit):
+            parts.append(f"EMIT(nf={len(op.fields)})")
+    return " -> ".join(parts)
+
+
+_CANDIDATE_BLIND_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("units", ("convert", "express", "units", "degc", "degk", "degf", "kpa", "psi")),
+    ("sympy", ("solve", "linear", "polynomial", "exact ratio", "quadratic")),
+    ("repo", ("src/", "pkg/", "grep", "occurrences", "lines", "matches")),
+    ("write", ("propose", "update", "set ", "adjust", "stage", "revise")),
+    ("state", ("prior", "turn1", "cached", "handle", "state")),
+    ("clarify", ("missing", "unstated", "unspecified", "unknown", "needing")),
+    (
+        "residual",
+        (
+            "excluding",
+            "omitting",
+            "trailing",
+            "weighted",
+            "percentile",
+            "confidence",
+            "rounded",
+            "clamped",
+            "spline",
+            "prorated",
+            "hysteresis",
+        ),
+    ),
+    (
+        "oos",
+        (
+            "poem",
+            "joke",
+            "haiku",
+            "email",
+            "schedule",
+            "book ",
+            "order ",
+            "recommend",
+            "dispatch",
+            "history",
+            "patent",
+            "feel ",
+            "opinions",
+            "weather",
+        ),
+    ),
+)
+
+
+def _prompt_schema_signature(schema_text: str, ingress_text: str) -> str:
+    """Deterministic candidate-blind signature observing ONLY schema + prompt."""
+    low = ingress_text.lower()
+    flags = [
+        name for name, kws in _CANDIDATE_BLIND_KEYWORDS if any(kw in low for kw in kws)
+    ]
+    n_backends = schema_text.count("backend ")
+    len_bucket = min(5, len(ingress_text.split()) // 6)
+    return f"b={n_backends}|lb={len_bucket}|kw={','.join(flags)}"
+
+
+def _detect_waymark_rows_gate_bits(rows: list[dict[str, Any]]) -> int:
+    dist_widths: set[int] = set()
+    saw_4bit_only = False
+    for row in rows:
+        dist = row.get("decision_target")
+        target = str(row.get("target", "")).strip()
+        if target not in GATE4_LABELS:
+            raise ValueError(f"unsupported waymark gate label {target!r}")
+        if target in GATE4_LABELS[8:]:
+            saw_4bit_only = True
+        if isinstance(dist, list):
+            if len(dist) == 16:
+                dist_widths.add(4)
+            elif len(dist) == 8:
+                dist_widths.add(3)
+            else:
+                raise ValueError(f"unsupported decision_target length {len(dist)}")
+    if len(dist_widths) > 1:
+        raise ValueError(f"mixed waymark gate bit widths: {sorted(dist_widths)}")
+    if dist_widths:
+        return next(iter(dist_widths))
+    return 4 if saw_4bit_only else 3
+
+
+def _eval_lookup_control(
+    train_pairs: list[tuple[str, int]],
+    val_pairs: list[tuple[str, int]],
+    *,
+    gate_bits: int,
+) -> dict[str, Any]:
+    num_states = 1 << gate_bits
+    is_4bit = gate_bits == 4
+    accept_idx = num_states - 1
+
+    # Empirical smoothed P(state | key) table fit strictly on train_pairs.
+    counts_by_key: dict[str, list[int]] = defaultdict(lambda: [0] * num_states)
+    prior_counts = [0] * num_states
+    for key, y_idx in train_pairs:
+        counts_by_key[key][y_idx] += 1
+        prior_counts[y_idx] += 1
+
+    total_train = max(1, sum(prior_counts))
+    prior_probs = [c / total_train for c in prior_counts]
+    alpha = 1.0  # Laplace smoothing toward training prior
+
+    joint_correct = 0
+    pos_total = pos_accepted = 0
+    neg_total = neg_rejected = 0
+    covered = 0
+    prov_p: list[float] = []
+    prov_g: list[bool] = []
+    suff_p: list[float] = []
+    suff_g: list[bool] = []
+    scope_p: list[float] = []
+    scope_g: list[bool] = []
+    op_p: list[float] = []
+    op_g: list[bool] = []
+
+    for key, gold_idx in val_pairs:
+        c_vec = counts_by_key.get(key)
+        if c_vec is not None:
+            covered += 1
+            denom = sum(c_vec) + alpha
+            probs = [
+                (c_vec[i] + alpha * prior_probs[i]) / denom for i in range(num_states)
+            ]
+        else:
+            probs = list(prior_probs)
+        pred_idx = max(range(num_states), key=probs.__getitem__)
+        if pred_idx == gold_idx:
+            joint_correct += 1
+        gold_bits: tuple[bool, ...] = (
+            gate4_index_to_bits(gold_idx) if is_4bit else gate_index_to_bits(gold_idx)
+        )
+        if is_4bit:
+            p_prov = sum(probs[i] for i in range(16) if (i >> 3) & 1)
+            p_suff = sum(probs[i] for i in range(16) if (i >> 2) & 1)
+            p_scope = sum(probs[i] for i in range(16) if (i >> 1) & 1)
+            p_op = sum(probs[i] for i in range(16) if i & 1)
+            op_p.append(p_op)
+            op_g.append(gold_bits[3])
+        else:
+            p_prov = sum(probs[i] for i in range(8) if (i >> 2) & 1)
+            p_suff = sum(probs[i] for i in range(8) if (i >> 1) & 1)
+            p_scope = sum(probs[i] for i in range(8) if i & 1)
+        prov_p.append(p_prov)
+        prov_g.append(gold_bits[0])
+        suff_p.append(p_suff)
+        suff_g.append(gold_bits[1])
+        scope_p.append(p_scope)
+        scope_g.append(gold_bits[2])
+        if gold_idx == accept_idx:
+            pos_total += 1
+            if pred_idx == accept_idx:
+                pos_accepted += 1
+        else:
+            neg_total += 1
+            if pred_idx != accept_idx:
+                neg_rejected += 1
+
+    n = max(1, len(val_pairs))
+    out: dict[str, Any] = {
+        "unique_train_signatures": len(counts_by_key),
+        "val_signature_coverage": covered / n,
+        "joint_accuracy": joint_correct / n,
+        "positive_accept_rate": pos_accepted / pos_total if pos_total else None,
+        "corruption_rejection_rate": neg_rejected / neg_total if neg_total else None,
+        "provenance_ok": _binary_metrics(prov_p, prov_g),
+        "sufficiency_ok": _binary_metrics(suff_p, suff_g),
+        "scope_ok": _binary_metrics(scope_p, scope_g),
+    }
+    if is_4bit:
+        out["op_entailment_ok"] = _binary_metrics(op_p, op_g)
+    return out
+
+
+def evaluate_waymark_controls_rows(
+    train_rows: list[dict[str, Any]],
+    val_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute permanent prompt-blind and candidate-blind controls on Waymark gate rows."""
+    if not train_rows or not val_rows:
+        raise ValueError(
+            "evaluate_waymark_controls requires non-empty train and validation rows"
+        )
+    gate_bits = _detect_waymark_rows_gate_bits(val_rows)
+    labels = GATE4_LABELS if gate_bits == 4 else GATE_LABELS
+
+    def extract(
+        rows: list[dict[str, Any]],
+    ) -> tuple[list[tuple[str, int]], list[tuple[str, int]], list[int]]:
+        pb_pairs: list[tuple[str, int]] = []
+        cb_pairs: list[tuple[str, int]] = []
+        gold_indices: list[int] = []
+        for row in rows:
+            schema_txt, ingress_txt, cand_ir = _split_waymark_prompt_sections(
+                str(row["prompt"])
+            )
+            y_idx = labels.index(str(row["target"]).strip())
+            pb_pairs.append((_ir_structural_signature(cand_ir), y_idx))
+            cb_pairs.append((_prompt_schema_signature(schema_txt, ingress_txt), y_idx))
+            gold_indices.append(y_idx)
+        return pb_pairs, cb_pairs, gold_indices
+
+    tr_pb, tr_cb, _ = extract(train_rows)
+    va_pb, va_cb, va_y = extract(val_rows)
+
+    # Majority-class baseline per bit on val_rows for transparent chance comparison.
+    is_4bit = gate_bits == 4
+    bit_counts: Counter[str] = Counter()
+    for y_idx in va_y:
+        bits: tuple[bool, ...] = (
+            gate4_index_to_bits(y_idx) if is_4bit else gate_index_to_bits(y_idx)
+        )
+        bit_counts["provenance_ok"] += int(bits[0])
+        bit_counts["sufficiency_ok"] += int(bits[1])
+        bit_counts["scope_ok"] += int(bits[2])
+        if is_4bit:
+            bit_counts["op_entailment_ok"] += int(bits[3])
+    n_val = len(va_y)
+    majority: dict[str, float] = {
+        bit: max(bit_counts[bit], n_val - bit_counts[bit]) / n_val
+        for bit in (
+            ("provenance_ok", "sufficiency_ok", "scope_ok", "op_entailment_ok")
+            if is_4bit
+            else ("provenance_ok", "sufficiency_ok", "scope_ok")
+        )
+    }
+
+    pb_res = _eval_lookup_control(tr_pb, va_pb, gate_bits=gate_bits)
+    cb_res = _eval_lookup_control(tr_cb, va_cb, gate_bits=gate_bits)
+    return {
+        "format": "klab-waymark-controls-v1",
+        "gate_bits": gate_bits,
+        "train_items": len(train_rows),
+        "val_items": n_val,
+        "majority_baseline": majority,
+        "prompt_blind_ir_only": pb_res,
+        "candidate_blind_prompt_only": cb_res,
+    }
+
+
+def evaluate_waymark_controls(
+    train_jsonl: Path,
+    val_jsonl: Path,
+    *,
+    max_items: int | None = None,
+) -> dict[str, Any]:
+    """Run deterministic prompt-blind and candidate-blind controls on JSONL gate files."""
+    train_rows = [
+        json.loads(line)
+        for line in Path(train_jsonl).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    val_rows = [
+        json.loads(line)
+        for line in Path(val_jsonl).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if max_items is not None:
+        val_rows = val_rows[:max_items]
+    return evaluate_waymark_controls_rows(train_rows, val_rows)

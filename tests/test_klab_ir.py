@@ -597,20 +597,34 @@ def test_call_and_propose_write_roundtrip_provenance_and_step_fabric() -> None:
             runner.apply_plan(plan_trace, approved=False)
         assert exc_unapproved.value.code == "APPROVAL_REQUIRED"
 
-        # apply_plan with approved=True mutates SQLite and returns updated row.
+        # apply_plan with approved=True mutates SQLite and returns an immutable CommittedReceipt.
         updated = runner.apply_plan(plan_trace, approved=True)
+        from klab.ir import CommittedReceipt
+
+        assert isinstance(updated, CommittedReceipt)
         assert updated["limit_c"] == plan_trace.plan_diff.after
+        assert updated.committed_value == plan_trace.plan_diff.after
+        assert len(updated.receipt_hash) == 64
 
         # Re-applying the same plan fails optimistic concurrency (STALE_PLAN).
         with pytest.raises(ExecutionError) as exc_stale:
             runner.apply_plan(plan_trace, approved=True)
         assert exc_stale.value.code == "STALE_PLAN"
 
-        # Multi-turn StateBackend.from_traces binds PLAN_READY / OK outputs without prompts.
-        turn2_state = StateBackend.from_traces({"approved_limit": plan_trace})
-        assert (
-            turn2_state.call("GET", ("approved_limit",)) == plan_trace.plan_diff.after
+        # Uncommitted PLAN_READY traces are rejected by default in StateBackend.from_traces.
+        with pytest.raises(ExecutionError) as exc_uncommitted:
+            StateBackend.from_traces({"approved_limit": plan_trace})
+        assert exc_uncommitted.value.code == "UNCOMMITTED_PLAN_STATE"
+
+        # Pre-commit draft revision explicitly opts in with allow_draft_plan=True.
+        draft_state = StateBackend.from_traces(
+            {"draft_limit": plan_trace}, allow_draft_plan=True
         )
+        assert draft_state.call("GET", ("draft_limit",)) == plan_trace.plan_diff.after
+
+        # Post-commit turns bind verified DB read-back via StateBackend.from_committed.
+        turn2_state = StateBackend.from_committed({"approved_limit": updated})
+        assert turn2_state.call("GET", ("approved_limit",)) == updated.committed_value
 
         # Non-primary-key PROPOSE_WRITE must be rejected in static provenance, execute, and apply_checked_update.
         non_pk_write = parse_ir(
@@ -660,3 +674,104 @@ def test_call_and_propose_write_roundtrip_provenance_and_step_fabric() -> None:
             IrFormat.SSA,
         )
         verify_static_provenance("node N04", backend_tbl_hdr, backend_tbl_prog)
+
+
+def test_bounded_string_provenance_and_typed_column_dimensions() -> None:
+    from klab.ir import (
+        BackendRegistry,
+        StepFabricRunner,
+        UnitsBackend,
+        make_quantity,
+    )
+
+    # 1. Bounded string literal provenance rejects partial unit/word fragments.
+    schema = SchemaSpec(
+        schema_id="battery_packs",
+        tables=(
+            TableSpec(
+                name="cell_modules",
+                key_col="module_id",
+                columns=(
+                    ColumnSpec("module_id", "TEXT"),
+                    ColumnSpec("pack_v", "REAL", low=32.0, high=54.0, unit="V"),
+                    ColumnSpec("max_v", "REAL", low=48.0, high=64.0, unit="V"),
+                ),
+                row_keys=("BAT0001",),
+            ),
+        ),
+    )
+    reg = BackendRegistry((UnitsBackend(),))
+    with SqliteMicroWorld(schema, seed=11) as world:
+        runner = StepFabricRunner(world=world, registry=reg)
+        header = runner.schema_header()
+
+        bad_deg = parse_ir(
+            'r0 = LOOKUP(table=cell_modules, key_col=module_id, key_val="BAT0001", fields=[ pack_v ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ r0.pack_v, " deg", " degK" ])\n'
+            "EMIT(r1)",
+            IrFormat.SSA,
+        )
+        with pytest.raises(ProvenanceError) as exc_deg:
+            verify_static_provenance(
+                "convert module BAT0001 pack_v from degC to degK", header, bad_deg
+            )
+        assert exc_deg.value.code == "FABRICATED_LITERAL"
+
+        bad_in = parse_ir(
+            'r0 = LOOKUP(table=cell_modules, key_col=module_id, key_val="BAT0001", fields=[ pack_v ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ r0.pack_v, " V", " in" ])\n'
+            "EMIT(r1)",
+            IrFormat.SSA,
+        )
+        with pytest.raises(ProvenanceError) as exc_in:
+            verify_static_provenance(
+                "convert module BAT0001 pack_v from V into spindle", header, bad_in
+            )
+        assert exc_in.value.code == "FABRICATED_LITERAL"
+
+        # 2. Dimensionally incompatible conversion on a typed column fails mechanically.
+        bad_dim = parse_ir(
+            'r0 = LOOKUP(table=cell_modules, key_col=module_id, key_val="BAT0001", fields=[ pack_v ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ r0.pack_v, " kWh", " MJ" ])\n'
+            "EMIT(r1)",
+            IrFormat.SSA,
+        )
+        with pytest.raises(ExecutionError) as exc_dim:
+            runner.execute(bad_dim)
+        assert exc_dim.value.code == "COLUMN_DIMENSION_MISMATCH"
+
+        # Wrong scale within same dimension also fails mechanically (mV vs V).
+        bad_scale = parse_ir(
+            'r0 = LOOKUP(table=cell_modules, key_col=module_id, key_val="BAT0001", fields=[ pack_v ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ r0.pack_v, " mV", " kV" ])\n'
+            "EMIT(r1)",
+            IrFormat.SSA,
+        )
+        with pytest.raises(ExecutionError) as exc_scale:
+            runner.execute(bad_scale)
+        assert exc_scale.value.code == "COLUMN_UNIT_MISMATCH"
+
+        # Valid voltage conversion V -> mV succeeds and matches Quantity metadata.
+        ok_volt = parse_ir(
+            'r0 = LOOKUP(table=cell_modules, key_col=module_id, key_val="BAT0001", fields=[ pack_v ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ r0.pack_v, " V", " mV" ])\n'
+            "EMIT(r1)",
+            IrFormat.SSA,
+        )
+        verify_static_provenance(
+            "convert module BAT0001 pack_v from V to mV", header, ok_volt
+        )
+        tr = runner.execute(ok_volt)
+        assert tr.status == "OK"
+        q = make_quantity(float(tr.outputs[0][1]), "mV")
+        assert q.dimension == "voltage"
+
+        # PROPOSE_WRITE with dimensionally incompatible converted value fails mechanically.
+        bad_write_dim = parse_ir(
+            'r0 = CALL(backend=units, op=CONVERT, args=[ 50, " degF", " degC" ])\n'
+            'PROPOSE_WRITE(table=cell_modules, key_col=module_id, key_val="BAT0001", field= max_v, value=r0)',
+            IrFormat.SSA,
+        )
+        with pytest.raises(ExecutionError) as exc_wdim:
+            runner.execute(bad_write_dim)
+        assert exc_wdim.value.code == "COLUMN_DIMENSION_MISMATCH"

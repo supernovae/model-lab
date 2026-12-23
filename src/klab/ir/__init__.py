@@ -37,13 +37,18 @@ from klab.ir.ast import (
 )
 from klab.ir.backends import (
     BackendRegistry,
+    CommittedReceipt,
     FabricBackend,
+    Quantity,
     RepoBackend,
     RepoFileSpec,
     StateBackend,
     StepFabricRunner,
     SympyBackend,
     UnitsBackend,
+    is_known_unit,
+    make_quantity,
+    unit_dimension,
 )
 from klab.ir.egress import (
     check_zero_identity_lexicon,
@@ -113,6 +118,7 @@ __all__ = [
     "Call",
     "ColumnRef",
     "ColumnSpec",
+    "CommittedReceipt",
     "Emit",
     "ExecutionError",
     "FabricBackend",
@@ -126,6 +132,7 @@ __all__ = [
     "PlanDiff",
     "ProposeWrite",
     "ProvenanceError",
+    "Quantity",
     "RegRef",
     "RepoBackend",
     "RepoFileSpec",
@@ -145,7 +152,9 @@ __all__ = [
     "format_egress_input",
     "format_number",
     "format_string",
+    "is_known_unit",
     "lint_ir_bytelevel_alignment",
+    "make_quantity",
     "native_backend_available",
     "parse_ir",
     "parse_schema_capabilities",
@@ -153,5 +162,6 @@ __all__ = [
     "render_canonical_egress",
     "require_zero_identity",
     "serialize_ir",
+    "unit_dimension",
     "verify_static_provenance",
 ]

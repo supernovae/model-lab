@@ -580,3 +580,55 @@ def test_v3_step_fabric_corpus_parity_disjointness_and_waymark_4bit(
     assert len(wm_lines) >= 20
     first_wm = json.loads(wm_lines[0])
     assert len(first_wm["decision_target"]) == 16
+
+    # Permanent prompt-blind and candidate-blind controls are embedded in manifest.
+    assert "waymark_controls" in manifest
+
+
+def test_v3_matched_structure_waymark_blocks_prompt_blind_and_candidate_blind_shortcuts(
+    tmp_path: Path,
+) -> None:
+    """Rebuilt v3 matched-structure negatives MUST prevent prompt-blind (IR-only)
+    and candidate-blind (prompt-only) baselines from clearing shortcut ceilings on
+    sufficiency_ok, scope_ok, or joint_accuracy.
+    """
+    from klab.probes.concordance import evaluate_waymark_controls
+
+    out_dir = tmp_path / "logic_v3_controls"
+    manifest = compile_logic_corpus(
+        out_dir,
+        skeletons=256,
+        seed=137,
+        validation_fraction=0.25,
+        waymark_gate_bits=4,
+        corpus_version="v3",
+    )
+    controls = evaluate_waymark_controls(
+        out_dir / "waymark_gate.train.jsonl",
+        out_dir / "waymark_gate.validation.jsonl",
+    )
+    assert controls["gate_bits"] == 4
+    assert manifest["waymark_controls"]["gate_bits"] == 4
+
+    pb = controls["prompt_blind_ir_only"]
+    cb = controls["candidate_blind_prompt_only"]
+    maj = controls["majority_baseline"]
+
+    # Sanity-check that both controls actually parsed real signatures (no parser mismatch).
+    assert 5 <= pb["unique_train_signatures"] <= 80
+    assert pb["val_signature_coverage"] >= 0.85
+    assert cb["unique_train_signatures"] >= 5
+    assert cb["val_signature_coverage"] >= 0.80
+
+    # Prompt-blind lookup cannot clear near-ceiling thresholds on sufficiency_ok or scope_ok
+    # (old v3 corpus leaked at 0.970 sufficiency / 0.980 scope).
+    assert pb["sufficiency_ok"]["accuracy"] < 0.85
+    assert pb["scope_ok"]["accuracy"] < 0.85
+    assert pb["sufficiency_ok"]["accuracy"] - maj["sufficiency_ok"] < 0.08
+    assert pb["scope_ok"]["accuracy"] - maj["scope_ok"] < 0.08
+    assert pb["joint_accuracy"] < 0.65
+
+    # Candidate-blind baseline also remains near chance on joint classification.
+    assert cb["joint_accuracy"] < 0.65
+    assert cb["sufficiency_ok"]["accuracy"] < 0.85
+    assert cb["scope_ok"]["accuracy"] < 0.85

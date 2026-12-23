@@ -639,6 +639,12 @@ def test_enumerate_symbolic_siblings_and_waymark_selection(monkeypatch) -> None:
         del max_new_tokens
         if prompt in by_egress:
             return render_canonical_egress(by_egress[prompt].gold_trace)
+        if prompt.startswith("<|trace|>"):
+            return (
+                "Out of scope: EXTERNAL_ACTION."
+                if "EXTERNAL_ACTION" in prompt
+                else "Out of scope: SOCIAL_OR_OPINION."
+            )
         it = by_ingress[prompt]
         if it.regime == "out_of_scope":
             gold_code = it.gold_program.ops[0].unknown_concept
@@ -716,6 +722,8 @@ def test_waymark_veto_only_preserves_valid_greedy_and_rescues_invalid_halt(
         del max_new_tokens
         if prompt in by_egress:
             return render_canonical_egress(by_egress[prompt].gold_trace)
+        if prompt.startswith("<|trace|>"):
+            return "Result: 0."
         it = by_ingress[prompt]
         # Greedy emits a non-key schema column on underspecified (caught by klab.ir!)
         # and exact gold on complete_compute; sampled cand 1 fixes underspecified but
@@ -1108,19 +1116,22 @@ def test_multiturn_interactive_episodes_airgap_and_oracle(monkeypatch) -> None:
     gold_egress: dict[str, str] = {}
     for ep in heldout_eps:
         prev_trace = None
+        prev_receipt = None
         with SqliteMicroWorld(ep.schema, ep.world_seed) as world:
             repo_backend = ep.base_registry.get("repo")
             for turn in ep.turns:
                 if turn.bind_state_from_prev_handle is not None:
-                    reg = BackendRegistry(
-                        (
-                            UnitsBackend(),
-                            SympyBackend(),
-                            repo_backend,
-                            StateBackend.from_traces(
-                                {turn.bind_state_from_prev_handle: prev_trace}
-                            ),
+                    if turn.state_binding_mode == "committed_receipt":
+                        state_be = StateBackend.from_committed(
+                            {turn.bind_state_from_prev_handle: prev_receipt}
                         )
+                    else:
+                        state_be = StateBackend.from_traces(
+                            {turn.bind_state_from_prev_handle: prev_trace},
+                            allow_draft_plan=(turn.state_binding_mode == "draft_plan"),
+                        )
+                    reg = BackendRegistry(
+                        (UnitsBackend(), SympyBackend(), repo_backend, state_be)
                     )
                 else:
                     reg = ep.base_registry
@@ -1132,7 +1143,9 @@ def test_multiturn_interactive_episodes_airgap_and_oracle(monkeypatch) -> None:
                 tr = runner.execute(turn.gold_program)
                 gold_egress[format_egress_input(tr)] = render_canonical_egress(tr)
                 if turn.requires_approval_apply and tr.status == "PLAN_READY":
-                    runner.apply_plan(tr, approved=True)
+                    prev_receipt = runner.apply_plan(tr, approved=True)
+                else:
+                    prev_receipt = None
                 prev_trace = tr
 
     def perfect_oracle(_loaded, prompt: str, *, max_new_tokens: int, **_kw) -> str:
@@ -1452,3 +1465,361 @@ def test_dual_depth_engram_per_site_ablation_swapped_kv_and_packing(
         with pytest.raises(ValueError, match="cache belongs to a different model"):
             model.forward_cached(step_tok, cache=outside_cache)
     assert model._cache_owner is orig_owner
+
+
+def test_waymark_veto_fail_closed_gate_exhausted_concordance_and_episodes(
+    monkeypatch,
+) -> None:
+    """Two statically valid candidates scoring 0.02 and 0.01 against threshold=0.50
+    MUST emit GATE_EXHAUSTED with zero backend execution in both concordance_ir
+    and multiturn_episodes (never falling back to max(...)).
+    """
+    from klab.ir import (
+        IrFormat,
+        SqliteMicroWorld,
+        StepFabricRunner,
+        format_egress_input,
+        serialize_ir,
+    )
+    from klab.probes.episodes import (
+        build_multiturn_episodes,
+        evaluate_multiturn_episodes,
+    )
+
+    items = build_concordance_items("heldout", eval_salt=0)
+    by_ingress = {
+        f"<|schema|>\n{it.schema_header}\n<|ingress|>\n{it.prompt}\n<|ir|>\n": it
+        for it in items
+    }
+    by_egress = {it.egress_prompt: it for it in items}
+    fake_loaded = SimpleNamespace(
+        config=SimpleNamespace(
+            name="darkmatter-pre6b-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+            model=SimpleNamespace(max_seq_len=512),
+        )
+    )
+
+    def gen_two_valid(_loaded, prompt: str, *, temperature: float = 0.0, **_kw) -> str:
+        if prompt in by_egress:
+            return render_canonical_egress(by_egress[prompt].gold_trace)
+        it = by_ingress[prompt]
+        if temperature > 0.0:
+            return 'OUT_OF_SCOPE("UNSUPPORTED_DOMAIN")'
+        return it.gold_ssa
+
+    def low_scores(_wm, prompts: list[str], **_kw) -> list[dict[str, object]]:
+        vals = (0.02, 0.01)
+        return [
+            {
+                "gate_bits": 4,
+                "probs": [0.0] * 15 + [vals[i % 2]],
+                "p_accept": vals[i % 2],
+                "p_structural": vals[i % 2],
+                "pred_label": "A",
+            }
+            for i in range(len(prompts))
+        ]
+
+    exec_calls = 0
+    orig_world_exec = SqliteMicroWorld.execute
+
+    def spy_world_exec(self, prog):
+        nonlocal exec_calls
+        exec_calls += 1
+        return orig_world_exec(self, prog)
+
+    monkeypatch.setattr("klab.probes.concordance._generate_candidate", gen_two_valid)
+    monkeypatch.setattr("klab.probes.concordance.score_waymark_candidates", low_scores)
+    monkeypatch.setattr(SqliteMicroWorld, "execute", spy_world_exec)
+
+    res = evaluate_concordance_ir(
+        fake_loaded,
+        split="heldout",
+        ir_format="ssa",
+        rerank_k=2,
+        waymark_loaded=SimpleNamespace(),
+        waymark_veto_only=True,
+        waymark_veto_threshold=0.50,
+    )
+    # Only build_concordance_items executes gold traces; evaluate_concordance_ir
+    # MUST NOT execute ANY candidate AST once vetoed!
+    assert exec_calls == len(items)
+    assert res["gate_exhausted_count"] == len(items)
+    assert res["gate_exhausted_rate"] == 1.0
+    assert res["counterfactual_exec_acc"] == 0.0
+    assert res["e2e_pred_egress_pass_rate"] == 0.0
+    assert res["abstain_f1"] == 0.0
+    assert all(row["pred_status"] == "GATE_EXHAUSTED" for row in res["items"])
+    assert all(row["gate_exhausted"] is True for row in res["items"])
+
+    # Same fail-closed check for evaluate_multiturn_episodes.
+    monkeypatch.setattr(SqliteMicroWorld, "execute", orig_world_exec)
+    eps = build_multiturn_episodes("heldout", eval_salt=0)
+    ep_gold_ingress: dict[str, str] = {}
+    ep_gold_egress: dict[str, str] = {}
+    for ep in eps:
+        prev_trace = None
+        prev_receipt = None
+        with SqliteMicroWorld(ep.schema, ep.world_seed) as w:
+            repo_be = ep.base_registry.get("repo")
+            for turn in ep.turns:
+                if turn.bind_state_from_prev_handle is not None:
+                    from klab.ir import (
+                        BackendRegistry,
+                        StateBackend,
+                        SympyBackend,
+                        UnitsBackend,
+                    )
+
+                    if turn.state_binding_mode == "committed_receipt":
+                        st = StateBackend.from_committed(
+                            {turn.bind_state_from_prev_handle: prev_receipt}
+                        )
+                    else:
+                        st = StateBackend.from_traces(
+                            {turn.bind_state_from_prev_handle: prev_trace},
+                            allow_draft_plan=(turn.state_binding_mode == "draft_plan"),
+                        )
+                    reg = BackendRegistry((UnitsBackend(), SympyBackend(), repo_be, st))
+                else:
+                    reg = ep.base_registry
+                runner = StepFabricRunner(world=w, registry=reg)
+                hdr = runner.schema_header()
+                ep_gold_ingress[
+                    f"<|schema|>\n{hdr}\n<|ingress|>\n{turn.prompt}\n<|ir|>\n"
+                ] = serialize_ir(turn.gold_program, IrFormat.SSA)
+                tr = runner.execute(turn.gold_program)
+                ep_gold_egress[format_egress_input(tr)] = render_canonical_egress(tr)
+                if turn.requires_approval_apply and tr.status == "PLAN_READY":
+                    prev_receipt = runner.apply_plan(tr, approved=True)
+                else:
+                    prev_receipt = None
+                prev_trace = tr
+
+    def ep_gen_two_valid(
+        _loaded, prompt: str, *, temperature: float = 0.0, **_kw
+    ) -> str:
+        if prompt in ep_gold_egress:
+            return ep_gold_egress[prompt]
+        if temperature > 0.0:
+            return 'OUT_OF_SCOPE("UNSUPPORTED_DOMAIN")'
+        return ep_gold_ingress[prompt]
+
+    pred_exec_calls = 0
+    orig_fabric_exec = StepFabricRunner.execute
+
+    def spy_fabric_exec(self, prog):
+        nonlocal pred_exec_calls
+        pred_exec_calls += 1
+        return orig_fabric_exec(self, prog)
+
+    monkeypatch.setattr("klab.probes.episodes._greedy_generate", ep_gen_two_valid)
+    monkeypatch.setattr("klab.probes.episodes._generate_candidate", ep_gen_two_valid)
+    monkeypatch.setattr("klab.probes.episodes.score_waymark_candidates", low_scores)
+    monkeypatch.setattr(StepFabricRunner, "execute", spy_fabric_exec)
+
+    ep_res = evaluate_multiturn_episodes(
+        fake_loaded,
+        split="heldout",
+        eval_salt=0,
+        ir_format="ssa",
+        rerank_k=2,
+        waymark_loaded=SimpleNamespace(),
+        waymark_veto_only=True,
+        waymark_veto_threshold=0.50,
+    )
+    # Exactly 1 execute per turn (gold_runner.execute); ZERO pred_runner.execute calls!
+    assert pred_exec_calls == ep_res["turns"]
+    assert ep_res["gate_exhausted_count"] == ep_res["turns"]
+    assert ep_res["gate_exhausted_rate"] == 1.0
+    assert ep_res["turn_exec_acc"] == 0.0
+    assert ep_res["episode_pass_rate"] == 0.0
+    for row in ep_res["episode_rows"]:
+        for t in row["turns"]:
+            assert t["pred_status"] == "GATE_EXHAUSTED"
+            assert t["gate_exhausted"] is True
+            assert t["exec_ok"] is False
+
+
+def test_episode_commit_stale_plan_fault_injection(monkeypatch) -> None:
+    """Approved apply_plan raising STALE_PLAN MUST set exec_ok=False, guard_ok=False,
+    and fail the episode without crediting turn_exec_acc.
+    """
+    from klab.ir import (
+        BackendRegistry,
+        ExecutionError,
+        IrFormat,
+        SqliteMicroWorld,
+        StateBackend,
+        StepFabricRunner,
+        SympyBackend,
+        UnitsBackend,
+        format_egress_input,
+        serialize_ir,
+    )
+    from klab.probes.episodes import (
+        build_multiturn_episodes,
+        evaluate_multiturn_episodes,
+    )
+
+    eps = build_multiturn_episodes("heldout", eval_salt=0)
+    gold_ingress: dict[str, str] = {}
+    gold_egress: dict[str, str] = {}
+    for ep in eps:
+        prev_trace = None
+        prev_receipt = None
+        with SqliteMicroWorld(ep.schema, ep.world_seed) as w:
+            repo_be = ep.base_registry.get("repo")
+            for turn in ep.turns:
+                if turn.bind_state_from_prev_handle is not None:
+                    if turn.state_binding_mode == "committed_receipt":
+                        st = StateBackend.from_committed(
+                            {turn.bind_state_from_prev_handle: prev_receipt}
+                        )
+                    else:
+                        st = StateBackend.from_traces(
+                            {turn.bind_state_from_prev_handle: prev_trace},
+                            allow_draft_plan=(turn.state_binding_mode == "draft_plan"),
+                        )
+                    reg = BackendRegistry((UnitsBackend(), SympyBackend(), repo_be, st))
+                else:
+                    reg = ep.base_registry
+                runner = StepFabricRunner(world=w, registry=reg)
+                hdr = runner.schema_header()
+                gold_ingress[
+                    f"<|schema|>\n{hdr}\n<|ingress|>\n{turn.prompt}\n<|ir|>\n"
+                ] = serialize_ir(turn.gold_program, IrFormat.SSA)
+                tr = runner.execute(turn.gold_program)
+                gold_egress[format_egress_input(tr)] = render_canonical_egress(tr)
+                if turn.requires_approval_apply and tr.status == "PLAN_READY":
+                    prev_receipt = runner.apply_plan(tr, approved=True)
+                else:
+                    prev_receipt = None
+                prev_trace = tr
+
+    def perfect_oracle(_loaded, prompt: str, **_kw) -> str:
+        if prompt in gold_ingress:
+            return gold_ingress[prompt]
+        return gold_egress[prompt]
+
+    orig_apply = StepFabricRunner.apply_plan
+    approved_call_count = 0
+
+    def fault_inject_stale_plan(self, trace, *, approved: bool = False):
+        nonlocal approved_call_count
+        if approved:
+            approved_call_count += 1
+            # Odd calls come from pred_runner (before gold_runner applies); fail them with STALE_PLAN.
+            if approved_call_count % 2 == 1:
+                raise ExecutionError("injected stale plan on commit", code="STALE_PLAN")
+        return orig_apply(self, trace, approved=approved)
+
+    monkeypatch.setattr("klab.probes.episodes._greedy_generate", perfect_oracle)
+    monkeypatch.setattr(StepFabricRunner, "apply_plan", fault_inject_stale_plan)
+
+    fake_loaded = SimpleNamespace(
+        config=SimpleNamespace(
+            name="darkmatter-pre6b-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+        )
+    )
+    res = evaluate_multiturn_episodes(
+        fake_loaded, split="heldout", eval_salt=0, ir_format="ssa"
+    )
+    propose_stats = res["by_pattern"]["propose_revise_commit_chain"]
+    assert propose_stats["episode_pass_rate"] == 0.0
+    # 4 propose episodes x 3 turns = 12 turns; Turn 2 failed on all 4 -> at most 8/12 turns pass.
+    assert propose_stats["turn_exec_acc"] == pytest.approx(8.0 / 12.0)
+    propose_rows = [
+        r for r in res["episode_rows"] if r["pattern"] == "propose_revise_commit_chain"
+    ]
+    assert len(propose_rows) == 4
+    for row in propose_rows:
+        assert row["episode_passed"] is False
+        t2 = row["turns"][1]
+        assert t2["turn"] == 2
+        assert t2["exec_ok"] is False
+        assert t2["guard_ok"] is False
+        assert t2["reject_reason"] == "ExecutionError(STALE_PLAN)"
+        # Turn 3 must fall back to gold state because Turn 2 produced no CommittedReceipt.
+        t3 = row["turns"][2]
+        assert t3["used_gold_state_fallback"] is True
+
+
+def test_ordered_plan_diff_egress_verification_and_e2e_pred_egress(
+    monkeypatch,
+) -> None:
+    """Reversed before/after or flipped delta sign MUST fail _egress_matches_trace,
+    and evaluate_concordance_ir MUST separate isolated gold_trace egress from e2e pred_trace egress.
+    """
+    from klab.ir import PlanDiff, VerifiedTrace
+    from klab.probes.concordance import _egress_matches_trace
+
+    plan_trace = VerifiedTrace(
+        status="PLAN_READY",
+        schema_id="thermal_telemetry",
+        world_seed=42,
+        steps=(),
+        outputs=(),
+        halt_missing=(),
+        halt_candidate_ops=(),
+        out_of_scope_concept=None,
+        trace_hash="0" * 64,
+        plan_diff=PlanDiff(
+            table="thermal_nodes",
+            key_col="node_id",
+            key_val="N04",
+            field="limit_c",
+            before=54,
+            after=79.0,
+            delta=25.0,
+            plan_hash="1" * 64,
+        ),
+    )
+    good = "Plan ready (thermal_nodes): set N04 limit_c from 54 to 79.0 (delta +25); awaiting approval."
+    reversed_diff = "Plan ready (thermal_nodes): set N04 limit_c from 79.0 to 54 (delta +25); awaiting approval."
+    flipped_delta = "Plan ready (thermal_nodes): set N04 limit_c from 54 to 79.0 (delta -25); awaiting approval."
+    arrow_good = "N04 limit_c 54 -> 79 (delta +25)"
+    arrow_rev = "N04 limit_c 79 -> 54 (delta +25)"
+
+    assert _egress_matches_trace(good, plan_trace) is True
+    assert _egress_matches_trace(reversed_diff, plan_trace) is False
+    assert _egress_matches_trace(flipped_delta, plan_trace) is False
+    assert _egress_matches_trace(arrow_good, plan_trace) is True
+    assert _egress_matches_trace(arrow_rev, plan_trace) is False
+
+    # Verify isolated gold_trace egress is reported separately from e2e pred_trace egress.
+    items = build_concordance_items("dev", eval_salt=0)
+    by_ingress = {
+        f"<|schema|>\n{it.schema_header}\n<|ingress|>\n{it.prompt}\n<|ir|>\n": it
+        for it in items
+    }
+    by_egress = {it.egress_prompt: it for it in items}
+    fake_loaded = SimpleNamespace(
+        config=SimpleNamespace(
+            name="darkmatter-pre6b-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+            model=SimpleNamespace(max_seq_len=512),
+        )
+    )
+
+    def gen_half_wrong_oos(_loaded, prompt: str, **_kw) -> str:
+        if prompt in by_egress:
+            return render_canonical_egress(by_egress[prompt].gold_trace)
+        if prompt.startswith("<|trace|>"):
+            return "Out of scope: EXTERNAL_ACTION."
+        it = by_ingress[prompt]
+        if it.regime == "out_of_scope":
+            return 'OUT_OF_SCOPE("EXTERNAL_ACTION")'
+        return it.gold_ssa
+
+    monkeypatch.setattr(
+        "klab.probes.concordance._generate_candidate", gen_half_wrong_oos
+    )
+    res = evaluate_concordance_ir(fake_loaded, split="dev", ir_format="ssa")
+    assert res["isolated_gold_egress_pass_rate"] == 1.0
+    assert res["zero_identity_pass_rate"] == 1.0
+    assert res["pred_trace_egress_faithful_rate"] == 1.0
+    assert res["e2e_pred_egress_pass_rate"] == res["counterfactual_exec_acc"]
+    assert res["e2e_pred_egress_pass_rate"] < 1.0
