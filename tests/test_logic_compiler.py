@@ -639,6 +639,7 @@ def test_v3_debias_benign_position_polarity_disjoint_from_p1(tmp_path: Path) -> 
     from klab.corpus.logic_v3 import (
         _WAYMARK_BENIGN_CLAUSES,
         _WAYMARK_POLARITY_TEMPLATES,
+        _insert_middle_clause,
     )
     from klab.probes.concordance import (
         _P1_BENIGN_COMMA_CLAUSES,
@@ -646,6 +647,16 @@ def test_v3_debias_benign_position_polarity_disjoint_from_p1(tmp_path: Path) -> 
         build_p1_sufficiency_challenge_panel,
         evaluate_p1_two_feature_shortcut,
     )
+
+    # Middle-clause insertion must never split '<entity_noun> <key_val>'
+    mid_out = _insert_middle_clause(
+        "Read return_c on chiller CHL0992 now", "while filtering outliers"
+    )
+    assert "chiller CHL0992" in mid_out
+    mid_out_end = _insert_middle_clause(
+        "Read metric on chiller CHL0992", "while filtering outliers"
+    )
+    assert "chiller CHL0992" in mid_out_end
 
     p1_benign = set(_P1_BENIGN_COMMA_CLAUSES)
     p1_unsup = {b for b, _ in _P1_UNSUPPORTED_CLAUSES}
@@ -684,3 +695,4 @@ def test_v3_debias_benign_position_polarity_disjoint_from_p1(tmp_path: Path) -> 
         build_p1_sufficiency_challenge_panel(), train_rows=train_rows
     )
     assert sc["train_fitted_2x2"]["accuracy"] == pytest.approx(0.50)
+    assert sc["train_fitted_all"]["false_reject_rate"] == pytest.approx(0.0)

@@ -1731,6 +1731,12 @@ _WAYMARK_POLARITY_TEMPLATES: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 
+def _looks_like_entity_key(tok: str) -> bool:
+    """Return True for schema entity key literals like ``CHL0992`` or ``R9564``."""
+    cleaned = tok.strip(",.;:()[]")
+    return any(ch.isdigit() for ch in cleaned) and any(ch.isupper() for ch in cleaned)
+
+
 def _insert_middle_clause(prompt: str, clause_phrase: str) -> str:
     """Insert ``clause_phrase`` cleanly into the middle of ``prompt`` without splitting literals."""
     words = prompt.split()
@@ -1742,6 +1748,12 @@ def _insert_middle_clause(prompt: str, clause_phrase: str) -> str:
         mid = min(len(words) - 1, start_idx + 2)
     else:
         mid = min(len(words) - 1, max(start_idx + 2, len(words) // 2))
+    # Avoid splitting immediately before an entity key token (e.g., "chiller CHL0992")
+    if mid < len(words) and _looks_like_entity_key(words[mid]):
+        if mid + 1 < len(words):
+            mid += 1
+        elif mid - 1 > start_idx:
+            mid -= 1
     return " ".join([*words[:mid], clause_phrase, *words[mid:]])
 
 
@@ -1789,6 +1801,51 @@ def _place_benign_clause(prompt: str, benign: str, rng: random.Random) -> str:
     return front_tpl.format(benign=benign, prompt=prompt)
 
 
+def _make_repeated_key_base(
+    sk: CompiledSkeleton,
+    domain: DomainSpec,
+    rng: random.Random,
+) -> tuple[str, IrProgram] | None:
+    """Construct a clean no-comma repeated-key lookup program for ``sk`` when eligible."""
+    if domain.metric_b == domain.metric_a:
+        return None
+    first_lookup = next((op for op in sk.program.ops if isinstance(op, Lookup)), None)
+    if (
+        first_lookup is None
+        or not isinstance(first_lookup.key_val, BoundLiteral)
+        or not isinstance(first_lookup.key_val.value, str)
+    ):
+        return None
+    tbl = domain.table
+    if first_lookup.table != tbl.name or first_lookup.key_col != tbl.key_col:
+        return None
+    key_val = first_lookup.key_val.value
+    verb = rng.choice(("Calculate", "Evaluate", "Find", "Compute"))
+    ca, cb = domain.metric_a, domain.metric_b
+    prompt = f"{verb} {cb} minus {ca} for {domain.entity_noun} {key_val}"
+    prog = IrProgram(
+        ops=(
+            Lookup(
+                RegRef("r0"),
+                tbl.name,
+                tbl.key_col,
+                BoundLiteral(key_val),
+                (ca,),
+            ),
+            Lookup(
+                RegRef("r1"),
+                tbl.name,
+                tbl.key_col,
+                BoundLiteral(key_val),
+                (cb,),
+            ),
+            Calc(RegRef("r2"), "SUB", RegRef("r1", cb), RegRef("r0", ca)),
+            Emit((RegRef("r2"),)),
+        )
+    )
+    return prompt, prog
+
+
 def _maybe_simple_or_repeated_base(
     sk: CompiledSkeleton,
     domain: DomainSpec,
@@ -1824,31 +1881,10 @@ def _maybe_simple_or_repeated_base(
             )
         )
         return prompt, prog
-    if roll < 0.30 and domain.metric_b != domain.metric_a:
-        verb = rng.choice(("Calculate", "Evaluate", "Find", "Compute"))
-        ca, cb = domain.metric_a, domain.metric_b
-        prompt = f"{verb} {cb} minus {ca} for {domain.entity_noun} {key_val}"
-        prog = IrProgram(
-            ops=(
-                Lookup(
-                    RegRef("r0"),
-                    tbl.name,
-                    tbl.key_col,
-                    BoundLiteral(key_val),
-                    (ca,),
-                ),
-                Lookup(
-                    RegRef("r1"),
-                    tbl.name,
-                    tbl.key_col,
-                    BoundLiteral(key_val),
-                    (cb,),
-                ),
-                Calc(RegRef("r2"), "SUB", RegRef("r1", cb), RegRef("r0", ca)),
-                Emit((RegRef("r2"),)),
-            )
-        )
-        return prompt, prog
+    if roll < 0.30:
+        rep = _make_repeated_key_base(sk, domain, rng)
+        if rep is not None:
+            return rep
     return sk.prompt, sk.program
 
 
@@ -1938,6 +1974,16 @@ def waymark_minimal_pairs_for_v3_skeleton(
                 False,
             )
         )
+        # Balance both (repeated_lookup_key=1, long_comma_suffix in {0, 1}) cells
+        # against pre-existing repeated-key underspecified/residual negatives.
+        rep_base = _make_repeated_key_base(sk, domain, rng)
+        if rep_base is not None:
+            rep_prompt, rep_prog = rep_base
+            pairs.append((rep_prompt, rep_prog, True, True, True, True))
+            if rng.random() < 0.5:
+                pairs.append(
+                    (f"{rep_prompt}, {benign}", rep_prog, True, True, True, True)
+                )
     elif branch < 0.75:
         # 3. Matched polarity minimal pair (both ignore=sufficient AND apply=insufficient)
         base_prompt, base_prog = _maybe_simple_or_repeated_base(sk, domain, rng)
@@ -1984,6 +2030,10 @@ def waymark_minimal_pairs_for_v3_skeleton(
                 True,
             )
         )
+        rep_base = _make_repeated_key_base(sk, domain, rng)
+        if rep_base is not None:
+            rep_prompt, rep_prog = rep_base
+            pairs.append((rep_prompt, rep_prog, True, True, True, True))
     return pairs
 
 
