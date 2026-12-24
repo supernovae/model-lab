@@ -51,10 +51,21 @@ def test_condition_e_1hop_expansion_recovers_linked_table_missed_by_condition_d(
     )
     assert rec_b == 1.0
     assert rec_c == 0.0
+    assert rec_d == 0.5
     assert rec_e == 1.0
     assert {"feeder_currents", "rail_potentials"}.issubset({t.name for t in sel_e})
-    assert rec_e >= rec_d
+    assert "rail_potentials" not in {t.name for t in sel_d}
     assert len(sel_d) == 3
+
+    # Verify seeded hash tie-breaking does NOT alphabetically inflate 0-score recall
+    # on revoked items whose target table name ('bus_telemetry') precedes 'dist_*'.
+    for rev_id in ("s3_revoked_fts", "s3_revoked_repo"):
+        rev_item = items[rev_id]
+        sel_rev_d, rec_rev_d, _ = select_tables_for_condition(
+            rev_item, pool, condition="D_probe_lexical_unit", top_k=3
+        )
+        assert rec_rev_d == 0.0
+        assert "bus_telemetry" not in {t.name for t in sel_rev_d}
 
 
 def test_epistemic_assay_oracle_generator_and_fail_closed_invariants() -> None:

@@ -965,3 +965,24 @@ def test_table_spec_annotated_header_line_and_legacy_provenance_parity() -> None
     with pytest.raises(ProvenanceError) as exc_deg:
         verify_static_provenance("LAB-001 degK", annotated_hdr, bad_deg)
     assert exc_deg.value.code == "FABRICATED_LITERAL"
+
+    # Pathological edge-case parity between Rust and Python schema header parsers:
+    # 1. Legacy table literally named "table" with [ro] tag
+    # 2. Inner parentheses inside unit brackets (rejected by both parsers)
+    tbl_named_table = "table [ro] ( node_id:TEXT, val:REAL )"
+    assert parse_schema_capabilities(tbl_named_table)[0] == {
+        "table": ("node_id", "val")
+    }
+    prog_tbl = parse_ir(
+        'r0 = LOOKUP(table= table, key_col= node_id, key_val=" N1", fields=[ val ])\nEMIT(r0. val)',
+        IrFormat.SSA,
+    )
+    verify_static_provenance("N1", tbl_named_table, prog_tbl)
+
+    bad_paren_hdr = "table bad [ro] ( node_id:TEXT, temp_c:REAL[degC(1)] )"
+    with pytest.raises(ProvenanceError) as exc_py:
+        parse_schema_capabilities(bad_paren_hdr)
+    assert exc_py.value.code == "INVALID_SCHEMA_HEADER"
+    with pytest.raises(ProvenanceError) as exc_rs:
+        verify_static_provenance("N1", bad_paren_hdr, prog_tbl)
+    assert exc_rs.value.code == "INVALID_SCHEMA_HEADER"

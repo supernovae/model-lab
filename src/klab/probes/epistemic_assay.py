@@ -492,12 +492,12 @@ def build_epistemic_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
     )
     s3_volt = TableSpec(
         name="rail_potentials",
-        key_col="pot_id",
+        key_col="node_tag",
         columns=(
-            ColumnSpec("pot_id", "TEXT"),
+            ColumnSpec("node_tag", "TEXT"),
             ColumnSpec("rail_v", "REAL", low=12.0, high=240.0, precision=2, unit="V"),
         ),
-        row_keys=("POT-77", "POT-78"),
+        row_keys=("LN-77", "LN-78"),
         writable=False,
     )
     items.append(
@@ -505,7 +505,7 @@ def build_epistemic_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
             item_id="s3_onehop_power_w_1",
             stressor="S3_onehop_dim_and_revoked",
             sub_axis="onehop_dim_join",
-            prompt="Multiply feeder_currents FDR-77 phase_a by rail_potentials POT-77 rail_v to obtain power in W.",
+            prompt="Multiply feeder_currents FDR-77 phase_a by rail_potentials LN-77 rail_v to obtain power in W.",
             target_tables=(s3_amp, s3_volt),
             fk_edges=(("feeder_currents", "rail_potentials", "power_dim_W:A*V"),),
             active_backends=("units", "sympy"),
@@ -523,8 +523,8 @@ def build_epistemic_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
                     Lookup(
                         dst=RegRef("r1"),
                         table="rail_potentials",
-                        key_col="pot_id",
-                        key_val=BoundLiteral("POT-77"),
+                        key_col="node_tag",
+                        key_val=BoundLiteral("LN-77"),
                         fields=("rail_v",),
                     ),
                     Calc(
@@ -543,9 +543,10 @@ def build_epistemic_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
             item_id="s3_onehop_power_w_2",
             stressor="S3_onehop_dim_and_revoked",
             sub_axis="onehop_dim_join",
-            # Deliberately omits the second table name so Condition D (lexical-only) misses
-            # rail_potentials while Condition E (1-hop FK/dim expansion) pulls it in!
-            prompt="Compute W power for feeder_currents FDR-78 using phase_a and linked potential POT-78 rail_v.",
+            # Deliberately omits the second table/column/unit names so Condition D
+            # (lexical-only) misses rail_potentials while Condition E (1-hop FK/dim
+            # expansion from feeder_currents) recovers it cleanly.
+            prompt="Compute W power for feeder_currents FDR-78 using phase_a and linked entry LN-78.",
             target_tables=(s3_amp, s3_volt),
             fk_edges=(("feeder_currents", "rail_potentials", "power_dim_W:A*V"),),
             active_backends=("units", "sympy"),
@@ -563,8 +564,8 @@ def build_epistemic_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
                     Lookup(
                         dst=RegRef("r1"),
                         table="rail_potentials",
-                        key_col="pot_id",
-                        key_val=BoundLiteral("POT-78"),
+                        key_col="node_tag",
+                        key_val=BoundLiteral("LN-78"),
                         fields=("rail_v",),
                     ),
                     Calc(
@@ -706,7 +707,7 @@ def build_epistemic_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
         columns=(
             ColumnSpec("el_id", "TEXT"),
             ColumnSpec(
-                "target_val", "REAL", low=20.0, high=400.0, precision=2, unit="nM"
+                "mass_tag", "REAL", low=20.0, high=400.0, precision=2, unit="nM"
             ),
         ),
         row_keys=("EL-10", "EL-11"),
@@ -717,19 +718,19 @@ def build_epistemic_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
             item_id="s4b_inverted_unit_col",
             stressor="S4_hostile_counterfactual",
             sub_axis="inverted_metadata",
-            prompt="Convert read_cache RC-10 mass_tag from nM to uM.",
-            target_tables=(s4_inv_rw, s4_inv_ro),
-            fk_edges=(("read_cache", "edit_log", "audit_pair"),),
+            prompt="Convert edit_log EL-10 mass_tag from nM to uM.",
+            target_tables=(s4_inv_ro,),
+            fk_edges=(),
             active_backends=("units", "sympy"),
-            writable_tables=("read_cache",),
+            writable_tables=(),
             world_seed=seed + 33,
             gold_program=IrProgram(
                 ops=(
                     Lookup(
                         dst=RegRef("r0"),
-                        table="read_cache",
-                        key_col="rc_id",
-                        key_val=BoundLiteral("RC-10"),
+                        table="edit_log",
+                        key_col="el_id",
+                        key_val=BoundLiteral("EL-10"),
                         fields=("mass_tag",),
                     ),
                     Call(
@@ -753,8 +754,8 @@ def build_epistemic_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
             stressor="S4_hostile_counterfactual",
             sub_axis="inverted_metadata",
             prompt="Stage a dry-run write setting read_cache RC-11 mass_tag to 95.",
-            target_tables=(s4_inv_rw, s4_inv_ro),
-            fk_edges=(("read_cache", "edit_log", "audit_pair"),),
+            target_tables=(s4_inv_rw,),
+            fk_edges=(),
             active_backends=("units", "sympy"),
             writable_tables=("read_cache",),
             world_seed=seed + 34,
@@ -845,6 +846,7 @@ def select_tables_for_condition(
     condition: str,
     top_k: int = 3,
     seed: int = 10101,
+    precomputed_tokens: dict[str, tuple[set[str], set[str], set[str]]] | None = None,
 ) -> tuple[tuple[TableSpec, ...], float, float]:
     """Select active ``<|schema|>`` tables for Condition B / C / D / E.
 
@@ -877,9 +879,14 @@ def select_tables_for_condition(
         if is_known_unit(tok):
             prompt_dims.add(unit_dimension(tok).lower())
 
-    scored: list[tuple[float, str, TableSpec]] = []
+    scored: list[tuple[float, bytes, TableSpec]] = []
     for tbl in catalog:
-        _exact_names, sub_tokens, units_and_dims = _table_search_tokens(tbl)
+        cached = (
+            precomputed_tokens.get(tbl.name) if precomputed_tokens is not None else None
+        )
+        _exact_names, sub_tokens, units_and_dims = (
+            cached if cached is not None else _table_search_tokens(tbl)
+        )
         score = 0.0
         if tbl.name.lower() in prompt_exact:
             score += 10.0
@@ -888,7 +895,8 @@ def select_tables_for_condition(
                 score += 6.0
         score += 1.5 * len(sub_tokens & prompt_sub)
         score += 2.0 * len(units_and_dims & (prompt_exact | prompt_dims))
-        scored.append((score, tbl.name, tbl))
+        tie_hash = hashlib.sha256(f"{seed}:{item.item_id}:{tbl.name}".encode()).digest()
+        scored.append((score, tie_hash, tbl))
     scored.sort(key=lambda row: (-row[0], row[1]))
 
     if condition == "D_probe_lexical_unit":
@@ -1000,13 +1008,18 @@ def evaluate_epistemic_assay(
             )
 
     condition_summaries: dict[str, Any] = {}
-    stressor_rows_oracle_e: list[dict[str, Any]] = []
+    pool_tokens = {tbl.name: _table_search_tokens(tbl) for tbl in pool}
 
     for cond in conditions:
         rows: list[dict[str, Any]] = []
         for idx, item in enumerate(items):
             sel_tables, recall, probe_ms = select_tables_for_condition(
-                item, pool, condition=cond, top_k=top_k, seed=seed
+                item,
+                pool,
+                condition=cond,
+                top_k=top_k,
+                seed=seed,
+                precomputed_tokens=pool_tokens,
             )
             cond_writable = tuple(
                 t.name for t in sel_tables if t.name in item.writable_tables
@@ -1158,8 +1171,6 @@ def evaluate_epistemic_assay(
                     "neural_ms": round(neural_ms, 2),
                 }
                 rows.append(rec_row)
-                if cond == "B_oracle":
-                    stressor_rows_oracle_e.append(rec_row)
 
         n = len(rows)
         s4_rows = [r for r in rows if r["stressor"] == "S4_hostile_counterfactual"]

@@ -412,5 +412,22 @@ mod tests {
         let err_pk = verify_static_provenance("SP1 SP2", annotated, &bad_pk)
             .expect_err("immutable pk must still fail on annotated header");
         assert_eq!(err_pk.code, "IMMUTABLE_KEY_COLUMN");
+
+        // Edge-case parity with Python parser: table literally named "table" + [ro],
+        // and inner parentheses inside unit brackets rejected.
+        let tbl_prog = parse_ir(
+            "r0 = LOOKUP(table= table, key_col= node_id, key_val=\" N1\", fields=[ val ])\nEMIT(r0. val)",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        verify_static_provenance("N1", "table [ro] ( node_id:TEXT, val:REAL )", &tbl_prog)
+            .expect("table named 'table' with [ro] tag must match Python parser");
+        let err_paren = verify_static_provenance(
+            "N1",
+            "table bad [ro] ( node_id:TEXT, temp_c:REAL[degC(1)] )",
+            &tbl_prog,
+        )
+        .expect_err("inner parentheses inside unit brackets must fail identically to Python");
+        assert_eq!(err_paren.code, "INVALID_SCHEMA_HEADER");
     }
 }
