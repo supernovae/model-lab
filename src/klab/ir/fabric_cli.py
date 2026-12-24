@@ -27,6 +27,7 @@ import math
 import os
 import sqlite3
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -793,8 +794,9 @@ def _compile_neural_ir(
     waymark_temperature: float = 1.0,
     rerank_temperature: float,
     rerank_top_p: float,
-    max_ingress_tokens: int = 256,
+    max_ingress_tokens: int = 288,
     return_survivors: bool = False,
+    timing_out: dict[str, float] | None = None,
 ) -> tuple[str, bool, float | None] | tuple[str, bool, float | None, list[IrProgram]]:
     """Lower natural-language ``prompt`` via transducer + Rust wall + optional Waymark veto."""
     from klab.corpus.logic_compiler import (
@@ -822,11 +824,15 @@ def _compile_neural_ir(
         return ir_out, exhausted, p_struct
 
     ingress_prompt = format_ingress_prompt(schema_header, prompt)
+    t_ing0 = time.perf_counter()
     greedy_ir = _greedy_generate(
         loaded, ingress_prompt, max_new_tokens=max_ingress_tokens
     )
     if rerank_k <= 1 and waymark_loaded is None:
+        if timing_out is not None:
+            timing_out["ingress_ms"] = round((time.perf_counter() - t_ing0) * 1000.0, 3)
         surv: list[IrProgram] = []
+        t_rust0 = time.perf_counter()
         if return_survivors:
             try:
                 g_ast = parse_ir(greedy_ir, ir_format)
@@ -834,6 +840,9 @@ def _compile_neural_ir(
                 surv = [g_ast]
             except SyntaxReject, ProvenanceError:
                 surv = []
+        if timing_out is not None:
+            timing_out["rust_ms"] = round((time.perf_counter() - t_rust0) * 1000.0, 4)
+            timing_out["waymark_ms"] = 0.0
         return _ret(greedy_ir, False, None, surv)
 
     candidates = [greedy_ir]
@@ -850,7 +859,10 @@ def _compile_neural_ir(
         if cand not in seen:
             seen.add(cand)
             candidates.append(cand)
+    if timing_out is not None:
+        timing_out["ingress_ms"] = round((time.perf_counter() - t_ing0) * 1000.0, 3)
 
+    t_rust0 = time.perf_counter()
     valid: list[tuple[str, IrProgram]] = []
     seen_asts: set[IrProgram] = set()
     for cand_ir in candidates:
@@ -862,12 +874,19 @@ def _compile_neural_ir(
         if ast not in seen_asts:
             seen_asts.add(ast)
             valid.append((cand_ir, ast))
+    if timing_out is not None:
+        timing_out["rust_ms"] = round((time.perf_counter() - t_rust0) * 1000.0, 4)
 
     if not valid:
+        if timing_out is not None:
+            timing_out["waymark_ms"] = 0.0
         return _ret(greedy_ir, False, None, [])
     if waymark_loaded is None:
+        if timing_out is not None:
+            timing_out["waymark_ms"] = 0.0
         return _ret(valid[0][0], False, None, [ast for _, ast in valid])
 
+    t_wm0 = time.perf_counter()
     resolved_bits = _resolve_waymark_gate_bits(waymark_loaded, waymark_gate_bits)
     wm_prompts = [
         format_waymark_gate_prompt(
@@ -881,6 +900,8 @@ def _compile_neural_ir(
         gate_bits=resolved_bits,
         temperature=waymark_temperature,
     )
+    if timing_out is not None:
+        timing_out["waymark_ms"] = round((time.perf_counter() - t_wm0) * 1000.0, 3)
     if waymark_veto_then_joint:
         passing = [
             i
@@ -1057,19 +1078,30 @@ def run_fabric_step(
                     waymark_veto_only = False
                     waymark_veto_then_joint = False
 
+        stage_timing: dict[str, float] = {
+            "ingress_ms": 0.0,
+            "rust_ms": 0.0,
+            "waymark_ms": 0.0,
+            "exec_ms": 0.0,
+            "egress_ms": 0.0,
+        }
         if macro_name is not None:
             if macro_store_path is None:
                 raise ValueError("--macro requires --macro-store PATH")
             store = MacroStore(macro_store_path)
+            t_r0 = time.perf_counter()
             ast = store.instantiate(
                 macro_name, macro_args or {}, expected_macro_id=expected_macro_id
             )
             emitted_ir = serialize_ir(ast, IrFormat.SSA)
+            stage_timing["rust_ms"] = round((time.perf_counter() - t_r0) * 1000.0, 4)
             compiled_via = "crystallized_macro_0flop"
             macro_meta = store.explain(macro_name, flatten=False)
         elif ir_text is not None:
+            t_r0 = time.perf_counter()
             ast = parse_ir(ir_text, IrFormat.SSA)
             emitted_ir = serialize_ir(ast, IrFormat.SSA)
+            stage_timing["rust_ms"] = round((time.perf_counter() - t_r0) * 1000.0, 4)
             compiled_via = "direct_ir"
         else:
             assert prompt is not None and loaded is not None
@@ -1088,6 +1120,7 @@ def run_fabric_step(
                 rerank_temperature=rerank_temperature,
                 rerank_top_p=rerank_top_p,
                 return_survivors=detect_ambiguity,
+                timing_out=stage_timing,
             )
             if len(compiled) == 4:
                 emitted_ir, gate_exhausted, p_structural, surviving_asts = compiled
@@ -1104,6 +1137,7 @@ def run_fabric_step(
                     "gate_exhausted": True,
                     "p_structural": p_structural,
                     "ir_ssa": emitted_ir,
+                    "stage_timing_ms": dict(stage_timing),
                     "output": (
                         "Execution halted (GATE_EXHAUSTED): no candidate cleared "
                         f"Waymark structural threshold {waymark_veto_threshold:.2f}."
@@ -1125,20 +1159,28 @@ def run_fabric_step(
                         "p_structural": p_structural,
                         "schema_header": schema_header,
                         "ir_ssa": emitted_ir,
+                        "stage_timing_ms": dict(stage_timing),
                         "ambiguity": ambiguity_report.to_dict(),
                         "output": ambiguity_report.clarification_prompt or "",
                     }
                     if active_cal is not None:
                         amb_out["waymark_calibration"] = active_cal.to_dict()
                     return amb_out
+            t_r1 = time.perf_counter()
             ast = parse_ir(emitted_ir, IrFormat.SSA)
             verify_static_provenance(prompt, schema_header, ast)
+            stage_timing["rust_ms"] = round(
+                stage_timing["rust_ms"] + (time.perf_counter() - t_r1) * 1000.0, 4
+            )
 
+        t_exec0 = time.perf_counter()
         trace = runner.execute(
             ast, execution_mode=("plan" if mode == "plan" else "run")
         )
+        stage_timing["exec_ms"] = round((time.perf_counter() - t_exec0) * 1000.0, 4)
 
         # Mandatory deterministic canonical rendering for PLAN_READY write-approval diffs!
+        t_eg0 = time.perf_counter()
         if trace.status == "PLAN_READY":
             rendered = render_canonical_egress(trace)
             egress_mode = "deterministic_canonical_required_for_write_approval"
@@ -1159,6 +1201,7 @@ def run_fabric_step(
         else:
             rendered = render_canonical_egress(trace)
             egress_mode = "deterministic_canonical"
+        stage_timing["egress_ms"] = round((time.perf_counter() - t_eg0) * 1000.0, 3)
 
         if mode == "plan" and trace.status != "PLAN_READY":
             raise ValueError(
@@ -1196,6 +1239,7 @@ def run_fabric_step(
             "schema_header": schema_header,
             "ir_ssa": emitted_ir,
             "trace": _serialize_trace(trace),
+            "stage_timing_ms": dict(stage_timing),
             "output": rendered,
         }
         if plan_hash is not None:

@@ -72,6 +72,9 @@ PINNED_SUITE = {
     # slices: units+sqlite, sympy+sqlite, repo+sqlite, gated PROPOSE_WRITE,
     # multi-turn VerifiedTrace state, unseen backend & halt; max_ingress_tokens=256).
     11: "63151234e31119ceaebe73e811e74cda7b057648e5bc156f231ac5f3c69eb730",
+    # v12: concordance_ir upgraded to v4 (8 universal multi-table + FTS5 +
+    # general-key + scientific-unit + dimensional-trap slices; max_ingress_tokens=288).
+    12: "2de6dc083c9d93dd8a9d633a8914f5923df230919e11956223eaf38f2cd2543e",
 }
 
 RESULT_KEYS = {

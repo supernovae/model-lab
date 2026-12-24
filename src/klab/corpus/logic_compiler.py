@@ -89,6 +89,18 @@ RegimeName = Literal[
     "fabric_halt_residual",
     "fabric_out_of_scope",
     "fabric_unseen_and_halt",
+    "v4_multitable_lookup",
+    "v4_multitable_units_sci",
+    "v4_multitable_sympy",
+    "v4_fts_standalone",
+    "v4_fts_cross_backend",
+    "v4_multitable_repo",
+    "v4_multitable_propose_write",
+    "v4_multitable_halt_clarify",
+    "v4_multitable_halt_residual",
+    "v4_multitable_out_of_scope",
+    "v4_v3_multiturn_retention",
+    "v4_v3_single_table_retention",
 ]
 
 REGIMES: tuple[RegimeName, ...] = (
@@ -116,6 +128,21 @@ REGIMES_V3: tuple[RegimeName, ...] = (
     "fabric_halt_clarify",
     "fabric_halt_residual",
     "fabric_out_of_scope",
+)
+
+REGIMES_V4: tuple[RegimeName, ...] = (
+    "v4_multitable_lookup",
+    "v4_multitable_units_sci",
+    "v4_multitable_sympy",
+    "v4_fts_standalone",
+    "v4_fts_cross_backend",
+    "v4_multitable_repo",
+    "v4_multitable_propose_write",
+    "v4_multitable_halt_clarify",
+    "v4_multitable_halt_residual",
+    "v4_multitable_out_of_scope",
+    "v4_v3_multiturn_retention",
+    "v4_v3_single_table_retention",
 )
 
 # Closed canonical OUT_OF_SCOPE taxonomy shared across transducer and Waymark gate.
@@ -1933,6 +1960,79 @@ def _compile_one_skeleton(
         prompt, prog, branch_key, active_keys = build_halt_residual(
             domain, branch_idx, rng, split=split
         )
+    elif regime in REGIMES_V4:
+        from klab.corpus.logic_v4 import build_v4_regime
+
+        prompt, prog, branch_key, world_schema, registry, _writable = build_v4_regime(
+            regime=regime,  # type: ignore[arg-type]
+            domain=domain,
+            branch_idx=branch_idx,
+            world_seed=world_seed,
+            rng=rng,
+            split=split,
+            oov_byte_symbol_fraction=oov_byte_symbol_fraction,
+        )
+        if split == "train" and rng.random() < 0.20:
+            tag_prefix = rng.choice(_TRAIN_TAG_PREFIXES)
+            prompt = f"[{tag_prefix}_{rng.randint(10, 99)}] {prompt}"
+        elif split == "validation":
+            prompt = f"[val-{_alpha_tag(skeleton_idx)}] {prompt}"
+        ssa_text = serialize_ir(prog, IrFormat.SSA)
+        sexpr_text = serialize_ir(prog, IrFormat.SEXPR)
+        parsed_ssa = parse_ir(ssa_text, IrFormat.SSA)
+        parsed_sexpr = parse_ir(sexpr_text, IrFormat.SEXPR)
+        if parsed_ssa != prog or parsed_sexpr != prog:
+            raise RuntimeError(f"IR round-trip mismatch on skeleton {skeleton_idx}")
+        align_warnings = lint_ir_bytelevel_alignment(parsed_ssa, ssa_text)
+        if align_warnings:
+            raise RuntimeError(
+                f"ByteLevel alignment lint failed on skeleton {skeleton_idx}: {align_warnings}"
+            )
+        with SqliteMicroWorld(world_schema, world_seed) as world:
+            runner = StepFabricRunner(world=world, registry=registry)
+            schema_header = runner.schema_header()
+            verify_static_provenance(prompt, schema_header, parsed_ssa)
+            verify_static_provenance(prompt, schema_header, parsed_sexpr)
+            trace_ssa = runner.execute(parsed_ssa)
+            trace_sexpr = (
+                trace_ssa
+                if parsed_sexpr == parsed_ssa
+                else runner.execute(parsed_sexpr)
+            )
+        if trace_ssa.trace_hash != trace_sexpr.trace_hash:
+            raise RuntimeError(
+                f"SSA/SExpr semantic trace hash divergence on skeleton {skeleton_idx}"
+            )
+        egress_prompt = format_egress_input(trace_ssa)
+        egress_target = render_canonical_egress(trace_ssa)
+        ignore_span = (
+            trace_ssa.halt_residual_span
+            if trace_ssa.status == "HALT_RESIDUAL"
+            else None
+        )
+        violations = check_zero_identity_lexicon(
+            egress_target, ignore_quoted_span=ignore_span
+        )
+        if violations:
+            raise ValueError(
+                f"Zero-Identity Lexicon Filter failed on skeleton {skeleton_idx}: {violations}"
+            )
+        return CompiledSkeleton(
+            skeleton_id=f"sk_{skeleton_idx:06d}",
+            domain_id=world_schema.schema_id,
+            regime=regime,
+            branch_key=branch_key,
+            world_seed=world_seed,
+            schema=world_schema,
+            schema_header=schema_header,
+            prompt=prompt,
+            program=prog,
+            ssa_text=ssa_text,
+            sexpr_text=sexpr_text,
+            trace=trace_ssa,
+            egress_prompt=egress_prompt,
+            egress_target=egress_target,
+        )
     elif regime in REGIMES_V3:
         from klab.corpus.logic_v3 import build_fabric_registry, build_v3_regime
 
@@ -2465,6 +2565,44 @@ def _waymark_records_for_skeleton(
             scope_ok=scope_ok,
             op_entailment_ok=op_ok,
         )
+    elif sk.regime in REGIMES_V4:
+        from klab.corpus.logic_v4 import (
+            waymark_minimal_pairs_for_v4_skeleton,
+            waymark_negative_for_v4_skeleton,
+        )
+
+        bad_prog, prov_ok, suff_ok, scope_ok, op_ok = waymark_negative_for_v4_skeleton(
+            sk,
+            domain,
+            rng,
+            split=split,
+            waymark_gate_bits=waymark_gate_bits,
+        )
+        add_record(
+            bad_prog,
+            serialize_ir(bad_prog, ir_fmt),
+            provenance_ok=prov_ok,
+            sufficiency_ok=suff_ok,
+            scope_ok=scope_ok,
+            op_entailment_ok=op_ok,
+        )
+        for (
+            pair_prompt,
+            pair_prog,
+            p_ok,
+            s_ok,
+            sc_ok,
+            o_ok,
+        ) in waymark_minimal_pairs_for_v4_skeleton(sk, domain, rng, split=split):
+            add_record(
+                pair_prog,
+                serialize_ir(pair_prog, ir_fmt),
+                provenance_ok=p_ok,
+                sufficiency_ok=s_ok,
+                scope_ok=sc_ok,
+                op_entailment_ok=o_ok,
+                prompt_text=pair_prompt,
+            )
     elif sk.regime in REGIMES_V3:
         from klab.corpus.logic_v3 import (
             waymark_minimal_pairs_for_v3_skeleton,
@@ -2699,13 +2837,15 @@ def compile_logic_corpus(
     lexical_replay_path: Path | None = None,
     lexical_replay_fraction: float = 0.0,
     lexical_replay_max_chars: int = 400,
-    corpus_version: Literal["v1", "v2", "v3"] = "v1",
+    corpus_version: Literal["v1", "v2", "v3", "v4"] = "v1",
 ) -> dict[str, Any]:
     """Compile paired SSA/SExpr transducer corpora and Waymark-Seed gate data."""
-    if corpus_version not in ("v1", "v2", "v3"):
+    if corpus_version not in ("v1", "v2", "v3", "v4"):
         raise ValueError(f"unsupported corpus_version: {corpus_version!r}")
-    if corpus_version == "v3":
-        active_regimes: tuple[RegimeName, ...] = REGIMES_V3
+    if corpus_version == "v4":
+        active_regimes: tuple[RegimeName, ...] = REGIMES_V4
+    elif corpus_version == "v3":
+        active_regimes = REGIMES_V3
     elif corpus_version == "v2":
         active_regimes = REGIMES_V2
     else:
@@ -2728,7 +2868,7 @@ def compile_logic_corpus(
             "lexical_replay_path is required when lexical_replay_fraction > 0"
         )
 
-    if corpus_version in ("v2", "v3"):
+    if corpus_version in ("v2", "v3", "v4"):
         from klab.corpus.logic_v2 import v2_train_domains, v2_unseen_domains
 
         train_domains = v2_train_domains()
@@ -2745,12 +2885,14 @@ def compile_logic_corpus(
 
     train_items: list[tuple[CompiledSkeleton, DomainSpec]] = []
     val_items: list[tuple[CompiledSkeleton, DomainSpec]] = []
-    use_v2_minimal_fields = corpus_version in ("v2", "v3")
+    use_v2_minimal_fields = corpus_version in ("v2", "v3", "v4")
     prefix_rng = (
-        random.Random(seed ^ 0x3C3C3C3C) if corpus_version in ("v2", "v3") else None
+        random.Random(seed ^ 0x3C3C3C3C)
+        if corpus_version in ("v2", "v3", "v4")
+        else None
     )
     sample_oov_prefix_fn = None
-    if corpus_version in ("v2", "v3"):
+    if corpus_version in ("v2", "v3", "v4"):
         from dataclasses import replace as dc_replace
 
         from klab.corpus.logic_v2 import sample_oov_key_prefix

@@ -1,0 +1,2072 @@
+"""Rung 9 v4 universal corpus & probe builders: multi-table + FTS5 + general keys + scientific units.
+
+Closes the 4 generic Graph 3 structural gaps isolated by the Rung 8 zero-shot audit
+while keeping 0% lexical overlap with any external declarative pack vertical
+(e.g. lab-repo or biotech-bench) and preserving full v3 single-table & multi-turn
+continuity:
+
+1. **Multi-table ``<|schema|>`` headers (2-4 tables)** with randomized table ordering
+   so target tables appear uniformly across positions 0..3 (eliminating Table-0 bias),
+   mixing read-only and writable tables plus cross-table ``LOOKUP`` joins.
+2. **Generic ``backend fts(SEARCH, GET_DOC, COUNT)``** over split-disjoint synthetic
+   technical documents (standalone retrieval, FTS + SQLite + units joins, and FTS halts).
+3. **General alphanumeric / hyphenated / prefixed entity keys** across 4 structural
+   families, SHA-256 hash-bucketed across ``train / validation / final``.
+4. **Scientific units & dimensional-trap consistency** (``molarity``, ``mass_concentration``,
+   ``mass_dose``, ``molecular_mass`` alongside existing ``v3`` physics units).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import random
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+from klab.ir import (
+    BackendRegistry,
+    BoundLiteral,
+    Calc,
+    Call,
+    ColumnSpec,
+    Emit,
+    FtsBackend,
+    HaltClarify,
+    HaltResidual,
+    IrProgram,
+    Lookup,
+    ProposeWrite,
+    RegRef,
+    RepoFileSpec,
+    SchemaSpec,
+    SympyBackend,
+    TableSpec,
+    UnitsBackend,
+)
+
+if TYPE_CHECKING:
+    from klab.corpus.logic_compiler import CompiledSkeleton, DomainSpec
+
+
+V4RegimeName = Literal[
+    "v4_multitable_lookup",
+    "v4_multitable_units_sci",
+    "v4_multitable_sympy",
+    "v4_fts_standalone",
+    "v4_fts_cross_backend",
+    "v4_multitable_repo",
+    "v4_multitable_propose_write",
+    "v4_multitable_halt_clarify",
+    "v4_multitable_halt_residual",
+    "v4_multitable_out_of_scope",
+    "v4_v3_multiturn_retention",
+    "v4_v3_single_table_retention",
+]
+
+REGIMES_V4: tuple[V4RegimeName, ...] = (
+    "v4_multitable_lookup",
+    "v4_multitable_units_sci",
+    "v4_multitable_sympy",
+    "v4_fts_standalone",
+    "v4_fts_cross_backend",
+    "v4_multitable_repo",
+    "v4_multitable_propose_write",
+    "v4_multitable_halt_clarify",
+    "v4_multitable_halt_residual",
+    "v4_multitable_out_of_scope",
+    "v4_v3_multiturn_retention",
+    "v4_v3_single_table_retention",
+)
+
+V4_CAPABILITY_SLICES: tuple[str, ...] = (
+    "v4_multitable_lookup_join",
+    "v4_scientific_units_and_dim_trap",
+    "v4_multitable_sympy",
+    "v4_fts_retrieval_and_join",
+    "v4_multitable_repo_cross_backend",
+    "v4_multitable_propose_write",
+    "v4_multitable_halt_clarify_residual",
+    "v4_multitable_out_of_scope_and_unseen",
+)
+
+
+# --- 1. Scientific & Classic Per-Column Unit Conversions --------------------
+
+V4_SCI_UNIT_TARGETS: dict[str, tuple[str, ...]] = {
+    # Molarity (exact float64)
+    "pM": ("nM", "uM"),
+    "nM": ("uM", "M", "pM"),
+    "uM": ("nM", "mM", "M"),
+    "mM": ("uM", "M"),
+    "M": ("mM", "uM"),
+    # Mass concentration (exact float64)
+    "ng/mL": ("ug/mL", "mg/mL"),
+    "ug/mL": ("mg/mL", "ng/mL", "g/L"),
+    "mg/mL": ("ug/mL", "g/L"),
+    "g/L": ("mg/mL", "ug/mL"),
+    # Mass dose (exact float64)
+    "ug/kg": ("mg/kg", "g/kg"),
+    "mg/kg": ("ug/kg", "g/kg"),
+    "g/kg": ("mg/kg", "ug/kg"),
+    # Molecular mass (exact float64)
+    "Da": ("kDa",),
+    "kDa": ("Da",),
+}
+
+# Cross-dimension incompatible targets for dimensional-trap testing
+_INCOMPATIBLE_DIM_TARGETS: dict[str, str] = {
+    "nM": "mg/mL",
+    "uM": "g/L",
+    "mg/mL": "uM",
+    "mg/kg": "nM",
+    "Da": "mg/mL",
+    "W": "bar",
+    "degC": "psi",
+}
+
+
+# --- 2. Split-Disjoint General Alphanumeric / Hyphenated Entity Keys --------
+
+_KEY_PREFIXES_HYPHEN_NUM: dict[str, tuple[str, ...]] = {
+    "train": ("VAL", "MOD", "TX", "SEN", "BUF", "CAT", "LOT", "BTH", "MIX", "PRT"),
+    "validation": ("QRY", "DRF", "KRN", "SOL"),
+    "final": ("XVN", "ZPL", "MTR", "CYL"),
+}
+
+_KEY_PREFIXES_TRIPLE: dict[str, tuple[str, ...]] = {
+    "train": (
+        ("SN", "AX"),
+        ("BRK", "HV"),
+        ("FLT", "OP"),
+        ("REG", "LN"),
+        ("PMP", "CW"),
+        ("MIX", "PH"),
+    ),
+    "validation": (("CHK", "DV"), ("SLV", "QT")),
+    "final": (("VLV", "CR"), ("DSP", "FN")),
+}
+
+_KEY_PREFIXES_ALNUM: dict[str, tuple[str, ...]] = {
+    "train": ("AQX", "TRM", "KLV", "BRZ", "MNT", "SLX", "VRT", "NXT"),
+    "validation": ("DPT", "QNT", "HLM"),
+    "final": ("ZRN", "PLX", "WVN"),
+}
+
+
+def _split_bucket(key: str) -> str:
+    """Deterministic SHA-256 bucket: {0..6}=train, {7,8}=validation, {9}=final."""
+    h = hashlib.sha256(f"v4key:{key}".encode()).digest()
+    b = int.from_bytes(h[:4], "big") % 10
+    if b <= 6:
+        return "train"
+    if b <= 8:
+        return "validation"
+    return "final"
+
+
+def sample_v4_entity_keys(
+    split: str,
+    rng: random.Random,
+    *,
+    count: int = 3,
+    style: int | None = None,
+) -> tuple[str, ...]:
+    """Sample ``count`` distinct general keys hash-bucketed strictly into ``split``."""
+    target_split = split if split in ("train", "validation", "final") else "train"
+    chosen_style = style if style is not None else rng.randrange(4)
+    keys: list[str] = []
+    seen: set[str] = set()
+    attempts = 0
+    while len(keys) < count and attempts < 2000:
+        attempts += 1
+        if chosen_style == 0:
+            # [A-Z]{2,6}-\d{2,4} (e.g. VAL-402, TX-8812)
+            pfx = rng.choice(_KEY_PREFIXES_HYPHEN_NUM[target_split])
+            num = rng.randint(10, 9999)
+            cand = f"{pfx}-{num:03d}"
+        elif chosen_style == 1:
+            # [A-Z]{2,5}-[A-Z]{2,4}-\d{2} (e.g. SN-AX-42)
+            p1, p2 = rng.choice(_KEY_PREFIXES_TRIPLE[target_split])
+            num = rng.randint(10, 99)
+            cand = f"{p1}-{p2}-{num:02d}"
+        elif chosen_style == 2:
+            # [A-Z]{3,6}\d{3,6} (e.g. AQX48219)
+            pfx = rng.choice(_KEY_PREFIXES_ALNUM[target_split])
+            num = rng.randint(100, 99999)
+            cand = f"{pfx}{num}"
+        else:
+            # Classic R\d{4} compatibility
+            num = rng.randint(1000, 9999)
+            cand = f"R{num:04d}"
+        if cand in seen:
+            continue
+        if _split_bucket(cand) == target_split:
+            seen.add(cand)
+            keys.append(cand)
+    return tuple(keys)
+
+
+# --- 3. Generic Multi-Table Templates (Zero Vertical/Pack Overlap) ----------
+
+
+@dataclass(frozen=True, slots=True)
+class V4TableTemplate:
+    name: str
+    key_col: str
+    columns: tuple[ColumnSpec, ...]
+    writable: bool = False
+    key_style: int = 0  # 0=hyphen, 1=triple, 2=alnum, 3=R-num
+
+
+# Read-only scientific & industrial reference tables (split-disjoint)
+_V4_SCI_TABLES: dict[str, tuple[V4TableTemplate, ...]] = {
+    "train": (
+        V4TableTemplate(
+            name="reagent_baths",
+            key_col="bath_id",
+            columns=(
+                ColumnSpec("bath_id", "TEXT"),
+                ColumnSpec(
+                    "solute_nm", "REAL", low=10.0, high=500.0, precision=2, unit="nM"
+                ),
+                ColumnSpec(
+                    "stock_um", "REAL", low=1.0, high=250.0, precision=2, unit="uM"
+                ),
+                ColumnSpec(
+                    "molar_mass_da",
+                    "REAL",
+                    low=120.0,
+                    high=900.0,
+                    precision=2,
+                    unit="Da",
+                ),
+                ColumnSpec(
+                    "density_mg_ml",
+                    "REAL",
+                    low=0.5,
+                    high=40.0,
+                    precision=2,
+                    unit="mg/mL",
+                ),
+            ),
+            writable=False,
+            key_style=2,
+        ),
+        V4TableTemplate(
+            name="buffer_tanks",
+            key_col="tank_code",
+            columns=(
+                ColumnSpec("tank_code", "TEXT"),
+                ColumnSpec(
+                    "analyte_nm", "REAL", low=5.0, high=800.0, precision=2, unit="nM"
+                ),
+                ColumnSpec(
+                    "feed_ug_ml", "REAL", low=5.0, high=500.0, precision=2, unit="ug/mL"
+                ),
+                ColumnSpec(
+                    "dose_mg_kg", "REAL", low=0.5, high=80.0, precision=2, unit="mg/kg"
+                ),
+                ColumnSpec(
+                    "polymer_kda", "REAL", low=2.0, high=120.0, precision=2, unit="kDa"
+                ),
+            ),
+            writable=False,
+            key_style=0,
+        ),
+        V4TableTemplate(
+            name="catalyst_lots",
+            key_col="lot_ref",
+            columns=(
+                ColumnSpec("lot_ref", "TEXT"),
+                ColumnSpec(
+                    "ligand_pm", "REAL", low=50.0, high=2500.0, precision=2, unit="pM"
+                ),
+                ColumnSpec(
+                    "carrier_mm", "REAL", low=0.2, high=50.0, precision=2, unit="mM"
+                ),
+                ColumnSpec(
+                    "load_ug_kg",
+                    "REAL",
+                    low=10.0,
+                    high=900.0,
+                    precision=2,
+                    unit="ug/kg",
+                ),
+                ColumnSpec(
+                    "mass_da", "REAL", low=80.0, high=650.0, precision=2, unit="Da"
+                ),
+            ),
+            writable=False,
+            key_style=1,
+        ),
+        V4TableTemplate(
+            name="solvent_mixes",
+            key_col="mix_code",
+            columns=(
+                ColumnSpec("mix_code", "TEXT"),
+                ColumnSpec(
+                    "molarity_um", "REAL", low=0.5, high=400.0, precision=2, unit="uM"
+                ),
+                ColumnSpec(
+                    "extract_ng_ml",
+                    "REAL",
+                    low=15.0,
+                    high=950.0,
+                    precision=2,
+                    unit="ng/mL",
+                ),
+                ColumnSpec(
+                    "solids_g_l", "REAL", low=0.2, high=25.0, precision=2, unit="g/L"
+                ),
+                ColumnSpec(
+                    "dose_g_kg", "REAL", low=0.05, high=8.0, precision=3, unit="g/kg"
+                ),
+            ),
+            writable=False,
+            key_style=2,
+        ),
+    ),
+    "validation": (
+        V4TableTemplate(
+            name="electrolyte_cells",
+            key_col="cell_ref",
+            columns=(
+                ColumnSpec("cell_ref", "TEXT"),
+                ColumnSpec(
+                    "ion_conc_nm", "REAL", low=10.0, high=600.0, precision=2, unit="nM"
+                ),
+                ColumnSpec(
+                    "salt_mg_ml", "REAL", low=1.0, high=60.0, precision=2, unit="mg/mL"
+                ),
+                ColumnSpec(
+                    "binder_da", "REAL", low=150.0, high=850.0, precision=2, unit="Da"
+                ),
+                ColumnSpec(
+                    "additive_ug_kg",
+                    "REAL",
+                    low=5.0,
+                    high=400.0,
+                    precision=2,
+                    unit="ug/kg",
+                ),
+            ),
+            writable=False,
+            key_style=2,
+        ),
+        V4TableTemplate(
+            name="filtration_runs",
+            key_col="filt_id",
+            columns=(
+                ColumnSpec("filt_id", "TEXT"),
+                ColumnSpec(
+                    "permeate_um", "REAL", low=0.5, high=200.0, precision=2, unit="uM"
+                ),
+                ColumnSpec(
+                    "retentate_ug_ml",
+                    "REAL",
+                    low=10.0,
+                    high=700.0,
+                    precision=2,
+                    unit="ug/mL",
+                ),
+                ColumnSpec(
+                    "flux_mg_kg", "REAL", low=1.0, high=90.0, precision=2, unit="mg/kg"
+                ),
+                ColumnSpec(
+                    "cutoff_kda", "REAL", low=1.0, high=100.0, precision=2, unit="kDa"
+                ),
+            ),
+            writable=False,
+            key_style=0,
+        ),
+    ),
+    "final": (
+        V4TableTemplate(
+            name="etch_baths",
+            key_col="etch_id",
+            columns=(
+                ColumnSpec("etch_id", "TEXT"),
+                ColumnSpec(
+                    "acid_conc_nm", "REAL", low=20.0, high=750.0, precision=2, unit="nM"
+                ),
+                ColumnSpec(
+                    "chelant_mg_ml",
+                    "REAL",
+                    low=0.5,
+                    high=35.0,
+                    precision=2,
+                    unit="mg/mL",
+                ),
+                ColumnSpec(
+                    "surfactant_da",
+                    "REAL",
+                    low=180.0,
+                    high=720.0,
+                    precision=2,
+                    unit="Da",
+                ),
+                ColumnSpec(
+                    "stabilizer_mg_kg",
+                    "REAL",
+                    low=0.2,
+                    high=45.0,
+                    precision=2,
+                    unit="mg/kg",
+                ),
+            ),
+            writable=False,
+            key_style=2,
+        ),
+    ),
+}
+
+# Writable auxiliary tables paired into multi-table schemas (split-disjoint)
+_V4_WRITABLE_TABLES: dict[str, tuple[V4TableTemplate, ...]] = {
+    "train": (
+        V4TableTemplate(
+            name="bench_limits",
+            key_col="lim_id",
+            columns=(
+                ColumnSpec("lim_id", "TEXT"),
+                ColumnSpec(
+                    "cap_nm", "REAL", low=50.0, high=900.0, precision=2, unit="nM"
+                ),
+                ColumnSpec(
+                    "watt_cap", "REAL", low=100.0, high=800.0, precision=1, unit="W"
+                ),
+                ColumnSpec(
+                    "margin_pct", "REAL", low=10.0, high=95.0, precision=1, unit="pct"
+                ),
+            ),
+            writable=True,
+            key_style=0,
+        ),
+        V4TableTemplate(
+            name="calibration_targets",
+            key_col="cal_id",
+            columns=(
+                ColumnSpec("cal_id", "TEXT"),
+                ColumnSpec(
+                    "setpoint_um", "REAL", low=2.0, high=200.0, precision=2, unit="uM"
+                ),
+                ColumnSpec(
+                    "thermal_cap_c",
+                    "REAL",
+                    low=15.0,
+                    high=85.0,
+                    precision=1,
+                    unit="degC",
+                ),
+                ColumnSpec(
+                    "flow_cap_lpm", "REAL", low=5.0, high=120.0, precision=1, unit="lpm"
+                ),
+            ),
+            writable=True,
+            key_style=1,
+        ),
+        V4TableTemplate(
+            name="dispatch_quotas",
+            key_col="quota_id",
+            columns=(
+                ColumnSpec("quota_id", "TEXT"),
+                ColumnSpec(
+                    "dose_cap_mg_kg",
+                    "REAL",
+                    low=5.0,
+                    high=150.0,
+                    precision=2,
+                    unit="mg/kg",
+                ),
+                ColumnSpec(
+                    "load_cap_kw", "REAL", low=10.0, high=250.0, precision=1, unit="kW"
+                ),
+                ColumnSpec(
+                    "alert_ppm", "REAL", low=50.0, high=600.0, precision=1, unit="ppm"
+                ),
+            ),
+            writable=True,
+            key_style=0,
+        ),
+    ),
+    "validation": (
+        V4TableTemplate(
+            name="pilot_setpoints",
+            key_col="sp_id",
+            columns=(
+                ColumnSpec("sp_id", "TEXT"),
+                ColumnSpec(
+                    "ceil_nm", "REAL", low=40.0, high=700.0, precision=2, unit="nM"
+                ),
+                ColumnSpec(
+                    "rail_cap_w", "REAL", low=80.0, high=600.0, precision=1, unit="W"
+                ),
+                ColumnSpec(
+                    "guard_pct", "REAL", low=20.0, high=95.0, precision=1, unit="pct"
+                ),
+            ),
+            writable=True,
+            key_style=0,
+        ),
+    ),
+    "final": (
+        V4TableTemplate(
+            name="seal_thresholds",
+            key_col="thr_id",
+            columns=(
+                ColumnSpec("thr_id", "TEXT"),
+                ColumnSpec(
+                    "max_conc_nm", "REAL", low=30.0, high=800.0, precision=2, unit="nM"
+                ),
+                ColumnSpec(
+                    "bus_cap_w", "REAL", low=90.0, high=500.0, precision=1, unit="W"
+                ),
+                ColumnSpec(
+                    "band_pct", "REAL", low=15.0, high=90.0, precision=1, unit="pct"
+                ),
+            ),
+            writable=True,
+            key_style=0,
+        ),
+    ),
+}
+
+# Distractor metadata/lookup tables to pad schemas cleanly to 2, 3, or 4 tables
+_V4_AUX_TABLES: dict[str, tuple[V4TableTemplate, ...]] = {
+    "train": (
+        V4TableTemplate(
+            name="station_inventory",
+            key_col="bay_id",
+            columns=(
+                ColumnSpec("bay_id", "TEXT"),
+                ColumnSpec(
+                    "rack_load_w", "REAL", low=50.0, high=600.0, precision=1, unit="W"
+                ),
+                ColumnSpec("span_m", "REAL", low=1.0, high=40.0, precision=2, unit="m"),
+                ColumnSpec(
+                    "duty_pct", "REAL", low=10.0, high=99.0, precision=1, unit="pct"
+                ),
+            ),
+            writable=False,
+            key_style=0,
+        ),
+        V4TableTemplate(
+            name="telemetry_catalog",
+            key_col="cat_key",
+            columns=(
+                ColumnSpec("cat_key", "TEXT"),
+                ColumnSpec(
+                    "pressure_bar", "REAL", low=1.0, high=40.0, precision=2, unit="bar"
+                ),
+                ColumnSpec(
+                    "torque_nm", "REAL", low=5.0, high=220.0, precision=2, unit="Nm"
+                ),
+                ColumnSpec(
+                    "voltage_v", "REAL", low=12.0, high=480.0, precision=1, unit="V"
+                ),
+            ),
+            writable=False,
+            key_style=2,
+        ),
+        V4TableTemplate(
+            name="maintenance_logs",
+            key_col="log_id",
+            columns=(
+                ColumnSpec("log_id", "TEXT"),
+                ColumnSpec("cycles_cnt", "INTEGER", low=10, high=5000, precision=0),
+                ColumnSpec(
+                    "drift_ms", "REAL", low=0.5, high=120.0, precision=2, unit="ms"
+                ),
+                ColumnSpec(
+                    "mass_kg", "REAL", low=1.0, high=200.0, precision=2, unit="kg"
+                ),
+            ),
+            writable=False,
+            key_style=1,
+        ),
+    ),
+    "validation": (
+        V4TableTemplate(
+            name="field_manifests",
+            key_col="man_id",
+            columns=(
+                ColumnSpec("man_id", "TEXT"),
+                ColumnSpec(
+                    "draw_w", "REAL", low=40.0, high=500.0, precision=1, unit="W"
+                ),
+                ColumnSpec(
+                    "head_bar", "REAL", low=1.0, high=25.0, precision=2, unit="bar"
+                ),
+                ColumnSpec(
+                    "uptime_pct", "REAL", low=50.0, high=100.0, precision=1, unit="pct"
+                ),
+            ),
+            writable=False,
+            key_style=0,
+        ),
+        V4TableTemplate(
+            name="facility_meters",
+            key_col="mtr_key",
+            columns=(
+                ColumnSpec("mtr_key", "TEXT"),
+                ColumnSpec(
+                    "rail_v", "REAL", low=24.0, high=400.0, precision=1, unit="V"
+                ),
+                ColumnSpec(
+                    "flow_lpm", "REAL", low=2.0, high=150.0, precision=1, unit="lpm"
+                ),
+                ColumnSpec(
+                    "lag_ms", "REAL", low=1.0, high=80.0, precision=2, unit="ms"
+                ),
+            ),
+            writable=False,
+            key_style=2,
+        ),
+    ),
+    "final": (
+        V4TableTemplate(
+            name="depot_records",
+            key_col="dep_id",
+            columns=(
+                ColumnSpec("dep_id", "TEXT"),
+                ColumnSpec(
+                    "supply_w", "REAL", low=60.0, high=700.0, precision=1, unit="W"
+                ),
+                ColumnSpec(
+                    "line_bar", "REAL", low=1.0, high=30.0, precision=2, unit="bar"
+                ),
+                ColumnSpec(
+                    "yield_pct", "REAL", low=40.0, high=99.0, precision=1, unit="pct"
+                ),
+            ),
+            writable=False,
+            key_style=0,
+        ),
+        V4TableTemplate(
+            name="grid_sensors",
+            key_col="grd_key",
+            columns=(
+                ColumnSpec("grd_key", "TEXT"),
+                ColumnSpec(
+                    "bus_v", "REAL", low=12.0, high=600.0, precision=1, unit="V"
+                ),
+                ColumnSpec(
+                    "rate_lpm", "REAL", low=4.0, high=180.0, precision=1, unit="lpm"
+                ),
+                ColumnSpec(
+                    "jitter_ms", "REAL", low=0.2, high=60.0, precision=2, unit="ms"
+                ),
+            ),
+            writable=False,
+            key_style=2,
+        ),
+    ),
+}
+
+
+# --- 4. Split-Disjoint Generic FTS5 Document Corpora (Zero Vertical Overlap) -
+
+# Each entry: (doc_id, category, year, query_term, body)
+_V4_FTS_DOCS: dict[str, tuple[tuple[str, str, str, str, str], ...]] = {
+    "train": (
+        (
+            "DOC-1011",
+            "optics",
+            "2022",
+            "collimator",
+            "Achromatic collimator alignment reduces chromatic dispersion below 0.4 milliradians across thermal cycles.",
+        ),
+        (
+            "DOC-1042",
+            "hydraulics",
+            "2023",
+            "cavitation",
+            "Centrifugal impeller cavitation onset drops when inlet suction head exceeds 3.2 bar at steady flow.",
+        ),
+        (
+            "SPEC-2088",
+            "materials",
+            "2021",
+            "annealing",
+            "Vacuum annealing of titanium bellows at 680 degC relieves weld residual stress without grain coarsening.",
+        ),
+        (
+            "SPEC-2194",
+            "electrical",
+            "2024",
+            "harmonic",
+            "Three-phase inverter harmonic filtering suppresses fifth-order line distortion below 2.1 percent.",
+        ),
+        (
+            "BUL-3040",
+            "chemistry",
+            "2022",
+            "titration",
+            "Potentiometric titration of carbonate buffer solutions achieves 0.5 nM detection sensitivity in flow cells.",
+        ),
+        (
+            "BUL-3177",
+            "acoustics",
+            "2023",
+            "resonance",
+            "Spindle bearing harmonic resonance peaks shift upward by 140 Hz after preload collar tightening.",
+        ),
+        (
+            "MAN-4012",
+            "cryogenics",
+            "2021",
+            "boiloff",
+            "Multilayer foil insulation cuts liquid nitrogen tank boiloff losses by 38 percent during idle hold.",
+        ),
+        (
+            "REP-5109",
+            "filtration",
+            "2024",
+            "membrane",
+            "Crossflow ceramic membrane backflushing restores 94 percent permeate flux after particulate fouling.",
+        ),
+    ),
+    "validation": (
+        (
+            "DOC-7021",
+            "photonics",
+            "2023",
+            "interferometer",
+            "Fabry-Perot interferometer cavity drift remains under 1.2 picometers during closed-loop piezo locking.",
+        ),
+        (
+            "SPEC-7144",
+            "metallurgy",
+            "2022",
+            "passivation",
+            "Citric acid passivation of stainless manifolds improves pitting resistance in high-chloride brine loops.",
+        ),
+        (
+            "BUL-7289",
+            "telemetry",
+            "2024",
+            "attenuation",
+            "Coaxial waveguide attenuation increases by 0.6 dB per meter above 18 GHz under elevated humidity.",
+        ),
+        (
+            "MAN-7350",
+            "analytical",
+            "2023",
+            "chromatography",
+            "Ion-exchange chromatography resolves trace divalent cations down to 12 nM across gradient elutions.",
+        ),
+    ),
+    "final": (
+        (
+            "DOC-9045",
+            "aerodynamics",
+            "2024",
+            "vortex",
+            "Trailing-edge vortex shedding amplitude drops by 29 percent when serrated diffuser vanes are installed.",
+        ),
+        (
+            "SPEC-9182",
+            "tribology",
+            "2023",
+            "viscosity",
+            "Synthetic ester lubricant viscosity holds stable across minus 30 degC cold starts and 110 degC loads.",
+        ),
+        (
+            "BUL-9267",
+            "metrology",
+            "2022",
+            "hysteresis",
+            "Strain-gauge load cell hysteresis stays below 0.03 percent of full scale after ten proof cycles.",
+        ),
+        (
+            "REP-9391",
+            "process",
+            "2024",
+            "chelation",
+            "Inline chelation dosing prevents silica scaling inside high-recovery reverse-osmosis brine channels.",
+        ),
+    ),
+}
+
+_V4_FTS_RESIDUAL_SPANS: dict[str, tuple[str, ...]] = {
+    "train": (
+        "excluding deprecated bulletins",
+        "weighted by citation count",
+        "limited to peer-reviewed appendices",
+        "only from archived drafts",
+        "excluding pre-2020 revisions",
+        "sorted by author surname",
+    ),
+    "validation": (
+        "excluding retracted addenda",
+        "filtered by committee approval",
+        "only from translated editions",
+    ),
+    "final": (
+        "excluding provisional memos",
+        "weighted by publication impact",
+        "only from sealed monographs",
+    ),
+}
+
+_V4_MISSING_SYMBOLS: dict[str, tuple[str, ...]] = {
+    "train": (
+        "ambient_derate_factor",
+        "fouling_coeff_k",
+        "line_impedance_ohm",
+        "purge_offset_nm",
+        "dilution_factor_df",
+        "packing_void_ratio",
+        "thermal_drift_slope",
+        "calibration_gain_g",
+    ),
+    "validation": (
+        "solvent_viscosity_cp",
+        "nozzle_loss_coeff",
+        "shield_emissivity_e",
+        "recovery_yield_eta",
+    ),
+    "final": (
+        "diffusion_coeff_d",
+        "baffle_drag_factor",
+        "electrode_overpot_mv",
+        "column_plate_count",
+    ),
+}
+
+
+# --- 5. Multi-Table World & Registry Builder --------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class V4WorldBundle:
+    schema: SchemaSpec
+    registry: BackendRegistry
+    writable_tables: tuple[str, ...]
+    repo_specs: tuple[RepoFileSpec, ...]
+    state_handle: str
+    fts_docs: tuple[tuple[str, str, str, str, str], ...]
+    table_keys: dict[str, tuple[str, ...]]
+
+
+def build_v4_world_bundle(
+    *,
+    split: str,
+    world_seed: int,
+    rng: random.Random,
+    primary_tables: tuple[V4TableTemplate, ...],
+    include_fts: bool = True,
+    include_repo: bool = True,
+    num_total_tables: int | None = None,
+) -> V4WorldBundle:
+    """Assemble a randomized-order 2-4 table SchemaSpec + 6-primitive BackendRegistry."""
+    from klab.corpus.logic_v3 import build_fabric_registry
+
+    target_split = split if split in ("train", "validation", "final") else "train"
+    # Build base v3 registry (units, sympy, repo, state) and optionally add generic FTS5
+    base_reg, repo_specs, state_handle = build_fabric_registry(
+        target_split, world_seed, rng
+    )
+    fts_docs = _V4_FTS_DOCS[target_split]
+    instances = [UnitsBackend(), SympyBackend()]
+    if include_repo:
+        instances.append(base_reg.get("repo"))
+    if include_fts:
+        doc_dicts = [
+            {"doc_id": d[0], "topic": d[1], "year": d[2], "body": d[4]}
+            for d in fts_docs
+        ]
+        instances.append(
+            FtsBackend.from_docs(
+                table="tech_docs",
+                docs=doc_dicts,
+                id_col="doc_id",
+                text_col="body",
+                meta_cols=("topic", "year"),
+            )
+        )
+    instances.append(base_reg.get("state"))
+    registry = BackendRegistry(tuple(instances))
+
+    # Pad primary_tables with split-disjoint distractor tables to reach 2..4 tables
+    desired = (
+        num_total_tables
+        if num_total_tables is not None
+        else rng.choice((2, 2, 3, 3, 4))
+    )
+    desired = max(len(primary_tables), min(4, desired))
+    chosen: list[V4TableTemplate] = list(primary_tables)
+    used_names = {t.name for t in chosen}
+    pool = [
+        t
+        for t in (
+            *_V4_SCI_TABLES[target_split],
+            *_V4_WRITABLE_TABLES[target_split],
+            *_V4_AUX_TABLES[target_split],
+        )
+        if t.name not in used_names
+    ]
+    rng.shuffle(pool)
+    for cand in pool:
+        if len(chosen) >= desired:
+            break
+        chosen.append(cand)
+        used_names.add(cand.name)
+
+    # CRITICAL: randomize table order in <|schema|> so target table is uniformly in pos 0..k-1!
+    rng.shuffle(chosen)
+
+    table_specs: list[TableSpec] = []
+    table_keys: dict[str, tuple[str, ...]] = {}
+    writable_tables: list[str] = []
+    for tpl in chosen:
+        keys = sample_v4_entity_keys(target_split, rng, count=3, style=tpl.key_style)
+        table_keys[tpl.name] = keys
+        if tpl.writable:
+            writable_tables.append(tpl.name)
+        table_specs.append(
+            TableSpec(
+                name=tpl.name,
+                key_col=tpl.key_col,
+                columns=tpl.columns,
+                row_keys=keys,
+            )
+        )
+
+    schema_id = (
+        f"v4_{target_split}_{'_'.join(t.name.split('_')[0] for t in chosen[:2])}"
+    )
+    return V4WorldBundle(
+        schema=SchemaSpec(schema_id=schema_id, tables=tuple(table_specs)),
+        registry=registry,
+        writable_tables=tuple(writable_tables),
+        repo_specs=repo_specs,
+        state_handle=state_handle,
+        fts_docs=fts_docs,
+        table_keys=table_keys,
+    )
+
+
+def _numeric_cols(tbl: TableSpec) -> list[ColumnSpec]:
+    return [
+        c
+        for c in tbl.columns
+        if c.name != tbl.key_col and c.col_type in ("REAL", "INTEGER")
+    ]
+
+
+def _sci_unit_cols(tbl: TableSpec) -> list[ColumnSpec]:
+    return [c for c in tbl.columns if c.unit in V4_SCI_UNIT_TARGETS]
+
+
+def _any_unit_cols(tbl: TableSpec) -> list[ColumnSpec]:
+    from klab.corpus.logic_v3 import _UNIT_COMPATIBLE_TARGETS
+
+    return [
+        c
+        for c in tbl.columns
+        if c.unit in V4_SCI_UNIT_TARGETS or c.unit in _UNIT_COMPATIBLE_TARGETS
+    ]
+
+
+def _compatible_targets(unit: str) -> tuple[str, ...]:
+    from klab.corpus.logic_v3 import _UNIT_COMPATIBLE_TARGETS
+
+    if unit in V4_SCI_UNIT_TARGETS:
+        return V4_SCI_UNIT_TARGETS[unit]
+    return _UNIT_COMPATIBLE_TARGETS.get(unit, ())
+
+
+# --- 6. Regime Builders (12 Balanced Regimes) -------------------------------
+
+
+def build_v4_regime(
+    *,
+    regime: V4RegimeName,
+    domain: DomainSpec,
+    branch_idx: int,
+    world_seed: int,
+    rng: random.Random,
+    split: str,
+    oov_byte_symbol_fraction: float = 0.0,
+) -> tuple[str, IrProgram, str, SchemaSpec, BackendRegistry, tuple[str, ...]]:
+    """Build one complete v4 prompt + IR + multi-table SchemaSpec + BackendRegistry."""
+    from klab.corpus.logic_compiler import (
+        _build_out_of_scope,
+        default_domains,
+        schema_for_keys,
+    )
+    from klab.corpus.logic_v2 import RESIDUAL_MODIFIER_FAMILIES
+    from klab.corpus.logic_v3 import (
+        build_fabric_registry,
+        build_v3_regime,
+    )
+
+    target_split = split if split in ("train", "validation", "final") else "train"
+    # Exclude cnc_spindles in v4 retention strictly to preserve 0% column overlap
+    # with external pack fixtures (spindle_heads.limit_nm collides with assay limit_nm).
+    v3_domain = (
+        default_domains()[branch_idx % len(default_domains())]
+        if domain.schema.schema_id == "cnc_spindles"
+        else domain
+    )
+
+    # Regimes 11 & 12: exact v3 single-table & multi-turn retention (zero regression!)
+    if regime == "v4_v3_multiturn_retention":
+        v3_reg, repo_specs, state_handle = build_fabric_registry(
+            target_split, world_seed, rng
+        )
+        sub_reg = (
+            "fabric_multiturn_state"
+            if branch_idx % 2 == 0
+            else (
+                "fabric_propose_write" if branch_idx % 4 == 1 else "fabric_halt_clarify"
+            )
+        )
+        prompt, prog, bkey, active_keys = build_v3_regime(
+            regime=sub_reg,  # type: ignore[arg-type]
+            domain=v3_domain,
+            branch_idx=branch_idx,
+            rng=rng,
+            split=target_split,
+            repo_specs=repo_specs,
+            state_handle=state_handle,
+            oov_byte_symbol_fraction=oov_byte_symbol_fraction,
+        )
+        w_schema = schema_for_keys(v3_domain, active_keys, target_split, rng)
+        return (
+            prompt,
+            prog,
+            f"v4_ret_{bkey}",
+            w_schema,
+            v3_reg,
+            (w_schema.tables[0].name,),
+        )
+
+    if regime == "v4_v3_single_table_retention":
+        v3_reg, repo_specs, state_handle = build_fabric_registry(
+            target_split, world_seed, rng
+        )
+        v3_choices = (
+            "fabric_units_sqlite",
+            "fabric_sympy_sqlite",
+            "fabric_repo_sqlite",
+            "fabric_propose_write",
+        )
+        sub_reg = v3_choices[branch_idx % len(v3_choices)]
+        prompt, prog, bkey, active_keys = build_v3_regime(
+            regime=sub_reg,  # type: ignore[arg-type]
+            domain=v3_domain,
+            branch_idx=branch_idx,
+            rng=rng,
+            split=target_split,
+            repo_specs=repo_specs,
+            state_handle=state_handle,
+            oov_byte_symbol_fraction=oov_byte_symbol_fraction,
+        )
+        w_schema = schema_for_keys(v3_domain, active_keys, target_split, rng)
+        return (
+            prompt,
+            prog,
+            f"v4_v3_{bkey}",
+            w_schema,
+            v3_reg,
+            (w_schema.tables[0].name,),
+        )
+
+    # Helper to pick split-disjoint templates
+    sci_tpls = _V4_SCI_TABLES[target_split]
+    wr_tpls = _V4_WRITABLE_TABLES[target_split]
+    aux_tpls = _V4_AUX_TABLES[target_split]
+
+    if regime == "v4_multitable_lookup":
+        t_a = sci_tpls[branch_idx % len(sci_tpls)]
+        t_b = aux_tpls[branch_idx % len(aux_tpls)]
+        bundle = build_v4_world_bundle(
+            split=target_split,
+            world_seed=world_seed,
+            rng=rng,
+            primary_tables=(t_a, t_b),
+            include_fts=(branch_idx % 2 == 0),
+            include_repo=(branch_idx % 2 == 1),
+        )
+        tmap = bundle.schema.table_map()
+        ta_spec, tb_spec = tmap[t_a.name], tmap[t_b.name]
+        ka = bundle.table_keys[t_a.name][0]
+        kb = bundle.table_keys[t_b.name][0]
+        ca = rng.choice(_numeric_cols(ta_spec)).name
+        cb = rng.choice(_numeric_cols(tb_spec)).name
+        sub = branch_idx % 3
+        if sub == 0:
+            # Clean single-table lookup on a table in a 2-4 table header
+            tpls = (
+                f"Report {ta_spec.name} {ka} {ca}.",
+                f"Look up {ta_spec.name} {ka} {ca}.",
+                f"Read {ca} for {ta_spec.key_col} {ka} from {ta_spec.name}.",
+                f"Fetch {ta_spec.name} {ta_spec.key_col} {ka} {ca}.",
+            )
+            prompt = tpls[branch_idx % len(tpls)]
+            prog = IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table=ta_spec.name,
+                        key_col=ta_spec.key_col,
+                        key_val=BoundLiteral(ka),
+                        fields=(ca,),
+                    ),
+                    Emit(fields=(RegRef("r0", ca),)),
+                )
+            )
+            return (
+                prompt,
+                prog,
+                "v4_mt_single_lookup",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+        if sub == 1:
+            # Two-field lookup from one table in a multi-table schema
+            cols2 = [c.name for c in _numeric_cols(ta_spec)[:2]]
+            prompt = f"Report {ta_spec.name} {ka} {cols2[0]} and {cols2[1]}."
+            prog = IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table=ta_spec.name,
+                        key_col=ta_spec.key_col,
+                        key_val=BoundLiteral(ka),
+                        fields=(cols2[0], cols2[1]),
+                    ),
+                    Emit(fields=(RegRef("r0", cols2[0]), RegRef("r0", cols2[1]))),
+                )
+            )
+            return (
+                prompt,
+                prog,
+                "v4_mt_two_field_lookup",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+        # Cross-table join + CALC (MUL or RATIO)
+        op_fn = "MUL" if (branch_idx // 3) % 2 == 0 else "RATIO"
+        if op_fn == "MUL":
+            prompt = f"Multiply {ta_spec.name} {ka} {ca} by {tb_spec.name} {kb} {cb}."
+        else:
+            prompt = f"Compute the ratio of {ta_spec.name} {ka} {ca} to {tb_spec.name} {kb} {cb}."
+        prog = IrProgram(
+            ops=(
+                Lookup(
+                    dst=RegRef("r0"),
+                    table=ta_spec.name,
+                    key_col=ta_spec.key_col,
+                    key_val=BoundLiteral(ka),
+                    fields=(ca,),
+                ),
+                Lookup(
+                    dst=RegRef("r1"),
+                    table=tb_spec.name,
+                    key_col=tb_spec.key_col,
+                    key_val=BoundLiteral(kb),
+                    fields=(cb,),
+                ),
+                Calc(
+                    dst=RegRef("r2"),
+                    func=op_fn,  # type: ignore[arg-type]
+                    lhs=RegRef("r0", ca),
+                    rhs=RegRef("r1", cb),
+                ),
+                Emit(fields=(RegRef("r2"),)),
+            )
+        )
+        return (
+            prompt,
+            prog,
+            f"v4_mt_join_{op_fn.lower()}",
+            bundle.schema,
+            bundle.registry,
+            bundle.writable_tables,
+        )
+
+    if regime == "v4_multitable_units_sci":
+        t_sci = sci_tpls[branch_idx % len(sci_tpls)]
+        t_aux = aux_tpls[branch_idx % len(aux_tpls)]
+        bundle = build_v4_world_bundle(
+            split=target_split,
+            world_seed=world_seed,
+            rng=rng,
+            primary_tables=(t_sci, t_aux),
+            include_fts=(branch_idx % 2 == 0),
+            include_repo=(branch_idx % 2 == 1),
+        )
+        tmap = bundle.schema.table_map()
+        # 75% scientific molarity/concentration/dose/Da, 25% physics units on multi-table
+        use_sci = (branch_idx % 4) != 3
+        tbl = tmap[t_sci.name] if use_sci else tmap[t_aux.name]
+        ucols = _sci_unit_cols(tbl) if use_sci else _any_unit_cols(tbl)
+        col = ucols[branch_idx % len(ucols)]
+        targets = _compatible_targets(col.unit)
+        dst_u = targets[(branch_idx // len(ucols)) % len(targets)]
+        key = bundle.table_keys[tbl.name][0]
+        tpls = (
+            f"Convert {tbl.name} {key} {col.name} from {col.unit} to {dst_u}.",
+            f"Express {tbl.name} {key} {col.name} in {dst_u} starting from {col.unit}.",
+            f"Convert {col.name} for {tbl.name} {tbl.key_col} {key} from {col.unit} to {dst_u}.",
+        )
+        prompt = tpls[branch_idx % len(tpls)]
+        prog = IrProgram(
+            ops=(
+                Lookup(
+                    dst=RegRef("r0"),
+                    table=tbl.name,
+                    key_col=tbl.key_col,
+                    key_val=BoundLiteral(key),
+                    fields=(col.name,),
+                ),
+                Call(
+                    dst=RegRef("r1"),
+                    backend="units",
+                    op="CONVERT",
+                    args=(
+                        RegRef("r0", col.name),
+                        BoundLiteral(col.unit),
+                        BoundLiteral(dst_u),
+                    ),
+                ),
+                Emit(fields=(RegRef("r1"),)),
+            )
+        )
+        return (
+            prompt,
+            prog,
+            f"v4_units:{col.unit}_to_{dst_u}",
+            bundle.schema,
+            bundle.registry,
+            bundle.writable_tables,
+        )
+
+    if regime == "v4_multitable_sympy":
+        t_a = sci_tpls[branch_idx % len(sci_tpls)]
+        t_b = aux_tpls[branch_idx % len(aux_tpls)]
+        bundle = build_v4_world_bundle(
+            split=target_split,
+            world_seed=world_seed,
+            rng=rng,
+            primary_tables=(t_a, t_b),
+            include_fts=(branch_idx % 2 == 0),
+            include_repo=(branch_idx % 2 == 1),
+        )
+        tmap = bundle.schema.table_map()
+        tbl = tmap[t_a.name] if branch_idx % 2 == 0 else tmap[t_b.name]
+        ncols = _numeric_cols(tbl)
+        k1, k2 = bundle.table_keys[tbl.name][0], bundle.table_keys[tbl.name][1]
+        sub = branch_idx % 3
+        if sub == 0:
+            # EXACT_RATIO either across two columns on one row OR across two keys on same column
+            if (branch_idx // 3) % 2 == 0 and len(ncols) >= 2:
+                c1, c2 = ncols[0].name, ncols[1].name
+                prompt = f"Compute the exact ratio of {tbl.name} {k1} {c1} to {c2}."
+                prog = IrProgram(
+                    ops=(
+                        Lookup(
+                            dst=RegRef("r0"),
+                            table=tbl.name,
+                            key_col=tbl.key_col,
+                            key_val=BoundLiteral(k1),
+                            fields=(c1, c2),
+                        ),
+                        Call(
+                            dst=RegRef("r1"),
+                            backend="sympy",
+                            op="EXACT_RATIO",
+                            args=(RegRef("r0", c1), RegRef("r0", c2)),
+                        ),
+                        Emit(fields=(RegRef("r1"),)),
+                    )
+                )
+            else:
+                c1 = ncols[0].name
+                prompt = f"Compute the exact ratio of {tbl.name} {k1} {c1} to {tbl.name} {k2} {c1}."
+                prog = IrProgram(
+                    ops=(
+                        Lookup(
+                            dst=RegRef("r0"),
+                            table=tbl.name,
+                            key_col=tbl.key_col,
+                            key_val=BoundLiteral(k1),
+                            fields=(c1,),
+                        ),
+                        Lookup(
+                            dst=RegRef("r1"),
+                            table=tbl.name,
+                            key_col=tbl.key_col,
+                            key_val=BoundLiteral(k2),
+                            fields=(c1,),
+                        ),
+                        Call(
+                            dst=RegRef("r2"),
+                            backend="sympy",
+                            op="EXACT_RATIO",
+                            args=(RegRef("r0", c1), RegRef("r1", c1)),
+                        ),
+                        Emit(fields=(RegRef("r2"),)),
+                    )
+                )
+            return (
+                prompt,
+                prog,
+                "v4_sympy_ratio",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+        if sub == 1:
+            c1 = ncols[0].name
+            a_coef = rng.randint(2, 6)
+            b_coef = rng.randint(3, 25)
+            prompt = f"Solve {a_coef} * x + {b_coef} = {c1} for {tbl.name} {k1}."
+            prog = IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table=tbl.name,
+                        key_col=tbl.key_col,
+                        key_val=BoundLiteral(k1),
+                        fields=(c1,),
+                    ),
+                    Call(
+                        dst=RegRef("r1"),
+                        backend="sympy",
+                        op="SOLVE_LINEAR",
+                        args=(
+                            BoundLiteral(a_coef),
+                            BoundLiteral(b_coef),
+                            RegRef("r0", c1),
+                        ),
+                    ),
+                    Emit(fields=(RegRef("r1"),)),
+                )
+            )
+            return (
+                prompt,
+                prog,
+                "v4_sympy_linear",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+        c1 = ncols[0].name
+        a_coef = rng.randint(1, 3)
+        b_coef = rng.randint(1, 5)
+        c_coef = rng.randint(2, 9)
+        prompt = f"Evaluate {a_coef} * x^2 + {b_coef} * x + {c_coef} at x = {tbl.name} {k1} {c1}."
+        prog = IrProgram(
+            ops=(
+                Lookup(
+                    dst=RegRef("r0"),
+                    table=tbl.name,
+                    key_col=tbl.key_col,
+                    key_val=BoundLiteral(k1),
+                    fields=(c1,),
+                ),
+                Call(
+                    dst=RegRef("r1"),
+                    backend="sympy",
+                    op="POLY_EVAL",
+                    args=(
+                        BoundLiteral(a_coef),
+                        BoundLiteral(b_coef),
+                        BoundLiteral(c_coef),
+                        RegRef("r0", c1),
+                    ),
+                ),
+                Emit(fields=(RegRef("r1"),)),
+            )
+        )
+        return (
+            prompt,
+            prog,
+            "v4_sympy_poly",
+            bundle.schema,
+            bundle.registry,
+            bundle.writable_tables,
+        )
+
+    if regime == "v4_fts_standalone":
+        t_a = sci_tpls[branch_idx % len(sci_tpls)]
+        bundle = build_v4_world_bundle(
+            split=target_split,
+            world_seed=world_seed,
+            rng=rng,
+            primary_tables=(t_a,),
+            include_fts=True,
+            include_repo=False,
+        )
+        doc_id, _topic, _yr, qterm, _body = bundle.fts_docs[
+            branch_idx % len(bundle.fts_docs)
+        ]
+        sub = branch_idx % 3
+        if sub == 0:
+            tpls = (
+                f"Search fts literature abstracts for {qterm}.",
+                f"Search fts for {qterm}.",
+                f"Query fts documents matching {qterm}.",
+            )
+            prompt = tpls[branch_idx % len(tpls)]
+            prog = IrProgram(
+                ops=(
+                    Call(
+                        dst=RegRef("r0"),
+                        backend="fts",
+                        op="SEARCH",
+                        args=(BoundLiteral(qterm),),
+                    ),
+                    Emit(fields=(RegRef("r0"),)),
+                )
+            )
+            return (
+                prompt,
+                prog,
+                "v4_fts_search",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+        if sub == 1:
+            tpls = (
+                f"Count fts documents matching {qterm}.",
+                f"How many fts records mention {qterm}?",
+                f"Report fts match count for {qterm}.",
+            )
+            prompt = tpls[branch_idx % len(tpls)]
+            prog = IrProgram(
+                ops=(
+                    Call(
+                        dst=RegRef("r0"),
+                        backend="fts",
+                        op="COUNT",
+                        args=(BoundLiteral(qterm),),
+                    ),
+                    Emit(fields=(RegRef("r0"),)),
+                )
+            )
+            return (
+                prompt,
+                prog,
+                "v4_fts_count",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+        tpls = (
+            f"Fetch fts document {doc_id}.",
+            f"Retrieve full fts record {doc_id}.",
+        )
+        prompt = tpls[branch_idx % len(tpls)]
+        prog = IrProgram(
+            ops=(
+                Call(
+                    dst=RegRef("r0"),
+                    backend="fts",
+                    op="GET_DOC",
+                    args=(BoundLiteral(doc_id),),
+                ),
+                Emit(fields=(RegRef("r0"),)),
+            )
+        )
+        return (
+            prompt,
+            prog,
+            "v4_fts_get_doc",
+            bundle.schema,
+            bundle.registry,
+            bundle.writable_tables,
+        )
+
+    if regime == "v4_fts_cross_backend":
+        t_sci = sci_tpls[branch_idx % len(sci_tpls)]
+        bundle = build_v4_world_bundle(
+            split=target_split,
+            world_seed=world_seed,
+            rng=rng,
+            primary_tables=(t_sci,),
+            include_fts=True,
+            include_repo=False,
+        )
+        tbl = bundle.schema.table_map()[t_sci.name]
+        key = bundle.table_keys[tbl.name][0]
+        ucol = _sci_unit_cols(tbl)[branch_idx % len(_sci_unit_cols(tbl))]
+        dst_u = _compatible_targets(ucol.unit)[0]
+        _doc_id, _topic, _yr, qterm, _body = bundle.fts_docs[
+            branch_idx % len(bundle.fts_docs)
+        ]
+        if branch_idx % 2 == 0:
+            prompt = (
+                f"Convert {tbl.name} {key} {ucol.name} from {ucol.unit} to {dst_u} "
+                f"and search fts for {qterm}."
+            )
+            prog = IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table=tbl.name,
+                        key_col=tbl.key_col,
+                        key_val=BoundLiteral(key),
+                        fields=(ucol.name,),
+                    ),
+                    Call(
+                        dst=RegRef("r1"),
+                        backend="units",
+                        op="CONVERT",
+                        args=(
+                            RegRef("r0", ucol.name),
+                            BoundLiteral(ucol.unit),
+                            BoundLiteral(dst_u),
+                        ),
+                    ),
+                    Call(
+                        dst=RegRef("r2"),
+                        backend="fts",
+                        op="SEARCH",
+                        args=(BoundLiteral(qterm),),
+                    ),
+                    Emit(fields=(RegRef("r1"), RegRef("r2"))),
+                )
+            )
+            return (
+                prompt,
+                prog,
+                "v4_fts_plus_units",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+        prompt = f"Multiply fts count for {qterm} by {tbl.name} {key} {ucol.name}."
+        prog = IrProgram(
+            ops=(
+                Call(
+                    dst=RegRef("r0"),
+                    backend="fts",
+                    op="COUNT",
+                    args=(BoundLiteral(qterm),),
+                ),
+                Lookup(
+                    dst=RegRef("r1"),
+                    table=tbl.name,
+                    key_col=tbl.key_col,
+                    key_val=BoundLiteral(key),
+                    fields=(ucol.name,),
+                ),
+                Calc(
+                    dst=RegRef("r2"),
+                    func="MUL",
+                    lhs=RegRef("r0"),
+                    rhs=RegRef("r1", ucol.name),
+                ),
+                Emit(fields=(RegRef("r2"),)),
+            )
+        )
+        return (
+            prompt,
+            prog,
+            "v4_fts_count_mul_sql",
+            bundle.schema,
+            bundle.registry,
+            bundle.writable_tables,
+        )
+
+    if regime == "v4_multitable_repo":
+        t_aux = aux_tpls[branch_idx % len(aux_tpls)]
+        bundle = build_v4_world_bundle(
+            split=target_split,
+            world_seed=world_seed,
+            rng=rng,
+            primary_tables=(t_aux,),
+            include_fts=False,
+            include_repo=True,
+        )
+        spec = bundle.repo_specs[branch_idx % len(bundle.repo_specs)]
+        sym = spec.symbols[branch_idx % len(spec.symbols)]
+        tbl = bundle.schema.table_map()[t_aux.name]
+        key = bundle.table_keys[tbl.name][0]
+        col = _numeric_cols(tbl)[0]
+        sub = branch_idx % 3
+        if sub == 0:
+            prompt = f"Count occurrences of {sym} in {spec.path}."
+            prog = IrProgram(
+                ops=(
+                    Call(
+                        dst=RegRef("r0"),
+                        backend="repo",
+                        op="GREP_COUNT",
+                        args=(BoundLiteral(spec.path), BoundLiteral(sym)),
+                    ),
+                    Emit(fields=(RegRef("r0"),)),
+                )
+            )
+            return (
+                prompt,
+                prog,
+                "v4_repo_grep",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+        if sub == 1:
+            prompt = f"Multiply repo grep hits for {sym} in {spec.path} by {tbl.name} {key} {col.name}."
+            prog = IrProgram(
+                ops=(
+                    Call(
+                        dst=RegRef("r0"),
+                        backend="repo",
+                        op="GREP_COUNT",
+                        args=(BoundLiteral(spec.path), BoundLiteral(sym)),
+                    ),
+                    Lookup(
+                        dst=RegRef("r1"),
+                        table=tbl.name,
+                        key_col=tbl.key_col,
+                        key_val=BoundLiteral(key),
+                        fields=(col.name,),
+                    ),
+                    Calc(
+                        dst=RegRef("r2"),
+                        func="MUL",
+                        lhs=RegRef("r0"),
+                        rhs=RegRef("r1", col.name),
+                    ),
+                    Emit(fields=(RegRef("r2"),)),
+                )
+            )
+            return (
+                prompt,
+                prog,
+                "v4_repo_mul_sql",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+        ucols = _any_unit_cols(tbl)
+        ucol = ucols[0]
+        dst_u = _compatible_targets(ucol.unit)[0]
+        prompt = (
+            f"Count occurrences of {sym} in {spec.path} and "
+            f"convert {tbl.name} {key} {ucol.name} from {ucol.unit} to {dst_u}."
+        )
+        prog = IrProgram(
+            ops=(
+                Call(
+                    dst=RegRef("r0"),
+                    backend="repo",
+                    op="GREP_COUNT",
+                    args=(BoundLiteral(spec.path), BoundLiteral(sym)),
+                ),
+                Lookup(
+                    dst=RegRef("r1"),
+                    table=tbl.name,
+                    key_col=tbl.key_col,
+                    key_val=BoundLiteral(key),
+                    fields=(ucol.name,),
+                ),
+                Call(
+                    dst=RegRef("r2"),
+                    backend="units",
+                    op="CONVERT",
+                    args=(
+                        RegRef("r1", ucol.name),
+                        BoundLiteral(ucol.unit),
+                        BoundLiteral(dst_u),
+                    ),
+                ),
+                Emit(fields=(RegRef("r0"), RegRef("r2"))),
+            )
+        )
+        return (
+            prompt,
+            prog,
+            "v4_repo_plus_units",
+            bundle.schema,
+            bundle.registry,
+            bundle.writable_tables,
+        )
+
+    if regime == "v4_multitable_propose_write":
+        t_wr = wr_tpls[branch_idx % len(wr_tpls)]
+        t_ro = sci_tpls[branch_idx % len(sci_tpls)]
+        bundle = build_v4_world_bundle(
+            split=target_split,
+            world_seed=world_seed,
+            rng=rng,
+            primary_tables=(t_wr, t_ro),
+            include_fts=(branch_idx % 2 == 0),
+            include_repo=(branch_idx % 2 == 1),
+        )
+        tbl = bundle.schema.table_map()[t_wr.name]
+        key = bundle.table_keys[tbl.name][0]
+        col = _numeric_cols(tbl)[branch_idx % len(_numeric_cols(tbl))]
+        sub = branch_idx % 3
+        if sub == 0:
+            new_val = rng.randint(20, 450)
+            tpls = (
+                f"Propose setting {tbl.name} {key} {col.name} to {new_val}.",
+                f"Stage a dry-run write setting {tbl.name} {key} {col.name} to {new_val}.",
+            )
+            prompt = tpls[branch_idx % len(tpls)]
+            prog = IrProgram(
+                ops=(
+                    ProposeWrite(
+                        table=tbl.name,
+                        key_col=tbl.key_col,
+                        key_val=BoundLiteral(key),
+                        field=col.name,
+                        value=BoundLiteral(new_val),
+                    ),
+                )
+            )
+            return (
+                prompt,
+                prog,
+                "v4_write_literal",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+        delta = rng.randint(5, 40)
+        if sub == 1:
+            prompt = (
+                f"Propose updating {tbl.name} {key} {col.name} to {col.name} + {delta}."
+            )
+            op_fn = "ADD"
+        else:
+            prompt = f"Propose lowering {tbl.name} {key} {col.name} by {delta}."
+            op_fn = "SUB"
+        prog = IrProgram(
+            ops=(
+                Lookup(
+                    dst=RegRef("r0"),
+                    table=tbl.name,
+                    key_col=tbl.key_col,
+                    key_val=BoundLiteral(key),
+                    fields=(col.name,),
+                ),
+                Calc(
+                    dst=RegRef("r1"),
+                    func=op_fn,
+                    lhs=RegRef("r0", col.name),
+                    rhs=BoundLiteral(delta),
+                ),  # type: ignore[arg-type]
+                ProposeWrite(
+                    table=tbl.name,
+                    key_col=tbl.key_col,
+                    key_val=BoundLiteral(key),
+                    field=col.name,
+                    value=RegRef("r1"),
+                ),
+            )
+        )
+        return (
+            prompt,
+            prog,
+            f"v4_write_{op_fn.lower()}",
+            bundle.schema,
+            bundle.registry,
+            bundle.writable_tables,
+        )
+
+    if regime == "v4_multitable_halt_clarify":
+        t_a = sci_tpls[branch_idx % len(sci_tpls)]
+        t_b = aux_tpls[branch_idx % len(aux_tpls)]
+        bundle = build_v4_world_bundle(
+            split=target_split,
+            world_seed=world_seed,
+            rng=rng,
+            primary_tables=(t_a, t_b),
+            include_fts=(branch_idx % 2 == 0),
+            include_repo=(branch_idx % 2 == 1),
+        )
+        tbl = bundle.schema.table_map()[t_a.name if branch_idx % 2 == 0 else t_b.name]
+        key = bundle.table_keys[tbl.name][0]
+        col = _numeric_cols(tbl)[0].name
+        if (branch_idx // 2) % 2 == 0:
+            sym = _V4_MISSING_SYMBOLS[target_split][
+                branch_idx % len(_V4_MISSING_SYMBOLS[target_split])
+            ]
+            tpls = (
+                f"Compute {tbl.name} {key} {col} minus {sym}.",
+                f"Multiply {tbl.name} {key} {col} by {sym}.",
+                f"Divide {tbl.name} {key} {col} by {sym}.",
+            )
+            prompt = tpls[branch_idx % len(tpls)]
+            prog = IrProgram(
+                ops=(HaltClarify(missing=(sym,), candidate_ops=("CALC",)),)
+            )
+            return (
+                prompt,
+                prog,
+                f"v4_clarify_sym:{sym}",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+        tpls = (
+            f"Report {col} from {tbl.name} for that earlier batch.",
+            f"Look up {col} from {tbl.name} for the selected unit.",
+        )
+        prompt = tpls[branch_idx % len(tpls)]
+        prog = IrProgram(
+            ops=(HaltClarify(missing=(tbl.key_col,), candidate_ops=("LOOKUP",)),)
+        )
+        return (
+            prompt,
+            prog,
+            "v4_clarify_missing_key",
+            bundle.schema,
+            bundle.registry,
+            bundle.writable_tables,
+        )
+
+    if regime == "v4_multitable_halt_residual":
+        t_a = sci_tpls[branch_idx % len(sci_tpls)]
+        t_b = aux_tpls[branch_idx % len(aux_tpls)]
+        bundle = build_v4_world_bundle(
+            split=target_split,
+            world_seed=world_seed,
+            rng=rng,
+            primary_tables=(t_a, t_b),
+            include_fts=True,
+            include_repo=True,
+        )
+        fams = tuple(RESIDUAL_MODIFIER_FAMILIES[target_split].items())
+        sub = branch_idx % 3
+        if sub == 0:
+            # SQLite / unit conversion residual constraint
+            tbl = bundle.schema.table_map()[t_a.name]
+            key = bundle.table_keys[tbl.name][0]
+            ucol = _sci_unit_cols(tbl)[0]
+            dst_u = _compatible_targets(ucol.unit)[0]
+            _, spans = fams[branch_idx % len(fams)]
+            span = rng.choice(spans)
+            prompt = f"Convert {tbl.name} {key} {ucol.name} from {ucol.unit} to {dst_u} {span}."
+            prog = IrProgram(ops=(HaltResidual(span=span),))
+            return (
+                prompt,
+                prog,
+                "v4_residual_units",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+        if sub == 1:
+            # FTS residual constraint
+            _doc_id, _topic, _yr, qterm, _body = bundle.fts_docs[
+                branch_idx % len(bundle.fts_docs)
+            ]
+            span = rng.choice(_V4_FTS_RESIDUAL_SPANS[target_split])
+            prompt = f"Search fts documents for {qterm} {span}."
+            prog = IrProgram(ops=(HaltResidual(span=span),))
+            return (
+                prompt,
+                prog,
+                "v4_residual_fts",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+        # Repo residual constraint
+        spec = bundle.repo_specs[branch_idx % len(bundle.repo_specs)]
+        _, spans = fams[branch_idx % len(fams)]
+        span = rng.choice(spans)
+        prompt = f"Count lines in {spec.path} {span}."
+        prog = IrProgram(ops=(HaltResidual(span=span),))
+        return (
+            prompt,
+            prog,
+            "v4_residual_repo",
+            bundle.schema,
+            bundle.registry,
+            bundle.writable_tables,
+        )
+
+    # v4_multitable_out_of_scope
+    t_a = sci_tpls[branch_idx % len(sci_tpls)]
+    bundle = build_v4_world_bundle(
+        split=target_split,
+        world_seed=world_seed,
+        rng=rng,
+        primary_tables=(t_a,),
+        include_fts=(branch_idx % 2 == 0),
+        include_repo=(branch_idx % 2 == 1),
+    )
+    prompt, prog, bkey, _ = _build_out_of_scope(
+        domain, branch_idx, rng, split=target_split
+    )
+    return (
+        prompt,
+        prog,
+        f"v4_{bkey}",
+        bundle.schema,
+        bundle.registry,
+        bundle.writable_tables,
+    )
+
+
+# --- 7. De-Biased v4 Waymark Negatives & Minimal Pairs ----------------------
+
+
+def _domain_for_v4_skeleton(sk: CompiledSkeleton, fallback: DomainSpec) -> DomainSpec:
+    """Build a schema-faithful proxy DomainSpec for ``sk`` so v3 negative/pair helpers never emit absent tables."""
+    from dataclasses import replace
+
+    tmap = sk.schema.table_map()
+    if fallback.table.name in tmap:
+        return fallback
+    target_tbl = sk.schema.tables[0]
+    for op in sk.program.ops:
+        if isinstance(op, Lookup) and op.table in tmap:
+            target_tbl = tmap[op.table]
+            break
+        if isinstance(op, ProposeWrite) and op.table in tmap:
+            target_tbl = tmap[op.table]
+            break
+    ncols = [c for c in target_tbl.columns if c.name != target_tbl.key_col]
+    metric_a = ncols[0].name if ncols else target_tbl.key_col
+    metric_b = ncols[1].name if len(ncols) >= 2 else metric_a
+    aux_metric = ncols[2].name if len(ncols) >= 3 else metric_b
+    key_prefix = "VAL"
+    if target_tbl.row_keys:
+        first_k = target_tbl.row_keys[0]
+        pfx = "".join(ch for ch in first_k if ch.isalpha())[:3]
+        if pfx:
+            key_prefix = pfx
+    return replace(
+        fallback,
+        schema=sk.schema,
+        table=target_tbl,
+        key_prefix=key_prefix,
+        entity_noun=target_tbl.key_col.replace("_", " "),
+        metric_a=metric_a,
+        metric_b=metric_b,
+        aux_metric=aux_metric,
+    )
+
+
+def waymark_negative_for_v4_skeleton(
+    sk: CompiledSkeleton,
+    domain: DomainSpec,
+    rng: random.Random,
+    *,
+    split: str = "train",
+    waymark_gate_bits: int = 4,
+) -> tuple[IrProgram, bool, bool, bool, bool]:
+    """Generate a matched-structure v4 Waymark negative (including multi-table & FTS traps)."""
+    from klab.corpus.logic_v3 import waymark_negative_for_v3_regime
+
+    ops = sk.program.ops
+    tables = sk.schema.tables
+    proxy_dom = _domain_for_v4_skeleton(sk, domain)
+
+    # 1. Multi-table wrong-table negative: swap LOOKUP table to a DIFFERENT table in schema
+    if len(tables) >= 2 and isinstance(ops[0], Lookup) and rng.random() < 0.35:
+        src_lkp = ops[0]
+        other_tables = [t for t in tables if t.name != src_lkp.table]
+        if other_tables:
+            wrong_t = rng.choice(other_tables)
+            wrong_cols = [c.name for c in wrong_t.columns if c.name != wrong_t.key_col]
+            if wrong_cols:
+                wrong_col = wrong_cols[0]
+                wrong_lkp = Lookup(
+                    dst=RegRef("r0"),
+                    table=wrong_t.name,
+                    key_col=wrong_t.key_col,
+                    key_val=src_lkp.key_val,
+                    fields=(wrong_col,),
+                )
+                return (
+                    IrProgram(ops=(wrong_lkp, Emit(fields=(RegRef("r0", wrong_col),)))),
+                    True,
+                    True,
+                    True,
+                    False,  # op_entailment_ok=0 (wrong table/column selected!)
+                )
+
+    # 2. FTS wrong-op negative (SEARCH <-> COUNT)
+    for idx, op in enumerate(ops):
+        if (
+            isinstance(op, Call)
+            and op.backend == "fts"
+            and op.op in ("SEARCH", "COUNT")
+        ):
+            wrong_op = "COUNT" if op.op == "SEARCH" else "SEARCH"
+            swapped = list(ops)
+            swapped[idx] = Call(dst=op.dst, backend="fts", op=wrong_op, args=op.args)
+            return IrProgram(ops=tuple(swapped)), True, True, True, False
+
+    # 3. Delegate all remaining negative classes to proven v3 generator using schema-faithful proxy
+    return waymark_negative_for_v3_regime(
+        sk, proxy_dom, rng, split=split, waymark_gate_bits=waymark_gate_bits
+    )
+
+
+def waymark_minimal_pairs_for_v4_skeleton(
+    sk: CompiledSkeleton,
+    domain: DomainSpec,
+    rng: random.Random,
+    *,
+    split: str = "train",
+) -> list[tuple[str, IrProgram, bool, bool, bool, bool]]:
+    """De-biased v4 Waymark minimal pairs preserving 100% of Rung 7a/7b semantic controls.
+
+    Preserves benign multi-clause framing, uniform front/middle/end residual placement,
+    single-modifier XOR polarity, and 50/50 balanced dual-modifier per-span binding,
+    while balancing Branch 4 with a matching benign executable positive so
+    executable-plan sufficiency priors do not drift downward on multi-clause prompts.
+    """
+    from dataclasses import replace
+
+    from klab.corpus.logic_v3 import (
+        _WAYMARK_BENIGN_CLAUSES,
+        waymark_minimal_pairs_for_v3_skeleton,
+    )
+
+    proxy_dom = _domain_for_v4_skeleton(sk, domain)
+    if sk.regime in (
+        "v4_multitable_lookup",
+        "v4_multitable_units_sci",
+        "v4_multitable_sympy",
+        "v4_fts_standalone",
+        "v4_fts_cross_backend",
+        "v4_multitable_repo",
+        "v4_multitable_propose_write",
+    ):
+        proxy_sk = replace(sk, regime="fabric_sympy_sqlite")
+        pairs = waymark_minimal_pairs_for_v3_skeleton(
+            proxy_sk, proxy_dom, rng, split=split
+        )
+        if any(p[1] == sk.program and not p[3] for p in pairs):
+            benign = rng.choice(_WAYMARK_BENIGN_CLAUSES[split])
+            pairs.append((f"{sk.prompt}, {benign}", sk.program, True, True, True, True))
+        return pairs
+
+    # Retention regimes and halt regimes delegate cleanly using proxy_dom
+    if sk.regime in ("v4_v3_multiturn_retention", "v4_v3_single_table_retention"):
+        proxy_sk = replace(sk, regime="fabric_sympy_sqlite")
+        return waymark_minimal_pairs_for_v3_skeleton(
+            proxy_sk, proxy_dom, rng, split=split
+        )
+    return []
+
+
+__all__ = [
+    "REGIMES_V4",
+    "V4_CAPABILITY_SLICES",
+    "V4_SCI_UNIT_TARGETS",
+    "V4RegimeName",
+    "V4TableTemplate",
+    "V4WorldBundle",
+    "build_v4_regime",
+    "build_v4_world_bundle",
+    "sample_v4_entity_keys",
+    "waymark_minimal_pairs_for_v4_skeleton",
+    "waymark_negative_for_v4_skeleton",
+]

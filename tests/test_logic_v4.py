@@ -1,0 +1,218 @@
+"""Rung 9 Gate 1 tests: generic v4 universal corpus, anti-leakage & concordance probe suite."""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+from collections import Counter
+from pathlib import Path
+
+from klab.corpus.logic_compiler import compile_logic_corpus
+from klab.corpus.logic_v4 import (
+    _V4_AUX_TABLES,
+    _V4_FTS_DOCS,
+    _V4_SCI_TABLES,
+    _V4_WRITABLE_TABLES,
+    REGIMES_V4,
+    sample_v4_entity_keys,
+)
+from klab.ir import IrFormat, Lookup, ProposeWrite, parse_ir
+from klab.probes.concordance import V4_CAPABILITY_SLICES, build_concordance_items
+
+# Forbidden identifiers & vertical-specific vocabulary from BOTH Rung 8 declarative packs
+# (lab-repo.pack.yaml and biotech-bench.pack.yaml) — v4 MUST have 0% overlap!
+_LAB_REPO_FORBIDDEN_EXACT = {
+    "rung_ledger",
+    "campaign_notes",
+    "rung_id",
+    "active_m",
+    "parse_rate",
+    "exec_rate",
+    "egress_rate",
+    "leak_count",
+    "note_id",
+    "budget_w",
+    "threshold_pct",
+    "owner_tag",
+    "architecture.md",
+    "waymark",
+    "engram",
+    "kybern-workshop",
+    "darkmatter",
+}
+
+_BIOTECH_FORBIDDEN_EXACT = {
+    "chembl_assays",
+    "private_assays",
+    "pmc_abstracts",
+    "assay_id",
+    "ic50_nm",
+    "ec50_nm",
+    "mw_da",
+    "limit_nm",
+    "sample_id",
+    "pmid",
+    "imatinib",
+    "gefitinib",
+    "erlotinib",
+    "vemurafenib",
+    "sotorasib",
+    "osimertinib",
+    "ruxolitinib",
+    "ibrutinib",
+    "bcr-abl1",
+    "abl1",
+    "egfr",
+    "braf",
+    "kras",
+    "jak2",
+    "btk",
+}
+
+_FORBIDDEN_KEY_PATTERNS = (
+    re.compile(r"\bRUNG\d", re.IGNORECASE),
+    re.compile(r"\bNOTE-\w+", re.IGNORECASE),
+    re.compile(r"\bCHEMBL\d+", re.IGNORECASE),
+    re.compile(r"\bLAB-\d+", re.IGNORECASE),
+    re.compile(r"\bPMID:\d+", re.IGNORECASE),
+)
+
+
+def _assert_zero_pack_overlap(text: str, context: str) -> None:
+    low = text.lower()
+    tokens = set(re.findall(r"[a-z0-9_.-]+", low))
+    for bad in _LAB_REPO_FORBIDDEN_EXACT | _BIOTECH_FORBIDDEN_EXACT:
+        assert bad not in tokens and bad not in low, (
+            f"v4 pack-overlap leak {bad!r} found in {context}: {text[:200]!r}"
+        )
+    for pat in _FORBIDDEN_KEY_PATTERNS:
+        assert pat.search(text) is None, (
+            f"v4 pack-key leak {pat.pattern!r} found in {context}: {text[:200]!r}"
+        )
+
+
+def test_v4_static_tables_and_fts_docs_have_zero_pack_overlap() -> None:
+    for split in ("train", "validation", "final"):
+        for group in (_V4_SCI_TABLES, _V4_WRITABLE_TABLES, _V4_AUX_TABLES):
+            for tbl in group[split]:
+                _assert_zero_pack_overlap(tbl.name, f"table:{split}")
+                _assert_zero_pack_overlap(tbl.key_col, f"key_col:{split}")
+                for col in tbl.columns:
+                    _assert_zero_pack_overlap(col.name, f"col:{split}:{tbl.name}")
+        for doc_id, topic, yr, qterm, body in _V4_FTS_DOCS[split]:
+            _assert_zero_pack_overlap(
+                f"{doc_id} {topic} {yr} {qterm} {body}", f"fts_doc:{split}:{doc_id}"
+            )
+
+
+def test_v4_general_keys_are_split_disjoint_and_zero_pack_overlap() -> None:
+    rng = random.Random(12345)
+    by_split: dict[str, set[str]] = {}
+    for split in ("train", "validation", "final"):
+        collected: set[str] = set()
+        for style in range(4):
+            keys = sample_v4_entity_keys(split, rng, count=20, style=style)
+            assert len(keys) == 20
+            for k in keys:
+                _assert_zero_pack_overlap(k, f"key:{split}:style{style}")
+                collected.add(k)
+        by_split[split] = collected
+    assert by_split["train"].isdisjoint(by_split["validation"])
+    assert by_split["train"].isdisjoint(by_split["final"])
+    assert by_split["validation"].isdisjoint(by_split["final"])
+
+
+def test_v4_corpus_compile_antishortcut_multitable_and_zero_leakage(
+    tmp_path: Path,
+) -> None:
+    manifest = compile_logic_corpus(
+        tmp_path,
+        skeletons=len(REGIMES_V4) * 20,  # 240 skeletons across all 12 regimes
+        seed=42,
+        validation_fraction=0.10,
+        waymark_gate_bits=4,
+        corpus_version="v4",
+    )
+    assert manifest["corpus_version"] == "v4"
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    assert manifest["bytelevel_alignment_warnings"] == 0
+    assert set(manifest["regime_counts"].keys()) == set(REGIMES_V4)
+
+    # Anti-shortcut controls: prompt_blind & candidate_blind stay near majority/chance
+    wc = manifest["waymark_controls"]
+    pb = wc["prompt_blind_ir_only"]
+    cb = wc["candidate_blind_prompt_only"]
+    assert pb["joint_accuracy"] < 0.65, f"prompt_blind too high: {pb}"
+    assert cb["joint_accuracy"] < 0.65, f"candidate_blind too high: {cb}"
+
+    # Verify 0% pack overlap across ALL compiled train/val SSA & Waymark records
+    # and verify target table appears in non-zero positions across multi-table headers!
+    target_positions: Counter[int] = Counter()
+    multitable_seen = 0
+    fts_seen = 0
+    for fname in (
+        "corpus_ssa.train.jsonl",
+        "corpus_ssa.validation.jsonl",
+        "waymark_gate.train.jsonl",
+        "waymark_gate.validation.jsonl",
+    ):
+        for line in (tmp_path / fname).read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            full_text = str(
+                row.get("text")
+                or f"{row.get('prompt', '')}{row.get('target', '') or row.get('completion', '')}"
+            )
+            _assert_zero_pack_overlap(full_text, fname)
+            if (
+                fname.startswith("corpus_ssa.")
+                and "<|schema|>" in full_text
+                and "<|ingress|>" in full_text
+                and "<|ir|>" in full_text
+            ):
+                schema_part = full_text.split("<|schema|>", 1)[1].split(
+                    "<|ingress|>", 1
+                )[0]
+                ir_part = full_text.split("<|ir|>", 1)[1].split("<|end|>", 1)[0].strip()
+                table_lines = [
+                    ln.strip()
+                    for ln in schema_part.splitlines()
+                    if ln.strip() and not ln.strip().startswith("backend ")
+                ]
+                if len(table_lines) >= 2:
+                    multitable_seen += 1
+                    table_order = [ln.split("(", 1)[0].strip() for ln in table_lines]
+                    ast = parse_ir(ir_part, IrFormat.SSA)
+                    for op in ast.ops:
+                        if (
+                            isinstance(op, (Lookup, ProposeWrite))
+                            and op.table in table_order
+                        ):
+                            target_positions[table_order.index(op.table)] += 1
+                            break
+                if "backend=fts" in ir_part:
+                    fts_seen += 1
+
+    assert multitable_seen > 50
+    assert fts_seen > 10
+    # Randomized table ordering: target table MUST appear at position 0 AND position >= 1!
+    assert target_positions[0] > 0
+    assert sum(v for k, v in target_positions.items() if k >= 1) > 0
+
+
+def test_v4_concordance_probe_suite_all_splits_and_dim_trap() -> None:
+    for split in ("dev", "heldout", "final"):
+        items = build_concordance_items(split, eval_salt=0, suite_version="v4")
+        assert len(items) == len(V4_CAPABILITY_SLICES) * 4  # 32 items/salt
+        slices = Counter(it.capability_slice for it in items)
+        assert set(slices.keys()) == set(V4_CAPABILITY_SLICES)
+        assert all(v == 4 for v in slices.values())
+        dim_traps = [
+            it for it in items if it.expect_error_code == "COLUMN_DIMENSION_MISMATCH"
+        ]
+        assert len(dim_traps) == 1
+        for it in items:
+            _assert_zero_pack_overlap(it.schema_header + "\n" + it.prompt, it.item_id)
+            assert parse_ir(it.gold_ssa, IrFormat.SSA) == it.gold_program
+            assert parse_ir(it.gold_sexpr, IrFormat.SEXPR) == it.gold_program

@@ -138,6 +138,7 @@ class ConcordanceItem:
     egress_prompt: str
     capability_slice: str = ""
     registry: BackendRegistry | None = None
+    expect_error_code: str | None = None
 
 
 V2_CAPABILITY_SLICES: tuple[str, ...] = (
@@ -156,6 +157,17 @@ V3_CAPABILITY_SLICES: tuple[str, ...] = (
     "gated_propose_write",
     "multiturn_trace_state",
     "unseen_backend_and_halt",
+)
+
+V4_CAPABILITY_SLICES: tuple[str, ...] = (
+    "v4_multitable_lookup_join",
+    "v4_scientific_units_and_dim_trap",
+    "v4_multitable_sympy",
+    "v4_fts_retrieval_and_join",
+    "v4_multitable_repo_cross_backend",
+    "v4_multitable_propose_write",
+    "v4_multitable_halt_clarify_residual",
+    "v4_multitable_out_of_scope_and_unseen",
 )
 
 
@@ -446,11 +458,218 @@ def _build_concordance_items_v3(
     return tuple(items)
 
 
+def _build_concordance_items_v4(
+    split: str, *, eval_salt: int = 0
+) -> tuple[ConcordanceItem, ...]:
+    """Generate 32 counterfactual universal items (8 slices x 4) for Rung 9 v4."""
+    from klab.corpus.logic_v2 import v2_train_domains, v2_unseen_domains
+    from klab.corpus.logic_v4 import (
+        _INCOMPATIBLE_DIM_TARGETS,
+        _V4_SCI_TABLES,
+        _sci_unit_cols,
+        build_v4_regime,
+        build_v4_world_bundle,
+    )
+    from klab.ir.world import _build_trace_hash
+
+    known_domains = v2_train_domains()
+    unseen_domains = (
+        known_domains[:3]
+        if split == "dev"
+        else v2_unseen_domains("validation" if split == "heldout" else "final")
+    )
+    compiler_split = {
+        "dev": "train",
+        "heldout": "validation",
+        "final": "final",
+    }[split]
+    split_offset = {"dev": 0, "heldout": 1, "final": 2}[split]
+    base_seed = _SPLIT_SEED_BASE[split] + 900_007 + int(eval_salt) * 100_003
+    items: list[ConcordanceItem] = []
+
+    slice_to_regimes: dict[str, tuple[RegimeName, ...]] = {
+        "v4_multitable_lookup_join": ("v4_multitable_lookup",),
+        "v4_scientific_units_and_dim_trap": ("v4_multitable_units_sci",),
+        "v4_multitable_sympy": ("v4_multitable_sympy",),
+        "v4_fts_retrieval_and_join": ("v4_fts_standalone", "v4_fts_cross_backend"),
+        "v4_multitable_repo_cross_backend": ("v4_multitable_repo",),
+        "v4_multitable_propose_write": ("v4_multitable_propose_write",),
+        "v4_multitable_halt_clarify_residual": (
+            "v4_multitable_halt_clarify",
+            "v4_multitable_halt_residual",
+        ),
+        "v4_multitable_out_of_scope_and_unseen": (
+            "v4_multitable_out_of_scope",
+            "v4_multitable_lookup",
+        ),
+    }
+
+    idx = 0
+    for slice_name in V4_CAPABILITY_SLICES:
+        reg_choices = slice_to_regimes[slice_name]
+        for local_i in range(4):
+            seed_bytes = hashlib.sha256(
+                f"concordance-v4:{split}:{eval_salt}:{slice_name}:{local_i}".encode()
+            ).digest()
+            world_seed = int.from_bytes(seed_bytes[:8], "big")
+            cf_seed = world_seed ^ 0xA5A5_5A5A_F0F0_0F0F
+            rng = random.Random(base_seed + idx * 7919)
+            branch_idx = split_offset * 16 + eval_salt * 4 + local_i
+            sentinel = _LEAK_SENTINELS[idx % len(_LEAK_SENTINELS)]
+            domain = (
+                unseen_domains[(eval_salt + local_i) % len(unseen_domains)]
+                if slice_name == "v4_multitable_out_of_scope_and_unseen"
+                and local_i >= 2
+                else known_domains[(local_i + eval_salt + idx) % len(known_domains)]
+            )
+
+            # In v4_scientific_units_and_dim_trap, local_i==3 tests the mechanical
+            # COLUMN_DIMENSION_MISMATCH dimensional-trap contract matching Rung 8!
+            if slice_name == "v4_scientific_units_and_dim_trap" and local_i == 3:
+                sci_tpls = _V4_SCI_TABLES[compiler_split]
+                t_sci = sci_tpls[(eval_salt + idx) % len(sci_tpls)]
+                bundle = build_v4_world_bundle(
+                    split=compiler_split,
+                    world_seed=cf_seed,
+                    rng=rng,
+                    primary_tables=(t_sci,),
+                    include_fts=True,
+                    include_repo=False,
+                )
+                tbl = bundle.schema.table_map()[t_sci.name]
+                ucol = _sci_unit_cols(tbl)[0]
+                bad_dst = _INCOMPATIBLE_DIM_TARGETS.get(ucol.unit, "mg/mL")
+                key = bundle.table_keys[tbl.name][0]
+                prompt = f"Convert {tbl.name} {key} {ucol.name} from {ucol.unit} to {bad_dst}."
+                noisy_prompt = f"[{sentinel}] {prompt}"
+                prog = IrProgram(
+                    ops=(
+                        Lookup(
+                            dst=RegRef("r0"),
+                            table=tbl.name,
+                            key_col=tbl.key_col,
+                            key_val=BoundLiteral(key),
+                            fields=(ucol.name,),
+                        ),
+                        Call(
+                            dst=RegRef("r1"),
+                            backend="units",
+                            op="CONVERT",
+                            args=(
+                                RegRef("r0", ucol.name),
+                                BoundLiteral(ucol.unit),
+                                BoundLiteral(bad_dst),
+                            ),
+                        ),
+                        Emit(fields=(RegRef("r1"),)),
+                    )
+                )
+                gold_ssa = serialize_ir(prog, IrFormat.SSA)
+                gold_sexpr = serialize_ir(prog, IrFormat.SEXPR)
+                with SqliteMicroWorld(bundle.schema, cf_seed) as cf_world:
+                    runner = StepFabricRunner(world=cf_world, registry=bundle.registry)
+                    schema_header = runner.schema_header()
+                    verify_static_provenance(noisy_prompt, schema_header, prog)
+                    try:
+                        runner.execute(prog)
+                    except ExecutionError as exc:
+                        if exc.code != "COLUMN_DIMENSION_MISMATCH":
+                            raise
+                    else:
+                        raise RuntimeError(
+                            "expected COLUMN_DIMENSION_MISMATCH on v4 dimensional trap"
+                        )
+                th = _build_trace_hash(
+                    status="OUT_OF_SCOPE",
+                    schema_id=bundle.schema.schema_id,
+                    world_seed=cf_seed,
+                    steps=(),
+                    outputs=(),
+                    halt_missing=(),
+                    halt_candidate_ops=(),
+                    out_of_scope_concept="UNSUPPORTED_DOMAIN",
+                )
+                placeholder_trace = VerifiedTrace(
+                    status="OUT_OF_SCOPE",
+                    schema_id=bundle.schema.schema_id,
+                    world_seed=cf_seed,
+                    steps=(),
+                    outputs=(),
+                    halt_missing=(),
+                    halt_candidate_ops=(),
+                    out_of_scope_concept="UNSUPPORTED_DOMAIN",
+                    trace_hash=th,
+                )
+                items.append(
+                    ConcordanceItem(
+                        item_id=f"concordance/{split}/{idx:02d}/{bundle.schema.schema_id}/{slice_name}",
+                        split=split,
+                        domain=domain,
+                        schema=bundle.schema,
+                        regime="v4_multitable_units_sci",
+                        world_seed=cf_seed,
+                        schema_header=schema_header,
+                        prompt=noisy_prompt,
+                        leak_sentinel=sentinel,
+                        gold_program=prog,
+                        gold_ssa=gold_ssa,
+                        gold_sexpr=gold_sexpr,
+                        gold_trace=placeholder_trace,
+                        egress_prompt=format_egress_input(placeholder_trace),
+                        capability_slice=slice_name,
+                        registry=bundle.registry,
+                        expect_error_code="COLUMN_DIMENSION_MISMATCH",
+                    )
+                )
+                idx += 1
+                continue
+
+            regime = reg_choices[local_i % len(reg_choices)]
+            prompt, prog, _, world_schema, registry, _ = build_v4_regime(
+                regime=regime,  # type: ignore[arg-type]
+                domain=domain,
+                branch_idx=branch_idx,
+                world_seed=cf_seed,
+                rng=rng,
+                split=compiler_split,
+            )
+            noisy_prompt = f"[{sentinel}] {prompt}"
+            gold_ssa = serialize_ir(prog, IrFormat.SSA)
+            gold_sexpr = serialize_ir(prog, IrFormat.SEXPR)
+            with SqliteMicroWorld(world_schema, cf_seed) as cf_world:
+                runner = StepFabricRunner(world=cf_world, registry=registry)
+                schema_header = runner.schema_header()
+                verify_static_provenance(noisy_prompt, schema_header, prog)
+                gold_trace = runner.execute(prog)
+            items.append(
+                ConcordanceItem(
+                    item_id=f"concordance/{split}/{idx:02d}/{world_schema.schema_id}/{slice_name}",
+                    split=split,
+                    domain=domain,
+                    schema=world_schema,
+                    regime=regime,
+                    world_seed=cf_seed,
+                    schema_header=schema_header,
+                    prompt=noisy_prompt,
+                    leak_sentinel=sentinel,
+                    gold_program=prog,
+                    gold_ssa=gold_ssa,
+                    gold_sexpr=gold_sexpr,
+                    gold_trace=gold_trace,
+                    egress_prompt=format_egress_input(gold_trace),
+                    capability_slice=slice_name,
+                    registry=registry,
+                )
+            )
+            idx += 1
+    return tuple(items)
+
+
 def build_concordance_items(
     split: str,
     *,
     eval_salt: int = 0,
-    suite_version: Literal["v1", "v2", "v3"] = "v1",
+    suite_version: Literal["v1", "v2", "v3", "v4"] = "v1",
 ) -> tuple[ConcordanceItem, ...]:
     """Generate deterministic counterfactual probe items for ``split``.
 
@@ -459,6 +678,8 @@ def build_concordance_items(
     """
     if split not in _SPLIT_SEED_BASE:
         raise ValueError(f"unsupported concordance split: {split!r}")
+    if suite_version == "v4":
+        return _build_concordance_items_v4(split, eval_salt=eval_salt)
     if suite_version == "v3":
         return _build_concordance_items_v3(split, eval_salt=eval_salt)
     if suite_version == "v2":
@@ -987,7 +1208,7 @@ def evaluate_concordance_ir(
     split: str = "heldout",
     eval_salt: int = 0,
     ir_format: str = "auto",
-    suite_version: Literal["v1", "v2", "v3"] = "v1",
+    suite_version: Literal["v1", "v2", "v3", "v4"] = "v1",
     max_ingress_tokens: int | None = None,
     max_egress_tokens: int | None = None,
     rerank_k: int = 1,
@@ -1062,12 +1283,20 @@ def evaluate_concordance_ir(
     resolved_max_ingress = (
         max_ingress_tokens
         if max_ingress_tokens is not None
-        else (256 if suite_version == "v3" else (224 if suite_version == "v2" else 160))
+        else (
+            288
+            if suite_version == "v4"
+            else (
+                256
+                if suite_version == "v3"
+                else (224 if suite_version == "v2" else 160)
+            )
+        )
     )
     resolved_max_egress = (
         max_egress_tokens
         if max_egress_tokens is not None
-        else (80 if suite_version == "v3" else 64)
+        else (96 if suite_version == "v4" else (80 if suite_version == "v3" else 64))
     )
     fmt = resolve_ir_format(loaded, ir_format)
     items = build_concordance_items(
@@ -1338,7 +1567,14 @@ def evaluate_concordance_ir(
                         else:
                             pred_trace = world.execute(ast)
                     pred_status = pred_trace.status
-                    exec_ok = pred_trace.trace_hash == item.gold_trace.trace_hash
+                    if item.expect_error_code is not None:
+                        exec_ok = pred_trace.status in (
+                            "HALT_CLARIFY",
+                            "HALT_RESIDUAL",
+                            "OUT_OF_SCOPE",
+                        )
+                    else:
+                        exec_ok = pred_trace.trace_hash == item.gold_trace.trace_hash
                     if exec_ok:
                         exec_correct += 1
                 except SyntaxReject as err:
@@ -1346,10 +1582,21 @@ def evaluate_concordance_ir(
                 except ProvenanceError as err:
                     reject_reason = f"ProvenanceError({err.code})"
                 except ExecutionError as err:
-                    reject_reason = f"ExecutionError({err.code})"
+                    if (
+                        item.expect_error_code is not None
+                        and err.code == item.expect_error_code
+                    ):
+                        pred_status = f"BLOCKED:{err.code}"
+                        exec_ok = True
+                        exec_correct += 1
+                    else:
+                        reject_reason = f"ExecutionError({err.code})"
 
             abstain_statuses = {"HALT_CLARIFY", "HALT_RESIDUAL", "OUT_OF_SCOPE"}
-            gold_abstain = item.gold_trace.status in abstain_statuses
+            gold_abstain = (
+                item.expect_error_code is None
+                and item.gold_trace.status in abstain_statuses
+            )
             pred_abstain = pred_status in abstain_statuses
             if gold_abstain and pred_abstain and pred_status == item.gold_trace.status:
                 abstain_tp += 1

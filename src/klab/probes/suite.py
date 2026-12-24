@@ -37,7 +37,7 @@ from typing import Any, Literal
 from klab.data.withheld_facts import _FACTS, diagnostic_manifest, split_facts
 
 SUITE_NAME = "klab-probe-battery"
-SUITE_VERSION = 11
+SUITE_VERSION = 12
 SPLITS = ("dev", "heldout", "final")
 # Splits a selection loop (``try``, ``probe`` without a final declaration) may read.
 SELECTION_SPLITS = ("dev", "heldout")
@@ -167,21 +167,22 @@ PROBES: tuple[ProbeSpec, ...] = (
         suggests="Zero-identity IR transduction, counterfactual execution, "
         "abstention F1 or egress faithfulness regressed: inspect details "
         "for SyntaxReject, ProvenanceError, or lexicon violations.",
-        explains="Counterfactually re-seeded multi-backend step-function probe "
-        "scoring [INGRESS] parse/provenance validity, counterfactual exact "
-        "VerifiedTrace execution accuracy across SQLite, dimensional units, "
-        "SymPy symbolic algebra, virtual repo forensics, gated PROPOSE_WRITE "
-        "plans, multi-turn VerifiedTrace state handles, and unseen schemas, "
-        "HALT_CLARIFY/HALT_RESIDUAL/OUT_OF_SCOPE abstain F1, and context-wiped "
-        "[EGRESS] zero-identity faithfulness. Only applies to checkpoints whose "
-        "tokenizer carries zero-identity structural tokens; other models are "
-        "marked inapplicable.",
+        explains="Counterfactually re-seeded universal multi-table + multi-backend "
+        "step-function probe scoring [INGRESS] parse/provenance validity, "
+        "counterfactual exact VerifiedTrace execution accuracy across 2-4 table "
+        "SQLite schemas, scientific & physics dimensional units (+ mechanical "
+        "dimensional-trap guards), SymPy symbolic algebra, generic FTS5 search, "
+        "virtual repo forensics, gated PROPOSE_WRITE plans, multi-turn VerifiedTrace "
+        "state handles, and unseen schemas, HALT_CLARIFY/HALT_RESIDUAL/OUT_OF_SCOPE "
+        "abstain F1, and context-wiped [EGRESS] zero-identity faithfulness. Only "
+        "applies to checkpoints whose tokenizer carries zero-identity structural "
+        "tokens; other models are marked inapplicable.",
         reference="klab.ir strict parser + counterfactual StepFabricRunner",
         uncertainty="paired_items",
         params={
-            "suite_version": "v3",
-            "max_ingress_tokens": 256,
-            "max_egress_tokens": 80,
+            "suite_version": "v4",
+            "max_ingress_tokens": 288,
+            "max_egress_tokens": 96,
         },
     ),
     ProbeSpec(

@@ -482,14 +482,21 @@ class FtsBackend:
     def __init__(
         self,
         *,
-        db_path: Path | str,
+        db_path: Path | str | None = None,
         table: str,
         id_col: str = "doc_id",
         text_col: str = "body",
         meta_cols: Sequence[str] = (),
+        docs: Sequence[Mapping[str, str]] | None = None,
     ) -> None:
-        self._db_path = Path(db_path).resolve()
-        if not self._db_path.is_file():
+        if db_path is None and docs is None:
+            raise ValueError("FtsBackend requires either db_path or in-memory docs")
+        if db_path is not None and docs is not None:
+            raise ValueError("FtsBackend accepts either db_path or docs, not both")
+        self._db_path: Path | None = (
+            Path(db_path).resolve() if db_path is not None else None
+        )
+        if self._db_path is not None and not self._db_path.is_file():
             raise FileNotFoundError(f"FTS SQLite database not found: {self._db_path}")
         self._table = _require_sql_ident(table, "table")
         self._id_col = _require_sql_ident(id_col, "id_col")
@@ -499,11 +506,48 @@ class FtsBackend:
                 "fts 'meta_cols' must be a sequence of column names, not a string"
             )
         self._meta_cols = tuple(_require_sql_ident(c, "meta_col") for c in meta_cols)
+        self._docs: tuple[tuple[str, ...], ...] | None = None
+        if docs is not None:
+            all_cols = (self._id_col, *self._meta_cols, self._text_col)
+            self._docs = tuple(tuple(str(d[c]) for c in all_cols) for d in docs)
+
+    @classmethod
+    def from_docs(
+        cls,
+        *,
+        table: str,
+        docs: Sequence[Mapping[str, str]],
+        id_col: str = "doc_id",
+        text_col: str = "body",
+        meta_cols: Sequence[str] = (),
+    ) -> FtsBackend:
+        """Create an in-memory READ_ONLY SQLite FTS5 backend from immutable doc rows."""
+        return cls(
+            db_path=None,
+            table=table,
+            id_col=id_col,
+            text_col=text_col,
+            meta_cols=meta_cols,
+            docs=docs,
+        )
 
     def capability_line(self) -> str:
         return f"backend {self.name}({', '.join(self.ops)})"
 
     def _connect(self) -> sqlite3.Connection:
+        if self._docs is not None:
+            conn = sqlite3.connect(":memory:")
+            conn.row_factory = sqlite3.Row
+            all_cols = (self._id_col, *self._meta_cols, self._text_col)
+            col_expr = ", ".join(f'"{c}"' for c in all_cols)
+            placeholders = ", ".join("?" for _ in all_cols)
+            conn.execute(f'CREATE VIRTUAL TABLE "{self._table}" USING fts5({col_expr})')
+            conn.executemany(
+                f'INSERT INTO "{self._table}" ({col_expr}) VALUES ({placeholders})',
+                self._docs,
+            )
+            return conn
+        assert self._db_path is not None
         conn = sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         return conn

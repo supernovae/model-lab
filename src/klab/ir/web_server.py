@@ -332,9 +332,15 @@ class FabricWebState:
                     sandbox_dir=self.sandbox_dir / "dbs",
                     session_path=self.session_path,
                     save_handle=save_handle,
+                    use_neural_egress=bool(
+                        body.get(
+                            "use_neural_egress",
+                            not self.demo_replay and use_ir is None,
+                        )
+                    ),
                     detect_ambiguity=detect_ambiguity,
                 )
-            except ExecutionError as exc:
+            except (ExecutionError, SyntaxReject, ProvenanceError) as exc:
                 total_ms = (time.perf_counter() - t0) * 1000.0
                 return {
                     "format": "klab-fabric-web-result-v1",
@@ -346,7 +352,14 @@ class FabricWebState:
                     "error": str(exc),
                     "ir_ssa": use_ir or "",
                     "schema_header": schema_header,
-                    "static_check": {**static_check, "ms": round(rust_ms, 4)},
+                    "static_check": {
+                        **(
+                            static_check
+                            if isinstance(exc, ExecutionError)
+                            else {"ok": False, "code": exc.code, "detail": str(exc)}
+                        ),
+                        "ms": round(rust_ms, 4),
+                    },
                     "timing_ms": {
                         "total_ms": round(total_ms, 3),
                         "rust_check_ms": round(rust_ms, 4),
@@ -389,16 +402,34 @@ class FabricWebState:
             else:
                 lex_v = check_zero_identity_lexicon(str(res.get("output", "")))
 
+            st = res.get("stage_timing_ms") or {}
+            eff_rust_ms = (
+                float(st.get("rust_ms", rust_ms)) if use_ir is None else rust_ms
+            )
             return {
                 **res,
                 "execution_badge": self.execution_badge,
                 "pack_id": pack.pack_id,
-                "static_check": {**static_check, "ms": round(rust_ms, 4)},
+                "static_check": {**static_check, "ms": round(eff_rust_ms, 4)},
                 "exact_outputs": exact_outputs,
                 "timing_ms": {
                     "total_ms": round(total_ms, 3),
-                    "rust_check_ms": round(rust_ms, 4),
-                    "neural_ms": 0.0 if use_ir is not None else round(total_ms, 3),
+                    "rust_check_ms": round(eff_rust_ms, 4),
+                    "neural_ms": (
+                        0.0
+                        if use_ir is not None
+                        else round(
+                            float(st.get("ingress_ms", 0.0))
+                            + float(st.get("waymark_ms", 0.0))
+                            + float(st.get("egress_ms", 0.0)),
+                            3,
+                        )
+                    ),
+                    "ingress_ms": float(st.get("ingress_ms", 0.0)),
+                    "rust_ms": round(eff_rust_ms, 4),
+                    "waymark_ms": float(st.get("waymark_ms", 0.0)),
+                    "exec_ms": float(st.get("exec_ms", 0.0)),
+                    "egress_ms": float(st.get("egress_ms", 0.0)),
                 },
                 "airgap_proof": {
                     "prompt_wiped": True,
