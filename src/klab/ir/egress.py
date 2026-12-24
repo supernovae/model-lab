@@ -41,7 +41,11 @@ _FORBIDDEN_WORD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def _fmt(val: float | str) -> str:
-    return val if isinstance(val, str) else format_number(val)
+    if isinstance(val, str):
+        return val
+    if isinstance(val, float) and val != 0.0 and abs(val) < 1e-5:
+        return f"{val:.12g}"
+    return format_number(val)
 
 
 def format_egress_input(trace: VerifiedTrace) -> str:

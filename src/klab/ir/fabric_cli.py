@@ -59,6 +59,12 @@ from klab.ir.egress import (
     format_egress_input,
     render_canonical_egress,
 )
+from klab.ir.packs import (
+    KnowledgePack,
+    load_pack,
+    resolve_pack_runtime_params,
+    validate_pack,
+)
 from klab.ir.world import (
     ColumnSpec,
     SchemaSpec,
@@ -540,28 +546,58 @@ class ExistingSqliteWorld:
     checked ``apply_checked_update`` contract as :class:`SqliteMicroWorld`.
     """
 
-    def __init__(self, db_path: Path, *, schema_id: str | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        schema_id: str | None = None,
+        column_units: Mapping[str, Mapping[str, str]] | None = None,
+        writable_tables: Sequence[str] | None = None,
+    ) -> None:
         self._db_path = Path(db_path)
         if not self._db_path.is_file():
             raise FileNotFoundError(f"SQLite database not found: {self._db_path}")
         self._conn = sqlite3.connect(str(self._db_path))
         self._conn.row_factory = sqlite3.Row
         self.seed = 0
+        self._column_units: dict[str, dict[str, str]] = {
+            str(t): {str(c): str(u) for c, u in cols.items() if u}
+            for t, cols in (column_units or {}).items()
+        }
+        self.writable_tables: frozenset[str] | None = (
+            frozenset(str(t) for t in writable_tables)
+            if writable_tables is not None
+            else None
+        )
         self.schema = self._introspect(schema_id or self._db_path.stem)
         self._tables = self.schema.table_map()
         self.world_identity: str = sqlite_world_identity(self._conn, self._db_path)
 
     def _introspect(self, schema_id: str) -> SchemaSpec:
         rows = self._conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
         ).fetchall()
+        # Exclude FTS5 virtual tables and their internal shadow tables so FTS is
+        # exposed cleanly via backend fts(SEARCH, GET_DOC, COUNT).
+        fts_roots: set[str] = set()
+        for tbl_name, create_sql in rows:
+            sql_upper = str(create_sql or "").upper()
+            if "CREATE VIRTUAL TABLE" in sql_upper and "FTS5" in sql_upper:
+                fts_roots.add(str(tbl_name))
+        shadow_suffixes = ("_data", "_idx", "_content", "_docsize", "_config")
         tables: list[TableSpec] = []
-        for (tbl_name,) in rows:
-            info = self._conn.execute(f'PRAGMA table_info("{tbl_name}")').fetchall()
+        for tbl_name, _ in rows:
+            tname = str(tbl_name)
+            if tname in fts_roots or any(
+                tname == f"{root}{suf}" for root in fts_roots for suf in shadow_suffixes
+            ):
+                continue
+            info = self._conn.execute(f'PRAGMA table_info("{tname}")').fetchall()
             if not info:
                 continue
             cols: list[ColumnSpec] = []
             pk_col = None
+            unit_map = self._column_units.get(tname, {})
             for col_row in info:
                 cname = str(col_row["name"])
                 raw_type = str(col_row["type"] or "TEXT").upper()
@@ -573,13 +609,13 @@ class ExistingSqliteWorld:
                     ctype = "TEXT"
                 if int(col_row["pk"]) == 1 and pk_col is None:
                     pk_col = cname
-                cols.append(ColumnSpec(cname, ctype))  # type: ignore[arg-type]
+                cols.append(ColumnSpec(cname, ctype, unit=unit_map.get(cname, "")))  # type: ignore[arg-type]
             key_col = pk_col or cols[0].name
             # Ensure primary key is first in columns for provenance key_col invariant.
             cols.sort(key=lambda c: 0 if c.name == key_col else 1)
             tables.append(
                 TableSpec(
-                    name=str(tbl_name),
+                    name=tname,
                     key_col=key_col,
                     columns=tuple(cols),
                     row_keys=(),
@@ -702,10 +738,18 @@ def _open_world(
     db_path: Path | None,
     schema_domain: str | None,
     world_seed: int,
+    schema_id: str | None = None,
+    column_units: Mapping[str, Mapping[str, str]] | None = None,
+    writable_tables: Sequence[str] | None = None,
 ):
     if db_path is not None:
         if db_path.is_file():
-            return ExistingSqliteWorld(db_path)
+            return ExistingSqliteWorld(
+                db_path,
+                schema_id=schema_id,
+                column_units=column_units,
+                writable_tables=writable_tables,
+            )
         if schema_domain is not None:
             dom = _domain_by_name(schema_domain)
             return SqliteMicroWorld(dom.schema, world_seed, db_path=db_path)
@@ -894,6 +938,8 @@ def run_fabric_step(
     world_seed: int = 42,
     backend_names: Sequence[str] = ("units", "sympy", "state"),
     backend_params: Mapping[str, Mapping[str, Any]] | None = None,
+    pack: KnowledgePack | Path | None = None,
+    sandbox_dir: Path | None = None,
     session_path: Path | None = None,
     save_handle: str | None = None,
     use_neural_egress: bool = False,
@@ -901,6 +947,39 @@ def run_fabric_step(
 ) -> dict[str, Any]:
     """Execute one ``klab fabric run`` or ``klab fabric plan`` step end to end."""
     from klab.ir import parse_ir, serialize_ir, verify_static_provenance
+
+    loaded_pack: KnowledgePack | None = (
+        pack
+        if isinstance(pack, KnowledgePack)
+        else (load_pack(pack) if pack is not None else None)
+    )
+    pack_schema_id: str | None = None
+    pack_column_units: dict[str, dict[str, str]] | None = None
+    pack_writable_tables: tuple[str, ...] | None = None
+    merged_backend_params: dict[str, dict[str, Any]] = {
+        str(k): dict(v) for k, v in (backend_params or {}).items()
+    }
+    if loaded_pack is not None:
+        resolved_db, resolved_params = resolve_pack_runtime_params(
+            loaded_pack, sandbox_dir=sandbox_dir
+        )
+        if db_path is None:
+            db_path = resolved_db
+        if macro_store_path is None and loaded_pack.capability.macro_store is not None:
+            macro_store_path = loaded_pack.capability.macro_store
+        if (
+            waymark_calibration is None
+            and loaded_pack.neural.waymark_calibration is not None
+        ):
+            waymark_calibration = loaded_pack.neural.waymark_calibration
+        pack_schema_id = loaded_pack.knowledge.schema_id
+        pack_column_units = loaded_pack.knowledge.column_units_map()
+        pack_writable_tables = loaded_pack.capability.writable_tables
+        world_seed = loaded_pack.knowledge.world_seed
+        backend_names = loaded_pack.capability.backends
+        for bname, bcfg in resolved_params.items():
+            merged_backend_params.setdefault(bname, dict(bcfg))
+        backend_params = merged_backend_params
 
     sources_given = sum(
         bool(x)
@@ -915,7 +994,12 @@ def run_fabric_step(
 
     session = FabricSession(session_path)
     world = _open_world(
-        db_path=db_path, schema_domain=schema_domain, world_seed=world_seed
+        db_path=db_path,
+        schema_domain=schema_domain,
+        world_seed=world_seed,
+        schema_id=pack_schema_id,
+        column_units=pack_column_units,
+        writable_tables=pack_writable_tables,
     )
     try:
         registry = _build_registry(
@@ -1131,8 +1215,20 @@ def apply_fabric_plan(
     db_path: Path | None = None,
     backend_names: Sequence[str] = (),
     backend_params: Mapping[str, Mapping[str, Any]] | None = None,
+    pack: KnowledgePack | Path | None = None,
 ) -> dict[str, Any]:
     """Explicitly approve and commit a pending ``PLAN_READY`` plan by exact ``plan_hash``."""
+    loaded_pack: KnowledgePack | None = (
+        pack
+        if isinstance(pack, KnowledgePack)
+        else (load_pack(pack) if pack is not None else None)
+    )
+    pack_column_units = (
+        loaded_pack.knowledge.column_units_map() if loaded_pack is not None else None
+    )
+    pack_writable_tables = (
+        loaded_pack.capability.writable_tables if loaded_pack is not None else None
+    )
     session = FabricSession(session_path)
     entry = session.pending_plans.get(plan_hash)
     if entry is None:
@@ -1223,7 +1319,12 @@ def apply_fabric_plan(
                 code="WORLD_MISMATCH",
             )
         if resolved_db is not None:
-            with ExistingSqliteWorld(resolved_db, schema_id=trace.schema_id) as world:
+            with ExistingSqliteWorld(
+                resolved_db,
+                schema_id=trace.schema_id,
+                column_units=pack_column_units,
+                writable_tables=pack_writable_tables,
+            ) as world:
                 world.seed = world_seed
                 runner = StepFabricRunner(
                     world=world,
@@ -1261,7 +1362,12 @@ def apply_fabric_plan(
                 "apply requires a persistent SQLite --db file (ephemeral in-memory plans cannot be applied across CLI invocations)",
                 code="EPHEMERAL_PLAN_WORLD",
             )
-        with ExistingSqliteWorld(resolved_db, schema_id=trace.schema_id) as world:
+        with ExistingSqliteWorld(
+            resolved_db,
+            schema_id=trace.schema_id,
+            column_units=pack_column_units,
+            writable_tables=pack_writable_tables,
+        ) as world:
             world.seed = world_seed
             runner = StepFabricRunner(
                 world=world,
@@ -1328,6 +1434,268 @@ def _handle_fabric_backends(_args: Any) -> None:
     print(json.dumps(list_fabric_backends(), indent=2, allow_nan=False))
 
 
+def _handle_fabric_pack_validate(args: Any) -> None:
+    results = [validate_pack(p) for p in args.pack_paths]
+    print(
+        json.dumps(
+            {
+                "format": "klab-fabric-pack-validate-v1",
+                "valid": all(r["valid"] for r in results),
+                "packs": results,
+            },
+            indent=2,
+            allow_nan=False,
+        )
+    )
+
+
+def _handle_fabric_serve(args: Any) -> None:
+    from klab.ir.web_server import serve_fabric_web
+
+    loaded = None
+    waymark_loaded = None
+    if not args.demo_replay and (
+        args.run_id is not None or args.waymark_rerank is not None
+    ):
+        from klab.evaluation.inference import load_run
+
+        if args.run_id is not None:
+            loaded = load_run(
+                args.run_id,
+                Path(args.runs_dir),
+                args.checkpoint,
+                args.backend,
+                authorization=getattr(args, "runtime_authorization", None),
+                hash_training_state=False,
+                hash_run_data=False,
+            )
+        if args.waymark_rerank is not None:
+            wm_dir = (
+                Path(args.waymark_runs_dir)
+                if args.waymark_runs_dir is not None
+                else Path(args.runs_dir)
+            )
+            waymark_loaded = load_run(
+                args.waymark_rerank,
+                wm_dir,
+                args.waymark_checkpoint,
+                args.backend,
+                authorization=getattr(args, "runtime_authorization", None),
+                hash_training_state=False,
+                hash_run_data=False,
+            )
+    serve_fabric_web(
+        pack_paths=list(args.pack),
+        host=str(args.host),
+        port=int(args.port),
+        sandbox_dir=args.sandbox_dir,
+        demo_replay=bool(args.demo_replay),
+        loaded=loaded,
+        waymark_loaded=waymark_loaded,
+        waymark_calibration=args.waymark_calibration,
+        rerank_k=int(args.rerank_k),
+    )
+
+
+def run_fabric_selftest(pack_paths: Sequence[Path] = ()) -> dict[str, Any]:
+    """Run permanent anti-regression boundary & precision checks for DarkMatter Fabric."""
+    from klab.ir import IrFormat, parse_ir
+    from klab.ir.backends import FtsBackend, RepoBackend, UnitsBackend
+
+    checks: list[dict[str, Any]] = []
+
+    def _record(name: str, fn: Any) -> None:
+        detail = fn()
+        checks.append({"name": name, "passed": True, "detail": detail})
+
+    with tempfile.TemporaryDirectory(prefix="klab-fabric-selftest-") as tmp:
+        root = Path(tmp)
+
+        # 1. Exact IEEE-754 molarity & dimensional rejection
+        def _check_molarity() -> str:
+            u = UnitsBackend()
+            v1 = u.call("CONVERT", (100, "nM", "M"))
+            v2 = u.call("CONVERT", (200, "nM", "M"))
+            assert v1 == 1e-7 and v2 == 2e-7
+            assert canonical_scalar_key(v1) != canonical_scalar_key(v2)
+            assert u.call("CONVERT", (100, "nM", "uM")) == 0.1
+            try:
+                u.call("CONVERT", (100, "nM", "mg/mL"))
+                raise AssertionError("expected DIMENSIONAL_MISMATCH")
+            except ExecutionError as exc:
+                assert exc.code == "DIMENSIONAL_MISMATCH"
+            return "100 nM -> 1e-7 M != 2e-7 M; nM->mg/mL rejected"
+
+        _record("exact_float64_molarity_and_dimension", _check_molarity)
+
+        # 2. Sandboxed repo_root path traversal containment
+        def _check_repo_containment() -> str:
+            sandbox = root / "repo_sandbox"
+            sandbox.mkdir()
+            (sandbox / "notes.txt").write_text("alpha\nbeta alpha\n", encoding="utf-8")
+            outside = root / "secret.txt"
+            outside.write_text("TOP_SECRET\n", encoding="utf-8")
+            (sandbox / "escape_link.txt").symlink_to(outside)
+            repo = RepoBackend.from_directory(sandbox)
+            assert repo.call("GREP_COUNT", ("notes.txt", "alpha")) == 2
+            for bad in ("../../etc/passwd", "/etc/passwd", "escape_link.txt"):
+                try:
+                    repo.call("LINE_COUNT", (bad,))
+                    raise AssertionError(f"expected PATH_ESCAPE_DENIED for {bad}")
+                except ExecutionError as exc:
+                    assert exc.code == "PATH_ESCAPE_DENIED"
+            return "contained read OK; .. / absolute / symlink denied"
+
+        _record("repo_path_traversal_containment", _check_repo_containment)
+
+        # 3. Generic FTS5 verbatim doc ID receipts
+        def _check_fts() -> str:
+            db = root / "fts.sqlite"
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE VIRTUAL TABLE docs USING fts5(doc_id, year, body)")
+            conn.execute(
+                "INSERT INTO docs VALUES ('DOC-101', '2025', 'Kinase inhibitor selectivity measured at 12 nM')"
+            )
+            conn.commit()
+            conn.close()
+            fts = FtsBackend(
+                db_path=db,
+                table="docs",
+                id_col="doc_id",
+                text_col="body",
+                meta_cols=("year",),
+            )
+            assert fts.call("COUNT", ("Kinase",)) == 1
+            hit = str(fts.call("SEARCH", ("Kinase selectivity",)))
+            assert "DOC-101" in hit and "12 nM" in hit
+            doc = str(fts.call("GET_DOC", ("DOC-101",)))
+            assert "DOC-101" in doc
+            return "SEARCH/GET_DOC/COUNT verbatim receipts verified"
+
+        _record("generic_fts_verbatim_receipts", _check_fts)
+
+        # 4. STALE_PLAN + DB WORLD_MISMATCH + READ_ONLY_TABLE + COLUMN_DIMENSION_MISMATCH
+        def _check_write_and_world_guards() -> str:
+            db_a = root / "world_a.sqlite"
+            db_b = root / "world_b.sqlite"
+            for db_file in (db_a, db_b):
+                conn = sqlite3.connect(str(db_file))
+                conn.execute(
+                    "CREATE TABLE assays (id TEXT PRIMARY KEY, ic50_nm REAL NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE TABLE ref_tbl (id TEXT PRIMARY KEY, val REAL NOT NULL)"
+                )
+                conn.execute("INSERT INTO assays VALUES ('A1', 50.0)")
+                conn.execute("INSERT INTO ref_tbl VALUES ('R1', 1.0)")
+                conn.commit()
+                conn.close()
+            sess = root / "sess.json"
+            # Typed column dimension mismatch on nM -> mg/mL
+            with ExistingSqliteWorld(
+                db_a,
+                column_units={"assays": {"ic50_nm": "nM"}},
+                writable_tables=("assays",),
+            ) as w:
+                runner = StepFabricRunner(
+                    world=w, registry=BackendRegistry((UnitsBackend(),))
+                )
+                bad_dim = parse_ir(
+                    'r0 = LOOKUP(table=assays, key_col=id, key_val="A1", fields=[ ic50_nm ])\n'
+                    'r1 = CALL(backend=units, op=CONVERT, args=[ r0.ic50_nm, "nM", "mg/mL" ])\n'
+                    "EMIT(r1)",
+                    IrFormat.SSA,
+                )
+                try:
+                    runner.execute(bad_dim)
+                    raise AssertionError("expected COLUMN_DIMENSION_MISMATCH")
+                except ExecutionError as exc:
+                    assert exc.code == "COLUMN_DIMENSION_MISMATCH"
+                ro_write = parse_ir(
+                    'PROPOSE_WRITE(table=ref_tbl, key_col=id, key_val="R1", field=val, value=2.0)',
+                    IrFormat.SSA,
+                )
+                try:
+                    runner.execute(ro_write, execution_mode="plan")
+                    raise AssertionError("expected READ_ONLY_TABLE")
+                except ExecutionError as exc:
+                    assert exc.code == "READ_ONLY_TABLE"
+            plan_res = run_fabric_step(
+                mode="plan",
+                ir_text='PROPOSE_WRITE(table=assays, key_col=id, key_val="A1", field=ic50_nm, value=25.0)',
+                db_path=db_a,
+                session_path=sess,
+            )
+            phash = plan_res["plan_hash"]
+            # Retarget DB A -> DB B must fail with WORLD_MISMATCH
+            try:
+                apply_fabric_plan(session_path=sess, plan_hash=phash, db_path=db_b)
+                raise AssertionError("expected WORLD_MISMATCH")
+            except ExecutionError as exc:
+                assert exc.code == "WORLD_MISMATCH"
+            # Mutate DB A underneath -> STALE_PLAN
+            conn = sqlite3.connect(str(db_a))
+            conn.execute("UPDATE assays SET ic50_nm = 99.0 WHERE id = 'A1'")
+            conn.commit()
+            conn.close()
+            try:
+                apply_fabric_plan(session_path=sess, plan_hash=phash, db_path=db_a)
+                raise AssertionError("expected STALE_PLAN")
+            except ExecutionError as exc:
+                assert exc.code == "STALE_PLAN"
+            return "COLUMN_DIMENSION_MISMATCH, READ_ONLY_TABLE, WORLD_MISMATCH, STALE_PLAN verified"
+
+        _record("write_world_dimension_guards", _check_write_and_world_guards)
+
+        # 5. Merkle-DAG MACRO_ID_MISMATCH + zero-identity egress air-gap
+        def _check_merkle_and_egress() -> str:
+            store_path = root / "macros.json"
+            store = MacroStore(store_path)
+            _child, _ = store.register(
+                "child_calc",
+                'r0 = CALL(backend=units, op=CONVERT, args=[ ?conc("param"), "nM", "uM" ])\nEMIT(r0)',
+                params=(MacroParam("conc", "float"),),
+            )
+            parent, _ = store.register(
+                "parent_calc",
+                "r0 = CALL(backend=macro, op=child_calc, args=[ 100 ])\nEMIT(r0)",
+            )
+            old_parent_id = parent.macro_id
+            store.register(
+                "child_calc",
+                'r0 = CALL(backend=units, op=CONVERT, args=[ ?conc("param"), "nM", "mM" ])\nEMIT(r0)',
+                params=(MacroParam("conc", "float"),),
+                overwrite=True,
+            )
+            try:
+                store.instantiate("parent_calc", {}, expected_macro_id=old_parent_id)
+                raise AssertionError("expected MACRO_ID_MISMATCH")
+            except ValueError as exc:
+                assert "MACRO_ID_MISMATCH" in str(exc)
+            # Zero-identity egress filter blocks persona bleed
+            assert check_zero_identity_lexicon("I am sorry, you asked for 100.")
+            assert not check_zero_identity_lexicon("Result: r0 = 0.1.")
+            return "Merkle MACRO_ID_MISMATCH & zero-identity egress filter verified"
+
+        _record("merkle_macro_and_zero_identity", _check_merkle_and_egress)
+
+        # 6. Validate any user-supplied declarative pack.yaml manifests
+        for p in pack_paths:
+            _record(f"pack_validate:{Path(p).name}", lambda p=p: validate_pack(p))
+
+    return {
+        "format": "klab-fabric-selftest-v1",
+        "passed": all(c["passed"] for c in checks),
+        "checks_passed": len(checks),
+        "checks": checks,
+    }
+
+
+def _handle_fabric_selftest(args: Any) -> None:
+    report = run_fabric_selftest(pack_paths=list(args.pack or ()))
+    print(json.dumps(report, indent=2, allow_nan=False))
+
+
 def _handle_fabric_run_or_plan(args: Any, *, mode: str) -> None:
     loaded = None
     waymark_loaded = None
@@ -1389,6 +1757,7 @@ def _handle_fabric_run_or_plan(args: Any, *, mode: str) -> None:
         world_seed=args.world_seed,
         backend_names=backend_names,
         backend_params=_parse_backend_params_arg(args.backend_params),
+        pack=getattr(args, "pack", None),
         session_path=args.session,
         save_handle=args.save_handle,
         use_neural_egress=args.neural_egress,
@@ -1418,6 +1787,7 @@ def _handle_fabric_apply(args: Any) -> None:
         db_path=args.db,
         backend_names=backend_names,
         backend_params=_parse_backend_params_arg(args.backend_params),
+        pack=getattr(args, "pack", None),
     )
     print(json.dumps(result, indent=2, allow_nan=False))
 
@@ -1542,6 +1912,7 @@ def _handle_fabric_macro_run(args: Any) -> None:
         world_seed=args.world_seed,
         backend_names=backend_names,
         backend_params=_parse_backend_params_arg(args.backend_params),
+        pack=getattr(args, "pack", None),
         session_path=args.session,
         save_handle=args.save_handle,
     )
@@ -1624,6 +1995,12 @@ def _add_execution_args(parser: Any, *, runs_dir_default: str) -> None:
     parser.add_argument("--rerank-temperature", type=float, default=0.6)
     parser.add_argument("--rerank-top-p", type=float, default=0.9)
     parser.add_argument(
+        "--pack",
+        type=Path,
+        default=None,
+        help="Path to declarative 3-Graph pack.yaml manifest",
+    )
+    parser.add_argument(
         "--db", type=Path, default=None, help="Path to SQLite database file"
     )
     parser.add_argument(
@@ -1682,6 +2059,68 @@ def add_commands(commands: Any, *, runs_dir_default: str) -> None:
     )
     fb_backends.set_defaults(handler=_handle_fabric_backends)
 
+    fb_pack = fabric_sub.add_parser(
+        "pack", help="Validate and inspect declarative 3-Graph pack.yaml manifests"
+    )
+    pack_sub = fb_pack.add_subparsers(dest="pack_command", required=True)
+    p_val = pack_sub.add_parser(
+        "validate", help="Validate one or more declarative pack.yaml manifests"
+    )
+    p_val.add_argument("pack_paths", nargs="+", type=Path)
+    p_val.set_defaults(handler=_handle_fabric_pack_validate)
+
+    fb_serve = fabric_sub.add_parser(
+        "serve",
+        help="Launch the 4-pane Glass-Box web demo over one or more declarative pack.yaml manifests",
+    )
+    fb_serve.add_argument(
+        "--pack",
+        action="append",
+        required=True,
+        type=Path,
+        help="Path to declarative pack.yaml manifest (repeatable for multi-pack switcher)",
+    )
+    fb_serve.add_argument("--host", type=str, default="127.0.0.1")
+    fb_serve.add_argument("--port", type=int, default=8765)
+    fb_serve.add_argument(
+        "--sandbox-dir",
+        type=Path,
+        default=None,
+        help="Working directory for isolated sandbox SQLite DBs, session, and macros",
+    )
+    fb_serve.add_argument(
+        "--demo-replay",
+        action="store_true",
+        help="Run clearly badged DETERMINISTIC REPLAY mode without loading neural weights (ideal for CPU CI)",
+    )
+    fb_serve.add_argument("--run-id", type=str, default=None)
+    fb_serve.add_argument("--runs-dir", default=runs_dir_default)
+    fb_serve.add_argument("--checkpoint", type=str, default=None)
+    fb_serve.add_argument(
+        "--backend",
+        choices=("auto", "metal", "mps", "cuda", "rocm", "xpu", "cpu"),
+        default="cpu",
+    )
+    fb_serve.add_argument("--waymark-rerank", type=str, default=None)
+    fb_serve.add_argument("--waymark-runs-dir", type=Path, default=None)
+    fb_serve.add_argument("--waymark-checkpoint", type=str, default=None)
+    fb_serve.add_argument("--waymark-calibration", type=Path, default=None)
+    fb_serve.add_argument("--rerank-k", type=int, default=4)
+    fb_serve.set_defaults(handler=_handle_fabric_serve)
+
+    fb_selftest = fabric_sub.add_parser(
+        "selftest",
+        help="Run permanent anti-regression checks over declarative packs, security boundaries, and exact float64 invariants",
+    )
+    fb_selftest.add_argument(
+        "--pack",
+        action="append",
+        default=[],
+        type=Path,
+        help="Optional extra pack.yaml manifests to validate in addition to built-in boundary checks",
+    )
+    fb_selftest.set_defaults(handler=_handle_fabric_selftest)
+
     fb_run = fabric_sub.add_parser(
         "run", help="Compile/execute a read/compute IR, prompt, or 0-FLOP macro"
     )
@@ -1716,6 +2155,12 @@ def add_commands(commands: Any, *, runs_dir_default: str) -> None:
         type=str,
         default=None,
         help="Handle name to store CommittedReceipt under in --session",
+    )
+    fb_apply.add_argument(
+        "--pack",
+        type=Path,
+        default=None,
+        help="Optional declarative 3-Graph pack.yaml manifest for unit/write metadata",
     )
     fb_apply.add_argument(
         "--db", type=Path, default=None, help="Override SQLite database path if needed"
@@ -1812,5 +2257,6 @@ __all__ = [
     "discover_waymark_calibration",
     "list_fabric_backends",
     "parse_key_value_args",
+    "run_fabric_selftest",
     "run_fabric_step",
 ]

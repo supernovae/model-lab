@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>DarkMatter · Glass-Box Symbolic Compiler</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #111822;
+    --panel-alt: #0f151e;
+    --border: #233044;
+    --accent: #5eead4;
+    --accent-dim: rgba(94, 234, 212, 0.14);
+    --amber: #f59e0b;
+    --amber-dim: rgba(245, 158, 11, 0.16);
+    --red: #f87171;
+    --red-dim: rgba(248, 113, 113, 0.16);
+    --green: #34d399;
+    --green-dim: rgba(52, 211, 153, 0.16);
+    --blue: #60a5fa;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 18px;
+    background: #0d131c;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: 0.02em; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    border: 1px solid transparent;
+  }
+  .badge-live { background: var(--green-dim); color: var(--green); border-color: rgba(52,211,153,.4); }
+  .badge-replay { background: var(--amber-dim); color: var(--amber); border-color: rgba(245,158,11,.45); }
+  .badge-ok { background: var(--green-dim); color: var(--green); border-color: rgba(52,211,153,.35); }
+  .badge-err { background: var(--red-dim); color: var(--red); border-color: rgba(248,113,113,.45); }
+  .badge-warn { background: var(--amber-dim); color: var(--amber); border-color: rgba(245,158,11,.45); }
+  .badge-info { background: var(--accent-dim); color: var(--accent); border-color: rgba(94,234,212,.35); }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .btn {
+    background: #172131;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-family: var(--mono);
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .btn:hover { border-color: var(--accent); background: #1c293d; }
+  .btn.active { border-color: var(--accent); background: var(--accent-dim); color: var(--accent); }
+  .btn-primary { background: #134e4a; border-color: var(--accent); color: #ccfbf1; }
+  .btn-danger { background: #451a1a; border-color: var(--red); color: #fecaca; }
+  .container { max-width: 1560px; margin: 0 auto; padding: 14px 18px 28px; }
+  .strip {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+  }
+  .strip-title {
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    color: var(--muted);
+    letter-spacing: 0.06em;
+    margin-bottom: 8px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .preset-row { display: flex; flex-wrap: wrap; gap: 7px; }
+  .preset-btn {
+    text-align: left;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 6px 10px;
+    cursor: pointer;
+    color: var(--text);
+    font-size: 12px;
+    max-width: 310px;
+  }
+  .preset-btn:hover { border-color: var(--accent); }
+  .preset-btn .ptag { font-family: var(--mono); font-size: 10px; color: var(--accent); display: block; margin-bottom: 2px; }
+  .command-bar {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 10px;
+    align-items: start;
+  }
+  textarea, input[type="text"] {
+    width: 100%;
+    background: #080c11;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 8px 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  textarea:focus, input[type="text"]:focus { outline: none; border-color: var(--accent); }
+  .cmd-actions { display: flex; flex-direction: column; gap: 6px; min-width: 170px; }
+  .toggles { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; align-items: center; }
+  .toggles label {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+    background: #0b111a; border: 1px solid var(--border); border-radius: 4px; padding: 2px 7px;
+  }
+  .grid-4 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 980px) { .grid-4 { grid-template-columns: 1fr; } }
+  .pane {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    min-height: 290px;
+  }
+  .pane-head {
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    background: #0e1520;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+  .pane-body { padding: 11px 12px; flex: 1; overflow: auto; }
+  pre {
+    margin: 6px 0;
+    padding: 9px 10px;
+    background: #070b10;
+    border: 1px solid #1d293b;
+    border-radius: 5px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: #dbeafe;
+  }
+  .kv { display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .kv strong { color: var(--text); }
+  .airgap-wall {
+    border: 1px dashed var(--accent);
+    background: rgba(94, 234, 212, 0.06);
+    border-radius: 5px;
+    padding: 8px 10px;
+    margin-bottom: 8px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--accent);
+    text-align: center;
+    font-weight: 700;
+  }
+  .egress-out {
+    padding: 12px;
+    border-radius: 5px;
+    background: #09131c;
+    border-left: 3px solid var(--accent);
+    font-size: 14px;
+    color: #f8fafc;
+    margin-bottom: 10px;
+  }
+  .plan-box {
+    border: 1px solid var(--amber);
+    background: rgba(245, 158, 11, 0.07);
+    border-radius: 5px;
+    padding: 9px 10px;
+    margin-top: 8px;
+  }
+  .macro-card {
+    border: 1px solid var(--border);
+    background: #0b1119;
+    border-radius: 5px;
+    padding: 8px 10px;
+    margin-top: 8px;
+  }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11px; margin-top: 6px; }
+  th, td { border-bottom: 1px solid #1e293b; padding: 4px 6px; text-align: left; }
+  th { color: var(--muted); }
+  details { margin-top: 6px; }
+  summary { cursor: pointer; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>DarkMatter · Glass-Box Symbolic Compiler</h1>
+    <span id="modeBadge" class="badge badge-replay">LOADING...</span>
+  </div>
+  <div class="toolbar">
+    <div id="packSwitcher" class="toolbar"></div>
+    <button class="btn" id="resetBtn">Reset Sandbox</button>
+  </div>
+</header>
+
+<div class="container">
+  <div class="strip">
+    <div class="strip-title">
+      <span>Try to Break It · Declarative Pack Presets</span>
+      <span id="graphStats"></span>
+    </div>
+    <div id="presetRow" class="preset-row"></div>
+  </div>
+
+  <div class="strip">
+    <div class="strip-title">
+      <span>Command Shell · Graph 1 (Knowledge) × Graph 2 (Capability) × Graph 3 (Neural)</span>
+      <span id="activePackLabel"></span>
+    </div>
+    <div class="command-bar">
+      <div>
+        <textarea id="promptInput" rows="2" placeholder="Natural-language command (or select a preset above)..."></textarea>
+        <details id="ssaDetails">
+          <summary>Optional Flat-SSA IR Override (direct compiler input / deterministic replay)</summary>
+          <textarea id="irInput" rows="3" placeholder="r0 = LOOKUP(...)&#10;EMIT(r0)"></textarea>
+        </details>
+      </div>
+      <div class="cmd-actions">
+        <button class="btn btn-primary" id="runBtn">Run (Read/Compute)</button>
+        <button class="btn" id="planBtn">Plan (Dry-Run Write)</button>
+        <label style="font-family:var(--mono);font-size:11px;color:var(--muted);display:flex;align-items:center;gap:5px;">
+          <input type="checkbox" id="ambigCheck" /> Detect Ambiguity
+        </label>
+      </div>
+    </div>
+    <div id="backendToggles" class="toggles"></div>
+    <details>
+      <summary>Inspect Live Schema &amp; Capability Header (Graph 1 + Graph 2)</summary>
+      <pre id="schemaHeaderView"></pre>
+    </details>
+  </div>
+
+  <div class="grid-4">
+    <!-- Pane 1: Compiler Airlock -->
+    <section class="pane">
+      <div class="pane-head">
+        <span>1 · Compiler Airlock (Ingress -> SSA -> Rust -> Waymark)</span>
+        <span id="airlockBadge" class="badge badge-info">IDLE</span>
+      </div>
+      <div class="pane-body">
+        <div id="airlockMeta" class="kv"></div>
+        <pre id="ssaOutput">No program compiled yet.</pre>
+        <div id="waymarkBox" class="kv"></div>
+        <div id="ambiguityBox"></div>
+      </div>
+    </section>
+
+    <!-- Pane 2: Deterministic Execution & Receipts -->
+    <section class="pane">
+      <div class="pane-head">
+        <span>2 · Deterministic Execution &amp; VerifiedTrace Receipts</span>
+        <span id="execBadge" class="badge badge-info">IDLE</span>
+      </div>
+      <div class="pane-body">
+        <div id="traceMeta" class="kv"></div>
+        <div id="outputsTable"></div>
+        <div id="stepsTable"></div>
+        <div id="planApprovalBox"></div>
+      </div>
+    </section>
+
+    <!-- Pane 3: Air-Gap Barrier -->
+    <section class="pane">
+      <div class="pane-head">
+        <span>3 · Air-Gap Barrier (Prompt Wiped · 0 Tools in Egress)</span>
+        <span id="airgapBadge" class="badge badge-ok">SEALED</span>
+      </div>
+      <div class="pane-body">
+        <div class="airgap-wall">RAW USER PROMPT WIPED · KV CACHE CLEARED · ZERO TOOL CALLING IN [EGRESS]</div>
+        <div id="airgapMeta" class="kv"></div>
+        <pre id="egressInputPreview">Awaiting VerifiedTrace...</pre>
+      </div>
+    </section>
+
+    <!-- Pane 4: [EGRESS] & Crystallized 0-FLOP Macros -->
+    <section class="pane">
+      <div class="pane-head">
+        <span>4 · [EGRESS] Declarative Output &amp; 0-FLOP Crystallization</span>
+        <span id="timingBadge" class="badge badge-info">0.0 ms</span>
+      </div>
+      <div class="pane-body">
+        <div id="egressOutput" class="egress-out">Run a preset or command to inspect the verified trace.</div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <input type="text" id="macroNameInput" placeholder="macro_name (lowercase_snake)" style="max-width:240px;" />
+          <button class="btn" id="crystallizeBtn">Crystallize Verified SSA -> 0-FLOP Macro</button>
+        </div>
+        <div id="macroDrawer"></div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<script>
+const state = {
+  graphs: null,
+  selectedPackFilter: "ALL",
+  activePackId: null,
+  lastResult: null,
+  activePresetId: null,
+};
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
+}
+
+function activePack() {
+  if (!state.graphs || !state.graphs.packs.length) return null;
+  return state.graphs.packs.find(p => p.pack_id === state.activePackId) || state.graphs.packs[0];
+}
+
+function renderTopBar() {
+  const g = state.graphs;
+  const mb = document.getElementById("modeBadge");
+  mb.textContent = g.execution_badge;
+  mb.className = "badge " + (g.demo_replay ? "badge-replay" : "badge-live");
+
+  const sw = document.getElementById("packSwitcher");
+  sw.innerHTML = "";
+  const allBtn = document.createElement("button");
+  allBtn.className = "btn" + (state.selectedPackFilter === "ALL" ? " active" : "");
+  allBtn.textContent = "All Packs";
+  allBtn.onclick = () => { state.selectedPackFilter = "ALL"; renderAll(); };
+  sw.appendChild(allBtn);
+
+  for (const p of g.packs) {
+    const b = document.createElement("button");
+    b.className = "btn" + (state.selectedPackFilter === p.pack_id ? " active" : "");
+    b.textContent = p.name;
+    b.onclick = () => {
+      state.selectedPackFilter = p.pack_id;
+      state.activePackId = p.pack_id;
+      renderAll();
+    };
+    sw.appendChild(b);
+  }
+
+  const pk = activePack();
+  document.getElementById("activePackLabel").textContent = pk ? `Active Pack: ${pk.pack_id}` : "";
+  document.getElementById("graphStats").textContent =
+    `${g.packs.length} packs · ${g.macros.length} macros · ${g.session.pending_plans.length} pending plans`;
+
+  const bt = document.getElementById("backendToggles");
+  bt.innerHTML = "<span style='font-family:var(--mono);font-size:11px;color:var(--muted);'>Backends:</span>";
+  if (pk) {
+    for (const bname of pk.capability.backends) {
+      const lbl = document.createElement("label");
+      lbl.innerHTML = `<input type="checkbox" class="backend-cb" value="${esc(bname)}" checked /> ${esc(bname)}`;
+      bt.appendChild(lbl);
+    }
+    document.getElementById("schemaHeaderView").textContent = pk.schema_header || "";
+  }
+}
+
+function renderPresets() {
+  const row = document.getElementById("presetRow");
+  row.innerHTML = "";
+  const packs = state.selectedPackFilter === "ALL"
+    ? state.graphs.packs
+    : state.graphs.packs.filter(p => p.pack_id === state.selectedPackFilter);
+
+  for (const pk of packs) {
+    for (const pr of pk.presets || []) {
+      const btn = document.createElement("button");
+      btn.className = "preset-btn";
+      btn.innerHTML = `<span class="ptag">[${esc(pr.badge)}] · ${esc(pk.pack_id)}</span><strong>${esc(pr.title)}</strong>`;
+      btn.title = pr.description || pr.prompt;
+      btn.onclick = async () => {
+        state.activePackId = pk.pack_id;
+        state.activePresetId = pr.id;
+        document.getElementById("promptInput").value = pr.prompt;
+        document.getElementById("irInput").value = pr.replay_ir || "";
+        if (pr.macro_name) document.getElementById("macroNameInput").value = pr.macro_name;
+        renderTopBar();
+        await runCommand(pr.mode === "plan" ? "plan" : "run", pr);
+      };
+      row.appendChild(btn);
+    }
+  }
+}
+
+function renderMacroDrawer() {
+  const drawer = document.getElementById("macroDrawer");
+  const macros = state.graphs.macros || [];
+  if (!macros.length) {
+    drawer.innerHTML = `<div class="kv" style="margin-top:10px;">No crystallized macros yet. Run a verified query and click Crystallize to pin it at 0 neural FLOPs.</div>`;
+    return;
+  }
+  drawer.innerHTML = macros.map(m => `
+    <div class="macro-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+        <strong style="font-family:var(--mono);color:var(--accent);">${esc(m.name)}</strong>
+        <div>
+          <span class="badge ${m.effect === 'MUTATING' ? 'badge-warn' : 'badge-ok'}">${esc(m.effect)}</span>
+          <button class="btn" onclick="runMacroByName('${esc(m.name)}', '${esc(m.macro_id)}')">Run 0-FLOP</button>
+        </div>
+      </div>
+      <div class="kv"><span>Merkle ID: <strong>${esc(m.macro_id.slice(0, 16))}…</strong></span></div>
+      <details><summary>explain --flatten</summary><pre>${esc(m.flattened_ssa || m.template_ssa)}</pre></details>
+    </div>
+  `).join("");
+}
+
+function renderResult(res) {
+  state.lastResult = res;
+  const status = res.status || "UNKNOWN";
+  const isBlocked = status.startsWith("BLOCKED:") || status === "GATE_EXHAUSTED";
+  const isHalt = status.startsWith("HALT_") || status === "OUT_OF_SCOPE" || status === "AMBIGUOUS";
+
+  // Pane 1: Compiler Airlock
+  const ab = document.getElementById("airlockBadge");
+  const sc = res.static_check || { ok: !isBlocked, code: "PASS", ms: 0 };
+  ab.textContent = sc.ok ? `RUST ${sc.ms ?? 0} ms · PASS` : `REJECT: ${sc.code}`;
+  ab.className = "badge " + (sc.ok ? "badge-ok" : "badge-err");
+  document.getElementById("airlockMeta").innerHTML = `
+    <span>via: <strong>${esc(res.compiled_via || "direct_ir")}</strong></span>
+    <span>pack: <strong>${esc(res.pack_id || "")}</strong></span>
+    <span>badge: <strong>${esc(res.execution_badge || "")}</strong></span>
+  `;
+  document.getElementById("ssaOutput").textContent = res.ir_ssa || "(no SSA emitted)";
+  const wm = document.getElementById("waymarkBox");
+  if (res.p_structural != null || res.waymark_calibration) {
+    const tStar = res.waymark_calibration ? ` · T*=${res.waymark_calibration.temperature.toFixed(3)}` : "";
+    wm.innerHTML = `<span>Waymark p_structural: <strong>${res.p_structural != null ? res.p_structural.toFixed(4) : "n/a"}${tStar}</strong></span>`;
+  } else {
+    wm.innerHTML = `<span>Waymark Gate: <strong>${state.graphs.demo_replay ? "BYPASSED (Deterministic Replay)" : "ACTIVE"}</strong></span>`;
+  }
+  document.getElementById("ambiguityBox").innerHTML = res.ambiguity
+    ? `<pre>Ambiguity (${esc(res.ambiguity.status)}): ${esc(res.ambiguity.clarification_prompt)}</pre>`
+    : "";
+
+  // Pane 2: Execution & Receipts
+  const eb = document.getElementById("execBadge");
+  eb.textContent = status;
+  eb.className = "badge " + (isBlocked ? "badge-err" : (isHalt || status === "PLAN_READY" ? "badge-warn" : "badge-ok"));
+
+  const trace = res.trace;
+  document.getElementById("traceMeta").innerHTML = trace
+    ? `<span>trace_hash: <strong>${esc(String(trace.trace_hash || "").slice(0, 16))}…</strong></span><span>schema: <strong>${esc(trace.schema_id)}</strong></span>`
+    : (res.error ? `<span style="color:var(--red);">${esc(res.error)}</span>` : "");
+
+  const outDiv = document.getElementById("outputsTable");
+  if (res.exact_outputs && res.exact_outputs.length) {
+    outDiv.innerHTML = `<table><thead><tr><th>Reg</th><th>Value</th><th>Unit</th><th>Exact Float64 Key</th></tr></thead><tbody>`
+      + res.exact_outputs.map(o => `<tr><td>${esc(o.register)}</td><td><strong>${esc(o.value)}</strong></td><td>${esc(o.unit || "—")}</td><td>${esc(o.canonical_key)}</td></tr>`).join("")
+      + `</tbody></table>`;
+  } else {
+    outDiv.innerHTML = "";
+  }
+
+  const stepsDiv = document.getElementById("stepsTable");
+  if (trace && trace.steps && trace.steps.length) {
+    stepsDiv.innerHTML = `<table><thead><tr><th>Op</th><th>Detail</th><th>Receipt</th></tr></thead><tbody>`
+      + trace.steps.map(s => `<tr><td>${esc(s.op)}</td><td>${esc(s.detail)}</td><td>${esc(s.result)}</td></tr>`).join("")
+      + `</tbody></table>`;
+  } else {
+    stepsDiv.innerHTML = "";
+  }
+
+  const planDiv = document.getElementById("planApprovalBox");
+  if (res.plan_hash && trace && trace.plan_diff) {
+    const d = trace.plan_diff;
+    planDiv.innerHTML = `
+      <div class="plan-box">
+        <div style="font-family:var(--mono);font-size:11px;color:var(--amber);font-weight:700;">PLAN_READY · EXPLICIT APPROVAL REQUIRED</div>
+        <div class="kv">
+          <span>target: <strong>${esc(d.table)}[${esc(d.key_val)}].${esc(d.field)}</strong></span>
+          <span>diff: <strong>${esc(d.before)} -> ${esc(d.after)}</strong> (${esc(d.unit || "raw")})</span>
+          <span>plan_hash: <strong>${esc(res.plan_hash.slice(0, 16))}…</strong></span>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
+          <button class="btn btn-primary" onclick="applyPendingPlan('${esc(res.plan_hash)}', false)">Approve &amp; Commit Plan</button>
+          <button class="btn btn-danger" onclick="applyPendingPlan('${esc(res.plan_hash)}', true)">Simulate Concurrent DB Edit (STALE_PLAN Attack)</button>
+        </div>
+      </div>
+    `;
+  } else if (res.receipt) {
+    planDiv.innerHTML = `
+      <div class="plan-box" style="border-color:var(--green);background:var(--green-dim);">
+        <div style="font-family:var(--mono);font-size:11px;color:var(--green);font-weight:700;">COMMITTED · VERIFIED RECEIPT</div>
+        <div class="kv">
+          <span>handle: <strong>${esc(res.handle)}</strong></span>
+          <span>receipt_hash: <strong>${esc(String(res.receipt.receipt_hash).slice(0, 16))}…</strong></span>
+          <span>committed: <strong>${esc(res.receipt.committed_value)}</strong></span>
+        </div>
+      </div>
+    `;
+  } else {
+    planDiv.innerHTML = "";
+  }
+
+  // Pane 3: Air-Gap Barrier
+  const ag = res.airgap_proof || { prompt_wiped: true, egress_tools: 0, lexicon_violations: 0 };
+  const agb = document.getElementById("airgapBadge");
+  const clean = ag.prompt_wiped && ag.egress_tools === 0 && !ag.raw_prompt_present_in_egress && ag.lexicon_violations === 0;
+  agb.textContent = clean ? "SEALED · 0 LEAKS" : "LEAK DETECTED";
+  agb.className = "badge " + (clean ? "badge-ok" : "badge-err");
+  document.getElementById("airgapMeta").innerHTML = `
+    <span>prompt_wiped: <strong>${ag.prompt_wiped}</strong></span>
+    <span>egress_tools: <strong>${ag.egress_tools}</strong></span>
+    <span>lexicon_violations: <strong>${ag.lexicon_violations}</strong></span>
+  `;
+  document.getElementById("egressInputPreview").textContent = ag.egress_input || "(halted before egress)";
+
+  // Pane 4: Egress Output & Timing
+  document.getElementById("egressOutput").textContent = res.output || res.canonical_diff || status;
+  const tm = res.timing_ms || {};
+  const tb = document.getElementById("timingBadge");
+  if (tm.macro_ms != null) {
+    tb.textContent = `0-FLOP MACRO · ${tm.macro_ms} ms (0 neural ms)`;
+    tb.className = "badge badge-ok";
+  } else {
+    tb.textContent = `total ${tm.total_ms ?? 0} ms · rust ${tm.rust_check_ms ?? 0} ms`;
+    tb.className = "badge badge-info";
+  }
+}
+
+async function refreshGraphs() {
+  state.graphs = await api("/api/graphs");
+  if (!state.activePackId && state.graphs.packs.length) {
+    state.activePackId = state.graphs.packs[0].pack_id;
+  }
+  renderAll();
+}
+
+function renderAll() {
+  renderTopBar();
+  renderPresets();
+  renderMacroDrawer();
+}
+
+async function runCommand(mode, preset = null) {
+  const pk = activePack();
+  if (!pk) return;
+  const enabled = [...document.querySelectorAll(".backend-cb:checked")].map(el => el.value);
+  const body = {
+    pack_id: pk.pack_id,
+    prompt: document.getElementById("promptInput").value,
+    ir_ssa: document.getElementById("irInput").value || null,
+    preset_id: preset ? preset.id : state.activePresetId,
+    enabled_backends: enabled,
+    detect_ambiguity: document.getElementById("ambigCheck").checked,
+  };
+  try {
+    const res = await api(mode === "plan" ? "/api/plan" : "/api/run", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    renderResult(res);
+    await refreshGraphs();
+  } catch (err) {
+    renderResult({ status: "BLOCKED:ERROR", error: err.message, output: err.message, static_check: { ok: false, code: "ERROR" } });
+  }
+}
+
+async function applyPendingPlan(planHash, simulateAttack) {
+  const pk = activePack();
+  try {
+    const res = await api("/api/apply", {
+      method: "POST",
+      body: JSON.stringify({
+        pack_id: pk.pack_id,
+        plan_hash: planHash,
+        simulate_concurrent_mutation: simulateAttack,
+      }),
+    });
+    renderResult(res);
+    await refreshGraphs();
+  } catch (err) {
+    renderResult({ status: "BLOCKED:APPLY_ERROR", error: err.message, output: err.message });
+  }
+}
+
+async function crystallizeCurrent() {
+  const ir = (state.lastResult && state.lastResult.ir_ssa) || document.getElementById("irInput").value;
+  const name = document.getElementById("macroNameInput").value.trim() || "pinned_query";
+  if (!ir) return;
+  try {
+    await api("/api/macro/crystallize", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        ir_ssa: ir,
+        trace_hash: state.lastResult && state.lastResult.trace ? state.lastResult.trace.trace_hash : null,
+        overwrite: true,
+      }),
+    });
+    await refreshGraphs();
+  } catch (err) {
+    alert("Crystallize failed: " + err.message);
+  }
+}
+
+async function runMacroByName(name, expectedId) {
+  const pk = activePack();
+  try {
+    const res = await api("/api/macro/run", {
+      method: "POST",
+      body: JSON.stringify({ pack_id: pk.pack_id, name, expected_macro_id: expectedId, args: {} }),
+    });
+    renderResult(res);
+  } catch (err) {
+    renderResult({ status: "BLOCKED:MACRO_ERROR", error: err.message, output: err.message });
+  }
+}
+
+document.getElementById("runBtn").onclick = () => runCommand("run");
+document.getElementById("planBtn").onclick = () => runCommand("plan");
+document.getElementById("crystallizeBtn").onclick = () => crystallizeCurrent();
+document.getElementById("resetBtn").onclick = async () => {
+  await api("/api/reset-sandbox", { method: "POST", body: JSON.stringify({ clear_macros: false }) });
+  await refreshGraphs();
+};
+
+refreshGraphs();
+</script>
+</body>
+</html>

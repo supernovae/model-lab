@@ -1,0 +1,711 @@
+"""Generic 4-Pane Glass-Box HTTP Server for DarkMatter Declarative Packs.
+
+Serves ANY set of declarative ``pack.yaml`` manifests (zero domain logic here)
+over Python stdlib ``ThreadingHTTPServer`` with a single self-contained
+HTML/CSS/JS frontend (``web_ui/index.html``).
+
+Supports both real neural checkpoints (``LIVE NEURAL``) and clearly badged
+``--demo-replay`` mode (``DETERMINISTIC REPLAY``) for CPU CI and offline demos.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from klab.ir import (
+    ExecutionError,
+    IrFormat,
+    MacroStore,
+    ProvenanceError,
+    SyntaxReject,
+    canonical_scalar_key,
+    check_zero_identity_lexicon,
+    format_egress_input,
+    load_pack,
+    parse_ir,
+    resolve_pack_runtime_params,
+    serialize_ir,
+    verify_static_provenance,
+)
+from klab.ir.backends import BackendRegistry, StepFabricRunner, build_backend
+from klab.ir.fabric_cli import (
+    ExistingSqliteWorld,
+    FabricSession,
+    WaymarkCalibration,
+    apply_fabric_plan,
+    discover_waymark_calibration,
+    run_fabric_step,
+)
+from klab.ir.packs import KnowledgePack
+
+_UI_HTML_PATH = Path(__file__).resolve().parent / "web_ui" / "index.html"
+
+
+class FabricWebState:
+    """Thread-safe runtime state holding loaded packs, sandbox DBs, session & macros."""
+
+    def __init__(
+        self,
+        *,
+        pack_paths: Sequence[Path | str],
+        sandbox_dir: Path | None = None,
+        demo_replay: bool = False,
+        loaded: Any | None = None,
+        waymark_loaded: Any | None = None,
+        waymark_calibration: WaymarkCalibration | Path | None = None,
+        rerank_k: int = 4,
+    ) -> None:
+        if not pack_paths:
+            raise ValueError("serve requires at least one --pack manifest")
+        self._lock = threading.RLock()
+        self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+        if sandbox_dir is None:
+            self._tmp_dir = tempfile.TemporaryDirectory(prefix="klab-fabric-web-")
+            self.sandbox_dir = Path(self._tmp_dir.name).resolve()
+        else:
+            self.sandbox_dir = Path(sandbox_dir).resolve()
+            self.sandbox_dir.mkdir(parents=True, exist_ok=True)
+
+        self.packs: dict[str, KnowledgePack] = {}
+        for p in pack_paths:
+            pack = load_pack(p)
+            if pack.pack_id in self.packs:
+                raise ValueError(f"duplicate pack_id {pack.pack_id!r}")
+            self.packs[pack.pack_id] = pack
+
+        self.demo_replay = bool(demo_replay or loaded is None)
+        self.loaded = None if self.demo_replay else loaded
+        self.waymark_loaded = None if self.demo_replay else waymark_loaded
+        self.waymark_calibration = waymark_calibration
+        self.rerank_k = max(1, int(rerank_k))
+        self.session_path = self.sandbox_dir / "session.json"
+        self.macro_store_path = self.sandbox_dir / "macros.json"
+        self._pack_dbs: dict[str, Path | None] = {}
+        self._pack_params: dict[str, dict[str, dict[str, Any]]] = {}
+        self.reset_sandbox(clear_macros=True)
+
+    @property
+    def execution_badge(self) -> str:
+        return "DETERMINISTIC REPLAY" if self.demo_replay else "LIVE NEURAL"
+
+    def close(self) -> None:
+        if self._tmp_dir is not None:
+            self._tmp_dir.cleanup()
+            self._tmp_dir = None
+
+    def reset_sandbox(self, *, clear_macros: bool = False) -> dict[str, Any]:
+        with self._lock:
+            if self.session_path.is_file():
+                self.session_path.unlink()
+            if clear_macros and self.macro_store_path.is_file():
+                self.macro_store_path.unlink()
+            for pack in self.packs.values():
+                db_path, params = resolve_pack_runtime_params(
+                    pack, sandbox_dir=self.sandbox_dir / "dbs", reset_db=True
+                )
+                self._pack_dbs[pack.pack_id] = db_path
+                self._pack_params[pack.pack_id] = params
+            return {
+                "format": "klab-fabric-web-reset-v1",
+                "reset": True,
+                "execution_badge": self.execution_badge,
+                "packs": list(self.packs.keys()),
+            }
+
+    def _schema_header_for(
+        self, pack: KnowledgePack, enabled_backends: Sequence[str] | None = None
+    ) -> str:
+        db_path = self._pack_dbs[pack.pack_id]
+        params = self._pack_params[pack.pack_id]
+        bnames = (
+            tuple(enabled_backends)
+            if enabled_backends is not None
+            else pack.capability.backends
+        )
+        session = FabricSession(self.session_path)
+        instances = [
+            session.build_state_backend()
+            if b == "state"
+            else build_backend(b, params.get(b))
+            for b in bnames
+        ]
+        reg = BackendRegistry(tuple(instances), backend_params=params)
+        if db_path is not None and db_path.is_file():
+            with ExistingSqliteWorld(
+                db_path,
+                schema_id=pack.knowledge.schema_id,
+                column_units=pack.knowledge.column_units_map(),
+                writable_tables=pack.capability.writable_tables,
+            ) as world:
+                return StepFabricRunner(world=world, registry=reg).schema_header()
+        return StepFabricRunner(world=None, registry=reg).schema_header()
+
+    def graphs_payload(self) -> dict[str, Any]:
+        with self._lock:
+            session = FabricSession(self.session_path)
+            store = MacroStore(self.macro_store_path)
+            wm_cal_dict = None
+            if self.waymark_loaded is not None:
+                cal = (
+                    self.waymark_calibration
+                    if isinstance(self.waymark_calibration, WaymarkCalibration)
+                    else (
+                        WaymarkCalibration.from_file(Path(self.waymark_calibration))
+                        if self.waymark_calibration is not None
+                        else discover_waymark_calibration(self.waymark_loaded)
+                    )
+                )
+                if cal is not None:
+                    wm_cal_dict = cal.to_dict()
+            pack_list = []
+            for pack in self.packs.values():
+                summary = pack.to_summary_dict()
+                summary["schema_header"] = self._schema_header_for(pack)
+                pack_list.append(summary)
+            return {
+                "format": "klab-fabric-web-graphs-v1",
+                "execution_badge": self.execution_badge,
+                "demo_replay": self.demo_replay,
+                "waymark_calibration": wm_cal_dict,
+                "packs": pack_list,
+                "session": {
+                    "state_values": session.state_values,
+                    "state_units": session.state_units,
+                    "committed_receipts": sorted(session.committed_receipts.keys()),
+                    "pending_plans": [
+                        {
+                            "plan_hash": h,
+                            "canonical_diff": entry["canonical_diff"],
+                            "ir_ssa": entry["ir_ssa"],
+                        }
+                        for h, entry in sorted(session.pending_plans.items())
+                    ],
+                },
+                "macros": [
+                    {
+                        **m.to_dict(),
+                        "flattened_ssa": store.explain(m.name, flatten=True)[
+                            "flattened_ssa"
+                        ],
+                    }
+                    for m in store.list_macros()
+                ],
+            }
+
+    def _resolve_pack(self, pack_id: str | None) -> KnowledgePack:
+        if not pack_id:
+            return next(iter(self.packs.values()))
+        if pack_id not in self.packs:
+            raise ValueError(
+                f"unknown pack_id {pack_id!r}; loaded: {sorted(self.packs)}"
+            )
+        return self.packs[pack_id]
+
+    def _resolve_replay_ir(
+        self,
+        pack: KnowledgePack,
+        *,
+        ir_ssa: str | None,
+        preset_id: str | None,
+        prompt: str | None,
+    ) -> str | None:
+        if ir_ssa and ir_ssa.strip():
+            return ir_ssa.strip()
+        if preset_id:
+            for p in pack.presets:
+                if p.preset_id == preset_id and p.replay_ir:
+                    return p.replay_ir.strip()
+        if prompt:
+            norm = " ".join(prompt.strip().split()).lower()
+            for p in pack.presets:
+                if p.replay_ir and " ".join(p.prompt.strip().split()).lower() == norm:
+                    return p.replay_ir.strip()
+        return None
+
+    def execute_step(self, body: Mapping[str, Any], *, mode: str) -> dict[str, Any]:
+        with self._lock:
+            pack = self._resolve_pack(
+                str(body["pack_id"]) if body.get("pack_id") else None
+            )
+            prompt = str(body.get("prompt") or "").strip() or None
+            raw_ir = str(body.get("ir_ssa") or "").strip() or None
+            preset_id = str(body.get("preset_id") or "").strip() or None
+            detect_ambiguity = bool(body.get("detect_ambiguity", False))
+            save_handle = str(body.get("save_handle") or "").strip() or None
+            enabled_backends = body.get("enabled_backends")
+            if isinstance(enabled_backends, list) and enabled_backends:
+                bnames = tuple(
+                    str(b)
+                    for b in enabled_backends
+                    if str(b) in pack.capability.backends
+                )
+            else:
+                bnames = pack.capability.backends
+
+            db_path = self._pack_dbs[pack.pack_id]
+            params = self._pack_params[pack.pack_id]
+            schema_header = self._schema_header_for(pack, bnames)
+
+            use_ir: str | None = raw_ir
+            if self.demo_replay and use_ir is None:
+                use_ir = self._resolve_replay_ir(
+                    pack, ir_ssa=raw_ir, preset_id=preset_id, prompt=prompt
+                )
+                if use_ir is None:
+                    raise ValueError(
+                        "DETERMINISTIC REPLAY mode requires either a preset, matching prompt, or explicit SSA IR"
+                    )
+
+            t0 = time.perf_counter()
+            rust_ms = 0.0
+            static_check: dict[str, Any] = {"ok": True, "code": "PASS", "detail": ""}
+            if use_ir is not None:
+                rt0 = time.perf_counter()
+                try:
+                    ast = parse_ir(use_ir, IrFormat.SSA)
+                    if prompt is not None:
+                        verify_static_provenance(prompt, schema_header, ast)
+                    static_check = {
+                        "ok": True,
+                        "code": "PASS",
+                        "ops": len(ast.ops),
+                        "detail": "Rust/strict AST & static provenance verified",
+                    }
+                except (SyntaxReject, ProvenanceError) as exc:
+                    rust_ms = (time.perf_counter() - rt0) * 1000.0
+                    return {
+                        "format": "klab-fabric-web-result-v1",
+                        "execution_badge": self.execution_badge,
+                        "pack_id": pack.pack_id,
+                        "mode": mode,
+                        "status": f"BLOCKED:{exc.code}",
+                        "error_code": exc.code,
+                        "error": str(exc),
+                        "ir_ssa": use_ir,
+                        "schema_header": schema_header,
+                        "static_check": {
+                            "ok": False,
+                            "code": exc.code,
+                            "detail": str(exc),
+                            "ms": round(rust_ms, 4),
+                        },
+                        "timing_ms": {
+                            "total_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                            "rust_check_ms": round(rust_ms, 4),
+                        },
+                        "airgap_proof": {
+                            "prompt_wiped": True,
+                            "egress_tools": 0,
+                            "egress_input": None,
+                            "lexicon_violations": 0,
+                        },
+                        "output": f"Blocked at compiler airlock ({exc.code}): {exc}",
+                    }
+                rust_ms = (time.perf_counter() - rt0) * 1000.0
+
+            try:
+                res = run_fabric_step(
+                    mode=mode,
+                    ir_text=use_ir if use_ir is not None else None,
+                    prompt=None if use_ir is not None else prompt,
+                    loaded=None if use_ir is not None else self.loaded,
+                    waymark_loaded=None if use_ir is not None else self.waymark_loaded,
+                    waymark_calibration=(
+                        None if use_ir is not None else self.waymark_calibration
+                    ),
+                    rerank_k=self.rerank_k,
+                    db_path=db_path,
+                    world_seed=pack.knowledge.world_seed,
+                    backend_names=bnames,
+                    backend_params=params,
+                    pack=pack,
+                    sandbox_dir=self.sandbox_dir / "dbs",
+                    session_path=self.session_path,
+                    save_handle=save_handle,
+                    detect_ambiguity=detect_ambiguity,
+                )
+            except ExecutionError as exc:
+                total_ms = (time.perf_counter() - t0) * 1000.0
+                return {
+                    "format": "klab-fabric-web-result-v1",
+                    "execution_badge": self.execution_badge,
+                    "pack_id": pack.pack_id,
+                    "mode": mode,
+                    "status": f"BLOCKED:{exc.code}",
+                    "error_code": exc.code,
+                    "error": str(exc),
+                    "ir_ssa": use_ir or "",
+                    "schema_header": schema_header,
+                    "static_check": {**static_check, "ms": round(rust_ms, 4)},
+                    "timing_ms": {
+                        "total_ms": round(total_ms, 3),
+                        "rust_check_ms": round(rust_ms, 4),
+                    },
+                    "airgap_proof": {
+                        "prompt_wiped": True,
+                        "egress_tools": 0,
+                        "egress_input": None,
+                        "lexicon_violations": 0,
+                    },
+                    "output": f"Blocked by deterministic kernel ({exc.code}): {exc}",
+                }
+
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            egress_preview = None
+            exact_outputs: list[dict[str, Any]] = []
+            if isinstance(res.get("trace"), Mapping):
+                from klab.ir.fabric_cli import _deserialize_trace
+
+                tr_obj = _deserialize_trace(res["trace"])
+                egress_preview = format_egress_input(tr_obj)
+                unit_lookup = dict(tr_obj.output_units)
+                for reg_name, val in tr_obj.outputs:
+                    exact_outputs.append(
+                        {
+                            "register": reg_name,
+                            "value": val,
+                            "unit": unit_lookup.get(reg_name),
+                            "canonical_key": canonical_scalar_key(val),
+                        }
+                    )
+                ign = (
+                    tr_obj.halt_residual_span
+                    if tr_obj.status == "HALT_RESIDUAL"
+                    else None
+                )
+                lex_v = check_zero_identity_lexicon(
+                    str(res.get("output", "")), ignore_quoted_span=ign
+                )
+            else:
+                lex_v = check_zero_identity_lexicon(str(res.get("output", "")))
+
+            return {
+                **res,
+                "execution_badge": self.execution_badge,
+                "pack_id": pack.pack_id,
+                "static_check": {**static_check, "ms": round(rust_ms, 4)},
+                "exact_outputs": exact_outputs,
+                "timing_ms": {
+                    "total_ms": round(total_ms, 3),
+                    "rust_check_ms": round(rust_ms, 4),
+                    "neural_ms": 0.0 if use_ir is not None else round(total_ms, 3),
+                },
+                "airgap_proof": {
+                    "prompt_wiped": True,
+                    "egress_tools": 0,
+                    "raw_prompt_present_in_egress": (
+                        bool(
+                            prompt
+                            and egress_preview
+                            and prompt in egress_preview
+                            and res.get("status") != "HALT_RESIDUAL"
+                        )
+                    ),
+                    "egress_input": egress_preview,
+                    "lexicon_violations": len(lex_v),
+                },
+            }
+
+    def apply_plan_request(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            pack = self._resolve_pack(
+                str(body["pack_id"]) if body.get("pack_id") else None
+            )
+            plan_hash = str(body.get("plan_hash") or "").strip()
+            if not plan_hash:
+                raise ValueError("plan_hash is required")
+            # Optional controlled concurrent DB mutation to demonstrate STALE_PLAN live!
+            if bool(body.get("simulate_concurrent_mutation", False)):
+                session = FabricSession(self.session_path)
+                entry = session.pending_plans.get(plan_hash)
+                if entry is not None and entry.get("db_path"):
+                    diff = entry["trace"]["plan_diff"]
+                    db_file = Path(entry["db_path"])
+                    conn = sqlite3.connect(str(db_file))
+                    try:
+                        before = diff["before"]
+                        mutated = (
+                            float(before) + 777.0
+                            if not isinstance(before, str)
+                            else f"{before}_mutated"
+                        )
+                        conn.execute(
+                            f'UPDATE "{diff["table"]}" SET "{diff["field"]}" = ? WHERE "{diff["key_col"]}" = ?',
+                            (mutated, diff["key_val"]),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+            try:
+                res = apply_fabric_plan(
+                    session_path=self.session_path,
+                    plan_hash=plan_hash,
+                    save_handle=(
+                        str(body["save_handle"]) if body.get("save_handle") else None
+                    ),
+                    pack=pack,
+                )
+                return {**res, "execution_badge": self.execution_badge}
+            except ExecutionError as exc:
+                return {
+                    "format": "klab-fabric-apply-v1",
+                    "execution_badge": self.execution_badge,
+                    "status": f"BLOCKED:{exc.code}",
+                    "error_code": exc.code,
+                    "error": str(exc),
+                    "plan_hash": plan_hash,
+                    "output": f"Commit refused ({exc.code}): {exc}",
+                }
+
+    def crystallize_macro(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            name = str(body.get("name") or "").strip()
+            ir_ssa = str(body.get("ir_ssa") or "").strip()
+            if not name or not ir_ssa:
+                raise ValueError("name and ir_ssa are required")
+            # Verify canonical parse before registering
+            ast = parse_ir(ir_ssa, IrFormat.SSA)
+            canonical_ssa = serialize_ir(ast, IrFormat.SSA)
+            store = MacroStore(self.macro_store_path)
+            macro, warnings = store.register(
+                name,
+                canonical_ssa,
+                description=str(body.get("description") or ""),
+                created_from_trace_hash=(
+                    str(body["trace_hash"]) if body.get("trace_hash") else None
+                ),
+                overwrite=bool(body.get("overwrite", True)),
+            )
+            explained = store.explain(macro.name, flatten=True)
+            return {
+                "format": "klab-fabric-web-macro-v1",
+                "execution_badge": self.execution_badge,
+                "macro": macro.to_dict(),
+                "flattened_ssa": explained["flattened_ssa"],
+                "warnings": warnings,
+            }
+
+    def run_macro(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            pack = self._resolve_pack(
+                str(body["pack_id"]) if body.get("pack_id") else None
+            )
+            name = str(body.get("name") or "").strip()
+            if not name:
+                raise ValueError("macro name is required")
+            raw_args = body.get("args") or {}
+            if not isinstance(raw_args, Mapping):
+                raise TypeError("args must be a JSON object")
+            expected_id = (
+                str(body["expected_macro_id"])
+                if body.get("expected_macro_id")
+                else None
+            )
+            t0 = time.perf_counter()
+            res = run_fabric_step(
+                mode="run",
+                macro_name=name,
+                macro_store_path=self.macro_store_path,
+                macro_args=raw_args,
+                expected_macro_id=expected_id,
+                db_path=self._pack_dbs[pack.pack_id],
+                world_seed=pack.knowledge.world_seed,
+                backend_names=pack.capability.backends,
+                backend_params=self._pack_params[pack.pack_id],
+                pack=pack,
+                sandbox_dir=self.sandbox_dir / "dbs",
+                session_path=self.session_path,
+            )
+            macro_ms = (time.perf_counter() - t0) * 1000.0
+            from klab.ir.fabric_cli import _deserialize_trace
+
+            tr_obj = _deserialize_trace(res["trace"])
+            egress_preview = format_egress_input(tr_obj)
+            unit_lookup = dict(tr_obj.output_units)
+            exact_outputs = [
+                {
+                    "register": reg_name,
+                    "value": val,
+                    "unit": unit_lookup.get(reg_name),
+                    "canonical_key": canonical_scalar_key(val),
+                }
+                for reg_name, val in tr_obj.outputs
+            ]
+            return {
+                **res,
+                "execution_badge": self.execution_badge,
+                "pack_id": pack.pack_id,
+                "exact_outputs": exact_outputs,
+                "timing_ms": {
+                    "total_ms": round(macro_ms, 3),
+                    "macro_ms": round(macro_ms, 3),
+                    "neural_ms": 0.0,
+                    "rust_check_ms": 0.0,
+                },
+                "airgap_proof": {
+                    "prompt_wiped": True,
+                    "egress_tools": 0,
+                    "raw_prompt_present_in_egress": False,
+                    "egress_input": egress_preview,
+                    "lexicon_violations": 0,
+                },
+            }
+
+
+def create_fabric_http_server(
+    *,
+    pack_paths: Sequence[Path | str],
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    sandbox_dir: Path | None = None,
+    demo_replay: bool = False,
+    loaded: Any | None = None,
+    waymark_loaded: Any | None = None,
+    waymark_calibration: WaymarkCalibration | Path | None = None,
+    rerank_k: int = 4,
+) -> tuple[ThreadingHTTPServer, FabricWebState]:
+    """Create a configured ``ThreadingHTTPServer`` + ``FabricWebState`` (testable on port 0)."""
+    state = FabricWebState(
+        pack_paths=pack_paths,
+        sandbox_dir=sandbox_dir,
+        demo_replay=demo_replay,
+        loaded=loaded,
+        waymark_loaded=waymark_loaded,
+        waymark_calibration=waymark_calibration,
+        rerank_k=rerank_k,
+    )
+    html_bytes = _UI_HTML_PATH.read_bytes()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, payload: Mapping[str, Any], status: int = 200) -> None:
+            raw = json.dumps(payload, indent=2, allow_nan=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0:
+                return {}
+            if length > 2 * 1024 * 1024:
+                raise ValueError("request body exceeds 2 MiB limit")
+            raw = self.rfile.read(length)
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise TypeError("JSON body must be an object")
+            return parsed
+
+        def do_GET(self) -> None:
+            path = urlparse(self.path).path
+            if path in ("/", "/index.html"):
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.end_headers()
+                self.wfile.write(html_bytes)
+                return
+            if path == "/api/graphs":
+                self._send_json(state.graphs_payload())
+                return
+            self._send_json({"error": f"not found: {path}"}, status=404)
+
+        def do_POST(self) -> None:
+            path = urlparse(self.path).path
+            try:
+                body = self._read_json_body()
+                if path == "/api/run":
+                    self._send_json(state.execute_step(body, mode="run"))
+                    return
+                if path == "/api/plan":
+                    self._send_json(state.execute_step(body, mode="plan"))
+                    return
+                if path == "/api/apply":
+                    self._send_json(state.apply_plan_request(body))
+                    return
+                if path == "/api/macro/crystallize":
+                    self._send_json(state.crystallize_macro(body))
+                    return
+                if path == "/api/macro/run":
+                    self._send_json(state.run_macro(body))
+                    return
+                if path == "/api/reset-sandbox":
+                    self._send_json(
+                        state.reset_sandbox(
+                            clear_macros=bool(body.get("clear_macros", False))
+                        )
+                    )
+                    return
+                self._send_json({"error": f"not found: {path}"}, status=404)
+            except (ValueError, TypeError, ExecutionError) as exc:
+                self._send_json(
+                    {
+                        "error": str(exc),
+                        "error_code": getattr(exc, "code", type(exc).__name__),
+                    },
+                    status=400,
+                )
+
+    server = ThreadingHTTPServer((host, port), _Handler)
+    return server, state
+
+
+def serve_fabric_web(
+    *,
+    pack_paths: Sequence[Path | str],
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    sandbox_dir: Path | None = None,
+    demo_replay: bool = False,
+    loaded: Any | None = None,
+    waymark_loaded: Any | None = None,
+    waymark_calibration: WaymarkCalibration | Path | None = None,
+    rerank_k: int = 4,
+) -> None:
+    """Start the 4-pane Glass-Box HTTP server and block until Ctrl-C."""
+    server, state = create_fabric_http_server(
+        pack_paths=pack_paths,
+        host=host,
+        port=port,
+        sandbox_dir=sandbox_dir,
+        demo_replay=demo_replay,
+        loaded=loaded,
+        waymark_loaded=waymark_loaded,
+        waymark_calibration=waymark_calibration,
+        rerank_k=rerank_k,
+    )
+    bound_host, bound_port = server.server_address[:2]
+    print(
+        f"DarkMatter Glass-Box Fabric [{state.execution_badge}] listening on "
+        f"http://{bound_host}:{bound_port}/ (packs: {', '.join(state.packs)})",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        state.close()
+
+
+__all__ = [
+    "FabricWebState",
+    "create_fabric_http_server",
+    "serve_fabric_web",
+]

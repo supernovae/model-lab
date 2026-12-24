@@ -12,9 +12,11 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from importlib.metadata import entry_points
+from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import sympy as sp
@@ -127,7 +129,31 @@ _UNIT_DEFS: dict[str, tuple[str, float, float]] = {
     "ppb": ("concentration", 0.001, 0.0),
     "ppm": ("concentration", 1.0, 0.0),
     "pct": ("concentration", 10_000.0, 0.0),
+    # Molarity (base: M)
+    "pM": ("molarity", 1e-12, 0.0),
+    "nM": ("molarity", 1e-9, 0.0),
+    "uM": ("molarity", 1e-6, 0.0),
+    "mM": ("molarity", 1e-3, 0.0),
+    "M": ("molarity", 1.0, 0.0),
+    # Mass concentration (base: g/L)
+    "ng/mL": ("mass_concentration", 1e-6, 0.0),
+    "ug/mL": ("mass_concentration", 1e-3, 0.0),
+    "mg/mL": ("mass_concentration", 1.0, 0.0),
+    "g/L": ("mass_concentration", 1.0, 0.0),
+    # Mass dose (base: g/kg)
+    "ug/kg": ("mass_dose", 1e-6, 0.0),
+    "mg/kg": ("mass_dose", 1e-3, 0.0),
+    "g/kg": ("mass_dose", 1.0, 0.0),
+    # Molecular mass (base: Da)
+    "Da": ("molecular_mass", 1.0, 0.0),
+    "kDa": ("molecular_mass", 1_000.0, 0.0),
 }
+
+# Dimensions whose scientific range routinely spans sub-1e-4 scales (e.g. 1e-7 M)
+# and must preserve exact IEEE-754 float64 precision without 4-decimal rounding.
+_EXACT_FLOAT64_DIMENSIONS: frozenset[str] = frozenset(
+    {"molarity", "mass_concentration", "mass_dose", "molecular_mass"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,8 +226,14 @@ class UnitsBackend:
                 f"cannot convert {src_unit!r} ({src_dim}) to {dst_unit!r} ({dst_dim})",
                 code="DIMENSIONAL_MISMATCH",
             )
-        base_val = float(raw_val) * src_scale + src_offset
-        out = round((base_val - dst_offset) / dst_scale, 4)
+        if src_dim in _EXACT_FLOAT64_DIMENSIONS:
+            exact = (
+                sp.Rational(str(raw_val)) * sp.Rational(str(src_scale))
+            ) / sp.Rational(str(dst_scale))
+            out = float(exact)
+        else:
+            base_val = float(raw_val) * src_scale + src_offset
+            out = round((base_val - dst_offset) / dst_scale, 4)
         if not math.isfinite(out):
             raise ExecutionError("non-finite unit conversion", code="NON_FINITE")
         return out
@@ -294,13 +326,67 @@ class RepoFileSpec:
 
 
 class RepoBackend:
-    """Deterministic ripgrep-style virtual codebase search backend."""
+    """Deterministic ripgrep-style codebase search backend (virtual or sandboxed root)."""
 
     name: str = "repo"
     ops: tuple[str, ...] = ("GREP_COUNT", "LINE_COUNT")
+    _MAX_FILE_BYTES: int = 4 * 1024 * 1024
 
-    def __init__(self, files: dict[str, tuple[str, ...]]) -> None:
-        self._files = dict(files)
+    def __init__(
+        self,
+        files: dict[str, tuple[str, ...]] | None = None,
+        *,
+        root_dir: Path | str | None = None,
+    ) -> None:
+        self._files = dict(files or {})
+        self._root_dir: Path | None = (
+            Path(root_dir).resolve() if root_dir is not None else None
+        )
+        if self._root_dir is not None and not self._root_dir.is_dir():
+            raise ValueError(f"repo_root directory does not exist: {self._root_dir}")
+
+    @classmethod
+    def from_directory(cls, root_dir: Path | str) -> RepoBackend:
+        """Create a strictly contained read-only repo backend rooted at ``root_dir``."""
+        return cls(files={}, root_dir=root_dir)
+
+    def _resolve_contained_path(self, rel_path: str) -> Path:
+        assert self._root_dir is not None
+        if not rel_path or "\x00" in rel_path:
+            raise ExecutionError(
+                f"invalid repo path {rel_path!r}", code="PATH_ESCAPE_DENIED"
+            )
+        candidate = Path(rel_path)
+        if candidate.is_absolute():
+            raise ExecutionError(
+                f"absolute path {rel_path!r} escapes repo_root",
+                code="PATH_ESCAPE_DENIED",
+            )
+        resolved = (self._root_dir / candidate).resolve()
+        try:
+            resolved.relative_to(self._root_dir)
+        except ValueError as exc:
+            raise ExecutionError(
+                f"path {rel_path!r} escapes repo_root", code="PATH_ESCAPE_DENIED"
+            ) from exc
+        if not resolved.is_file():
+            raise ExecutionError(f"missing repo file {rel_path!r}", code="MISSING_FILE")
+        if resolved.stat().st_size > self._MAX_FILE_BYTES:
+            raise ExecutionError(
+                f"repo file {rel_path!r} exceeds size limit", code="FILE_TOO_LARGE"
+            )
+        return resolved
+
+    def _read_lines(self, path: str) -> tuple[str, ...]:
+        if self._root_dir is not None:
+            resolved = self._resolve_contained_path(path)
+            return tuple(
+                resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+            )
+        lines = self._files.get(path)
+        if lines is None:
+            raise ExecutionError(f"missing repo file {path!r}", code="MISSING_FILE")
+        return lines
 
     @classmethod
     def from_seed(cls, seed: int, specs: tuple[RepoFileSpec, ...]) -> RepoBackend:
@@ -345,9 +431,7 @@ class RepoBackend:
                     "repo.GREP_COUNT path and pattern must be strings",
                     code="TYPE_ERROR",
                 )
-            lines = self._files.get(path)
-            if lines is None:
-                raise ExecutionError(f"missing repo file {path!r}", code="MISSING_FILE")
+            lines = self._read_lines(path)
             return sum(1 for line in lines if pattern in line)
         if op == "LINE_COUNT":
             if len(args) != 1:
@@ -360,11 +444,130 @@ class RepoBackend:
                 raise ExecutionError(
                     "repo.LINE_COUNT path must be a string", code="TYPE_ERROR"
                 )
-            lines = self._files.get(path)
-            if lines is None:
-                raise ExecutionError(f"missing repo file {path!r}", code="MISSING_FILE")
+            lines = self._read_lines(path)
             return len(lines)
         raise ExecutionError(f"unsupported repo op {op!r}", code="UNKNOWN_BACKEND_OP")
+
+
+# --- 3b. Generic SQLite FTS5 Full-Text Search Backend (READ_ONLY) -----------
+
+_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _require_sql_ident(name: str, label: str) -> str:
+    if not isinstance(name, str) or not _SQL_IDENT_RE.fullmatch(name):
+        raise ValueError(f"invalid SQL identifier for {label}: {name!r}")
+    return name
+
+
+def _normalize_fts_query(raw: str) -> str:
+    """Turn a plain text query into a safe FTS5 MATCH expression."""
+    tokens = re.findall(r"[A-Za-z0-9_]+", raw)
+    if not tokens:
+        raise ExecutionError(
+            f"empty FTS search query: {raw!r}", code="INVALID_FTS_QUERY"
+        )
+    return " AND ".join(f'"{tok}"' for tok in tokens)
+
+
+class FtsBackend:
+    """Generic READ_ONLY SQLite FTS5 document search backend (zero domain logic)."""
+
+    name: str = "fts"
+    ops: tuple[str, ...] = ("SEARCH", "GET_DOC", "COUNT")
+
+    def __init__(
+        self,
+        *,
+        db_path: Path | str,
+        table: str,
+        id_col: str = "doc_id",
+        text_col: str = "body",
+        meta_cols: Sequence[str] = (),
+    ) -> None:
+        self._db_path = Path(db_path).resolve()
+        if not self._db_path.is_file():
+            raise FileNotFoundError(f"FTS SQLite database not found: {self._db_path}")
+        self._table = _require_sql_ident(table, "table")
+        self._id_col = _require_sql_ident(id_col, "id_col")
+        self._text_col = _require_sql_ident(text_col, "text_col")
+        self._meta_cols = tuple(_require_sql_ident(c, "meta_col") for c in meta_cols)
+
+    def capability_line(self) -> str:
+        return f"backend {self.name}({', '.join(self.ops)})"
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def call(self, op: str, args: tuple[int | float | str, ...]) -> int | float | str:
+        if op == "SEARCH":
+            if len(args) != 1 or not isinstance(args[0], str):
+                raise ExecutionError(
+                    "fts.SEARCH requires 1 string arg (query)", code="INVALID_ARITY"
+                )
+            match_expr = _normalize_fts_query(args[0])
+            sel_cols = ", ".join(
+                f'"{c}"' for c in (self._id_col, *self._meta_cols, self._text_col)
+            )
+            sql = (
+                f'SELECT {sel_cols} FROM "{self._table}" '
+                f'WHERE "{self._table}" MATCH ? '
+                f'ORDER BY bm25("{self._table}"), "{self._id_col}" ASC LIMIT 3'
+            )
+            with self._connect() as conn:
+                rows = conn.execute(sql, (match_expr,)).fetchall()
+            if not rows:
+                return "NO_MATCH"
+            parts: list[str] = []
+            for row in rows:
+                doc_id = str(row[self._id_col])
+                meta = ", ".join(
+                    f"{c}={row[c]}" for c in self._meta_cols if row[c] is not None
+                )
+                snippet = str(row[self._text_col]).strip()
+                if len(snippet) > 160:
+                    snippet = snippet[:157] + "..."
+                prefix = f"{doc_id} ({meta})" if meta else doc_id
+                parts.append(f"{prefix}: {snippet}")
+            return " | ".join(parts)
+        if op == "GET_DOC":
+            if len(args) != 1 or not isinstance(args[0], str):
+                raise ExecutionError(
+                    "fts.GET_DOC requires 1 string arg (doc_id)", code="INVALID_ARITY"
+                )
+            sel_cols = ", ".join(
+                f'"{c}"' for c in (self._id_col, *self._meta_cols, self._text_col)
+            )
+            sql = f'SELECT {sel_cols} FROM "{self._table}" WHERE "{self._id_col}" = ? LIMIT 1'
+            with self._connect() as conn:
+                row = conn.execute(sql, (args[0],)).fetchone()
+            if row is None:
+                raise ExecutionError(
+                    f"document {args[0]!r} not found in FTS table {self._table!r}",
+                    code="MISSING_DOC",
+                )
+            meta = ", ".join(
+                f"{c}={row[c]}" for c in self._meta_cols if row[c] is not None
+            )
+            body = str(row[self._text_col]).strip()
+            return (
+                f"{row[self._id_col]} ({meta}): {body}"
+                if meta
+                else f"{row[self._id_col]}: {body}"
+            )
+        if op == "COUNT":
+            if len(args) != 1 or not isinstance(args[0], str):
+                raise ExecutionError(
+                    "fts.COUNT requires 1 string arg (query)", code="INVALID_ARITY"
+                )
+            match_expr = _normalize_fts_query(args[0])
+            sql = f'SELECT COUNT(*) FROM "{self._table}" WHERE "{self._table}" MATCH ?'
+            with self._connect() as conn:
+                row = conn.execute(sql, (match_expr,)).fetchone()
+            return int(row[0]) if row is not None else 0
+        raise ExecutionError(f"unsupported fts op {op!r}", code="UNKNOWN_BACKEND_OP")
 
 
 # --- 4. Air-Gapped Multi-Turn VerifiedTrace & CommittedReceipt State --------
@@ -757,6 +960,8 @@ def _build_repo_backend(params: Mapping[str, Any] | None) -> FabricBackend:
     if not cfg:
         return RepoBackend({})
     keys = set(cfg)
+    if keys == {"repo_root"}:
+        return RepoBackend.from_directory(Path(str(cfg["repo_root"])))
     if keys == {"files"}:
         raw_files = cfg["files"]
         if not isinstance(raw_files, Mapping):
@@ -773,8 +978,27 @@ def _build_repo_backend(params: Mapping[str, Any] | None) -> FabricBackend:
         )
         return RepoBackend.from_seed(int(cfg["seed"]), specs)
     raise ValueError(
-        "built-in 'repo' backend accepts either {'files': ...} or {'seed': ..., 'specs': ...}, "
+        "built-in 'repo' backend accepts {'repo_root': ...}, {'files': ...}, or {'seed': ..., 'specs': ...}, "
         f"got keys {sorted(keys)!r}"
+    )
+
+
+def _build_fts_backend(params: Mapping[str, Any] | None) -> FabricBackend:
+    cfg = dict(params or {})
+    allowed = {"db_path", "table", "id_col", "text_col", "meta_cols"}
+    extra = set(cfg) - allowed
+    if extra:
+        raise ValueError(
+            f"built-in 'fts' backend got unexpected keys {sorted(extra)!r}"
+        )
+    if "db_path" not in cfg or "table" not in cfg:
+        raise ValueError("built-in 'fts' backend requires 'db_path' and 'table'")
+    return FtsBackend(
+        db_path=str(cfg["db_path"]),
+        table=str(cfg["table"]),
+        id_col=str(cfg.get("id_col", "doc_id")),
+        text_col=str(cfg.get("text_col", "body")),
+        meta_cols=tuple(str(c) for c in cfg.get("meta_cols", ())),
     )
 
 
@@ -815,7 +1039,13 @@ BUILTIN_BACKENDS: Mapping[str, BackendSpec] = {
             name="repo",
             ops=RepoBackend.ops,
             build=_build_repo_backend,
-            description="Deterministic ripgrep-style virtual codebase search",
+            description="Deterministic ripgrep-style virtual or sandboxed codebase search",
+        ),
+        BackendSpec(
+            name="fts",
+            ops=FtsBackend.ops,
+            build=_build_fts_backend,
+            description="Generic READ_ONLY SQLite FTS5 full-text document search",
         ),
         BackendSpec(
             name="state",
@@ -1332,6 +1562,14 @@ class StepFabricRunner:
                                     f"units.CONVERT source unit {src_unit_val!r}",
                                     code="COLUMN_UNIT_MISMATCH",
                                 )
+                            if isinstance(dst_unit_val, str):
+                                dst_dim = unit_dimension(dst_unit_val)
+                                if val_dim != dst_dim:
+                                    raise ExecutionError(
+                                        f"column/register unit {val_unit!r} ({val_dim}) is dimensionally "
+                                        f"incompatible with units.CONVERT target unit {dst_unit_val!r} ({dst_dim})",
+                                        code="COLUMN_DIMENSION_MISMATCH",
+                                    )
                         result_val = self.registry.call(
                             backend, backend_op, resolved_args
                         )
@@ -1388,6 +1626,12 @@ class StepFabricRunner:
                     if spec is None:
                         raise ExecutionError(
                             f"unknown table {table!r}", code="UNKNOWN_TABLE"
+                        )
+                    writable_tables = getattr(self.world, "writable_tables", None)
+                    if writable_tables is not None and table not in writable_tables:
+                        raise ExecutionError(
+                            f"table {table!r} is read-only in active knowledge graph",
+                            code="READ_ONLY_TABLE",
                         )
                     if key_col != spec.key_col:
                         raise ExecutionError(
@@ -1797,6 +2041,7 @@ __all__ = [
     "BackendSpec",
     "CommittedReceipt",
     "FabricBackend",
+    "FtsBackend",
     "Quantity",
     "RepoBackend",
     "RepoFileSpec",
