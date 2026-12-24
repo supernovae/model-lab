@@ -8,6 +8,7 @@ plus dry-run gated ``PROPOSE_WRITE`` diff plans requiring explicit approval.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -226,6 +227,8 @@ class UnitsBackend:
                 f"cannot convert {src_unit!r} ({src_dim}) to {dst_unit!r} ({dst_dim})",
                 code="DIMENSIONAL_MISMATCH",
             )
+        if not math.isfinite(float(raw_val)):
+            raise ExecutionError("non-finite unit conversion", code="NON_FINITE")
         if src_dim in _EXACT_FLOAT64_DIMENSIONS:
             exact = (
                 sp.Rational(str(raw_val)) * sp.Rational(str(src_scale))
@@ -491,6 +494,10 @@ class FtsBackend:
         self._table = _require_sql_ident(table, "table")
         self._id_col = _require_sql_ident(id_col, "id_col")
         self._text_col = _require_sql_ident(text_col, "text_col")
+        if isinstance(meta_cols, (str, bytes)):
+            raise TypeError(
+                "fts 'meta_cols' must be a sequence of column names, not a string"
+            )
         self._meta_cols = tuple(_require_sql_ident(c, "meta_col") for c in meta_cols)
 
     def capability_line(self) -> str:
@@ -516,7 +523,7 @@ class FtsBackend:
                 f'WHERE "{self._table}" MATCH ? '
                 f'ORDER BY bm25("{self._table}"), "{self._id_col}" ASC LIMIT 3'
             )
-            with self._connect() as conn:
+            with contextlib.closing(self._connect()) as conn:
                 rows = conn.execute(sql, (match_expr,)).fetchall()
             if not rows:
                 return "NO_MATCH"
@@ -541,7 +548,7 @@ class FtsBackend:
                 f'"{c}"' for c in (self._id_col, *self._meta_cols, self._text_col)
             )
             sql = f'SELECT {sel_cols} FROM "{self._table}" WHERE "{self._id_col}" = ? LIMIT 1'
-            with self._connect() as conn:
+            with contextlib.closing(self._connect()) as conn:
                 row = conn.execute(sql, (args[0],)).fetchone()
             if row is None:
                 raise ExecutionError(
@@ -564,7 +571,7 @@ class FtsBackend:
                 )
             match_expr = _normalize_fts_query(args[0])
             sql = f'SELECT COUNT(*) FROM "{self._table}" WHERE "{self._table}" MATCH ?'
-            with self._connect() as conn:
+            with contextlib.closing(self._connect()) as conn:
                 row = conn.execute(sql, (match_expr,)).fetchone()
             return int(row[0]) if row is not None else 0
         raise ExecutionError(f"unsupported fts op {op!r}", code="UNKNOWN_BACKEND_OP")
@@ -993,12 +1000,17 @@ def _build_fts_backend(params: Mapping[str, Any] | None) -> FabricBackend:
         )
     if "db_path" not in cfg or "table" not in cfg:
         raise ValueError("built-in 'fts' backend requires 'db_path' and 'table'")
+    raw_meta = cfg.get("meta_cols", ())
+    if isinstance(raw_meta, (str, bytes)) or not isinstance(raw_meta, Sequence):
+        raise TypeError(
+            "built-in 'fts' backend 'meta_cols' must be a sequence of column names, not a string"
+        )
     return FtsBackend(
         db_path=str(cfg["db_path"]),
         table=str(cfg["table"]),
         id_col=str(cfg.get("id_col", "doc_id")),
         text_col=str(cfg.get("text_col", "body")),
-        meta_cols=tuple(str(c) for c in cfg.get("meta_cols", ())),
+        meta_cols=tuple(str(c) for c in raw_meta),
     )
 
 

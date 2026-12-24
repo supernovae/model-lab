@@ -243,7 +243,7 @@ class FabricWebState:
             detect_ambiguity = bool(body.get("detect_ambiguity", False))
             save_handle = str(body.get("save_handle") or "").strip() or None
             enabled_backends = body.get("enabled_backends")
-            if isinstance(enabled_backends, list) and enabled_backends:
+            if isinstance(enabled_backends, list):
                 bnames = tuple(
                     str(b)
                     for b in enabled_backends
@@ -511,6 +511,15 @@ class FabricWebState:
                 if body.get("expected_macro_id")
                 else None
             )
+            enabled_backends = body.get("enabled_backends")
+            if isinstance(enabled_backends, list):
+                bnames = tuple(
+                    str(b)
+                    for b in enabled_backends
+                    if str(b) in pack.capability.backends
+                )
+            else:
+                bnames = pack.capability.backends
             t0 = time.perf_counter()
             res = run_fabric_step(
                 mode="run",
@@ -520,7 +529,7 @@ class FabricWebState:
                 expected_macro_id=expected_id,
                 db_path=self._pack_dbs[pack.pack_id],
                 world_seed=pack.knowledge.world_seed,
-                backend_names=pack.capability.backends,
+                backend_names=bnames,
                 backend_params=self._pack_params[pack.pack_id],
                 pack=pack,
                 sandbox_dir=self.sandbox_dir / "dbs",

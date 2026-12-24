@@ -200,6 +200,106 @@ def test_exact_float64_molarity_and_concentration_units() -> None:
     with pytest.raises(ExecutionError) as exc:
         u.call("CONVERT", (100, "nM", "mg/mL"))
     assert exc.value.code == "DIMENSIONAL_MISMATCH"
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ExecutionError) as exc_nf:
+            u.call("CONVERT", (bad, "nM", "M"))
+        assert exc_nf.value.code == "NON_FINITE"
+
+
+def test_fts_rejects_string_meta_cols_and_closes_connections(tmp_path: Path) -> None:
+    import sqlite3
+
+    from klab.ir.backends import build_backend
+
+    db = tmp_path / "fts.sqlite"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE VIRTUAL TABLE docs USING fts5(doc_id, year, body)")
+    conn.execute("INSERT INTO docs VALUES ('D1', '2025', 'kinase inhibitor')")
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(TypeError, match="meta_cols"):
+        build_backend("fts", {"db_path": str(db), "table": "docs", "meta_cols": "year"})
+
+    fts = FtsBackend(db_path=db, table="docs", meta_cols=("year",))
+    opened: list[sqlite3.Connection] = []
+    orig_connect = fts._connect
+
+    def _tracking_connect() -> sqlite3.Connection:
+        c = orig_connect()
+        opened.append(c)
+        return c
+
+    fts._connect = _tracking_connect  # type: ignore[method-assign]
+    assert fts.call("COUNT", ("kinase",)) == 1
+    assert "D1" in str(fts.call("SEARCH", ("kinase",)))
+    assert "D1" in str(fts.call("GET_DOC", ("D1",)))
+    assert len(opened) == 3
+    for c in opened:
+        with pytest.raises(sqlite3.ProgrammingError):
+            c.execute("SELECT 1")
+
+
+def test_capability_revocation_fails_closed_for_pack_cli_and_web(
+    tmp_path: Path,
+) -> None:
+    """PR #928 B1 regression: disabling backends MUST fail closed in both CLI and web."""
+    lab_pack, bio_pack = _write_demo_packs(tmp_path)
+    repo_ir = 'r0 = CALL(backend=repo, op=LINE_COUNT, args=[ "README.md" ])\nEMIT(r0)'
+
+    # 1. Direct run_fabric_step with pack + restricted backend_names=("units",) or ()
+    for revoked in (("units",), ()):
+        with pytest.raises(ExecutionError) as exc:
+            run_fabric_step(
+                mode="run",
+                pack=lab_pack,
+                sandbox_dir=tmp_path / "sb_rev",
+                backend_names=revoked,
+                ir_text=repo_ir,
+            )
+        assert exc.value.code == "UNKNOWN_BACKEND"
+
+    # 2. Live HTTP /api/run with enabled_backends=["units"] (raw IR, no prompt) AND [] (prompt + IR)
+    server, state = create_fabric_http_server(
+        pack_paths=(lab_pack, bio_pack),
+        host="127.0.0.1",
+        port=0,
+        sandbox_dir=tmp_path / "web_rev",
+        demo_replay=True,
+    )
+    port = server.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        st1, res1 = _http_json(
+            base_url,
+            "/api/run",
+            {
+                "pack_id": "lab-repo",
+                "ir_ssa": repo_ir,
+                "enabled_backends": ["units"],
+            },
+        )
+        assert st1 == 200
+        assert res1["status"] == "BLOCKED:UNKNOWN_BACKEND"
+
+        st2, res2 = _http_json(
+            base_url,
+            "/api/run",
+            {
+                "pack_id": "lab-repo",
+                "prompt": "Count lines in README.md.",
+                "ir_ssa": repo_ir,
+                "enabled_backends": [],
+            },
+        )
+        assert st2 == 200
+        assert res2["status"].startswith("BLOCKED:")
+    finally:
+        server.shutdown()
+        server.server_close()
+        state.close()
 
 
 def test_repo_root_strict_path_containment(tmp_path: Path) -> None:

@@ -936,7 +936,7 @@ def run_fabric_step(
     db_path: Path | None = None,
     schema_domain: str | None = None,
     world_seed: int = 42,
-    backend_names: Sequence[str] = ("units", "sympy", "state"),
+    backend_names: Sequence[str] | None = None,
     backend_params: Mapping[str, Mapping[str, Any]] | None = None,
     pack: KnowledgePack | Path | None = None,
     sandbox_dir: Path | None = None,
@@ -959,6 +959,7 @@ def run_fabric_step(
     merged_backend_params: dict[str, dict[str, Any]] = {
         str(k): dict(v) for k, v in (backend_params or {}).items()
     }
+    resolved_backend_names: tuple[str, ...]
     if loaded_pack is not None:
         resolved_db, resolved_params = resolve_pack_runtime_params(
             loaded_pack, sandbox_dir=sandbox_dir
@@ -976,10 +977,24 @@ def run_fabric_step(
         pack_column_units = loaded_pack.knowledge.column_units_map()
         pack_writable_tables = loaded_pack.capability.writable_tables
         world_seed = loaded_pack.knowledge.world_seed
-        backend_names = loaded_pack.capability.backends
+        # Honor caller-supplied backend_names (including empty () for full revocation);
+        # only default to the pack's capability list when backend_names is None.
+        resolved_backend_names = (
+            loaded_pack.capability.backends
+            if backend_names is None
+            else tuple(backend_names)
+        )
+        enabled_set = set(resolved_backend_names)
         for bname, bcfg in resolved_params.items():
-            merged_backend_params.setdefault(bname, dict(bcfg))
+            if bname in enabled_set:
+                merged_backend_params.setdefault(bname, dict(bcfg))
         backend_params = merged_backend_params
+    else:
+        resolved_backend_names = (
+            ("units", "sympy", "state")
+            if backend_names is None
+            else tuple(backend_names)
+        )
 
     sources_given = sum(
         bool(x)
@@ -1003,7 +1018,7 @@ def run_fabric_step(
     )
     try:
         registry = _build_registry(
-            backend_names, session=session, backend_params=backend_params
+            resolved_backend_names, session=session, backend_params=backend_params
         )
         runner = StepFabricRunner(world=world, registry=registry)
         schema_header = runner.schema_header()
@@ -1158,7 +1173,7 @@ def run_fabric_step(
                 db_path=db_path,
                 schema_domain=schema_domain,
                 world_seed=trace.world_seed,
-                backend_names=backend_names,
+                backend_names=resolved_backend_names,
                 backend_params=backend_params,
             )
         elif trace.status == "OK" and trace.outputs and save_handle:
@@ -1727,8 +1742,12 @@ def _handle_fabric_run_or_plan(args: Any, *, mode: str) -> None:
                 hash_training_state=False,
                 hash_run_data=False,
             )
-    backend_names = tuple(
-        part.strip() for part in str(args.backends).split(",") if part.strip()
+    backend_names: tuple[str, ...] | None = (
+        None
+        if args.backends is None
+        else tuple(
+            part.strip() for part in str(args.backends).split(",") if part.strip()
+        )
     )
     result = run_fabric_step(
         mode=mode,
@@ -1899,8 +1918,12 @@ def _handle_fabric_macro_explain(args: Any) -> None:
 
 
 def _handle_fabric_macro_run(args: Any) -> None:
-    backend_names = tuple(
-        part.strip() for part in str(args.backends).split(",") if part.strip()
+    backend_names: tuple[str, ...] | None = (
+        None
+        if args.backends is None
+        else tuple(
+            part.strip() for part in str(args.backends).split(",") if part.strip()
+        )
     )
     result = run_fabric_step(
         mode="run",
@@ -2013,8 +2036,8 @@ def _add_execution_args(parser: Any, *, runs_dir_default: str) -> None:
     parser.add_argument(
         "--backends",
         type=str,
-        default="units,sympy,state",
-        help="Comma-separated built-in or klab.backends plugin names",
+        default=None,
+        help="Comma-separated built-in or klab.backends plugin names (defaults to pack capability list or units,sympy,state; pass empty string to revoke all)",
     )
     parser.add_argument(
         "--backend-params",
