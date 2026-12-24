@@ -45,12 +45,13 @@ class PackTableSpec:
     writable: bool = False
     seed_rows: tuple[dict[str, int | float | str], ...] = ()
 
-    def to_table_spec(self) -> TableSpec:
+    def to_table_spec(self, *, writable: bool | None = None) -> TableSpec:
         return TableSpec(
             name=self.name,
             key_col=self.key_col,
             columns=self.columns,
             row_keys=tuple(str(r[self.key_col]) for r in self.seed_rows),
+            writable=self.writable if writable is None else writable,
         )
 
 

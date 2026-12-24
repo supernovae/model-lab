@@ -885,3 +885,83 @@ def test_committed_receipt_self_verification_and_atomic_readback_rollback(
         "PROVENANCE_ERROR",
         "plain error",
     )
+
+
+def test_table_spec_annotated_header_line_and_legacy_provenance_parity() -> None:
+    """Rung 10 Gate 1: TableSpec.header_line emits ByteLevel-aligned table/key_col + [ro|rw] + [unit]."""
+    from klab.ir import parse_schema_capabilities
+
+    t_ro = TableSpec(
+        name="chembl_assays",
+        key_col="assay_id",
+        columns=(
+            ColumnSpec("assay_id", "TEXT"),
+            ColumnSpec("ic50_nm", "REAL", unit="nM"),
+            ColumnSpec("compound", "TEXT"),
+        ),
+        row_keys=("CHEMBL941",),
+        writable=False,
+    )
+    t_rw = TableSpec(
+        name="private_assays",
+        key_col="sample_id",
+        columns=(
+            ColumnSpec("sample_id", "TEXT"),
+            ColumnSpec("temp_c", "REAL", unit="degC"),
+        ),
+        row_keys=("LAB-001",),
+        writable=True,
+    )
+    t_plain = TableSpec(
+        name="plain_tbl",
+        key_col="pid",
+        columns=(ColumnSpec("pid", "TEXT"), ColumnSpec("score", "REAL")),
+        row_keys=("P1",),
+    )
+
+    assert (
+        t_ro.header_line()
+        == "table chembl_assays [ro] ( assay_id:TEXT, ic50_nm:REAL[nM], compound:TEXT )"
+    )
+    assert (
+        t_rw.header_line()
+        == "table private_assays [rw] ( sample_id:TEXT, temp_c:REAL[degC] )"
+    )
+    assert t_plain.header_line() == "table plain_tbl ( pid:TEXT, score:REAL )"
+
+    annotated_hdr = (
+        f"{t_ro.header_line()}\n{t_rw.header_line()}\nbackend units(CONVERT)"
+    )
+    legacy_hdr = (
+        "chembl_assays(assay_id:TEXT, ic50_nm:REAL, compound:TEXT)\n"
+        "private_assays(sample_id:TEXT, temp_c:REAL)\n"
+        "backend units(CONVERT)"
+    )
+    t_ann, b_ann = parse_schema_capabilities(annotated_hdr)
+    t_leg, b_leg = parse_schema_capabilities(legacy_hdr)
+    assert t_ann == t_leg
+    assert b_ann == b_leg
+
+    prog = parse_ir(
+        'r0 = LOOKUP(table= chembl_assays, key_col= assay_id, key_val=" CHEMBL941", fields=[ ic50_nm ])\n'
+        'r1 = CALL(backend=units, op=CONVERT, args=[ r0. ic50_nm, " nM", " uM" ])\n'
+        "EMIT(r1)",
+        IrFormat.SSA,
+    )
+    verify_static_provenance(
+        "Convert chembl_assays CHEMBL941 ic50_nm from nM to uM.", annotated_hdr, prog
+    )
+    verify_static_provenance(
+        "Convert chembl_assays CHEMBL941 ic50_nm from nM to uM.", legacy_hdr, prog
+    )
+
+    # Partial fragment "deg" must still fail against REAL[degC] in annotated header
+    bad_deg = parse_ir(
+        'r0 = LOOKUP(table= private_assays, key_col= sample_id, key_val=" LAB-001", fields=[ temp_c ])\n'
+        'r1 = CALL(backend=units, op=CONVERT, args=[ r0. temp_c, " deg", " degK" ])\n'
+        "EMIT(r1)",
+        IrFormat.SSA,
+    )
+    with pytest.raises(ProvenanceError) as exc_deg:
+        verify_static_provenance("LAB-001 degK", annotated_hdr, bad_deg)
+    assert exc_deg.value.code == "FABRICATED_LITERAL"

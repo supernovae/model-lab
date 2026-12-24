@@ -370,4 +370,47 @@ mod tests {
         verify_static_provenance("convert node N04 (mm to in)", schema, &ok_in)
             .expect("standalone 'in' bounded by parens/spaces must pass");
     }
+
+    #[test]
+    fn annotated_schema_header_and_legacy_parity() {
+        let annotated = concat!(
+            "table thermal_nodes [ro] ( node_id:TEXT, temp_c:REAL[degC], limit_c:REAL[degC] )\n",
+            "table setpoints [rw] ( sp_id:TEXT, cap_nm:REAL[nM] )\n",
+            "backend units(CONVERT)"
+        );
+        let legacy = concat!(
+            "thermal_nodes(node_id:TEXT, temp_c:REAL, limit_c:REAL)\n",
+            "setpoints(sp_id:TEXT, cap_nm:REAL)\n",
+            "backend units(CONVERT)"
+        );
+        let prog = parse_ir(
+            "r0 = LOOKUP(table= thermal_nodes, key_col= node_id, key_val=\" N04\", fields=[ temp_c ])\nr1 = CALL(backend=units, op=CONVERT, args=[ r0. temp_c, \" degC\", \" degK\" ])\nEMIT(r1)",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        verify_static_provenance("convert node N04 temp_c from degC to degK", annotated, &prog)
+            .expect("annotated schema header must verify identically");
+        verify_static_provenance("convert node N04 temp_c from degC to degK", legacy, &prog)
+            .expect("legacy schema header must remain backward-compatible");
+
+        // Partial fragment "deg" must still fail against REAL[degC].
+        let bad_deg = parse_ir(
+            "r0 = LOOKUP(table= thermal_nodes, key_col= node_id, key_val=\" N04\", fields=[ temp_c ])\nr1 = CALL(backend=units, op=CONVERT, args=[ r0. temp_c, \" deg\", \" degK\" ])\nEMIT(r1)",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        let err = verify_static_provenance("convert node N04 temp_c to degK", annotated, &bad_deg)
+            .expect_err("partial unit fragment 'deg' must fail against REAL[degC]");
+        assert_eq!(err.code, "FABRICATED_LITERAL");
+
+        // Primary key write still blocked on annotated [rw] table.
+        let bad_pk = parse_ir(
+            "PROPOSE_WRITE(table= setpoints, key_col= sp_id, key_val=\" SP1\", field= sp_id, value=\" SP2\")",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        let err_pk = verify_static_provenance("SP1 SP2", annotated, &bad_pk)
+            .expect_err("immutable pk must still fail on annotated header");
+        assert_eq!(err_pk.code, "IMMUTABLE_KEY_COLUMN");
+    }
 }

@@ -55,7 +55,32 @@ fn parse_schema_capabilities(schema_header: &str) -> Result<ParsedHeader, Proven
                 continue;
             }
         }
-        let table = head;
+        let mut table = head;
+        if let Some(rest) = table.strip_prefix("table") {
+            if rest.starts_with(char::is_whitespace) {
+                table = rest.trim();
+            }
+        }
+        if let Some(before) = table.strip_suffix("[ro]") {
+            table = before.trim_end();
+        } else if let Some(before) = table.strip_suffix("[rw]") {
+            table = before.trim_end();
+        }
+        let valid_table = !table.is_empty()
+            && table
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && table
+                .as_bytes()
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if !valid_table {
+            return Err(ProvenanceError::new(
+                "INVALID_SCHEMA_HEADER",
+                format!("malformed schema header line: {line}"),
+            ));
+        }
         let mut cols: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for part in inner.split(',') {

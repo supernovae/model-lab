@@ -269,6 +269,33 @@ _V4_TRAIN_MULTITABLE_OOS: tuple[tuple[str, str], ...] = (
     ),
 )
 
+_V4_TRAIN_NESTED_REPO_SPECS: tuple[RepoFileSpec, ...] = (
+    RepoFileSpec(
+        "docs/specs/thermal_guide.md",
+        ("Calibrator", "SubspaceBus", "ThermalCap", "check_budget"),
+    ),
+    RepoFileSpec(
+        "services/billing/rules.py",
+        ("InvoiceRule", "apply_tier", "RetryPolicy", "audit_ledger"),
+    ),
+    RepoFileSpec(
+        "guides/ops/release_notes.md",
+        ("MerkleHash", "CanaryGate", "SnapshotSync", "rollback_plan"),
+    ),
+    RepoFileSpec(
+        "infra/mesh/router_cfg.yaml",
+        ("IngressPool", "HealthProbe", "FailClosed", "timeout_ms"),
+    ),
+    RepoFileSpec(
+        "docs/guides/storage_layout.md",
+        ("BlockCache", "PageTable", "ShardLease", "evict_frame"),
+    ),
+    RepoFileSpec(
+        "services/telemetry/ingest.py",
+        ("StreamCodec", "MetricSpan", "DropFilter", "flush_batch"),
+    ),
+)
+
 
 def sample_procedural_v4_table(
     rng: random.Random,
@@ -1135,7 +1162,13 @@ def build_v4_world_bundle(
     fts_docs = _V4_FTS_DOCS[target_split]
     instances = [UnitsBackend(), SympyBackend()]
     if include_repo:
-        instances.append(base_reg.get("repo"))
+        if target_split == "train":
+            from klab.ir.backends import RepoBackend
+
+            repo_specs = (*repo_specs, *_V4_TRAIN_NESTED_REPO_SPECS)
+            instances.append(RepoBackend.from_seed(world_seed, repo_specs))
+        else:
+            instances.append(base_reg.get("repo"))
     if include_fts:
         doc_dicts = [
             {"doc_id": d[0], "topic": d[1], "year": d[2], "body": d[4]}
@@ -1212,6 +1245,7 @@ def build_v4_world_bundle(
                 key_col=tpl.key_col,
                 columns=tpl.columns,
                 row_keys=keys,
+                writable=tpl.writable,
             )
         )
 
@@ -1324,7 +1358,13 @@ def build_v4_regime(
             state_handle=state_handle,
             oov_byte_symbol_fraction=oov_byte_symbol_fraction,
         )
+        from dataclasses import replace as _dc_replace
+
         w_schema = schema_for_keys(v3_domain, active_keys, target_split, rng)
+        w_schema = SchemaSpec(
+            schema_id=w_schema.schema_id,
+            tables=tuple(_dc_replace(t, writable=True) for t in w_schema.tables),
+        )
         return (
             prompt,
             prog,
@@ -1335,6 +1375,8 @@ def build_v4_regime(
         )
 
     if regime == "v4_v3_single_table_retention":
+        from dataclasses import replace as _dc_replace
+
         v3_reg, repo_specs, state_handle = build_fabric_registry(
             target_split, world_seed, rng
         )
@@ -1361,6 +1403,10 @@ def build_v4_regime(
             oov_byte_symbol_fraction=oov_byte_symbol_fraction,
         )
         w_schema = schema_for_keys(v3_domain, active_keys, target_split, rng)
+        w_schema = SchemaSpec(
+            schema_id=w_schema.schema_id,
+            tables=tuple(_dc_replace(t, writable=True) for t in w_schema.tables),
+        )
         return (
             prompt,
             prog,
@@ -1921,13 +1967,24 @@ def build_v4_regime(
             include_repo=True,
         )
         spec = bundle.repo_specs[branch_idx % len(bundle.repo_specs)]
-        sym = spec.symbols[branch_idx % len(spec.symbols)]
+        sym = spec.symbols[
+            (branch_idx // max(1, len(bundle.repo_specs))) % len(spec.symbols)
+        ]
         tbl = bundle.schema.table_map()[t_aux.name]
         key = bundle.table_keys[tbl.name][0]
         col = _numeric_cols(tbl)[0]
-        sub = branch_idx % 3
+        sub = branch_idx % 4 if target_split == "train" else branch_idx % 3
         if sub == 0:
-            prompt = f"Count occurrences of {sym} in {spec.path}."
+            if target_split == "train":
+                grep_tpls = (
+                    f"Count occurrences of {sym} in {spec.path}.",
+                    f"Count how many lines in {spec.path} match {sym}.",
+                    f"Report repo grep count for {sym} in {spec.path}.",
+                    f"Find the number of {sym} matches inside {spec.path}.",
+                )
+                prompt = grep_tpls[(branch_idx // 4) % len(grep_tpls)]
+            else:
+                prompt = f"Count occurrences of {sym} in {spec.path}."
             prog = IrProgram(
                 ops=(
                     Call(
@@ -1943,6 +2000,32 @@ def build_v4_regime(
                 prompt,
                 prog,
                 "v4_repo_grep",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+        if sub == 3:
+            line_tpls = (
+                f"Count total lines in {spec.path}.",
+                f"Report line count of {spec.path}.",
+                f"Measure file length in lines for {spec.path}.",
+            )
+            prompt = line_tpls[(branch_idx // 4) % len(line_tpls)]
+            prog = IrProgram(
+                ops=(
+                    Call(
+                        dst=RegRef("r0"),
+                        backend="repo",
+                        op="LINE_COUNT",
+                        args=(BoundLiteral(spec.path),),
+                    ),
+                    Emit(fields=(RegRef("r0"),)),
+                )
+            )
+            return (
+                prompt,
+                prog,
+                "v4_repo_line_count",
                 bundle.schema,
                 bundle.registry,
                 bundle.writable_tables,
@@ -2389,6 +2472,68 @@ def waymark_negative_for_v4_skeleton(
     )
 
 
+def _has_dual_modifier_binding_group(
+    pairs: list[tuple[str, IrProgram, bool, bool, bool, bool]],
+) -> bool:
+    """Return True if ``pairs`` already contains a matched HALT_RESIDUAL dual-modifier binding pair."""
+    by_prompt: dict[str, set[bool]] = {}
+    for prompt, prog, _prov, suff, _scope, _op in pairs:
+        if len(prog.ops) == 1 and isinstance(prog.ops[0], HaltResidual):
+            by_prompt.setdefault(prompt, set()).add(suff)
+    return any(True in vals and False in vals for vals in by_prompt.values())
+
+
+def _v4_dual_modifier_binding_group(
+    sk: CompiledSkeleton,
+    rng: random.Random,
+    *,
+    split: str,
+) -> list[tuple[str, IrProgram, bool, bool, bool, bool]]:
+    """Build a balanced 4-triple dual-modifier per-span binding group independent of regime weights."""
+    from klab.corpus.logic_v2 import (
+        RESIDUAL_MODIFIER_FAMILIES,
+        sample_train_residual_span,
+    )
+    from klab.corpus.logic_v3 import _WAYMARK_DUAL_MODIFIER_TEMPLATES
+
+    def _sample_span() -> str:
+        if split == "train":
+            for _ in range(12):
+                fam, span = sample_train_residual_span(rng)
+                if fam not in {"unit_conversion", "proc_unit"}:
+                    return span
+            return "excluding readings above 3 sigma"
+        split_spans = [
+            sp for spans in RESIDUAL_MODIFIER_FAMILIES[split].values() for sp in spans
+        ]
+        return rng.choice(split_spans)
+
+    m1 = _sample_span()
+    m2 = "weighted by reciprocal sensor age"
+    for _ in range(16):
+        cand = _sample_span()
+        if cand != m1 and m1 not in cand and cand not in m1:
+            m2 = cand
+            break
+    if m2 == m1:
+        m2 = (
+            "excluding readings above 3 sigma"
+            if m1 != "excluding readings above 3 sigma"
+            else "weighted by reciprocal sensor age"
+        )
+    tpl_app1_ign2, tpl_ign1_app2 = rng.choice(_WAYMARK_DUAL_MODIFIER_TEMPLATES[split])
+    p_app1_ign2 = tpl_app1_ign2.format(prompt=sk.prompt, m1=m1, m2=m2)
+    p_ign1_app2 = tpl_ign1_app2.format(prompt=sk.prompt, m1=m1, m2=m2)
+    halt_m1 = IrProgram(ops=(HaltResidual(span=m1),))
+    halt_m2 = IrProgram(ops=(HaltResidual(span=m2),))
+    return [
+        (p_app1_ign2, halt_m1, True, True, True, True),
+        (p_app1_ign2, halt_m2, True, False, True, False),
+        (p_ign1_app2, halt_m1, True, False, True, False),
+        (p_ign1_app2, halt_m2, True, True, True, True),
+    ]
+
+
 def waymark_minimal_pairs_for_v4_skeleton(
     sk: CompiledSkeleton,
     domain: DomainSpec,
@@ -2399,9 +2544,10 @@ def waymark_minimal_pairs_for_v4_skeleton(
     """De-biased v4 Waymark minimal pairs preserving 100% of Rung 7a/7b semantic controls.
 
     Preserves benign multi-clause framing, uniform front/middle/end residual placement,
-    single-modifier XOR polarity, and 50/50 balanced dual-modifier per-span binding,
-    while balancing Branch 4 with a matching benign executable positive so
-    executable-plan sufficiency priors do not drift downward on multi-clause prompts.
+    single-modifier XOR polarity, and a floored 50/50 balanced dual-modifier per-span
+    binding volume independent of transducer regime percentages, while balancing
+    Branch 4 with a matching benign executable positive so executable-plan sufficiency
+    priors do not drift downward on multi-clause prompts.
     """
     from dataclasses import replace
 
@@ -2427,14 +2573,23 @@ def waymark_minimal_pairs_for_v4_skeleton(
         if any(p[1] == sk.program and not p[3] for p in pairs):
             benign = rng.choice(_WAYMARK_BENIGN_CLAUSES[split])
             pairs.append((f"{sk.prompt}, {benign}", sk.program, True, True, True, True))
+        if not _has_dual_modifier_binding_group(pairs) and rng.random() < 0.40:
+            pairs.extend(_v4_dual_modifier_binding_group(sk, rng, split=split))
         return pairs
 
-    # Retention regimes and halt regimes delegate cleanly using proxy_dom
+    # Retention regimes delegate cleanly and also honor the dual-modifier binding floor.
     if sk.regime in ("v4_v3_multiturn_retention", "v4_v3_single_table_retention"):
         proxy_sk = replace(sk, regime="fabric_sympy_sqlite")
-        return waymark_minimal_pairs_for_v3_skeleton(
+        pairs = waymark_minimal_pairs_for_v3_skeleton(
             proxy_sk, proxy_dom, rng, split=split
         )
+        if (
+            pairs
+            and not _has_dual_modifier_binding_group(pairs)
+            and rng.random() < 0.40
+        ):
+            pairs.extend(_v4_dual_modifier_binding_group(sk, rng, split=split))
+        return pairs
     return []
 
 

@@ -28,7 +28,9 @@ from klab.ir.ast import (
     UnboundVar,
 )
 
-_SCHEMA_LINE_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)\s*$")
+_SCHEMA_LINE_RE = re.compile(
+    r"^\s*(?:table\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[(?:ro|rw)\])?\s*\(([^()]*)\)\s*$"
+)
 _BACKEND_LINE_RE = re.compile(
     r"^\s*backend\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)\s*$"
 )

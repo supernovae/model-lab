@@ -52,10 +52,21 @@ class TableSpec:
     key_col: str
     columns: tuple[ColumnSpec, ...]
     row_keys: tuple[str, ...]
+    writable: bool | None = None
 
     def header_line(self) -> str:
-        cols = ", ".join(f"{col.name}:{col.col_type}" for col in self.columns)
-        return f"{self.name}({cols})"
+        cols = ", ".join(
+            f"{col.name}:{col.col_type}[{col.unit}]"
+            if col.unit
+            else f"{col.name}:{col.col_type}"
+            for col in self.columns
+        )
+        rw_tag = ""
+        if self.writable is True:
+            rw_tag = " [rw]"
+        elif self.writable is False:
+            rw_tag = " [ro]"
+        return f"table {self.name}{rw_tag} ( {cols} )"
 
 
 @dataclass(frozen=True, slots=True)

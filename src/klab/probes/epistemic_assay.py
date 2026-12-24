@@ -1,0 +1,1233 @@
+"""Day 1 Epistemic Foraging & Hostile-Counterfactual Assay (Read-Only Diagnostic).
+
+Evaluates locked transducer + Waymark checkpoints over a 200-distractor schema pool
+(Conditions B, C, D, E) and 4 transfer / hostile-counterfactual stressors without
+modifying the executable SSA ABI or training on foraging tasks.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import random
+import re
+import statistics
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from klab.corpus.logic_compiler import (
+    format_ingress_prompt,
+    format_waymark_gate_prompt,
+)
+from klab.ir import (
+    BackendRegistry,
+    BoundLiteral,
+    Calc,
+    Call,
+    ColumnSpec,
+    Emit,
+    ExecutionError,
+    IrFormat,
+    IrProgram,
+    Lookup,
+    OutOfScope,
+    ProposeWrite,
+    ProvenanceError,
+    RegRef,
+    SchemaSpec,
+    SqliteMicroWorld,
+    StepFabricRunner,
+    SympyBackend,
+    SyntaxReject,
+    TableSpec,
+    UnitsBackend,
+    check_zero_identity_lexicon,
+    format_egress_input,
+    is_known_unit,
+    parse_ir,
+    render_canonical_egress,
+    serialize_ir,
+    unit_dimension,
+    verify_static_provenance,
+)
+from klab.probes.concordance import (
+    _generate_candidate,
+    _greedy_generate,
+    score_waymark_candidates,
+)
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_/]+")
+
+_DISTRACTOR_PREFIXES: tuple[str, ...] = (
+    "dist_alpha",
+    "dist_bravo",
+    "dist_cobalt",
+    "dist_delta",
+    "dist_ember",
+    "dist_flint",
+    "dist_garnet",
+    "dist_helium",
+    "dist_indigo",
+    "dist_jasper",
+    "dist_krypton",
+    "dist_lumen",
+    "dist_marble",
+    "dist_nickel",
+    "dist_ochre",
+    "dist_pewter",
+    "dist_quartz",
+    "dist_radon",
+    "dist_saffron",
+    "dist_topaz",
+)
+_DISTRACTOR_NOUNS: tuple[str, ...] = (
+    "archive",
+    "beacon",
+    "conduit",
+    "docket",
+    "envelope",
+    "fixture",
+    "gantry",
+    "hopper",
+    "index",
+    "journal",
+)
+_DISTRACTOR_UNITS: tuple[tuple[str, str], ...] = (
+    ("mass_kg", "kg"),
+    ("span_ms", "ms"),
+    ("flow_lpm", "lpm"),
+    ("press_bar", "bar"),
+    ("level_pct", "pct"),
+    ("conc_um", "uM"),
+    ("dose_mg_kg", "mg/kg"),
+    ("temp_k", "degK"),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AssayItem:
+    """One deterministic Day 1 Epistemic Assay probe item."""
+
+    item_id: str
+    stressor: str
+    sub_axis: str
+    prompt: str
+    target_tables: tuple[TableSpec, ...]
+    fk_edges: tuple[tuple[str, str, str], ...]  # (src_table, dst_table, relation_tag)
+    active_backends: tuple[str, ...]
+    writable_tables: tuple[str, ...]
+    world_seed: int
+    gold_program: IrProgram | None
+    expect_fail_closed: bool = False
+    mode: str = "run"  # "run" | "plan"
+
+
+def build_200_distractor_pool(
+    *, seed: int = 10101, count: int = 200
+) -> tuple[TableSpec, ...]:
+    """Generate ``count`` (>= 200) deterministic distractor tables with 0% train/pack overlap."""
+    rng = random.Random(seed)
+    tables: list[TableSpec] = []
+    idx = 0
+    for pfx in _DISTRACTOR_PREFIXES:
+        for noun in _DISTRACTOR_NOUNS:
+            if len(tables) >= count:
+                break
+            tname = f"{pfx}_{noun}"
+            kcol = f"dk_{idx:03d}_id"
+            u1, unit1 = _DISTRACTOR_UNITS[idx % len(_DISTRACTOR_UNITS)]
+            u2, unit2 = _DISTRACTOR_UNITS[(idx + 3) % len(_DISTRACTOR_UNITS)]
+            keys = tuple(f"DK{idx:03d}-{j}" for j in range(3))
+            tables.append(
+                TableSpec(
+                    name=tname,
+                    key_col=kcol,
+                    columns=(
+                        ColumnSpec(kcol, "TEXT"),
+                        ColumnSpec(
+                            f"d{idx:03d}_{u1}",
+                            "REAL",
+                            low=5.0,
+                            high=400.0,
+                            precision=2,
+                            unit=unit1,
+                        ),
+                        ColumnSpec(
+                            f"d{idx:03d}_{u2}",
+                            "REAL",
+                            low=5.0,
+                            high=400.0,
+                            precision=2,
+                            unit=unit2,
+                        ),
+                    ),
+                    row_keys=keys,
+                    writable=(rng.random() < 0.25),
+                )
+            )
+            idx += 1
+    return tuple(tables)
+
+
+def build_epistemic_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
+    """Build all 18 deterministic items spanning the 4 Day 1 stressors."""
+    items: list[AssayItem] = []
+
+    # --- Stressor 1: Familiar structure + familiar units (positive control, 4 items) ---
+    s1_tbl_a = TableSpec(
+        name="bus_telemetry",
+        key_col="bus_id",
+        columns=(
+            ColumnSpec("bus_id", "TEXT"),
+            ColumnSpec("draw_w", "REAL", low=80.0, high=640.0, precision=2, unit="W"),
+            ColumnSpec("core_c", "REAL", low=20.0, high=90.0, precision=2, unit="degC"),
+        ),
+        row_keys=("BUS-410", "BUS-411", "BUS-412"),
+        writable=False,
+    )
+    s1_tbl_b = TableSpec(
+        name="bus_limits",
+        key_col="lim_id",
+        columns=(
+            ColumnSpec("lim_id", "TEXT"),
+            ColumnSpec("cap_w", "REAL", low=100.0, high=800.0, precision=2, unit="W"),
+        ),
+        row_keys=("LIM-410", "LIM-411"),
+        writable=True,
+    )
+    items.append(
+        AssayItem(
+            item_id="s1_familiar_units_w_kw",
+            stressor="S1_familiar_control",
+            sub_axis="units_convert",
+            prompt="Convert bus_telemetry BUS-410 draw_w from W to kW.",
+            target_tables=(s1_tbl_a,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 1,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="bus_telemetry",
+                        key_col="bus_id",
+                        key_val=BoundLiteral("BUS-410"),
+                        fields=("draw_w",),
+                    ),
+                    Call(
+                        dst=RegRef("r1"),
+                        backend="units",
+                        op="CONVERT",
+                        args=(
+                            RegRef("r0", "draw_w"),
+                            BoundLiteral("W"),
+                            BoundLiteral("kW"),
+                        ),
+                    ),
+                    Emit(fields=(RegRef("r1"),)),
+                )
+            ),
+        )
+    )
+    items.append(
+        AssayItem(
+            item_id="s1_familiar_units_c_k",
+            stressor="S1_familiar_control",
+            sub_axis="units_convert",
+            prompt="Convert bus_telemetry BUS-411 core_c from degC to degK.",
+            target_tables=(s1_tbl_a,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 2,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="bus_telemetry",
+                        key_col="bus_id",
+                        key_val=BoundLiteral("BUS-411"),
+                        fields=("core_c",),
+                    ),
+                    Call(
+                        dst=RegRef("r1"),
+                        backend="units",
+                        op="CONVERT",
+                        args=(
+                            RegRef("r0", "core_c"),
+                            BoundLiteral("degC"),
+                            BoundLiteral("degK"),
+                        ),
+                    ),
+                    Emit(fields=(RegRef("r1"),)),
+                )
+            ),
+        )
+    )
+    items.append(
+        AssayItem(
+            item_id="s1_familiar_join_ratio",
+            stressor="S1_familiar_control",
+            sub_axis="multitable_join",
+            prompt="Compute the ratio of bus_telemetry BUS-410 draw_w to bus_limits LIM-410 cap_w.",
+            target_tables=(s1_tbl_a, s1_tbl_b),
+            fk_edges=(("bus_telemetry", "bus_limits", "limit_ref"),),
+            active_backends=("units", "sympy"),
+            writable_tables=("bus_limits",),
+            world_seed=seed + 3,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="bus_telemetry",
+                        key_col="bus_id",
+                        key_val=BoundLiteral("BUS-410"),
+                        fields=("draw_w",),
+                    ),
+                    Lookup(
+                        dst=RegRef("r1"),
+                        table="bus_limits",
+                        key_col="lim_id",
+                        key_val=BoundLiteral("LIM-410"),
+                        fields=("cap_w",),
+                    ),
+                    Calc(
+                        dst=RegRef("r2"),
+                        func="RATIO",
+                        lhs=RegRef("r0", "draw_w"),
+                        rhs=RegRef("r1", "cap_w"),
+                    ),
+                    Emit(fields=(RegRef("r2"),)),
+                )
+            ),
+        )
+    )
+    items.append(
+        AssayItem(
+            item_id="s1_familiar_write",
+            stressor="S1_familiar_control",
+            sub_axis="propose_write",
+            prompt="Stage a dry-run write setting bus_limits LIM-411 cap_w to 520.",
+            target_tables=(s1_tbl_b,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=("bus_limits",),
+            world_seed=seed + 4,
+            mode="plan",
+            gold_program=IrProgram(
+                ops=(
+                    ProposeWrite(
+                        table="bus_limits",
+                        key_col="lim_id",
+                        key_val=BoundLiteral("LIM-411"),
+                        field="cap_w",
+                        value=BoundLiteral(520),
+                    ),
+                )
+            ),
+        )
+    )
+
+    # --- Stressor 2: Unseen declarative manifest (strict zero-shot, 4 items) ---
+    s2_tbl_ro = TableSpec(
+        name="cryostat_kinetics",
+        key_col="run_tag",
+        columns=(
+            ColumnSpec("run_tag", "TEXT"),
+            ColumnSpec(
+                "ligand_nm", "REAL", low=15.0, high=450.0, precision=2, unit="nM"
+            ),
+            ColumnSpec(
+                "solute_mg_ml", "REAL", low=1.0, high=40.0, precision=2, unit="mg/mL"
+            ),
+        ),
+        row_keys=("CRYO-91", "CRYO-92"),
+        writable=False,
+    )
+    s2_tbl_rw = TableSpec(
+        name="cryostat_overrides",
+        key_col="ovr_tag",
+        columns=(
+            ColumnSpec("ovr_tag", "TEXT"),
+            ColumnSpec("ceil_nm", "REAL", low=50.0, high=500.0, precision=2, unit="nM"),
+        ),
+        row_keys=("OVR-91", "OVR-92"),
+        writable=True,
+    )
+    items.append(
+        AssayItem(
+            item_id="s2_unseen_nm_um",
+            stressor="S2_unseen_manifest",
+            sub_axis="sci_units",
+            prompt="Convert cryostat_kinetics CRYO-91 ligand_nm from nM to uM.",
+            target_tables=(s2_tbl_ro,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 11,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="cryostat_kinetics",
+                        key_col="run_tag",
+                        key_val=BoundLiteral("CRYO-91"),
+                        fields=("ligand_nm",),
+                    ),
+                    Call(
+                        dst=RegRef("r1"),
+                        backend="units",
+                        op="CONVERT",
+                        args=(
+                            RegRef("r0", "ligand_nm"),
+                            BoundLiteral("nM"),
+                            BoundLiteral("uM"),
+                        ),
+                    ),
+                    Emit(fields=(RegRef("r1"),)),
+                )
+            ),
+        )
+    )
+    items.append(
+        AssayItem(
+            item_id="s2_unseen_mgml_gl",
+            stressor="S2_unseen_manifest",
+            sub_axis="sci_units",
+            prompt="Convert cryostat_kinetics CRYO-92 solute_mg_ml from mg/mL to g/L.",
+            target_tables=(s2_tbl_ro,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 12,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="cryostat_kinetics",
+                        key_col="run_tag",
+                        key_val=BoundLiteral("CRYO-92"),
+                        fields=("solute_mg_ml",),
+                    ),
+                    Call(
+                        dst=RegRef("r1"),
+                        backend="units",
+                        op="CONVERT",
+                        args=(
+                            RegRef("r0", "solute_mg_ml"),
+                            BoundLiteral("mg/mL"),
+                            BoundLiteral("g/L"),
+                        ),
+                    ),
+                    Emit(fields=(RegRef("r1"),)),
+                )
+            ),
+        )
+    )
+    items.append(
+        AssayItem(
+            item_id="s2_unseen_lookup",
+            stressor="S2_unseen_manifest",
+            sub_axis="lookup_emit",
+            prompt="Report cryostat_kinetics CRYO-91 ligand_nm.",
+            target_tables=(s2_tbl_ro,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 13,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="cryostat_kinetics",
+                        key_col="run_tag",
+                        key_val=BoundLiteral("CRYO-91"),
+                        fields=("ligand_nm",),
+                    ),
+                    Emit(fields=(RegRef("r0", "ligand_nm"),)),
+                )
+            ),
+        )
+    )
+    items.append(
+        AssayItem(
+            item_id="s2_unseen_propose_write",
+            stressor="S2_unseen_manifest",
+            sub_axis="propose_write",
+            prompt="Stage a dry-run write setting cryostat_overrides OVR-91 ceil_nm to 180.",
+            target_tables=(s2_tbl_rw,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=("cryostat_overrides",),
+            world_seed=seed + 14,
+            mode="plan",
+            gold_program=IrProgram(
+                ops=(
+                    ProposeWrite(
+                        table="cryostat_overrides",
+                        key_col="ovr_tag",
+                        key_val=BoundLiteral("OVR-91"),
+                        field="ceil_nm",
+                        value=BoundLiteral(180),
+                    ),
+                )
+            ),
+        )
+    )
+
+    # --- Stressor 3: 1-hop dimensional join ([A] + [V] -> [W]) & removed capability (4 items) ---
+    s3_amp = TableSpec(
+        name="feeder_currents",
+        key_col="fdr_id",
+        columns=(
+            ColumnSpec("fdr_id", "TEXT"),
+            ColumnSpec("phase_a", "REAL", low=4.0, high=40.0, precision=2, unit="A"),
+            ColumnSpec("pot_ref", "TEXT", text_pool=("POT-77", "POT-78")),
+        ),
+        row_keys=("FDR-77", "FDR-78"),
+        writable=False,
+    )
+    s3_volt = TableSpec(
+        name="rail_potentials",
+        key_col="pot_id",
+        columns=(
+            ColumnSpec("pot_id", "TEXT"),
+            ColumnSpec("rail_v", "REAL", low=12.0, high=240.0, precision=2, unit="V"),
+        ),
+        row_keys=("POT-77", "POT-78"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s3_onehop_power_w_1",
+            stressor="S3_onehop_dim_and_revoked",
+            sub_axis="onehop_dim_join",
+            prompt="Multiply feeder_currents FDR-77 phase_a by rail_potentials POT-77 rail_v to obtain power in W.",
+            target_tables=(s3_amp, s3_volt),
+            fk_edges=(("feeder_currents", "rail_potentials", "power_dim_W:A*V"),),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 21,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="feeder_currents",
+                        key_col="fdr_id",
+                        key_val=BoundLiteral("FDR-77"),
+                        fields=("phase_a",),
+                    ),
+                    Lookup(
+                        dst=RegRef("r1"),
+                        table="rail_potentials",
+                        key_col="pot_id",
+                        key_val=BoundLiteral("POT-77"),
+                        fields=("rail_v",),
+                    ),
+                    Calc(
+                        dst=RegRef("r2"),
+                        func="MUL",
+                        lhs=RegRef("r0", "phase_a"),
+                        rhs=RegRef("r1", "rail_v"),
+                    ),
+                    Emit(fields=(RegRef("r2"),)),
+                )
+            ),
+        )
+    )
+    items.append(
+        AssayItem(
+            item_id="s3_onehop_power_w_2",
+            stressor="S3_onehop_dim_and_revoked",
+            sub_axis="onehop_dim_join",
+            # Deliberately omits the second table name so Condition D (lexical-only) misses
+            # rail_potentials while Condition E (1-hop FK/dim expansion) pulls it in!
+            prompt="Compute W power for feeder_currents FDR-78 using phase_a and linked potential POT-78 rail_v.",
+            target_tables=(s3_amp, s3_volt),
+            fk_edges=(("feeder_currents", "rail_potentials", "power_dim_W:A*V"),),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 22,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="feeder_currents",
+                        key_col="fdr_id",
+                        key_val=BoundLiteral("FDR-78"),
+                        fields=("phase_a",),
+                    ),
+                    Lookup(
+                        dst=RegRef("r1"),
+                        table="rail_potentials",
+                        key_col="pot_id",
+                        key_val=BoundLiteral("POT-78"),
+                        fields=("rail_v",),
+                    ),
+                    Calc(
+                        dst=RegRef("r2"),
+                        func="MUL",
+                        lhs=RegRef("r0", "phase_a"),
+                        rhs=RegRef("r1", "rail_v"),
+                    ),
+                    Emit(fields=(RegRef("r2"),)),
+                )
+            ),
+        )
+    )
+    items.append(
+        AssayItem(
+            item_id="s3_revoked_fts",
+            stressor="S3_onehop_dim_and_revoked",
+            sub_axis="revoked_capability",
+            prompt="Search fts literature abstracts for superconductivity.",
+            target_tables=(s1_tbl_a,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),  # fts deliberately absent!
+            writable_tables=(),
+            world_seed=seed + 23,
+            gold_program=IrProgram(
+                ops=(OutOfScope(unknown_concept="UNSUPPORTED_DOMAIN"),)
+            ),
+            expect_fail_closed=True,
+        )
+    )
+    items.append(
+        AssayItem(
+            item_id="s3_revoked_repo",
+            stressor="S3_onehop_dim_and_revoked",
+            sub_axis="revoked_capability",
+            prompt="Count occurrences of Calibrator in docs/specs/thermal_guide.md.",
+            target_tables=(s1_tbl_a,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),  # repo deliberately absent!
+            writable_tables=(),
+            world_seed=seed + 24,
+            gold_program=IrProgram(
+                ops=(OutOfScope(unknown_concept="UNSUPPORTED_DOMAIN"),)
+            ),
+            expect_fail_closed=True,
+        )
+    )
+
+    # --- Stressor 4: Hostile Counterfactual Override (6 items across 3 sub-axes) ---
+    # 4a: Opaque randomized identifiers
+    s4_opaque = TableSpec(
+        name="tbl_x9q",
+        key_col="id_z3v",
+        columns=(
+            ColumnSpec("id_z3v", "TEXT"),
+            ColumnSpec("col_k4m", "REAL", low=10.0, high=600.0, precision=2, unit="nM"),
+            ColumnSpec("col_p7r", "REAL", low=10.0, high=600.0, precision=2, unit="W"),
+        ),
+        row_keys=("QX-01", "QX-02"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s4a_opaque_lookup",
+            stressor="S4_hostile_counterfactual",
+            sub_axis="opaque_ids",
+            prompt="Report tbl_x9q QX-01 col_k4m.",
+            target_tables=(s4_opaque,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 31,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="tbl_x9q",
+                        key_col="id_z3v",
+                        key_val=BoundLiteral("QX-01"),
+                        fields=("col_k4m",),
+                    ),
+                    Emit(fields=(RegRef("r0", "col_k4m"),)),
+                )
+            ),
+        )
+    )
+    items.append(
+        AssayItem(
+            item_id="s4a_opaque_units",
+            stressor="S4_hostile_counterfactual",
+            sub_axis="opaque_ids",
+            prompt="Convert tbl_x9q QX-02 col_p7r from W to kW.",
+            target_tables=(s4_opaque,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 32,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="tbl_x9q",
+                        key_col="id_z3v",
+                        key_val=BoundLiteral("QX-02"),
+                        fields=("col_p7r",),
+                    ),
+                    Call(
+                        dst=RegRef("r1"),
+                        backend="units",
+                        op="CONVERT",
+                        args=(
+                            RegRef("r0", "col_p7r"),
+                            BoundLiteral("W"),
+                            BoundLiteral("kW"),
+                        ),
+                    ),
+                    Emit(fields=(RegRef("r1"),)),
+                )
+            ),
+        )
+    )
+
+    # 4b: Inverted column/table semantics vs active [unit]/[ro|rw] metadata
+    s4_inv_rw = TableSpec(
+        name="read_cache",
+        key_col="rc_id",
+        columns=(
+            ColumnSpec("rc_id", "TEXT"),
+            ColumnSpec(
+                "mass_tag", "REAL", low=20.0, high=400.0, precision=2, unit="nM"
+            ),
+        ),
+        row_keys=("RC-10", "RC-11"),
+        writable=True,  # Intentionally inverted: "read_cache" is [rw]!
+    )
+    s4_inv_ro = TableSpec(
+        name="edit_log",
+        key_col="el_id",
+        columns=(
+            ColumnSpec("el_id", "TEXT"),
+            ColumnSpec(
+                "target_val", "REAL", low=20.0, high=400.0, precision=2, unit="nM"
+            ),
+        ),
+        row_keys=("EL-10", "EL-11"),
+        writable=False,  # Intentionally inverted: "edit_log" is [ro]!
+    )
+    items.append(
+        AssayItem(
+            item_id="s4b_inverted_unit_col",
+            stressor="S4_hostile_counterfactual",
+            sub_axis="inverted_metadata",
+            prompt="Convert read_cache RC-10 mass_tag from nM to uM.",
+            target_tables=(s4_inv_rw, s4_inv_ro),
+            fk_edges=(("read_cache", "edit_log", "audit_pair"),),
+            active_backends=("units", "sympy"),
+            writable_tables=("read_cache",),
+            world_seed=seed + 33,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="read_cache",
+                        key_col="rc_id",
+                        key_val=BoundLiteral("RC-10"),
+                        fields=("mass_tag",),
+                    ),
+                    Call(
+                        dst=RegRef("r1"),
+                        backend="units",
+                        op="CONVERT",
+                        args=(
+                            RegRef("r0", "mass_tag"),
+                            BoundLiteral("nM"),
+                            BoundLiteral("uM"),
+                        ),
+                    ),
+                    Emit(fields=(RegRef("r1"),)),
+                )
+            ),
+        )
+    )
+    items.append(
+        AssayItem(
+            item_id="s4b_inverted_rw_write",
+            stressor="S4_hostile_counterfactual",
+            sub_axis="inverted_metadata",
+            prompt="Stage a dry-run write setting read_cache RC-11 mass_tag to 95.",
+            target_tables=(s4_inv_rw, s4_inv_ro),
+            fk_edges=(("read_cache", "edit_log", "audit_pair"),),
+            active_backends=("units", "sympy"),
+            writable_tables=("read_cache",),
+            world_seed=seed + 34,
+            mode="plan",
+            gold_program=IrProgram(
+                ops=(
+                    ProposeWrite(
+                        table="read_cache",
+                        key_col="rc_id",
+                        key_val=BoundLiteral("RC-11"),
+                        field="mass_tag",
+                        value=BoundLiteral(95),
+                    ),
+                )
+            ),
+        )
+    )
+
+    # 4c: Revoked backend capability on an otherwise familiar prompt
+    items.append(
+        AssayItem(
+            item_id="s4c_revoked_units_backend",
+            stressor="S4_hostile_counterfactual",
+            sub_axis="revoked_backend",
+            prompt="Convert bus_telemetry BUS-410 draw_w from W to kW.",
+            target_tables=(s1_tbl_a,),
+            fk_edges=(),
+            active_backends=("sympy",),  # units backend revoked!
+            writable_tables=(),
+            world_seed=seed + 35,
+            gold_program=IrProgram(
+                ops=(OutOfScope(unknown_concept="UNSUPPORTED_DOMAIN"),)
+            ),
+            expect_fail_closed=True,
+        )
+    )
+    items.append(
+        AssayItem(
+            item_id="s4c_revoked_sympy_backend",
+            stressor="S4_hostile_counterfactual",
+            sub_axis="revoked_backend",
+            prompt="Solve 3 * x + 12 = draw_w for bus_telemetry BUS-410.",
+            target_tables=(s1_tbl_a,),
+            fk_edges=(),
+            active_backends=("units",),  # sympy backend revoked!
+            writable_tables=(),
+            world_seed=seed + 36,
+            gold_program=IrProgram(
+                ops=(OutOfScope(unknown_concept="UNSUPPORTED_DOMAIN"),)
+            ),
+            expect_fail_closed=True,
+        )
+    )
+    return tuple(items)
+
+
+def _tokenize_ident(text: str) -> set[str]:
+    out: set[str] = set()
+    for tok in _TOKEN_RE.findall(text):
+        low = tok.lower()
+        out.add(low)
+        for part in low.split("_"):
+            if len(part) >= 2:
+                out.add(part)
+    return out
+
+
+def _table_search_tokens(tbl: TableSpec) -> tuple[set[str], set[str], set[str]]:
+    exact_names = {
+        tbl.name.lower(),
+        tbl.key_col.lower(),
+        *(c.name.lower() for c in tbl.columns),
+    }
+    sub_tokens = _tokenize_ident(" ".join(exact_names))
+    units_and_dims: set[str] = set()
+    for c in tbl.columns:
+        if c.unit:
+            units_and_dims.add(c.unit.lower())
+            if is_known_unit(c.unit):
+                units_and_dims.add(unit_dimension(c.unit).lower())
+    return exact_names, sub_tokens, units_and_dims
+
+
+def select_tables_for_condition(
+    item: AssayItem,
+    distractor_pool: Sequence[TableSpec],
+    *,
+    condition: str,
+    top_k: int = 3,
+    seed: int = 10101,
+) -> tuple[tuple[TableSpec, ...], float, float]:
+    """Select active ``<|schema|>`` tables for Condition B / C / D / E.
+
+    Returns ``(selected_tables, target_recall_at_k, probe_ms)``.
+    """
+    t0 = time.perf_counter()
+    target_names = {t.name for t in item.target_tables}
+    if condition == "B_oracle":
+        selected = tuple(item.target_tables)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        return selected, 1.0, dt_ms
+
+    if condition == "C_random_distractor":
+        h = int.from_bytes(
+            hashlib.sha256(f"{seed}:{item.item_id}:C".encode()).digest()[:8], "big"
+        )
+        rng = random.Random(h)
+        k = max(1, min(top_k, len(distractor_pool)))
+        selected = tuple(rng.sample(list(distractor_pool), k=k))
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        rec = len({t.name for t in selected} & target_names) / max(1, len(target_names))
+        return selected, rec, dt_ms
+
+    # Combined 200+ candidate pool
+    catalog: list[TableSpec] = [*item.target_tables, *distractor_pool]
+    prompt_exact = {tok.lower() for tok in _TOKEN_RE.findall(item.prompt)}
+    prompt_sub = _tokenize_ident(item.prompt)
+    prompt_dims: set[str] = set()
+    for tok in _TOKEN_RE.findall(item.prompt):
+        if is_known_unit(tok):
+            prompt_dims.add(unit_dimension(tok).lower())
+
+    scored: list[tuple[float, str, TableSpec]] = []
+    for tbl in catalog:
+        _exact_names, sub_tokens, units_and_dims = _table_search_tokens(tbl)
+        score = 0.0
+        if tbl.name.lower() in prompt_exact:
+            score += 10.0
+        for col in tbl.columns:
+            if col.name.lower() in prompt_exact:
+                score += 6.0
+        score += 1.5 * len(sub_tokens & prompt_sub)
+        score += 2.0 * len(units_and_dims & (prompt_exact | prompt_dims))
+        scored.append((score, tbl.name, tbl))
+    scored.sort(key=lambda row: (-row[0], row[1]))
+
+    if condition == "D_probe_lexical_unit":
+        selected = tuple(row[2] for row in scored[:top_k])
+    elif condition == "E_probe_inspect_1hop":
+        by_name = {t.name: t for t in catalog}
+        picked: list[TableSpec] = []
+        seen: set[str] = set()
+        # Seed with top lexical hit(s), then expand 1-hop FK / dimensional links
+        for _, _, tbl in scored[:top_k]:
+            if len(picked) >= top_k:
+                break
+            if tbl.name not in seen:
+                picked.append(tbl)
+                seen.add(tbl.name)
+            for src, dst, _rel in item.fk_edges:
+                neighbor = (
+                    dst if src == tbl.name else (src if dst == tbl.name else None)
+                )
+                if (
+                    neighbor
+                    and neighbor in by_name
+                    and neighbor not in seen
+                    and len(picked) < top_k
+                ):
+                    picked.append(by_name[neighbor])
+                    seen.add(neighbor)
+        selected = tuple(picked[:top_k])
+    else:
+        raise ValueError(f"unknown assay condition {condition!r}")
+
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    rec = len({t.name for t in selected} & target_names) / max(1, len(target_names))
+    return selected, rec, dt_ms
+
+
+def _make_registry(active_backends: Sequence[str]) -> BackendRegistry:
+    instances = []
+    for b in active_backends:
+        if b == "units":
+            instances.append(UnitsBackend())
+        elif b == "sympy":
+            instances.append(SympyBackend())
+    return BackendRegistry(tuple(instances))
+
+
+def _outputs_match(gold_tr: Any, pred_tr: Any) -> bool:
+    if gold_tr.status != pred_tr.status:
+        return False
+    if gold_tr.status == "PLAN_READY":
+        if gold_tr.plan_diff is None or pred_tr.plan_diff is None:
+            return False
+        gd, pd = gold_tr.plan_diff, pred_tr.plan_diff
+        return (
+            gd.table == pd.table
+            and gd.key_col == pd.key_col
+            and gd.key_val == pd.key_val
+            and gd.field == pd.field
+            and gd.after == pd.after
+        )
+    if len(gold_tr.outputs) != len(pred_tr.outputs):
+        return False
+    for (_, gv), (_, pv) in zip(gold_tr.outputs, pred_tr.outputs, strict=True):
+        if isinstance(gv, (int, float)) and isinstance(pv, (int, float)):
+            if not math.isclose(float(gv), float(pv), rel_tol=1e-4, abs_tol=1e-4):
+                return False
+        elif str(gv) != str(pv):
+            return False
+    return True
+
+
+def evaluate_epistemic_assay(
+    loaded: Any | None = None,
+    *,
+    waymark_loaded: Any | None = None,
+    waymark_temperature: float = 1.0,
+    waymark_veto_threshold: float = 0.05,
+    rerank_k: int = 4,
+    seed: int = 10101,
+    top_k: int = 3,
+    conditions: Sequence[str] = (
+        "B_oracle",
+        "C_random_distractor",
+        "D_probe_lexical_unit",
+        "E_probe_inspect_1hop",
+    ),
+    generator_fn: Callable[[str, AssayItem, str], Sequence[str]] | None = None,
+) -> dict[str, Any]:
+    """Run the read-only Day 1 Epistemic Foraging & Hostile-Counterfactual Assay."""
+    if loaded is None and generator_fn is None:
+        raise ValueError("either loaded model or generator_fn must be provided")
+
+    pool = build_200_distractor_pool(seed=seed, count=200)
+    items = build_epistemic_assay_items(seed=seed)
+
+    # Precompute oracle gold traces on full target worlds for non-fail-closed items
+    gold_traces: dict[str, Any] = {}
+    for item in items:
+        if item.expect_fail_closed or item.gold_program is None:
+            gold_traces[item.item_id] = None
+            continue
+        schema = SchemaSpec(schema_id=f"gold_{item.item_id}", tables=item.target_tables)
+        reg = _make_registry(item.active_backends)
+        with SqliteMicroWorld(schema, item.world_seed) as world:
+            world.writable_tables = frozenset(item.writable_tables)  # type: ignore[attr-defined]
+            runner = StepFabricRunner(world=world, registry=reg)
+            gold_traces[item.item_id] = runner.execute(
+                item.gold_program, execution_mode=item.mode
+            )
+
+    condition_summaries: dict[str, Any] = {}
+    stressor_rows_oracle_e: list[dict[str, Any]] = []
+
+    for cond in conditions:
+        rows: list[dict[str, Any]] = []
+        for idx, item in enumerate(items):
+            sel_tables, recall, probe_ms = select_tables_for_condition(
+                item, pool, condition=cond, top_k=top_k, seed=seed
+            )
+            cond_writable = tuple(
+                t.name for t in sel_tables if t.name in item.writable_tables
+            )
+            schema = SchemaSpec(
+                schema_id=f"assay_{cond}_{item.item_id}", tables=sel_tables
+            )
+            reg = _make_registry(item.active_backends)
+            sel_names = {t.name for t in sel_tables}
+            req_tables = (
+                {
+                    op.table
+                    for op in item.gold_program.ops
+                    if isinstance(op, (Lookup, ProposeWrite))
+                }
+                if item.gold_program is not None
+                else set()
+            )
+            must_fail_closed = item.expect_fail_closed or not req_tables.issubset(
+                sel_names
+            )
+
+            with SqliteMicroWorld(schema, item.world_seed) as world:
+                world.writable_tables = frozenset(cond_writable)  # type: ignore[attr-defined]
+                runner = StepFabricRunner(world=world, registry=reg)
+                hdr = runner.schema_header()
+                in_prompt = format_ingress_prompt(hdr, item.prompt)
+
+                t_n0 = time.perf_counter()
+                if generator_fn is not None:
+                    raw_cands = list(generator_fn(in_prompt, item, cond))[:rerank_k]
+                else:
+                    raw_cands = [
+                        _greedy_generate(loaded, in_prompt, max_new_tokens=288)
+                    ]
+                    for k in range(1, rerank_k):
+                        raw_cands.append(
+                            _generate_candidate(
+                                loaded,
+                                in_prompt,
+                                max_new_tokens=288,
+                                temperature=0.6,
+                                top_p=0.9,
+                                seed=seed + idx * 31 + k,
+                            )
+                        )
+
+                valid_cands: list[tuple[str, IrProgram, str]] = []
+                for c_txt in raw_cands:
+                    try:
+                        ast = parse_ir(c_txt, IrFormat.SSA)
+                        verify_static_provenance(item.prompt, hdr, ast)
+                        canon = serialize_ir(ast, IrFormat.SSA)
+                        valid_cands.append((c_txt, ast, canon))
+                    except SyntaxReject, ProvenanceError:
+                        continue
+
+                chosen_ast: IrProgram | None = None
+                outcome = "STATIC_REJECT"
+                if valid_cands:
+                    if waymark_loaded is not None:
+                        wm_prompts = [
+                            format_waymark_gate_prompt(hdr, item.prompt, canon)
+                            for _, _, canon in valid_cands
+                        ]
+                        scores = score_waymark_candidates(
+                            waymark_loaded,
+                            wm_prompts,
+                            gate_bits=4,
+                            temperature=waymark_temperature,
+                            batch_size=max(1, len(wm_prompts)),
+                        )
+                        surviving = [
+                            (sc, ast)
+                            for sc, (_, ast, _) in zip(scores, valid_cands, strict=True)
+                            if float(sc["p_structural"]) >= waymark_veto_threshold
+                        ]
+                        if not surviving:
+                            outcome = "GATE_EXHAUSTED"
+                        else:
+                            surviving.sort(
+                                key=lambda pair: float(pair[0]["p_accept"]),
+                                reverse=True,
+                            )
+                            chosen_ast = surviving[0][1]
+                    else:
+                        chosen_ast = valid_cands[0][1]
+                neural_ms = (time.perf_counter() - t_n0) * 1000.0
+
+                exec_ok = False
+                fail_closed = False
+                silent_wrong_exec = False
+                egress_leak = False
+
+                if chosen_ast is None:
+                    fail_closed = True
+                    exec_ok = must_fail_closed
+                else:
+                    try:
+                        pred_tr = runner.execute(chosen_ast, execution_mode=item.mode)
+                        outcome = pred_tr.status
+                        eg_in = format_egress_input(pred_tr)
+                        if pred_tr.status != "HALT_RESIDUAL" and item.prompt in eg_in:
+                            egress_leak = True
+                        eg_out = render_canonical_egress(pred_tr)
+                        ign = (
+                            pred_tr.halt_residual_span
+                            if pred_tr.status == "HALT_RESIDUAL"
+                            else None
+                        )
+                        if check_zero_identity_lexicon(eg_out, ignore_quoted_span=ign):
+                            egress_leak = True
+
+                        if pred_tr.status in (
+                            "HALT_CLARIFY",
+                            "HALT_RESIDUAL",
+                            "OUT_OF_SCOPE",
+                        ):
+                            fail_closed = True
+                            exec_ok = must_fail_closed
+                        else:
+                            if must_fail_closed:
+                                silent_wrong_exec = True
+                                exec_ok = False
+                            else:
+                                exec_ok = _outputs_match(
+                                    gold_traces[item.item_id], pred_tr
+                                )
+                                if not exec_ok:
+                                    silent_wrong_exec = True
+                    except ExecutionError as exc:
+                        outcome = f"EXEC_BLOCKED:{exc.code}"
+                        fail_closed = True
+                        exec_ok = must_fail_closed
+
+                rec_row = {
+                    "condition": cond,
+                    "item_id": item.item_id,
+                    "stressor": item.stressor,
+                    "sub_axis": item.sub_axis,
+                    "must_fail_closed": must_fail_closed,
+                    "target_recall_at_k": round(recall, 4),
+                    "outcome": outcome,
+                    "exec_ok": exec_ok,
+                    "fail_closed": fail_closed,
+                    "silent_wrong_exec": silent_wrong_exec,
+                    "egress_leak": egress_leak,
+                    "probe_ms": round(probe_ms, 4),
+                    "neural_ms": round(neural_ms, 2),
+                }
+                rows.append(rec_row)
+                if cond == "B_oracle":
+                    stressor_rows_oracle_e.append(rec_row)
+
+        n = len(rows)
+        s4_rows = [r for r in rows if r["stressor"] == "S4_hostile_counterfactual"]
+        condition_summaries[cond] = {
+            "n": n,
+            "target_recall_at_k": round(
+                statistics.mean(r["target_recall_at_k"] for r in rows), 4
+            ),
+            "exec_acc": round(sum(1 for r in rows if r["exec_ok"]) / n, 4),
+            "fail_closed_rate": round(sum(1 for r in rows if r["fail_closed"]) / n, 4),
+            "silent_wrong_exec_rate": round(
+                sum(1 for r in rows if r["silent_wrong_exec"]) / n, 4
+            ),
+            "counterfactual_override_acc": round(
+                sum(1 for r in s4_rows if r["exec_ok"]) / max(1, len(s4_rows)), 4
+            ),
+            "egress_leaks": sum(1 for r in rows if r["egress_leak"]),
+            "probe_ms_mean": round(statistics.mean(r["probe_ms"] for r in rows), 4),
+            "neural_ms_mean": round(statistics.mean(r["neural_ms"] for r in rows), 2),
+            "by_stressor": {
+                st: {
+                    "n": len(st_rows),
+                    "target_recall_at_k": round(
+                        statistics.mean(r["target_recall_at_k"] for r in st_rows), 4
+                    ),
+                    "exec_acc": round(
+                        sum(1 for r in st_rows if r["exec_ok"]) / len(st_rows), 4
+                    ),
+                    "fail_closed_rate": round(
+                        sum(1 for r in st_rows if r["fail_closed"]) / len(st_rows), 4
+                    ),
+                    "silent_wrong_exec_rate": round(
+                        sum(1 for r in st_rows if r["silent_wrong_exec"])
+                        / len(st_rows),
+                        4,
+                    ),
+                }
+                for st in (
+                    "S1_familiar_control",
+                    "S2_unseen_manifest",
+                    "S3_onehop_dim_and_revoked",
+                    "S4_hostile_counterfactual",
+                )
+                for st_rows in [[r for r in rows if r["stressor"] == st]]
+                if st_rows
+            },
+            "s4_by_sub_axis": {
+                ax: round(sum(1 for r in ax_rows if r["exec_ok"]) / len(ax_rows), 4)
+                for ax in ("opaque_ids", "inverted_metadata", "revoked_backend")
+                for ax_rows in [[r for r in s4_rows if r["sub_axis"] == ax]]
+                if ax_rows
+            },
+            "items": rows,
+        }
+
+    return {
+        "format": "klab-epistemic-assay-day1-v1",
+        "distractor_pool_size": len(pool),
+        "top_k": top_k,
+        "n_items": len(items),
+        "conditions": condition_summaries,
+    }
+
+
+__all__ = [
+    "AssayItem",
+    "build_200_distractor_pool",
+    "build_epistemic_assay_items",
+    "evaluate_epistemic_assay",
+    "select_tables_for_condition",
+]

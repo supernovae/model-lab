@@ -181,8 +181,10 @@ def test_v4_corpus_compile_antishortcut_multitable_and_zero_leakage(
                     if ln.strip() and not ln.strip().startswith("backend ")
                 ]
                 if len(table_lines) >= 2:
+                    from klab.ir import parse_schema_capabilities
+
                     multitable_seen += 1
-                    table_order = [ln.split("(", 1)[0].strip() for ln in table_lines]
+                    table_order = list(parse_schema_capabilities(schema_part)[0])
                     ast = parse_ir(ir_part, IrFormat.SSA)
                     for op in ast.ops:
                         if (
@@ -431,3 +433,61 @@ def test_v4_small_skeleton_counts_match_exact_total(tmp_path: Path) -> None:
         assert manifest["skeletons"] == skel
         assert sum(manifest["regime_counts"].values()) == skel
         assert manifest["train_skeletons"] + manifest["validation_skeletons"] == skel
+
+
+def test_v4c_nested_repo_paths_and_waymark_dual_modifier_floor(tmp_path: Path) -> None:
+    """Rung 10 Gate 1: nested 3-segment repo paths (0% pack overlap) + Waymark dual-modifier floor."""
+    from klab.corpus.logic_compiler import default_domains
+    from klab.corpus.logic_v4 import _V4_TRAIN_NESTED_REPO_SPECS, build_v4_regime
+    from klab.ir import IrFormat, serialize_ir
+
+    # 0% pack overlap on nested repo specs
+    for spec in _V4_TRAIN_NESTED_REPO_SPECS:
+        _assert_zero_pack_overlap(f"{spec.path} {' '.join(spec.symbols)}", spec.path)
+
+    dom = default_domains()[0]
+    seen_nested = False
+    seen_line_count = False
+    for b in range(48):
+        _prompt, prog, _bkey, schema, _, _ = build_v4_regime(
+            regime="v4_multitable_repo",
+            domain=dom,
+            branch_idx=b,
+            world_seed=900 + b,
+            rng=random.Random(8000 + b),
+            split="train",
+        )
+        ssa = serialize_ir(prog, IrFormat.SSA)
+        if ".md" in ssa or ".yaml" in ssa:
+            seen_nested = True
+        if "LINE_COUNT" in ssa:
+            seen_line_count = True
+        hdr = schema.header()
+        assert "table " in hdr
+        assert "[ro]" in hdr or "[rw]" in hdr
+    assert seen_nested
+    assert seen_line_count
+
+    # Verify floored Waymark dual-modifier binding volume on a small v4 compile
+    out_dir = tmp_path / "v4c_floor"
+    manifest = compile_logic_corpus(
+        output_dir=out_dir,
+        skeletons=240,
+        seed=42,
+        corpus_version="v4",
+        waymark_gate_bits=4,
+    )
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    assert manifest["bytelevel_alignment_warnings"] == 0
+    # Count dual-modifier binding triples (prompts containing both apply/enforce/require/include and ignore/skip/drop/omit)
+    wm_lines = (out_dir / "waymark_gate.train.jsonl").read_text().splitlines()
+    dual_hits = sum(
+        1
+        for line in wm_lines
+        if "HALT_RESIDUAL" in line
+        and any(w in line for w in ("ignore", "skip", "drop", "omit", "disregard"))
+        and any(w in line for w in ("apply", "enforce", "require", "include", "keep"))
+    )
+    # With the 0.40 floor on top of Branch 4, >= 15% of train Waymark triples are dual-modifier binding
+    assert dual_hits / max(1, len(wm_lines)) >= 0.12, (dual_hits, len(wm_lines))

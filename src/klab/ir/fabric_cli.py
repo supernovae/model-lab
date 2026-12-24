@@ -620,6 +620,11 @@ class ExistingSqliteWorld:
                     key_col=key_col,
                     columns=tuple(cols),
                     row_keys=(),
+                    writable=(
+                        None
+                        if self.writable_tables is None
+                        else (tname in self.writable_tables)
+                    ),
                 )
             )
         if not tables:

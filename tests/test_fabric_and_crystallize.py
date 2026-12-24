@@ -1952,3 +1952,129 @@ def test_waymark_calibration_sidecar_production_wiring(
     assert res_amb["status"] == "AMBIGUOUS"
     assert res_amb["waymark_calibration"]["checkpoint_identity"] == ckpt_sha
     assert res_amb["waymark_calibration"]["temperature"] == pytest.approx(4.46)
+
+
+def test_cold_resume_brain_transplant_preserves_receipt_units_and_guards(
+    tmp_path: Path,
+) -> None:
+    """Rung 10 Gate 1: Turn 1 persists CommittedReceipt -> fresh process/lobe Turn 2 via FabricSession."""
+    import sqlite3
+
+    from klab.ir import (
+        BackendRegistry,
+        ExecutionError,
+        IrFormat,
+        StateBackend,
+        StepFabricRunner,
+        UnitsBackend,
+        parse_ir,
+        verify_static_provenance,
+    )
+    from klab.ir.fabric_cli import ExistingSqliteWorld, FabricSession
+
+    db_a = tmp_path / "world_a.sqlite"
+    db_b = tmp_path / "world_b.sqlite"
+    for db_p in (db_a, db_b):
+        conn = sqlite3.connect(str(db_p))
+        conn.execute(
+            'CREATE TABLE "ro_metrics" ( "m_id" TEXT PRIMARY KEY, "val_nm" REAL NOT NULL )'
+        )
+        conn.execute(
+            'CREATE TABLE "rw_limits" ( "lim_id" TEXT PRIMARY KEY, "cap_nm" REAL NOT NULL )'
+        )
+        conn.execute('INSERT INTO "ro_metrics" VALUES ("M-01", 250.0)')
+        conn.execute('INSERT INTO "rw_limits" VALUES ("L-01", 500.0)')
+        conn.commit()
+        conn.close()
+
+    session_path = tmp_path / "cold_resume_session.json"
+    col_units = {"ro_metrics": {"val_nm": "nM"}, "rw_limits": {"cap_nm": "nM"}}
+    writable = ("rw_limits",)
+
+    # --- Turn 1 (Lobe A): plan + commit write into FabricSession on disk ---
+    turn1_ir = (
+        'PROPOSE_WRITE(table= rw_limits, key_col= lim_id, key_val=" L-01", '
+        "field= cap_nm, value=120)"
+    )
+    with ExistingSqliteWorld(
+        db_a, schema_id="cold_world", column_units=col_units, writable_tables=writable
+    ) as w1:
+        r1 = StepFabricRunner(
+            world=w1,
+            registry=BackendRegistry((UnitsBackend(),)),
+        )
+        hdr1 = r1.schema_header()
+        assert "table ro_metrics [ro] ( m_id:TEXT, val_nm:REAL[nM] )" in hdr1
+        assert "table rw_limits [rw] ( lim_id:TEXT, cap_nm:REAL[nM] )" in hdr1
+
+        # Verify read-only table refusal on Turn 1
+        ro_ast = parse_ir(
+            'PROPOSE_WRITE(table= ro_metrics, key_col= m_id, key_val=" M-01", field= val_nm, value=10)',
+            IrFormat.SSA,
+        )
+        with pytest.raises(ExecutionError) as exc_ro1:
+            r1.execute(ro_ast, execution_mode="plan")
+        assert exc_ro1.value.code == "READ_ONLY_TABLE"
+
+        ast1 = parse_ir(turn1_ir, IrFormat.SSA)
+        verify_static_provenance("Set rw_limits L-01 cap_nm to 120", hdr1, ast1)
+        plan_tr = r1.execute(ast1, execution_mode="plan")
+        assert plan_tr.status == "PLAN_READY"
+        receipt = r1.apply_plan(plan_tr, approved=True)
+        assert receipt.committed_value == 120
+        assert receipt.unit == "nM"
+
+        sess1 = FabricSession(session_path)
+        sess1.committed_receipts["updated_cap"] = receipt
+        sess1.save()
+
+    # --- Cold Resume (Lobe B, zero chat history, wiped KV cache, fresh runner) ---
+    sess2 = FabricSession(session_path)
+    state_b = sess2.build_state_backend()
+    assert isinstance(state_b, StateBackend)
+    with ExistingSqliteWorld(
+        db_a, schema_id="cold_world", column_units=col_units, writable_tables=writable
+    ) as w2:
+        r2 = StepFabricRunner(
+            world=w2,
+            registry=BackendRegistry((UnitsBackend(), state_b)),
+        )
+        hdr2 = r2.schema_header()
+        turn2_ir = (
+            'r0 = CALL(backend=state, op=GET, args=[ " updated_cap" ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ r0, " nM", " uM" ])\n'
+            "EMIT(r1)"
+        )
+        ast2 = parse_ir(turn2_ir, IrFormat.SSA)
+        verify_static_provenance("Convert updated_cap from nM to uM", hdr2, ast2)
+        tr2 = r2.execute(ast2)
+        assert tr2.status == "OK"
+        assert tr2.outputs[0][1] == pytest.approx(0.12)
+
+        # Dimensional guard still enforced on cold-resumed receipt unit (nM -> mg/mL blocked!)
+        bad_dim = parse_ir(
+            'r0 = CALL(backend=state, op=GET, args=[ " updated_cap" ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ r0, " nM", " mg/mL" ])\n'
+            "EMIT(r1)",
+            IrFormat.SSA,
+        )
+        with pytest.raises(ExecutionError) as exc_dim:
+            r2.execute(bad_dim)
+        assert exc_dim.value.code == "COLUMN_DIMENSION_MISMATCH"
+
+        # READ_ONLY_TABLE still enforced on cold-resumed Turn 2
+        with pytest.raises(ExecutionError) as exc_ro2:
+            r2.execute(ro_ast, execution_mode="plan")
+        assert exc_ro2.value.code == "READ_ONLY_TABLE"
+
+    # WORLD_MISMATCH still enforced if Turn 1's plan is replayed against DB B
+    with ExistingSqliteWorld(
+        db_b, schema_id="cold_world", column_units=col_units, writable_tables=writable
+    ) as wb:
+        rb = StepFabricRunner(
+            world=wb,
+            registry=BackendRegistry((UnitsBackend(),)),
+        )
+        with pytest.raises(ExecutionError) as exc_wm:
+            rb.apply_plan(plan_tr, approved=True)
+        assert exc_wm.value.code == "WORLD_MISMATCH"
