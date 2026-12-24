@@ -14,7 +14,9 @@ import json
 import math
 import re
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+import threading
+import weakref
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -507,9 +509,30 @@ class FtsBackend:
             )
         self._meta_cols = tuple(_require_sql_ident(c, "meta_col") for c in meta_cols)
         self._docs: tuple[tuple[str, ...], ...] | None = None
+        self._mem_conn: sqlite3.Connection | None = None
+        self._mem_lock = threading.Lock()
+        self._finalizer: weakref.finalize | None = None
         if docs is not None:
             all_cols = (self._id_col, *self._meta_cols, self._text_col)
             self._docs = tuple(tuple(str(d[c]) for c in all_cols) for d in docs)
+            conn = sqlite3.connect(":memory:", check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            col_expr = ", ".join(f'"{c}"' for c in all_cols)
+            placeholders = ", ".join("?" for _ in all_cols)
+            conn.execute(f'CREATE VIRTUAL TABLE "{self._table}" USING fts5({col_expr})')
+            conn.executemany(
+                f'INSERT INTO "{self._table}" ({col_expr}) VALUES ({placeholders})',
+                self._docs,
+            )
+            conn.execute("PRAGMA query_only = ON")
+            self._mem_conn = conn
+            self._finalizer = weakref.finalize(self, conn.close)
+
+    def close(self) -> None:
+        """Close the cached in-memory FTS5 connection if present."""
+        if self._finalizer is not None and self._finalizer.alive:
+            self._finalizer()
+        self._mem_conn = None
 
     @classmethod
     def from_docs(
@@ -535,22 +558,19 @@ class FtsBackend:
         return f"backend {self.name}({', '.join(self.ops)})"
 
     def _connect(self) -> sqlite3.Connection:
-        if self._docs is not None:
-            conn = sqlite3.connect(":memory:")
-            conn.row_factory = sqlite3.Row
-            all_cols = (self._id_col, *self._meta_cols, self._text_col)
-            col_expr = ", ".join(f'"{c}"' for c in all_cols)
-            placeholders = ", ".join("?" for _ in all_cols)
-            conn.execute(f'CREATE VIRTUAL TABLE "{self._table}" USING fts5({col_expr})')
-            conn.executemany(
-                f'INSERT INTO "{self._table}" ({col_expr}) VALUES ({placeholders})',
-                self._docs,
-            )
-            return conn
         assert self._db_path is not None
         conn = sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         return conn
+
+    @contextlib.contextmanager
+    def _query_conn(self) -> Iterator[sqlite3.Connection]:
+        if self._mem_conn is not None:
+            with self._mem_lock:
+                yield self._mem_conn
+            return
+        with contextlib.closing(self._connect()) as conn:
+            yield conn
 
     def call(self, op: str, args: tuple[int | float | str, ...]) -> int | float | str:
         if op == "SEARCH":
@@ -567,7 +587,7 @@ class FtsBackend:
                 f'WHERE "{self._table}" MATCH ? '
                 f'ORDER BY bm25("{self._table}"), "{self._id_col}" ASC LIMIT 3'
             )
-            with contextlib.closing(self._connect()) as conn:
+            with self._query_conn() as conn:
                 rows = conn.execute(sql, (match_expr,)).fetchall()
             if not rows:
                 return "NO_MATCH"
@@ -592,7 +612,7 @@ class FtsBackend:
                 f'"{c}"' for c in (self._id_col, *self._meta_cols, self._text_col)
             )
             sql = f'SELECT {sel_cols} FROM "{self._table}" WHERE "{self._id_col}" = ? LIMIT 1'
-            with contextlib.closing(self._connect()) as conn:
+            with self._query_conn() as conn:
                 row = conn.execute(sql, (args[0],)).fetchone()
             if row is None:
                 raise ExecutionError(
@@ -615,7 +635,7 @@ class FtsBackend:
                 )
             match_expr = _normalize_fts_query(args[0])
             sql = f'SELECT COUNT(*) FROM "{self._table}" WHERE "{self._table}" MATCH ?'
-            with contextlib.closing(self._connect()) as conn:
+            with self._query_conn() as conn:
                 row = conn.execute(sql, (match_expr,)).fetchone()
             return int(row[0]) if row is not None else 0
         raise ExecutionError(f"unsupported fts op {op!r}", code="UNKNOWN_BACKEND_OP")

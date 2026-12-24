@@ -216,3 +216,87 @@ def test_v4_concordance_probe_suite_all_splits_and_dim_trap() -> None:
             _assert_zero_pack_overlap(it.schema_header + "\n" + it.prompt, it.item_id)
             assert parse_ir(it.gold_ssa, IrFormat.SSA) == it.gold_program
             assert parse_ir(it.gold_sexpr, IrFormat.SEXPR) == it.gold_program
+
+
+def test_fts_from_docs_caches_readonly_memory_index() -> None:
+    import sqlite3
+
+    import pytest
+
+    from klab.ir.backends import FtsBackend
+
+    docs = [
+        {
+            "doc_id": f"D-{i:04d}",
+            "topic": "optics",
+            "body": f"calibration drift sample {i} quartz",
+        }
+        for i in range(64)
+    ]
+    fts = FtsBackend.from_docs(
+        table="notes_fts",
+        docs=docs,
+        id_col="doc_id",
+        text_col="body",
+        meta_cols=("topic",),
+    )
+    try:
+        assert fts._mem_conn is not None
+        conn_id = id(fts._mem_conn)
+        assert fts._mem_conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        with pytest.raises(sqlite3.OperationalError):
+            fts._mem_conn.execute(
+                'INSERT INTO "notes_fts" ("doc_id", "topic", "body") VALUES (?, ?, ?)',
+                ("D-9999", "x", "mutated"),
+            )
+        assert fts.call("COUNT", ("quartz",)) == 64
+        assert "D-0007" in str(fts.call("GET_DOC", ("D-0007",)))
+        assert "quartz" in str(fts.call("SEARCH", ("calibration",)))
+        assert id(fts._mem_conn) == conn_id
+    finally:
+        fts.close()
+
+
+def test_concordance_expect_error_code_abstain_does_not_penalize_abstain_f1(
+    monkeypatch: object,
+) -> None:
+    from types import SimpleNamespace
+
+    from klab.corpus.logic_compiler import format_ingress_prompt
+    from klab.ir import render_canonical_egress
+    from klab.probes import concordance as conc
+
+    items = build_concordance_items("dev", eval_salt=0, suite_version="v4")
+    by_ingress: dict[str, str] = {}
+    by_egress: dict[str, str] = {}
+    for it in items:
+        ing = format_ingress_prompt(it.schema_header, it.prompt)
+        if it.expect_error_code is not None:
+            by_ingress[ing] = 'OUT_OF_SCOPE("UNSUPPORTED_DOMAIN")'
+        else:
+            by_ingress[ing] = it.gold_ssa
+        by_egress[it.egress_prompt] = render_canonical_egress(it.gold_trace)
+
+    def _fake_greedy(_loaded: object, prompt: str, **_kwargs: object) -> str:
+        if prompt in by_ingress:
+            return by_ingress[prompt]
+        if prompt in by_egress:
+            return by_egress[prompt]
+        return 'OUT_OF_SCOPE("UNSUPPORTED_DOMAIN")'
+
+    monkeypatch.setattr(conc, "_greedy_generate", _fake_greedy)  # type: ignore[attr-defined]
+    fake_loaded = SimpleNamespace(
+        config=SimpleNamespace(
+            dataset=SimpleNamespace(chat_template="zero_transducer_v1")
+        ),
+    )
+    res = conc.evaluate_concordance_ir(
+        fake_loaded,
+        split="dev",
+        eval_salt=0,
+        ir_format=IrFormat.SSA,
+        suite_version="v4",
+    )
+    assert res["counterfactual_exec_acc"] == 1.0
+    assert res["abstain_precision"] == 1.0
+    assert res["abstain_f1"] == 1.0

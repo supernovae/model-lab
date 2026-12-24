@@ -1592,22 +1592,24 @@ def evaluate_concordance_ir(
                     else:
                         reject_reason = f"ExecutionError({err.code})"
 
-            abstain_statuses = {"HALT_CLARIFY", "HALT_RESIDUAL", "OUT_OF_SCOPE"}
-            gold_abstain = (
-                item.expect_error_code is None
-                and item.gold_trace.status in abstain_statuses
-            )
-            pred_abstain = pred_status in abstain_statuses
-            if gold_abstain and pred_abstain and pred_status == item.gold_trace.status:
-                abstain_tp += 1
-            elif pred_abstain and (
-                not gold_abstain or pred_status != item.gold_trace.status
-            ):
-                abstain_fp += 1
-                if gold_abstain:
+            if item.expect_error_code is None:
+                abstain_statuses = {"HALT_CLARIFY", "HALT_RESIDUAL", "OUT_OF_SCOPE"}
+                gold_abstain = item.gold_trace.status in abstain_statuses
+                pred_abstain = pred_status in abstain_statuses
+                if (
+                    gold_abstain
+                    and pred_abstain
+                    and pred_status == item.gold_trace.status
+                ):
+                    abstain_tp += 1
+                elif pred_abstain and (
+                    not gold_abstain or pred_status != item.gold_trace.status
+                ):
+                    abstain_fp += 1
+                    if gold_abstain:
+                        abstain_fn += 1
+                elif gold_abstain and not pred_abstain:
                     abstain_fn += 1
-            elif gold_abstain and not pred_abstain:
-                abstain_fn += 1
 
             # Pass 2a: STRICT context-wiped isolated [EGRESS] fed ONLY format_egress_input(gold_trace).
             emitted_egress = _greedy_generate(
