@@ -276,10 +276,16 @@ def sample_procedural_v4_table(
     kind: Literal["sci", "aux", "writable"],
     used_names: set[str],
     used_key_cols: set[str],
-    reserved_names: set[str] | None = None,
+    reserved_names: set[str] | frozenset[str] | None = None,
+    reserved_col_names: set[str] | frozenset[str] | None = None,
 ) -> V4TableTemplate:
     """Procedurally compose a unique train-only multi-table schema template (672+ tables)."""
-    blocked = used_names | (reserved_names or set())
+    blocked = used_names | (
+        _V4_EVAL_TABLE_NAMES if reserved_names is None else reserved_names
+    )
+    blocked_cols = (
+        _V4_EVAL_COL_NAMES if reserved_col_names is None else reserved_col_names
+    )
     name = ""
     for _ in range(200):
         cand = f"{rng.choice(_PROC_TABLE_PREFIXES)}_{rng.choice(_PROC_TABLE_NOUNS)}"
@@ -290,7 +296,9 @@ def sample_procedural_v4_table(
         name = f"proc_tbl_{rng.randint(1000, 9999)}"
     used_names.add(name)
 
-    avail_keys = [k for k in _PROC_KEY_COLS if k not in used_key_cols]
+    avail_keys = [
+        k for k in _PROC_KEY_COLS if k not in used_key_cols and k not in blocked_cols
+    ]
     key_col = rng.choice(avail_keys) if avail_keys else f"key_{rng.randint(10, 99)}"
     used_key_cols.add(key_col)
 
@@ -298,39 +306,32 @@ def sample_procedural_v4_table(
     # Add a non-key TEXT distractor column on 50% of procedural train tables so the
     # model learns to ignore TEXT descriptors when selecting numeric/unit columns.
     if rng.random() < 0.50:
-        cols.append(ColumnSpec(rng.choice(_PROC_TEXT_COLS), "TEXT"))
+        avail_txt = [c for c in _PROC_TEXT_COLS if c not in blocked_cols]
+        if avail_txt:
+            cols.append(ColumnSpec(rng.choice(avail_txt), "TEXT"))
 
-    used_col_names = {c.name for c in cols}
+    used_col_names = {c.name for c in cols} | set(blocked_cols)
     if kind == "sci":
         spec_pool = rng.sample(_PROC_SCI_UNIT_SPECS, k=4)
-        prefixes = rng.sample(_PROC_COL_PREFIXES, k=4)
-        for pfx, (suf, unit, lo, hi) in zip(prefixes, spec_pool, strict=True):
-            cname = f"{pfx}_{suf}"
-            if cname not in used_col_names:
-                used_col_names.add(cname)
-                cols.append(
-                    ColumnSpec(cname, "REAL", low=lo, high=hi, precision=2, unit=unit)
-                )
     elif kind == "aux":
         spec_pool = rng.sample(_PROC_AUX_UNIT_SPECS, k=3)
-        prefixes = rng.sample(_PROC_COL_PREFIXES, k=3)
-        for pfx, (suf, unit, lo, hi) in zip(prefixes, spec_pool, strict=True):
-            cname = f"{pfx}_{suf}"
-            if cname not in used_col_names:
-                used_col_names.add(cname)
-                cols.append(
-                    ColumnSpec(cname, "REAL", low=lo, high=hi, precision=2, unit=unit)
-                )
     else:
-        wr_pool = rng.sample(_PROC_WR_COL_SPECS, k=3)
-        prefixes = rng.sample(_PROC_COL_PREFIXES, k=3)
-        for pfx, (suf, unit, lo, hi) in zip(prefixes, wr_pool, strict=True):
-            cname = f"{pfx}_{suf}"
-            if cname not in used_col_names:
-                used_col_names.add(cname)
-                cols.append(
-                    ColumnSpec(cname, "REAL", low=lo, high=hi, precision=2, unit=unit)
-                )
+        spec_pool = rng.sample(_PROC_WR_COL_SPECS, k=3)
+
+    pfx_order = list(_PROC_COL_PREFIXES)
+    rng.shuffle(pfx_order)
+    for suf, unit, lo, hi in spec_pool:
+        chosen_name = ""
+        for pfx in pfx_order:
+            cand_col = f"{pfx}_{suf}"
+            if cand_col not in used_col_names:
+                chosen_name = cand_col
+                break
+        if chosen_name:
+            used_col_names.add(chosen_name)
+            cols.append(
+                ColumnSpec(chosen_name, "REAL", low=lo, high=hi, precision=2, unit=unit)
+            )
 
     return V4TableTemplate(
         name=name,
@@ -913,6 +914,20 @@ _V4_AUX_TABLES: dict[str, tuple[V4TableTemplate, ...]] = {
     ),
 }
 
+_V4_EVAL_TABLE_NAMES: frozenset[str] = frozenset(
+    t.name
+    for sp in ("validation", "final")
+    for grp in (_V4_SCI_TABLES[sp], _V4_WRITABLE_TABLES[sp], _V4_AUX_TABLES[sp])
+    for t in grp
+)
+_V4_EVAL_COL_NAMES: frozenset[str] = frozenset(
+    c.name
+    for sp in ("validation", "final")
+    for grp in (_V4_SCI_TABLES[sp], _V4_WRITABLE_TABLES[sp], _V4_AUX_TABLES[sp])
+    for t in grp
+    for c in t.columns
+)
+
 
 # --- 4. Split-Disjoint Generic FTS5 Document Corpora (Zero Vertical Overlap) -
 
@@ -1149,12 +1164,6 @@ def build_v4_world_bundle(
     used_names = {t.name for t in chosen}
     used_key_cols = {t.key_col for t in chosen}
     if target_split == "train":
-        reserved = {
-            t.name
-            for sp in ("validation", "final")
-            for grp in (_V4_SCI_TABLES[sp], _V4_WRITABLE_TABLES[sp], _V4_AUX_TABLES[sp])
-            for t in grp
-        }
         while len(chosen) < desired:
             pad_kind: Literal["sci", "aux", "writable"] = rng.choice(
                 ("sci", "aux", "writable")
@@ -1165,7 +1174,8 @@ def build_v4_world_bundle(
                     kind=pad_kind,
                     used_names=used_names,
                     used_key_cols=used_key_cols,
-                    reserved_names=reserved,
+                    reserved_names=_V4_EVAL_TABLE_NAMES,
+                    reserved_col_names=_V4_EVAL_COL_NAMES,
                 )
             )
     else:
@@ -1364,12 +1374,6 @@ def build_v4_regime(
     # Train uses procedural 672-table generator (zero (table, key_col) memorization);
     # validation & final stay pinned to the exact Rung 9 static split-disjoint pools.
     if target_split == "train":
-        reserved_eval = {
-            t.name
-            for sp in ("validation", "final")
-            for grp in (_V4_SCI_TABLES[sp], _V4_WRITABLE_TABLES[sp], _V4_AUX_TABLES[sp])
-            for t in grp
-        }
         proc_names: set[str] = set()
         proc_keys: set[str] = set()
         sci_tpls = (
@@ -1378,7 +1382,8 @@ def build_v4_regime(
                 kind="sci",
                 used_names=proc_names,
                 used_key_cols=proc_keys,
-                reserved_names=reserved_eval,
+                reserved_names=_V4_EVAL_TABLE_NAMES,
+                reserved_col_names=_V4_EVAL_COL_NAMES,
             ),
         )
         wr_tpls = (
@@ -1387,7 +1392,8 @@ def build_v4_regime(
                 kind="writable",
                 used_names=proc_names,
                 used_key_cols=proc_keys,
-                reserved_names=reserved_eval,
+                reserved_names=_V4_EVAL_TABLE_NAMES,
+                reserved_col_names=_V4_EVAL_COL_NAMES,
             ),
         )
         aux_tpls = (
@@ -1396,7 +1402,8 @@ def build_v4_regime(
                 kind="aux",
                 used_names=proc_names,
                 used_key_cols=proc_keys,
-                reserved_names=reserved_eval,
+                reserved_names=_V4_EVAL_TABLE_NAMES,
+                reserved_col_names=_V4_EVAL_COL_NAMES,
             ),
         )
     else:
@@ -2142,10 +2149,17 @@ def build_v4_regime(
                 bundle.writable_tables,
             )
         tpls = (
-            f"Report {col} from {tbl.name} for that earlier batch.",
-            f"Look up {col} from {tbl.name} for the selected unit.",
-            f"Report {col} from {tbl.name} for that lead specimen.",
-            f"Fetch {col} from {tbl.name} for the prior run.",
+            (
+                f"Report {col} from {tbl.name} for that earlier batch.",
+                f"Look up {col} from {tbl.name} for the selected unit.",
+                f"Report {col} from {tbl.name} for that lead specimen.",
+                f"Fetch {col} from {tbl.name} for the prior run.",
+            )
+            if target_split == "train"
+            else (
+                f"Report {col} from {tbl.name} for that earlier batch.",
+                f"Look up {col} from {tbl.name} for the selected unit.",
+            )
         )
         prompt = tpls[branch_idx % len(tpls)]
         prog = IrProgram(

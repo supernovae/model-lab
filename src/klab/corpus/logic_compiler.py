@@ -2892,10 +2892,16 @@ def compile_logic_corpus(
             for i in range(rem):
                 per_regime_counts[active_regimes[i % num_regimes]] += 1
         elif rem < 0:
-            for i in range(-rem):
-                r = active_regimes[i % num_regimes]
+            to_trim = -rem
+            idx = 0
+            while to_trim > 0:
+                r = active_regimes[idx % num_regimes]
                 if per_regime_counts[r] > 4:
                     per_regime_counts[r] -= 1
+                    to_trim -= 1
+                idx += 1
+                if idx >= num_regimes * (skeletons + 1):
+                    break
     else:
         per_regime = skeletons // num_regimes
         for r in active_regimes:

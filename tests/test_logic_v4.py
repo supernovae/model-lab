@@ -385,3 +385,49 @@ def test_v4b_procedural_high_cardinality_and_v3_retention_share() -> None:
         if bkey == "v4_fts_count":
             fts_count_prompts.add(prompt.split()[0])
     assert {"Count", "How", "Report"}.issubset(fts_count_prompts), fts_count_prompts
+
+    # Verify 100% column & table disjointness of procedural train tables vs validation + final.
+    from klab.corpus.logic_v4 import _V4_EVAL_COL_NAMES, _V4_EVAL_TABLE_NAMES
+
+    for i in range(600):
+        kind = ("sci", "aux", "writable")[i % 3]
+        tpl = sample_procedural_v4_table(
+            rng,
+            kind=kind,  # type: ignore[arg-type]
+            used_names=set(),
+            used_key_cols=set(),
+        )
+        assert tpl.name not in _V4_EVAL_TABLE_NAMES
+        for col in tpl.columns:
+            assert col.name not in _V4_EVAL_COL_NAMES, (tpl.name, col.name)
+
+    # Verify eval clarify phrasings stay unchanged from Rung 9 (extra phrasings gated to train).
+    for sp in ("validation", "final"):
+        for b in range(16):
+            prompt, _, bkey, _, _, _ = build_v4_regime(
+                regime="v4_multitable_halt_clarify",
+                domain=doms[0],
+                branch_idx=b,
+                world_seed=300 + b,
+                rng=random.Random(7000 + b),
+                split=sp,
+            )
+            if bkey == "v4_clarify_missing_key":
+                assert "lead specimen" not in prompt
+                assert "prior run" not in prompt
+
+
+def test_v4_small_skeleton_counts_match_exact_total(tmp_path: Path) -> None:
+    """compile_logic_corpus(v4) emits exact train+val==skeletons even at floor counts (48, 60)."""
+    for skel in (48, 60):
+        out_dir = tmp_path / f"v4_{skel}"
+        manifest = compile_logic_corpus(
+            output_dir=out_dir,
+            skeletons=skel,
+            seed=42,
+            corpus_version="v4",
+            waymark_gate_bits=4,
+        )
+        assert manifest["skeletons"] == skel
+        assert sum(manifest["regime_counts"].values()) == skel
+        assert manifest["train_skeletons"] + manifest["validation_skeletons"] == skel
