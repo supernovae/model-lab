@@ -2157,8 +2157,18 @@ def waymark_minimal_pairs_for_v3_skeleton(
         pairs.append((p_app1_ign2, halt_m2, True, False, True, False))
         pairs.append((p_ign1_app2, halt_m1, True, False, True, False))
         pairs.append((p_ign1_app2, halt_m2, True, True, True, True))
-        # Executing base_prog without halting when m1 is actively applied is insufficient (K)
-        pairs.append((p_app1_ign2, base_prog, True, False, True, False))
+        # Executing base_prog without halting when one modifier is actively applied is insufficient (K);
+        # alternate prompt order so both polarities stay symmetric.
+        pairs.append(
+            (
+                rng.choice((p_app1_ign2, p_ign1_app2)),
+                base_prog,
+                True,
+                False,
+                True,
+                False,
+            )
+        )
     else:
         # 5. Scope minimal pair: exact same executable IR on an OOS-wrapped prompt.
         wrapper_tpl, oos_code = rng.choice(_WAYMARK_OOS_WRAPPERS[split])

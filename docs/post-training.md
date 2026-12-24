@@ -405,7 +405,12 @@ Point a `local_chat` run with `chat_template: chatml` at the bundle's
 full reference probability vector over the `2..26` legal options in FP32, so
 training and validation minimize exact `K`-way cross-entropy (plus optional
 `training.decision_brier_weight` multiclass Brier loss) instead of sampling a
-single hard draw over the full vocabulary.
+single hard draw over the full vocabulary. Setting
+`training.decision_label_smoothing` (`0.0 <= eps < 0.5`, default `0.0`) blends
+the training cross-entropy target with a uniform distribution over legal
+options to curb logit overconfidence on hard one-hot targets, while keeping
+the Brier term computed against unsmoothed reference targets and validation
+cross-entropy strictly unsmoothed.
 For `assistant_only` and `all_tokens`, one seeded draw per reference
 distribution supplies a hard training target, while the original distributions
 remain in the decision JSONL for evaluation.
