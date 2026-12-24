@@ -2877,11 +2877,29 @@ def compile_logic_corpus(
         train_domains = default_domains()
         val_domains = train_domains
 
-    per_regime = skeletons // num_regimes
-    val_per_regime = max(1, round(per_regime * validation_fraction))
-    train_per_regime = per_regime - val_per_regime
-    if train_per_regime < 1:
-        raise ValueError("skeletons too small for requested validation_fraction")
+    per_regime_counts: dict[RegimeName, int] = {}
+    if corpus_version == "v4":
+        from klab.corpus.logic_v4 import V4_REGIME_WEIGHTS
+
+        total_weight = sum(V4_REGIME_WEIGHTS[r] for r in active_regimes)  # type: ignore[index]
+        assigned = 0
+        for r in active_regimes:
+            cnt = max(4, (skeletons * V4_REGIME_WEIGHTS[r]) // total_weight)  # type: ignore[index]
+            per_regime_counts[r] = cnt
+            assigned += cnt
+        rem = skeletons - assigned
+        if rem > 0:
+            for i in range(rem):
+                per_regime_counts[active_regimes[i % num_regimes]] += 1
+        elif rem < 0:
+            for i in range(-rem):
+                r = active_regimes[i % num_regimes]
+                if per_regime_counts[r] > 4:
+                    per_regime_counts[r] -= 1
+    else:
+        per_regime = skeletons // num_regimes
+        for r in active_regimes:
+            per_regime_counts[r] = per_regime
 
     train_items: list[tuple[CompiledSkeleton, DomainSpec]] = []
     val_items: list[tuple[CompiledSkeleton, DomainSpec]] = []
@@ -2900,6 +2918,11 @@ def compile_logic_corpus(
         sample_oov_prefix_fn = (dc_replace, sample_oov_key_prefix)
     idx = 0
     for regime in active_regimes:
+        r_total = per_regime_counts[regime]
+        val_per_regime = max(1, round(r_total * validation_fraction))
+        train_per_regime = r_total - val_per_regime
+        if train_per_regime < 1:
+            raise ValueError("skeletons too small for requested validation_fraction")
         for branch_idx in range(train_per_regime):
             domain = train_domains[branch_idx % len(train_domains)]
             if (

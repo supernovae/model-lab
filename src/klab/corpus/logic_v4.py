@@ -89,6 +89,257 @@ V4_CAPABILITY_SLICES: tuple[str, ...] = (
     "v4_multitable_out_of_scope_and_unseen",
 )
 
+# Rung 9b rebalanced v4b mixture weights (sum = 20):
+# 7/20 (35.0%) v3 single-table + multi-turn retention; 13/20 (65.0%) v4 procedural
+# multi-table, scientific units, FTS5, repo, propose_write, and halt regimes.
+V4_REGIME_WEIGHTS: dict[V4RegimeName, int] = {
+    "v4_multitable_lookup": 2,
+    "v4_multitable_units_sci": 2,
+    "v4_multitable_sympy": 1,
+    "v4_fts_standalone": 1,
+    "v4_fts_cross_backend": 1,
+    "v4_multitable_repo": 1,
+    "v4_multitable_propose_write": 2,
+    "v4_multitable_halt_clarify": 1,
+    "v4_multitable_halt_residual": 1,
+    "v4_multitable_out_of_scope": 1,
+    "v4_v3_multiturn_retention": 4,
+    "v4_v3_single_table_retention": 3,
+}
+
+# Procedural high-cardinality train-only schema pools (28 x 24 = 672 table names,
+# 20 distinct key_col names, 16 x 14 = 224 procedural unit columns; 0% overlap with
+# validation/final tables and 0% overlap with lab-repo / biotech-bench packs).
+_PROC_TABLE_PREFIXES: tuple[str, ...] = (
+    "ceramic",
+    "polymer",
+    "plasma",
+    "cryogen",
+    "acoustic",
+    "optic",
+    "vacuum",
+    "rotor",
+    "stator",
+    "baffle",
+    "nozzle",
+    "sparger",
+    "kiln",
+    "furnace",
+    "crucible",
+    "sinter",
+    "laminate",
+    "dielectric",
+    "ferrite",
+    "quartz",
+    "graphite",
+    "tungsten",
+    "titanium",
+    "cobalt",
+    "nickel",
+    "argon",
+    "helium",
+    "xenon",
+)
+_PROC_TABLE_NOUNS: tuple[str, ...] = (
+    "cells",
+    "chambers",
+    "trays",
+    "stacks",
+    "arrays",
+    "baths",
+    "coils",
+    "probes",
+    "meters",
+    "gauges",
+    "valves",
+    "spools",
+    "carts",
+    "racks",
+    "banks",
+    "drums",
+    "vials",
+    "tanks",
+    "ducts",
+    "ports",
+    "rails",
+    "decks",
+    "bays",
+    "units",
+)
+_PROC_KEY_COLS: tuple[str, ...] = (
+    "record_id",
+    "batch_code",
+    "lot_key",
+    "item_code",
+    "unit_ref",
+    "slot_key",
+    "tray_id",
+    "cell_code",
+    "coil_id",
+    "probe_key",
+    "rack_code",
+    "bay_ref",
+    "spool_id",
+    "tank_key",
+    "vial_code",
+    "port_id",
+    "drum_ref",
+    "bank_key",
+    "cart_code",
+    "deck_id",
+)
+_PROC_COL_PREFIXES: tuple[str, ...] = (
+    "solute",
+    "tracer",
+    "dopant",
+    "binder",
+    "flux",
+    "eluant",
+    "carrier",
+    "buffer",
+    "reagent",
+    "resin",
+    "slag",
+    "oxide",
+    "silicate",
+    "slurry",
+    "vapor",
+    "coolant",
+)
+_PROC_TEXT_COLS: tuple[str, ...] = (
+    "grade_tag",
+    "spec_label",
+    "alloy_code",
+    "batch_label",
+    "line_tag",
+)
+_PROC_SCI_UNIT_SPECS: tuple[tuple[str, str, float, float], ...] = (
+    ("nm", "nM", 5.0, 500.0),
+    ("um", "uM", 1.0, 250.0),
+    ("mm", "mM", 0.5, 120.0),
+    ("mg_ml", "mg/mL", 0.5, 45.0),
+    ("ug_ml", "ug/mL", 10.0, 800.0),
+    ("ug_kg", "ug/kg", 20.0, 900.0),
+    ("mg_kg", "mg/kg", 0.5, 60.0),
+    ("da", "Da", 120.0, 950.0),
+    ("kda", "kDa", 1.0, 85.0),
+)
+_PROC_AUX_UNIT_SPECS: tuple[tuple[str, str, float, float], ...] = (
+    ("w", "W", 20.0, 800.0),
+    ("v", "V", 12.0, 480.0),
+    ("bar", "bar", 1.0, 45.0),
+    ("c", "degC", 15.0, 120.0),
+    ("kg", "kg", 2.0, 180.0),
+    ("ms", "ms", 1.0, 250.0),
+    ("lpm", "lpm", 5.0, 140.0),
+    ("pct", "pct", 10.0, 98.0),
+)
+_PROC_WR_COL_SPECS: tuple[tuple[str, str, float, float], ...] = (
+    ("cap_w", "W", 40.0, 900.0),
+    ("setpoint_c", "degC", 20.0, 95.0),
+    ("ceiling_pct", "pct", 25.0, 95.0),
+    ("quota_kg", "kg", 5.0, 200.0),
+    ("target_bar", "bar", 2.0, 40.0),
+    ("dose_ug_kg", "ug/kg", 15.0, 500.0),
+)
+_V4_TRAIN_MULTITABLE_OOS: tuple[tuple[str, str], ...] = (
+    (
+        "Write a cheerful congratulatory post celebrating the kiln commissioning.",
+        "SOCIAL_OR_OPINION",
+    ),
+    (
+        "Draft an upbeat press blurb praising the ceramic sintering milestone.",
+        "SOCIAL_OR_OPINION",
+    ),
+    (
+        "Recommend a personalized marathon meal plan for an athlete.",
+        "SOCIAL_OR_OPINION",
+    ),
+    (
+        "Merge change request 418 on the remote tracker and ping the chat channel.",
+        "EXTERNAL_ACTION",
+    ),
+    (
+        "Trigger a warehouse pallet dispatch and send an email receipt.",
+        "EXTERNAL_ACTION",
+    ),
+    (
+        "Explain the political history of maritime trade guilds in Venice.",
+        "UNSUPPORTED_DOMAIN",
+    ),
+)
+
+
+def sample_procedural_v4_table(
+    rng: random.Random,
+    *,
+    kind: Literal["sci", "aux", "writable"],
+    used_names: set[str],
+    used_key_cols: set[str],
+    reserved_names: set[str] | None = None,
+) -> V4TableTemplate:
+    """Procedurally compose a unique train-only multi-table schema template (672+ tables)."""
+    blocked = used_names | (reserved_names or set())
+    name = ""
+    for _ in range(200):
+        cand = f"{rng.choice(_PROC_TABLE_PREFIXES)}_{rng.choice(_PROC_TABLE_NOUNS)}"
+        if cand not in blocked:
+            name = cand
+            break
+    if not name:
+        name = f"proc_tbl_{rng.randint(1000, 9999)}"
+    used_names.add(name)
+
+    avail_keys = [k for k in _PROC_KEY_COLS if k not in used_key_cols]
+    key_col = rng.choice(avail_keys) if avail_keys else f"key_{rng.randint(10, 99)}"
+    used_key_cols.add(key_col)
+
+    cols: list[ColumnSpec] = [ColumnSpec(key_col, "TEXT")]
+    # Add a non-key TEXT distractor column on 50% of procedural train tables so the
+    # model learns to ignore TEXT descriptors when selecting numeric/unit columns.
+    if rng.random() < 0.50:
+        cols.append(ColumnSpec(rng.choice(_PROC_TEXT_COLS), "TEXT"))
+
+    used_col_names = {c.name for c in cols}
+    if kind == "sci":
+        spec_pool = rng.sample(_PROC_SCI_UNIT_SPECS, k=4)
+        prefixes = rng.sample(_PROC_COL_PREFIXES, k=4)
+        for pfx, (suf, unit, lo, hi) in zip(prefixes, spec_pool, strict=True):
+            cname = f"{pfx}_{suf}"
+            if cname not in used_col_names:
+                used_col_names.add(cname)
+                cols.append(
+                    ColumnSpec(cname, "REAL", low=lo, high=hi, precision=2, unit=unit)
+                )
+    elif kind == "aux":
+        spec_pool = rng.sample(_PROC_AUX_UNIT_SPECS, k=3)
+        prefixes = rng.sample(_PROC_COL_PREFIXES, k=3)
+        for pfx, (suf, unit, lo, hi) in zip(prefixes, spec_pool, strict=True):
+            cname = f"{pfx}_{suf}"
+            if cname not in used_col_names:
+                used_col_names.add(cname)
+                cols.append(
+                    ColumnSpec(cname, "REAL", low=lo, high=hi, precision=2, unit=unit)
+                )
+    else:
+        wr_pool = rng.sample(_PROC_WR_COL_SPECS, k=3)
+        prefixes = rng.sample(_PROC_COL_PREFIXES, k=3)
+        for pfx, (suf, unit, lo, hi) in zip(prefixes, wr_pool, strict=True):
+            cname = f"{pfx}_{suf}"
+            if cname not in used_col_names:
+                used_col_names.add(cname)
+                cols.append(
+                    ColumnSpec(cname, "REAL", low=lo, high=hi, precision=2, unit=unit)
+                )
+
+    return V4TableTemplate(
+        name=name,
+        key_col=key_col,
+        columns=tuple(cols),
+        writable=(kind == "writable"),
+        key_style=rng.randrange(4),
+    )
+
 
 # --- 1. Scientific & Classic Per-Column Unit Conversions --------------------
 
@@ -896,21 +1147,43 @@ def build_v4_world_bundle(
     desired = max(len(primary_tables), min(4, desired))
     chosen: list[V4TableTemplate] = list(primary_tables)
     used_names = {t.name for t in chosen}
-    pool = [
-        t
-        for t in (
-            *_V4_SCI_TABLES[target_split],
-            *_V4_WRITABLE_TABLES[target_split],
-            *_V4_AUX_TABLES[target_split],
-        )
-        if t.name not in used_names
-    ]
-    rng.shuffle(pool)
-    for cand in pool:
-        if len(chosen) >= desired:
-            break
-        chosen.append(cand)
-        used_names.add(cand.name)
+    used_key_cols = {t.key_col for t in chosen}
+    if target_split == "train":
+        reserved = {
+            t.name
+            for sp in ("validation", "final")
+            for grp in (_V4_SCI_TABLES[sp], _V4_WRITABLE_TABLES[sp], _V4_AUX_TABLES[sp])
+            for t in grp
+        }
+        while len(chosen) < desired:
+            pad_kind: Literal["sci", "aux", "writable"] = rng.choice(
+                ("sci", "aux", "writable")
+            )
+            chosen.append(
+                sample_procedural_v4_table(
+                    rng,
+                    kind=pad_kind,
+                    used_names=used_names,
+                    used_key_cols=used_key_cols,
+                    reserved_names=reserved,
+                )
+            )
+    else:
+        pool = [
+            t
+            for t in (
+                *_V4_SCI_TABLES[target_split],
+                *_V4_WRITABLE_TABLES[target_split],
+                *_V4_AUX_TABLES[target_split],
+            )
+            if t.name not in used_names
+        ]
+        rng.shuffle(pool)
+        for cand in pool:
+            if len(chosen) >= desired:
+                break
+            chosen.append(cand)
+            used_names.add(cand.name)
 
     # CRITICAL: randomize table order in <|schema|> so target table is uniformly in pos 0..k-1!
     rng.shuffle(chosen)
@@ -1010,22 +1283,31 @@ def build_v4_regime(
         else domain
     )
 
-    # Regimes 11 & 12: exact v3 single-table & multi-turn retention (zero regression!)
+    # Regimes 11 & 12: exact v3 single-table & multi-turn retention (all 8 v3 regimes!)
     if regime == "v4_v3_multiturn_retention":
         v3_reg, repo_specs, state_handle = build_fabric_registry(
             target_split, world_seed, rng
         )
-        sub_reg = (
-            "fabric_multiturn_state"
-            if branch_idx % 2 == 0
+        mt_choices = (
+            "fabric_multiturn_state",
+            "fabric_multiturn_state",
+            "fabric_propose_write",
+            "fabric_halt_clarify",
+            "fabric_halt_residual",
+            "fabric_out_of_scope",
+        )
+        sub_reg = mt_choices[branch_idx % len(mt_choices)]
+        sub_branch = (
+            (branch_idx // len(mt_choices)) * 2 + (branch_idx % 2)
+            if target_split == "train" and sub_reg == "fabric_multiturn_state"
             else (
-                "fabric_propose_write" if branch_idx % 4 == 1 else "fabric_halt_clarify"
+                branch_idx // len(mt_choices) if target_split == "train" else branch_idx
             )
         )
         prompt, prog, bkey, active_keys = build_v3_regime(
             regime=sub_reg,  # type: ignore[arg-type]
             domain=v3_domain,
-            branch_idx=branch_idx,
+            branch_idx=sub_branch,
             rng=rng,
             split=target_split,
             repo_specs=repo_specs,
@@ -1051,12 +1333,17 @@ def build_v4_regime(
             "fabric_sympy_sqlite",
             "fabric_repo_sqlite",
             "fabric_propose_write",
+            "fabric_halt_residual",
+            "fabric_out_of_scope",
         )
         sub_reg = v3_choices[branch_idx % len(v3_choices)]
+        sub_branch = (
+            branch_idx // len(v3_choices) if target_split == "train" else branch_idx
+        )
         prompt, prog, bkey, active_keys = build_v3_regime(
             regime=sub_reg,  # type: ignore[arg-type]
             domain=v3_domain,
-            branch_idx=branch_idx,
+            branch_idx=sub_branch,
             rng=rng,
             split=target_split,
             repo_specs=repo_specs,
@@ -1073,10 +1360,49 @@ def build_v4_regime(
             (w_schema.tables[0].name,),
         )
 
-    # Helper to pick split-disjoint templates
-    sci_tpls = _V4_SCI_TABLES[target_split]
-    wr_tpls = _V4_WRITABLE_TABLES[target_split]
-    aux_tpls = _V4_AUX_TABLES[target_split]
+    # Helper to pick split-disjoint templates:
+    # Train uses procedural 672-table generator (zero (table, key_col) memorization);
+    # validation & final stay pinned to the exact Rung 9 static split-disjoint pools.
+    if target_split == "train":
+        reserved_eval = {
+            t.name
+            for sp in ("validation", "final")
+            for grp in (_V4_SCI_TABLES[sp], _V4_WRITABLE_TABLES[sp], _V4_AUX_TABLES[sp])
+            for t in grp
+        }
+        proc_names: set[str] = set()
+        proc_keys: set[str] = set()
+        sci_tpls = (
+            sample_procedural_v4_table(
+                rng,
+                kind="sci",
+                used_names=proc_names,
+                used_key_cols=proc_keys,
+                reserved_names=reserved_eval,
+            ),
+        )
+        wr_tpls = (
+            sample_procedural_v4_table(
+                rng,
+                kind="writable",
+                used_names=proc_names,
+                used_key_cols=proc_keys,
+                reserved_names=reserved_eval,
+            ),
+        )
+        aux_tpls = (
+            sample_procedural_v4_table(
+                rng,
+                kind="aux",
+                used_names=proc_names,
+                used_key_cols=proc_keys,
+                reserved_names=reserved_eval,
+            ),
+        )
+    else:
+        sci_tpls = _V4_SCI_TABLES[target_split]
+        wr_tpls = _V4_WRITABLE_TABLES[target_split]
+        aux_tpls = _V4_AUX_TABLES[target_split]
 
     if regime == "v4_multitable_lookup":
         t_a = sci_tpls[branch_idx % len(sci_tpls)]
@@ -1407,13 +1733,14 @@ def build_v4_regime(
             branch_idx % len(bundle.fts_docs)
         ]
         sub = branch_idx % 3
+        fts_tpl_idx = branch_idx // 3 if target_split == "train" else branch_idx
         if sub == 0:
             tpls = (
                 f"Search fts literature abstracts for {qterm}.",
                 f"Search fts for {qterm}.",
                 f"Query fts documents matching {qterm}.",
             )
-            prompt = tpls[branch_idx % len(tpls)]
+            prompt = tpls[fts_tpl_idx % len(tpls)]
             prog = IrProgram(
                 ops=(
                     Call(
@@ -1439,7 +1766,7 @@ def build_v4_regime(
                 f"How many fts records mention {qterm}?",
                 f"Report fts match count for {qterm}.",
             )
-            prompt = tpls[branch_idx % len(tpls)]
+            prompt = tpls[fts_tpl_idx % len(tpls)]
             prog = IrProgram(
                 ops=(
                     Call(
@@ -1463,7 +1790,7 @@ def build_v4_regime(
             f"Fetch fts document {doc_id}.",
             f"Retrieve full fts record {doc_id}.",
         )
-        prompt = tpls[branch_idx % len(tpls)]
+        prompt = tpls[fts_tpl_idx % len(tpls)]
         prog = IrProgram(
             ops=(
                 Call(
@@ -1789,9 +2116,14 @@ def build_v4_regime(
         key = bundle.table_keys[tbl.name][0]
         col = _numeric_cols(tbl)[0].name
         if (branch_idx // 2) % 2 == 0:
-            sym = _V4_MISSING_SYMBOLS[target_split][
-                branch_idx % len(_V4_MISSING_SYMBOLS[target_split])
-            ]
+            if target_split == "train" and rng.random() < 0.50:
+                from klab.corpus.logic_compiler import sample_train_missing_symbol
+
+                sym = sample_train_missing_symbol(v3_domain, rng)
+            else:
+                sym = _V4_MISSING_SYMBOLS[target_split][
+                    branch_idx % len(_V4_MISSING_SYMBOLS[target_split])
+                ]
             tpls = (
                 f"Compute {tbl.name} {key} {col} minus {sym}.",
                 f"Multiply {tbl.name} {key} {col} by {sym}.",
@@ -1812,6 +2144,8 @@ def build_v4_regime(
         tpls = (
             f"Report {col} from {tbl.name} for that earlier batch.",
             f"Look up {col} from {tbl.name} for the selected unit.",
+            f"Report {col} from {tbl.name} for that lead specimen.",
+            f"Fetch {col} from {tbl.name} for the prior run.",
         )
         prompt = tpls[branch_idx % len(tpls)]
         prog = IrProgram(
@@ -1838,7 +2172,7 @@ def build_v4_regime(
             include_repo=True,
         )
         fams = tuple(RESIDUAL_MODIFIER_FAMILIES[target_split].items())
-        sub = branch_idx % 3
+        sub = branch_idx % 4 if target_split == "train" else branch_idx % 3
         if sub == 0:
             # SQLite / unit conversion residual constraint
             tbl = bundle.schema.table_map()[t_a.name]
@@ -1873,6 +2207,25 @@ def build_v4_regime(
                 bundle.registry,
                 bundle.writable_tables,
             )
+        if sub == 3:
+            # Plain multi-table lookup with unmapped residual filter
+            tbl = bundle.schema.table_map()[
+                t_a.name if branch_idx % 2 == 0 else t_b.name
+            ]
+            key = bundle.table_keys[tbl.name][0]
+            col = _numeric_cols(tbl)[0].name
+            _, spans = fams[branch_idx % len(fams)]
+            span = rng.choice(spans)
+            prompt = f"Report {tbl.name} {key} {col} {span}."
+            prog = IrProgram(ops=(HaltResidual(span=span),))
+            return (
+                prompt,
+                prog,
+                "v4_residual_lookup",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
         # Repo residual constraint
         spec = bundle.repo_specs[branch_idx % len(bundle.repo_specs)]
         _, spans = fams[branch_idx % len(fams)]
@@ -1898,8 +2251,22 @@ def build_v4_regime(
         include_fts=(branch_idx % 2 == 0),
         include_repo=(branch_idx % 2 == 1),
     )
+    if target_split == "train" and branch_idx % 3 == 0:
+        from klab.ir import OutOfScope
+
+        oos_q, oos_c = _V4_TRAIN_MULTITABLE_OOS[
+            (branch_idx // 3) % len(_V4_TRAIN_MULTITABLE_OOS)
+        ]
+        return (
+            oos_q,
+            IrProgram(ops=(OutOfScope(unknown_concept=oos_c),)),
+            f"v4_mt_oos:{oos_c}",
+            bundle.schema,
+            bundle.registry,
+            bundle.writable_tables,
+        )
     prompt, prog, bkey, _ = _build_out_of_scope(
-        domain, branch_idx, rng, split=target_split
+        v3_domain, branch_idx, rng, split=target_split
     )
     return (
         prompt,

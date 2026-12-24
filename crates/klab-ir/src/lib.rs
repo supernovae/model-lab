@@ -258,12 +258,17 @@ mod tests {
         };
         let ssa = serialize_ir(&program, IrFormat::Ssa).expect("ssa serialize");
         let sexpr = serialize_ir(&program, IrFormat::SExpr).expect("sexpr serialize");
-        assert!(ssa.contains("r1 = CALL(backend=units, op=CONVERT, args=[ r0.temp_c, \" degC\", \" degK\" ])"));
-        assert!(ssa.contains("PROPOSE_WRITE(table=thermal_nodes, key_col=node_id, key_val=\"N04\", field= limit_c, value=r1)"));
+        assert!(ssa.contains("r0 = LOOKUP(table= thermal_nodes, key_col= node_id, key_val=\" N04\", fields=[ temp_c ])"));
+        assert!(ssa.contains("r1 = CALL(backend=units, op=CONVERT, args=[ r0. temp_c, \" degC\", \" degK\" ])"));
+        assert!(ssa.contains("PROPOSE_WRITE(table= thermal_nodes, key_col= node_id, key_val=\" N04\", field= limit_c, value=r1)"));
         assert_eq!(parse_ir(&ssa, IrFormat::Ssa).expect("ssa parse"), program);
         assert_eq!(parse_ir(&sexpr, IrFormat::SExpr).expect("sexpr parse"), program);
-        // Compact CALL string args and compact field=limit_c remain backward-compatible on parse.
+        // Compact CALL string args, compact RegRef r0.col, and compact table=/key_col=/key_val=/field= remain backward-compatible on parse.
         let compact = ssa
+            .replace("table= thermal_nodes", "table=thermal_nodes")
+            .replace("key_col= node_id", "key_col=node_id")
+            .replace("key_val=\" N04\"", "key_val=\"N04\"")
+            .replace("r0. temp_c", "r0.temp_c")
             .replace("\" degC\"", "\"degC\"")
             .replace("\" degK\"", "\"degK\"")
             .replace("field= limit_c", "field=limit_c");

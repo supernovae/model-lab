@@ -32,6 +32,10 @@ from klab.ir.ast import (
 # --- Serializers ------------------------------------------------------------
 
 
+def _serialize_regref_ssa(ref: RegRef) -> str:
+    return f"{ref.name}. {ref.field}" if ref.field is not None else ref.name
+
+
 def _serialize_slot_ssa(slot: Slot) -> str:
     match slot:
         case BoundLiteral(value=val):
@@ -39,7 +43,7 @@ def _serialize_slot_ssa(slot: Slot) -> str:
         case ColumnRef(table=table, column=column):
             return f"col({table}.{column})"
         case RegRef():
-            return slot.canonical()
+            return _serialize_regref_ssa(slot)
         case UnboundVar(symbol=sym, reason=reason):
             return f"?{sym}({format_string(reason)})"
 
@@ -69,8 +73,8 @@ def _serialize_op_ssa(op: Op) -> str:
         ):
             field_list = ", ".join(fields)
             return (
-                f"{dst.name} = LOOKUP(table={table}, key_col={key_col}, "
-                f"key_val={_serialize_slot_ssa(key_val)}, fields=[ {field_list} ])"
+                f"{dst.name} = LOOKUP(table= {table}, key_col= {key_col}, "
+                f"key_val={_serialize_call_arg_ssa(key_val)}, fields=[ {field_list} ])"
             )
         case Calc(dst=dst, func=func, lhs=lhs, rhs=rhs):
             return (
@@ -87,8 +91,8 @@ def _serialize_op_ssa(op: Op) -> str:
             table=table, key_col=key_col, key_val=key_val, field=field, value=value
         ):
             return (
-                f"PROPOSE_WRITE(table={table}, key_col={key_col}, "
-                f"key_val={_serialize_slot_ssa(key_val)}, field= {field}, "
+                f"PROPOSE_WRITE(table= {table}, key_col= {key_col}, "
+                f"key_val={_serialize_call_arg_ssa(key_val)}, field= {field}, "
                 f"value={_serialize_slot_ssa(value)})"
             )
         case HaltClarify(missing=missing, candidate_ops=candidate_ops):
@@ -101,7 +105,7 @@ def _serialize_op_ssa(op: Op) -> str:
         case OutOfScope(unknown_concept=concept):
             return f"OUT_OF_SCOPE({format_string(concept)})"
         case Emit(fields=fields):
-            return f"EMIT({', '.join(ref.canonical() for ref in fields)})"
+            return f"EMIT({', '.join(_serialize_regref_ssa(ref) for ref in fields)})"
 
 
 def _serialize_slot_sexpr(slot: Slot) -> str:
@@ -416,7 +420,7 @@ def _parse_ssa(text: str) -> IrProgram:
             cur.expect(",")
             cur.expect("IDENT", "key_val")
             cur.expect("=")
-            key_val = _parse_slot_ssa(cur)
+            key_val = _normalize_call_arg(_parse_slot_ssa(cur))
             cur.expect(",")
             cur.expect("IDENT", "field")
             cur.expect("=")
@@ -452,7 +456,7 @@ def _parse_ssa(text: str) -> IrProgram:
                 cur.expect(",")
                 cur.expect("IDENT", "key_val")
                 cur.expect("=")
-                key_val = _parse_slot_ssa(cur)
+                key_val = _normalize_call_arg(_parse_slot_ssa(cur))
                 cur.expect(",")
                 cur.expect("IDENT", "fields")
                 cur.expect("=")
@@ -542,7 +546,7 @@ def _parse_op_sexpr(cur: _Cursor) -> Op:
         dst = RegRef(name=cur.expect("IDENT").text)
         table = cur.expect("IDENT").text
         key_col = cur.expect("IDENT").text
-        key_val = _parse_slot_sexpr(cur)
+        key_val = _normalize_call_arg(_parse_slot_sexpr(cur))
         cur.expect("(")
         fields: list[str] = []
         while cur.peek().kind != ")":
@@ -579,7 +583,7 @@ def _parse_op_sexpr(cur: _Cursor) -> Op:
     if head.text == "propose-write":
         table = cur.expect("IDENT").text
         key_col = cur.expect("IDENT").text
-        key_val = _parse_slot_sexpr(cur)
+        key_val = _normalize_call_arg(_parse_slot_sexpr(cur))
         field = cur.expect("IDENT").text
         value = _parse_slot_sexpr(cur)
         cur.expect(")")
@@ -644,15 +648,60 @@ def parse_ir(text: str, fmt: IrFormat | str) -> IrProgram:
     return _parse_sexpr(text)
 
 
+def _has_aligned_kw_ident(line: str, toks: list[_Tok], key: str, value: str) -> bool:
+    for i in range(len(toks) - 2):
+        if (
+            toks[i].kind == "IDENT"
+            and toks[i].text == key
+            and toks[i + 1].kind == "="
+            and toks[i + 2].kind == "IDENT"
+            and toks[i + 2].text == value
+        ):
+            gap = line[toks[i + 1].pos + 1 : toks[i + 2].pos]
+            return " " in gap
+    return False
+
+
+def _has_aligned_kw_str(line: str, toks: list[_Tok], key: str, slot: Slot) -> bool:
+    if not (isinstance(slot, BoundLiteral) and isinstance(slot.value, str)):
+        return True
+    expected = format_string(" " + slot.value.strip())
+    for i in range(len(toks) - 2):
+        if (
+            toks[i].kind == "IDENT"
+            and toks[i].text == key
+            and toks[i + 1].kind == "="
+            and toks[i + 2].kind == "STRING"
+        ):
+            return toks[i + 2].text == expected
+    return False
+
+
+def _unaligned_regref_fields(line: str, toks: list[_Tok]) -> list[str]:
+    bad: list[str] = []
+    for i in range(1, len(toks) - 1):
+        if (
+            toks[i].kind == "."
+            and toks[i - 1].kind == "IDENT"
+            and toks[i + 1].kind == "IDENT"
+            and toks[i - 1].text.startswith("r")
+            and toks[i - 1].text[1:].isdigit()
+        ):
+            gap = line[toks[i].pos + 1 : toks[i + 1].pos]
+            if " " not in gap:
+                bad.append(f"{toks[i - 1].text}.{toks[i + 1].text}")
+    return bad
+
+
 def lint_ir_bytelevel_alignment(program: IrProgram, ssa_text: str) -> tuple[str, ...]:
     """Check serialized SSA text for ByteLevel ``Ġ`` delimiter-gluing regressions.
 
-    Verifies that copied identifiers, bracketed argument lists, and verbatim
-    string spans carry a leading space boundary (``fields=[ col ]``,
-    ``missing=[ sym ]``, ``span=" ..."``, ``CALL`` ``args=[ ... ]`` brackets and
-    string args ``" ..."``, and ``PROPOSE_WRITE(..., field= col, ...)``).
-    Uses the strict SSA lexer so quoted string literals cannot mask unaligned
-    fields. Returns an empty tuple when fully aligned.
+    Verifies that copied identifiers, bracketed argument lists, register field
+    accesses (``r0. col``), keyword identifiers (``table= t``, ``key_col= k``,
+    ``field= c``), and verbatim string spans (``key_val=" v"``, ``span=" ..."``,
+    ``CALL`` ``args=[ ... ]`` string args ``" ..."``) carry a leading space
+    boundary. Uses the strict SSA lexer so quoted string literals cannot mask
+    unaligned fields. Returns an empty tuple when fully aligned.
     """
     warnings: list[str] = []
     lines = [line.strip() for line in ssa_text.strip().splitlines() if line.strip()]
@@ -660,8 +709,16 @@ def lint_ir_bytelevel_alignment(program: IrProgram, ssa_text: str) -> tuple[str,
         return ("LINE_COUNT_MISMATCH",)
     for idx, (op, line) in enumerate(zip(program.ops, lines, strict=True)):
         toks = _lex(line, allow_hyphen_ident=False)
+        for bad_ref in _unaligned_regref_fields(line, toks):
+            warnings.append(f"op[{idx}]:REGREF_FIELD_UNALIGNED:{bad_ref}")
         match op:
-            case Lookup(fields=fields):
+            case Lookup(table=table, key_col=key_col, key_val=key_val, fields=fields):
+                if not _has_aligned_kw_ident(line, toks, "table", table):
+                    warnings.append(f"op[{idx}]:LOOKUP_TABLE_UNALIGNED")
+                if not _has_aligned_kw_ident(line, toks, "key_col", key_col):
+                    warnings.append(f"op[{idx}]:LOOKUP_KEY_COL_UNALIGNED")
+                if not _has_aligned_kw_str(line, toks, "key_val", key_val):
+                    warnings.append(f"op[{idx}]:LOOKUP_KEY_VAL_UNALIGNED")
                 expected = f"fields=[ {', '.join(fields)} ]"
                 if expected not in line:
                     warnings.append(f"op[{idx}]:LOOKUP_FIELDS_UNALIGNED")
@@ -715,20 +772,16 @@ def lint_ir_bytelevel_alignment(program: IrProgram, ssa_text: str) -> tuple[str,
                             expected = format_string(" " + arg.value.strip())
                             if expected not in arg_slice:
                                 warnings.append(f"op[{idx}]:CALL_ARG_{arg_i}_UNALIGNED")
-            case ProposeWrite(field=field):
-                field_aligned = False
-                for i in range(len(toks) - 2):
-                    if (
-                        toks[i].kind == "IDENT"
-                        and toks[i].text == "field"
-                        and toks[i + 1].kind == "="
-                        and toks[i + 2].kind == "IDENT"
-                        and toks[i + 2].text == field
-                    ):
-                        gap = line[toks[i + 1].pos + 1 : toks[i + 2].pos]
-                        field_aligned = " " in gap
-                        break
-                if not field_aligned:
+            case ProposeWrite(
+                table=table, key_col=key_col, key_val=key_val, field=field
+            ):
+                if not _has_aligned_kw_ident(line, toks, "table", table):
+                    warnings.append(f"op[{idx}]:PROPOSE_WRITE_TABLE_UNALIGNED")
+                if not _has_aligned_kw_ident(line, toks, "key_col", key_col):
+                    warnings.append(f"op[{idx}]:PROPOSE_WRITE_KEY_COL_UNALIGNED")
+                if not _has_aligned_kw_str(line, toks, "key_val", key_val):
+                    warnings.append(f"op[{idx}]:PROPOSE_WRITE_KEY_VAL_UNALIGNED")
+                if not _has_aligned_kw_ident(line, toks, "field", field):
                     warnings.append(f"op[{idx}]:PROPOSE_WRITE_FIELD_UNALIGNED")
             case _:
                 continue

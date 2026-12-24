@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+from pathlib import Path
 
 import pytest
 
@@ -428,19 +429,36 @@ def test_halt_residual_egress_masks_only_verbatim_quoted_span() -> None:
     assert any("we" in hit for hit in unanchored_hits)
 
 
-def test_lookup_fields_accepts_compact_and_spaced_and_serializes_spaced() -> None:
+def test_lookup_fields_accepts_compact_and_spaced_and_serializes_spaced(
+    tmp_path: Path,
+) -> None:
+    from klab.ir import MacroStore, lint_ir_bytelevel_alignment
+
     compact = (
         'r0 = LOOKUP(table=freight_vessels, key_col=vessel_id, key_val="VSL6597", '
         "fields=[draft_m, max_draft_m])\nEMIT(r0.draft_m)"
     )
     spaced = (
-        'r0 = LOOKUP(table=freight_vessels, key_col=vessel_id, key_val="VSL6597", '
-        "fields=[ draft_m, max_draft_m ])\nEMIT(r0.draft_m)"
+        'r0 = LOOKUP(table= freight_vessels, key_col= vessel_id, key_val=" VSL6597", '
+        "fields=[ draft_m, max_draft_m ])\nEMIT(r0. draft_m)"
     )
     ast_c = parse_ir(compact, IrFormat.SSA)
     ast_s = parse_ir(spaced, IrFormat.SSA)
     assert ast_c == ast_s
     assert serialize_ir(ast_c, IrFormat.SSA) == spaced
+    assert lint_ir_bytelevel_alignment(ast_s, spaced) == ()
+    compact_warnings = lint_ir_bytelevel_alignment(ast_c, compact)
+    assert "op[0]:LOOKUP_TABLE_UNALIGNED" in compact_warnings
+    assert "op[0]:LOOKUP_KEY_COL_UNALIGNED" in compact_warnings
+    assert "op[0]:LOOKUP_KEY_VAL_UNALIGNED" in compact_warnings
+    assert "op[0]:LOOKUP_FIELDS_UNALIGNED" in compact_warnings
+    assert "op[1]:REGREF_FIELD_UNALIGNED:r0.draft_m" in compact_warnings
+
+    # Compact vs spaced SSA MUST produce identical MacroStore Merkle macro_id hashes.
+    m_c, _ = MacroStore(tmp_path / "m_compact.json").register("vessel_draft", compact)
+    m_s, _ = MacroStore(tmp_path / "m_spaced.json").register("vessel_draft", spaced)
+    assert m_c.macro_id == m_s.macro_id
+    assert m_c.ast_exact_digest == m_s.ast_exact_digest
 
 
 def test_call_and_propose_write_roundtrip_provenance_and_step_fabric() -> None:
@@ -472,8 +490,8 @@ def test_call_and_propose_write_roundtrip_provenance_and_step_fabric() -> None:
 
         # 1. Cross-backend DAG: SQLite + units + sympy + repo + state in one SSA program!
         ssa = (
-            'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[ temp_c ])\n'
-            'r1 = CALL(backend=units, op=CONVERT, args=[ r0.temp_c, " degC", " degK" ])\n'
+            'r0 = LOOKUP(table= thermal_nodes, key_col= node_id, key_val=" N04", fields=[ temp_c ])\n'
+            'r1 = CALL(backend=units, op=CONVERT, args=[ r0. temp_c, " degC", " degK" ])\n'
             'r2 = CALL(backend=state, op=GET, args=[ " turn1_temp" ])\n'
             "r3 = CALL(backend=sympy, op=SOLVE_LINEAR, args=[ 2, r2, r1 ])\n"
             'r4 = CALL(backend=repo, op=GREP_COUNT, args=[ " src/core/engine.py", " validate_step" ])\n'
@@ -485,8 +503,15 @@ def test_call_and_propose_write_roundtrip_provenance_and_step_fabric() -> None:
         assert serialize_ir(prog, IrFormat.SSA) == ssa
         sexpr = serialize_ir(prog, IrFormat.SEXPR)
         assert parse_ir(sexpr, IrFormat.SEXPR) == prog
-        # Compact CALL string args remain backward-compatible.
-        assert parse_ir(ssa.replace('" degC"', '"degC"'), IrFormat.SSA) == prog
+        # Compact CALL string args, compact r0.temp_c, and compact table=/key_col=/key_val= remain backward-compatible.
+        compact_ssa = (
+            ssa.replace("table= thermal_nodes", "table=thermal_nodes")
+            .replace("key_col= node_id", "key_col=node_id")
+            .replace('key_val=" N04"', 'key_val="N04"')
+            .replace("r0. temp_c", "r0.temp_c")
+            .replace('" degC"', '"degC"')
+        )
+        assert parse_ir(compact_ssa, IrFormat.SSA) == prog
         verify_static_provenance(prompt, header, prog)
 
         trace = runner.execute(prog)
@@ -525,9 +550,9 @@ def test_call_and_propose_write_roundtrip_provenance_and_step_fabric() -> None:
 
         before_row = world.fetch_row("thermal_nodes", "N04")
         write_ssa = (
-            'r0 = LOOKUP(table=thermal_nodes, key_col=node_id, key_val="N04", fields=[ limit_c ])\n'
-            "r1 = CALC(ADD, r0.limit_c, 10)\n"
-            'PROPOSE_WRITE(table=thermal_nodes, key_col=node_id, key_val="N04", field= limit_c, value=r1)'
+            'r0 = LOOKUP(table= thermal_nodes, key_col= node_id, key_val=" N04", fields=[ limit_c ])\n'
+            "r1 = CALC(ADD, r0. limit_c, 10)\n"
+            'PROPOSE_WRITE(table= thermal_nodes, key_col= node_id, key_val=" N04", field= limit_c, value=r1)'
         )
         write_prog = parse_ir(write_ssa, IrFormat.SSA)
         assert serialize_ir(write_prog, IrFormat.SSA) == write_ssa

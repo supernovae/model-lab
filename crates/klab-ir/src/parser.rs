@@ -425,7 +425,7 @@ fn parse_ssa(text: &str) -> Result<IrProgram, SyntaxReject> {
                 cur.expect(TokKind::Comma, None)?;
                 cur.expect(TokKind::Ident, Some("key_val"))?;
                 cur.expect(TokKind::Eq, None)?;
-                let key_val = parse_slot_ssa(&mut cur)?;
+                let key_val = normalize_call_arg(parse_slot_ssa(&mut cur)?);
                 cur.expect(TokKind::Comma, None)?;
                 cur.expect(TokKind::Ident, Some("field"))?;
                 cur.expect(TokKind::Eq, None)?;
@@ -464,7 +464,7 @@ fn parse_ssa(text: &str) -> Result<IrProgram, SyntaxReject> {
                         cur.expect(TokKind::Comma, None)?;
                         cur.expect(TokKind::Ident, Some("key_val"))?;
                         cur.expect(TokKind::Eq, None)?;
-                        let key_val = parse_slot_ssa(&mut cur)?;
+                        let key_val = normalize_call_arg(parse_slot_ssa(&mut cur)?);
                         cur.expect(TokKind::Comma, None)?;
                         cur.expect(TokKind::Ident, Some("fields"))?;
                         cur.expect(TokKind::Eq, None)?;
@@ -573,7 +573,7 @@ fn parse_op_sexpr(cur: &mut Cursor) -> Result<Op, SyntaxReject> {
             };
             let table = cur.expect(TokKind::Ident, None)?.text;
             let key_col = cur.expect(TokKind::Ident, None)?.text;
-            let key_val = parse_slot_sexpr(cur)?;
+            let key_val = normalize_call_arg(parse_slot_sexpr(cur)?);
             cur.expect(TokKind::LParen, None)?;
             let mut fields = Vec::new();
             while cur.peek(0).kind != TokKind::RParen {
@@ -619,7 +619,7 @@ fn parse_op_sexpr(cur: &mut Cursor) -> Result<Op, SyntaxReject> {
         "propose-write" => {
             let table = cur.expect(TokKind::Ident, None)?.text;
             let key_col = cur.expect(TokKind::Ident, None)?.text;
-            let key_val = parse_slot_sexpr(cur)?;
+            let key_val = normalize_call_arg(parse_slot_sexpr(cur)?);
             let field = cur.expect(TokKind::Ident, None)?.text;
             let value = parse_slot_sexpr(cur)?;
             cur.expect(TokKind::RParen, None)?;
@@ -699,13 +699,20 @@ pub fn parse_ir(text: &str, fmt: IrFormat) -> Result<IrProgram, SyntaxReject> {
     }
 }
 
+fn serialize_regref_ssa(r: &RegRef) -> String {
+    match &r.field {
+        Some(f) => format!("{}. {f}", r.name),
+        None => r.name.clone(),
+    }
+}
+
 fn serialize_slot_ssa(slot: &Slot) -> Result<String, SyntaxReject> {
     Ok(match slot {
         Slot::BoundLiteral(Literal::Int(v)) => v.to_string(),
         Slot::BoundLiteral(Literal::Float(v)) => format_float(*v)?,
         Slot::BoundLiteral(Literal::Str(s)) => escape_string(s),
         Slot::ColumnRef { table, column } => format!("col({table}.{column})"),
-        Slot::RegRef(r) => r.canonical(),
+        Slot::RegRef(r) => serialize_regref_ssa(r),
         Slot::UnboundVar { symbol, reason } => format!("?{symbol}({})", escape_string(reason)),
     })
 }
@@ -729,11 +736,11 @@ pub fn serialize_ir(program: &IrProgram, fmt: IrFormat) -> Result<String, Syntax
             for op in &program.ops {
                 let line = match op {
                     Op::Lookup { dst, table, key_col, key_val, fields } => format!(
-                        "{} = LOOKUP(table={}, key_col={}, key_val={}, fields=[ {} ])",
+                        "{} = LOOKUP(table= {}, key_col= {}, key_val={}, fields=[ {} ])",
                         dst.name,
                         table,
                         key_col,
-                        serialize_slot_ssa(key_val)?,
+                        serialize_call_arg_ssa(key_val)?,
                         fields.join(", ")
                     ),
                     Op::Calc { dst, func, lhs, rhs } => format!(
@@ -755,10 +762,10 @@ pub fn serialize_ir(program: &IrProgram, fmt: IrFormat) -> Result<String, Syntax
                         )
                     }
                     Op::ProposeWrite { table, key_col, key_val, field, value } => format!(
-                        "PROPOSE_WRITE(table={}, key_col={}, key_val={}, field= {}, value={})",
+                        "PROPOSE_WRITE(table= {}, key_col= {}, key_val={}, field= {}, value={})",
                         table,
                         key_col,
-                        serialize_slot_ssa(key_val)?,
+                        serialize_call_arg_ssa(key_val)?,
                         field,
                         serialize_slot_ssa(value)?
                     ),
@@ -775,7 +782,7 @@ pub fn serialize_ir(program: &IrProgram, fmt: IrFormat) -> Result<String, Syntax
                         format!("OUT_OF_SCOPE({})", escape_string(unknown_concept))
                     }
                     Op::Emit { fields } => {
-                        let rendered: Vec<String> = fields.iter().map(|r| r.canonical()).collect();
+                        let rendered: Vec<String> = fields.iter().map(serialize_regref_ssa).collect();
                         format!("EMIT({})", rendered.join(", "))
                     }
                 };

@@ -300,3 +300,88 @@ def test_concordance_expect_error_code_abstain_does_not_penalize_abstain_f1(
     assert res["counterfactual_exec_acc"] == 1.0
     assert res["abstain_precision"] == 1.0
     assert res["abstain_f1"] == 1.0
+
+
+def test_v4b_procedural_high_cardinality_and_v3_retention_share() -> None:
+    from klab.corpus.logic_v4 import V4_REGIME_WEIGHTS, sample_procedural_v4_table
+
+    # Verify v3 retention gets exactly 35.0% (7/20) of v4b mixture weights.
+    total_w = sum(V4_REGIME_WEIGHTS.values())
+    ret_w = (
+        V4_REGIME_WEIGHTS["v4_v3_multiturn_retention"]
+        + V4_REGIME_WEIGHTS["v4_v3_single_table_retention"]
+    )
+    assert ret_w / total_w == 0.35
+
+    # Verify procedural schema generator produces 500+ distinct train tables with 0% pack overlap.
+    rng = random.Random(2026)
+    seen_tables: set[str] = set()
+    seen_key_cols: set[str] = set()
+    for i in range(2500):
+        kind = ("sci", "aux", "writable")[i % 3]
+        tpl = sample_procedural_v4_table(
+            rng,
+            kind=kind,  # type: ignore[arg-type]
+            used_names=set(),
+            used_key_cols=set(),
+        )
+        seen_tables.add(tpl.name)
+        seen_key_cols.add(tpl.key_col)
+        col_blob = " ".join([tpl.name, tpl.key_col, *(c.name for c in tpl.columns)])
+        _assert_zero_pack_overlap(col_blob, f"proc_{i}")
+    assert len(seen_tables) >= 550, (
+        f"expected 550+ unique train tables, got {len(seen_tables)}"
+    )
+    assert len(seen_key_cols) >= 18
+
+    # Verify zero branch_idx modular-aliasing starvation in v3 retention and FTS standalone:
+    from klab.corpus.logic_compiler import default_domains
+    from klab.corpus.logic_v4 import build_v4_regime
+    from klab.ir import IrFormat, serialize_ir
+
+    doms = default_domains()
+    ret_ops: set[str] = set()
+    for b in range(72):
+        _, prog, _, _, _, _ = build_v4_regime(
+            regime="v4_v3_single_table_retention",
+            domain=doms[b % len(doms)],
+            branch_idx=b,
+            world_seed=100 + b,
+            rng=random.Random(5000 + b),
+            split="train",
+        )
+        ssa = serialize_ir(prog, IrFormat.SSA)
+        for marker in (
+            "SOLVE_LINEAR",
+            "EXACT_RATIO",
+            "POLY_EVAL",
+            "LINE_COUNT",
+            "GREP_COUNT",
+            "PROPOSE_WRITE",
+            "CONVERT",
+        ):
+            if marker in ssa:
+                ret_ops.add(marker)
+    assert {
+        "SOLVE_LINEAR",
+        "EXACT_RATIO",
+        "POLY_EVAL",
+        "LINE_COUNT",
+        "GREP_COUNT",
+        "PROPOSE_WRITE",
+        "CONVERT",
+    }.issubset(ret_ops), ret_ops
+
+    fts_count_prompts: set[str] = set()
+    for b in range(36):
+        prompt, prog, bkey, _, _, _ = build_v4_regime(
+            regime="v4_fts_standalone",
+            domain=doms[0],
+            branch_idx=b,
+            world_seed=200 + b,
+            rng=random.Random(6000 + b),
+            split="train",
+        )
+        if bkey == "v4_fts_count":
+            fts_count_prompts.add(prompt.split()[0])
+    assert {"Count", "How", "Report"}.issubset(fts_count_prompts), fts_count_prompts

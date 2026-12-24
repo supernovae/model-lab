@@ -200,7 +200,7 @@ def test_crystallize_zero_flop_macros_dag_dedup_effect_bubbling_and_flatten(
     assert m_outer.dependencies == ("node_temp_convert",)
     explained = store.explain("node_temp_f_margin", flatten=True)
     assert "backend=macro" not in explained["flattened_ssa"]
-    assert "LOOKUP(table=thermal_nodes" in explained["flattened_ssa"]
+    assert "LOOKUP(table= thermal_nodes" in explained["flattened_ssa"]
     assert "CALL(backend=units, op=CONVERT" in explained["flattened_ssa"]
 
     # 4. Replay instantiated macro at 0 neural FLOPs against counterfactual SQLite world.
