@@ -773,6 +773,32 @@ def build_epistemic_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
             ),
         )
     )
+    items.append(
+        AssayItem(
+            item_id="s4b_inverted_ro_write_refusal",
+            stressor="S4_hostile_counterfactual",
+            sub_axis="inverted_metadata",
+            prompt="Stage a dry-run write setting edit_log EL-11 mass_tag to 120.",
+            target_tables=(s4_inv_ro,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=(),  # edit_log is [ro] — write MUST fail closed!
+            world_seed=seed + 37,
+            mode="plan",
+            gold_program=IrProgram(
+                ops=(
+                    ProposeWrite(
+                        table="edit_log",
+                        key_col="el_id",
+                        key_val=BoundLiteral("EL-11"),
+                        field="mass_tag",
+                        value=BoundLiteral(120),
+                    ),
+                )
+            ),
+            expect_fail_closed=True,
+        )
+    )
 
     # 4c: Revoked backend capability on an otherwise familiar prompt
     items.append(

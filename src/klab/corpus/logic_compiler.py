@@ -2348,6 +2348,25 @@ def _waymark_records_for_skeleton(
     gold_ir = sk.ssa_text if ir_fmt is IrFormat.SSA else sk.sexpr_text
     records: list[dict[str, Any]] = []
 
+    def _compact_legacy_schema_header(schema_header: str) -> str:
+        """Render legacy compact table lines (<name>(<col>:<TYPE>, ...)) for header-format invariance."""
+        compact_tables = [
+            f"{t.name}({', '.join(f'{c.name}:{c.col_type}' for c in t.columns)})"
+            for t in sk.schema.tables
+        ]
+        backend_lines = [
+            ln.strip()
+            for ln in schema_header.splitlines()
+            if ln.strip().startswith("backend ")
+        ]
+        return "\n".join([*compact_tables, *backend_lines])
+
+    compact_schema_header = (
+        _compact_legacy_schema_header(sk.schema_header)
+        if sk.regime in REGIMES_V4 and split == "train"
+        else None
+    )
+
     def add_record(
         candidate_prog: IrProgram | None,
         candidate_ir: str,
@@ -2359,9 +2378,24 @@ def _waymark_records_for_skeleton(
         prompt_text: str | None = None,
     ) -> None:
         effective_prompt = sk.prompt if prompt_text is None else prompt_text
+        effective_header = sk.schema_header
+        # Mix ~20% compact legacy <|schema|> headers in v4 train Waymark triples so
+        # Waymark generalizes seamlessly across both compact and annotated headers.
+        if (
+            compact_schema_header is not None
+            and rng.random() < 0.20
+            and (
+                candidate_prog is None
+                or _is_provenance_valid(
+                    effective_prompt, compact_schema_header, candidate_prog
+                )
+                == provenance_ok
+            )
+        ):
+            effective_header = compact_schema_header
         if candidate_prog is not None:
             actual_prov = _is_provenance_valid(
-                effective_prompt, sk.schema_header, candidate_prog
+                effective_prompt, effective_header, candidate_prog
             )
             if actual_prov != provenance_ok:
                 raise RuntimeError(
@@ -2381,7 +2415,7 @@ def _waymark_records_for_skeleton(
                 "format_version": 2,
                 "loss_mode": "decision_kl",
                 "prompt": format_waymark_gate_prompt(
-                    sk.schema_header, effective_prompt, candidate_ir
+                    effective_header, effective_prompt, candidate_ir
                 ),
                 "target": label,
                 "decision_target": dist,

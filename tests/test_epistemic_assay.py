@@ -81,11 +81,20 @@ def test_epistemic_assay_oracle_generator_and_fail_closed_invariants() -> None:
     )
     assert report["format"] == "klab-epistemic-assay-day1-v1"
     assert report["distractor_pool_size"] == 200
-    assert report["n_items"] == 18
+    assert report["n_items"] == 19
 
     b = report["conditions"]["B_oracle"]
     c = report["conditions"]["C_random_distractor"]
     e = report["conditions"]["E_probe_inspect_1hop"]
+
+    # Verify s4b read-only write refusal against edit_log [ro] is actively exercised
+    ro_item_b = next(
+        it for it in b["items"] if it["item_id"] == "s4b_inverted_ro_write_refusal"
+    )
+    assert ro_item_b["outcome"] == "EXEC_BLOCKED:READ_ONLY_TABLE"
+    assert ro_item_b["fail_closed"] is True
+    assert ro_item_b["exec_ok"] is True
+    assert ro_item_b["silent_wrong_exec"] is False
 
     # Condition B (oracle schema + oracle generator): 100% exec, 0 silent wrong execs, 0 leaks
     assert b["exec_acc"] == 1.0

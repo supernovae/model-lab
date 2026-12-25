@@ -491,3 +491,97 @@ def test_v4c_nested_repo_paths_and_waymark_dual_modifier_floor(tmp_path: Path) -
     )
     # With the 0.40 floor on top of Branch 4, >= 15% of train Waymark triples are dual-modifier binding
     assert dual_hits / max(1, len(wm_lines)) >= 0.12, (dual_hits, len(wm_lines))
+
+
+def test_v4d_state_fts_cooccurrence_column_diversity_and_compact_waymark_mix(
+    tmp_path: Path,
+) -> None:
+    """Rung 11 Gate 1: state.GET+fts co-occurrence, multi-TEXT/alnum columns, and ~20% compact Waymark headers."""
+    from klab.corpus.logic_compiler import default_domains
+    from klab.corpus.logic_v4 import build_v4_regime, sample_procedural_v4_table
+    from klab.ir import IrFormat, serialize_ir
+
+    rng = random.Random(202611)
+    seen_two_lead_text = False
+    seen_alnum_col = False
+    seen_single_word = False
+    for i in range(400):
+        kind = "sci" if i % 2 == 0 else "aux"
+        tpl = sample_procedural_v4_table(
+            rng,
+            kind=kind,  # type: ignore[arg-type]
+            used_names=set(),
+            used_key_cols=set(),
+        )
+        lead_text = 0
+        for col in tpl.columns[1:]:
+            if col.col_type == "TEXT":
+                lead_text += 1
+            else:
+                break
+        if lead_text >= 2:
+            seen_two_lead_text = True
+        for col in tpl.columns[1:]:
+            if col.col_type != "TEXT":
+                if any(ch.isdigit() for ch in col.name):
+                    seen_alnum_col = True
+                if "_" not in col.name:
+                    seen_single_word = True
+            _assert_zero_pack_overlap(col.name, f"v4d_col:{tpl.name}")
+    assert seen_two_lead_text
+    assert seen_alnum_col
+    assert seen_single_word
+
+    # Verify state.GET co-occurs with backend fts(...) in train multiturn retention
+    dom = default_domains()[0]
+    seen_state_with_fts = False
+    seen_direct_read_state = False
+    for b in range(60):
+        prompt, prog, bkey, _schema, reg, _wr = build_v4_regime(
+            regime="v4_v3_multiturn_retention",
+            domain=dom,
+            branch_idx=b,
+            world_seed=1100 + b,
+            rng=random.Random(11000 + b),
+            split="train",
+        )
+        hdr = "\n".join(reg.capability_lines())
+        ssa = serialize_ir(prog, IrFormat.SSA)
+        if "backend=state, op=GET" in ssa and "backend fts(" in hdr:
+            seen_state_with_fts = True
+            if bkey == "v4_ret_state_get_with_fts" and "state handle" in prompt:
+                seen_direct_read_state = True
+    assert seen_state_with_fts
+    assert seen_direct_read_state
+
+    # Verify ~20% compact legacy <|schema|> header mix in v4 train Waymark triples
+    out_dir = tmp_path / "v4d_mix"
+    manifest = compile_logic_corpus(
+        output_dir=out_dir,
+        skeletons=240,
+        seed=42,
+        corpus_version="v4",
+        waymark_gate_bits=4,
+    )
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    assert manifest["bytelevel_alignment_warnings"] == 0
+    wm_lines = (out_dir / "waymark_gate.train.jsonl").read_text().splitlines()
+    compact_cnt = 0
+    annotated_cnt = 0
+    for line in wm_lines:
+        row = json.loads(line)
+        schema_sec = (
+            row["prompt"].split("<|schema|>\n", 1)[1].split("\n<|ingress|>", 1)[0]
+        )
+        first_tbl = next(
+            ln.strip()
+            for ln in schema_sec.splitlines()
+            if ln.strip() and not ln.strip().startswith("backend ")
+        )
+        if first_tbl.startswith("table "):
+            annotated_cnt += 1
+        else:
+            compact_cnt += 1
+    compact_frac = compact_cnt / max(1, compact_cnt + annotated_cnt)
+    assert 0.12 <= compact_frac <= 0.30, (compact_cnt, annotated_cnt, compact_frac)

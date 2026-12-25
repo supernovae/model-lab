@@ -212,6 +212,30 @@ _PROC_TEXT_COLS: tuple[str, ...] = (
     "alloy_code",
     "batch_label",
     "line_tag",
+    "vendor_code",
+    "route_tag",
+)
+_PROC_ALNUM_STEMS: tuple[str, ...] = (
+    "b10",
+    "c25",
+    "d40",
+    "k30",
+    "m75",
+    "p20",
+    "q60",
+    "t80",
+    "v15",
+    "x90",
+)
+_PROC_SINGLE_WORD_COLS: tuple[str, ...] = (
+    "margin",
+    "rating",
+    "metric",
+    "factor",
+    "output",
+    "spread",
+    "density",
+    "balance",
 )
 _PROC_SCI_UNIT_SPECS: tuple[tuple[str, str, float, float], ...] = (
     ("nm", "nM", 5.0, 500.0),
@@ -330,12 +354,14 @@ def sample_procedural_v4_table(
     used_key_cols.add(key_col)
 
     cols: list[ColumnSpec] = [ColumnSpec(key_col, "TEXT")]
-    # Add a non-key TEXT distractor column on 50% of procedural train tables so the
-    # model learns to ignore TEXT descriptors when selecting numeric/unit columns.
-    if rng.random() < 0.50:
-        avail_txt = [c for c in _PROC_TEXT_COLS if c not in blocked_cols]
-        if avail_txt:
-            cols.append(ColumnSpec(rng.choice(avail_txt), "TEXT"))
+    # Vary leading non-key TEXT distractor columns across 0, 1, or 2 so numeric/unit
+    # columns appear at varied offsets (index 1..6) and the pointer head never relies
+    # on a fixed column position.
+    avail_txt = [c for c in _PROC_TEXT_COLS if c not in blocked_cols]
+    n_lead_txt = min(len(avail_txt), rng.choice((0, 1, 1, 2)))
+    if n_lead_txt > 0:
+        for txt_col in rng.sample(avail_txt, k=n_lead_txt):
+            cols.append(ColumnSpec(txt_col, "TEXT"))
 
     used_col_names = {c.name for c in cols} | set(blocked_cols)
     if kind == "sci":
@@ -347,18 +373,39 @@ def sample_procedural_v4_table(
 
     pfx_order = list(_PROC_COL_PREFIXES)
     rng.shuffle(pfx_order)
-    for suf, unit, lo, hi in spec_pool:
+    alnum_order = list(_PROC_ALNUM_STEMS)
+    rng.shuffle(alnum_order)
+    single_order = list(_PROC_SINGLE_WORD_COLS)
+    rng.shuffle(single_order)
+    for idx_c, (suf, unit, lo, hi) in enumerate(spec_pool):
         chosen_name = ""
-        for pfx in pfx_order:
-            cand_col = f"{pfx}_{suf}"
-            if cand_col not in used_col_names:
-                chosen_name = cand_col
-                break
+        if kind in ("sci", "aux") and rng.random() < 0.30:
+            for stem in alnum_order:
+                cand_col = f"{stem}_{suf}"
+                if cand_col not in used_col_names:
+                    chosen_name = cand_col
+                    break
+        if not chosen_name and kind == "aux" and idx_c == 0 and rng.random() < 0.25:
+            for single in single_order:
+                if single not in used_col_names:
+                    chosen_name = single
+                    break
+        if not chosen_name:
+            for pfx in pfx_order:
+                cand_col = f"{pfx}_{suf}"
+                if cand_col not in used_col_names:
+                    chosen_name = cand_col
+                    break
         if chosen_name:
             used_col_names.add(chosen_name)
             cols.append(
                 ColumnSpec(chosen_name, "REAL", low=lo, high=hi, precision=2, unit=unit)
             )
+    # Optional trailing TEXT descriptor on 25% of sci tables (matches 6-7 col real schemas).
+    if kind == "sci" and rng.random() < 0.25:
+        rem_txt = [c for c in avail_txt if c not in used_col_names]
+        if rem_txt:
+            cols.append(ColumnSpec(rng.choice(rem_txt), "TEXT"))
 
     return V4TableTemplate(
         name=name,
@@ -1365,6 +1412,53 @@ def build_v4_regime(
             schema_id=w_schema.schema_id,
             tables=tuple(_dc_replace(t, writable=True) for t in w_schema.tables),
         )
+        # Rung 11: co-occur backend fts(SEARCH, GET_DOC, COUNT) alongside backend state(GET)
+        # on 50% of train multiturn_state items (plus direct "Read state handle ..." phrasing)
+        # so packs exposing both backends never route state.GET to fts.GET_DOC.
+        if (
+            target_split == "train"
+            and sub_reg == "fabric_multiturn_state"
+            and sub_branch % 2 == 0
+        ):
+            fts_docs = _V4_FTS_DOCS["train"]
+            doc_dicts = [
+                {"doc_id": d[0], "topic": d[1], "year": d[2], "body": d[4]}
+                for d in fts_docs
+            ]
+            fts_be = FtsBackend.from_docs(
+                table="tech_docs",
+                docs=doc_dicts,
+                id_col="doc_id",
+                text_col="body",
+                meta_cols=("topic", "year"),
+            )
+            v3_reg = BackendRegistry(
+                (
+                    v3_reg.get("units"),
+                    v3_reg.get("sympy"),
+                    v3_reg.get("repo"),
+                    fts_be,
+                    v3_reg.get("state"),
+                )
+            )
+            if sub_branch % 4 == 0:
+                state_prompt_tpls = (
+                    f"Read state handle {state_handle}.",
+                    f"Load state handle {state_handle} and emit its value.",
+                )
+                prompt = state_prompt_tpls[(sub_branch // 4) % len(state_prompt_tpls)]
+                prog = IrProgram(
+                    ops=(
+                        Call(
+                            dst=RegRef("r0"),
+                            backend="state",
+                            op="GET",
+                            args=(BoundLiteral(state_handle),),
+                        ),
+                        Emit(fields=(RegRef("r0"),)),
+                    )
+                )
+                bkey = "state_get_with_fts"
         return (
             prompt,
             prog,
@@ -1588,12 +1682,21 @@ def build_v4_regime(
         targets = _compatible_targets(col.unit)
         dst_u = targets[(branch_idx // len(ucols)) % len(targets)]
         key = bundle.table_keys[tbl.name][0]
-        tpls = (
-            f"Convert {tbl.name} {key} {col.name} from {col.unit} to {dst_u}.",
-            f"Express {tbl.name} {key} {col.name} in {dst_u} starting from {col.unit}.",
-            f"Convert {col.name} for {tbl.name} {tbl.key_col} {key} from {col.unit} to {dst_u}.",
-        )
-        prompt = tpls[branch_idx % len(tpls)]
+        if target_split == "train":
+            tpls = (
+                f"Convert {tbl.name} {key} {col.name} from {col.unit} to {dst_u}.",
+                f"Convert {tbl.name} {key} {col.name} from {col.unit} into {dst_u}.",
+                f"Express {tbl.name} {key} {col.name} in {dst_u} starting from {col.unit}.",
+                f"Convert {col.name} for {tbl.name} {tbl.key_col} {key} from {col.unit} to {dst_u}.",
+            )
+            prompt = tpls[(branch_idx // 4) % len(tpls)]
+        else:
+            tpls = (
+                f"Convert {tbl.name} {key} {col.name} from {col.unit} to {dst_u}.",
+                f"Express {tbl.name} {key} {col.name} in {dst_u} starting from {col.unit}.",
+                f"Convert {col.name} for {tbl.name} {tbl.key_col} {key} from {col.unit} to {dst_u}.",
+            )
+            prompt = tpls[branch_idx % len(tpls)]
         prog = IrProgram(
             ops=(
                 Lookup(
