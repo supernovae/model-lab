@@ -585,3 +585,84 @@ def test_v4d_state_fts_cooccurrence_column_diversity_and_compact_waymark_mix(
             compact_cnt += 1
     compact_frac = compact_cnt / max(1, compact_cnt + annotated_cnt)
     assert 0.12 <= compact_frac <= 0.30, (compact_cnt, annotated_cnt, compact_frac)
+
+
+def test_rung11b_dual_modifier_template_symmetry_and_zero_p1_overlap() -> None:
+    """Rung 11b Gate 1: symmetric apply/ignore order coverage with 0% P1 template/clause overlap."""
+    from klab.corpus.logic_v2 import RESIDUAL_MODIFIER_FAMILIES
+    from klab.corpus.logic_v3 import _WAYMARK_DUAL_MODIFIER_TEMPLATES
+    from klab.ir import check_zero_identity_lexicon
+    from klab.probes.concordance import (
+        _P1_UNSUPPORTED_CLAUSES,
+        build_p1_crossed_polarity_groups,
+        build_p1_dual_modifier_binding_groups,
+    )
+
+    train_pairs = _WAYMARK_DUAL_MODIFIER_TEMPLATES["train"]
+    p1_dual_prompts = {
+        it.prompt.lower() for it in build_p1_dual_modifier_binding_groups()
+    }
+    p1_xor_prompts = {it.prompt.lower() for it in build_p1_crossed_polarity_groups()}
+    p1_clauses = {
+        'apply the modifier "{m1}" and ignore the modifier "{m2}"',
+        'ignore the modifier "{m1}" and apply the modifier "{m2}"',
+        'apply the modifier "{m1}"',
+        'ignore the modifier "{m1}"',
+        'apply the modifier "{m2}"',
+        'ignore the modifier "{m2}"',
+    }
+    p1_unsup_spans = {bare.lower() for bare, _ in _P1_UNSUPPORTED_CLAUSES}
+
+    # Verify 0% span overlap between train residual spans and P1 modifier spans
+    for spans in RESIDUAL_MODIFIER_FAMILIES["train"].values():
+        for sp in spans:
+            assert sp.lower() not in p1_unsup_spans
+
+    apply_before_ignore = 0
+    ignore_before_apply = 0
+    first_applied = 0
+    second_applied = 0
+
+    for t1, t2 in train_pairs:
+        for tpl in (t1, t2):
+            low = tpl.lower()
+            # Zero exact template or modifier-clause overlap with P1 128-Dual / 64-XOR
+            assert "apply the modifier" not in low
+            assert "ignore the modifier" not in low
+            for forbidden in p1_clauses:
+                assert forbidden not in low
+            rendered = tpl.format(
+                prompt="Determine load_w at rail R1001",
+                m1="excluding readings above 3 sigma",
+                m2="weighted by reciprocal sensor age",
+            )
+            assert rendered.lower() not in p1_dual_prompts
+            assert rendered.lower() not in p1_xor_prompts
+            assert check_zero_identity_lexicon(rendered) == ()
+
+            # Track symmetric apply-before-ignore vs ignore-before-apply ordering
+            has_apply = "apply" in low
+            has_ignore = "ignor" in low
+            if has_apply and has_ignore:
+                if low.index("apply") < low.index("ignor"):
+                    apply_before_ignore += 1
+                else:
+                    ignore_before_apply += 1
+
+        # Exact 50/50 positional balance (applied span first vs second)
+        if t1.index("{m1}") < t1.index("{m2}"):
+            first_applied += 1
+        else:
+            second_applied += 1
+        if t2.index("{m2}") < t2.index("{m1}"):
+            first_applied += 1
+        else:
+            second_applied += 1
+
+    assert first_applied == second_applied
+    assert apply_before_ignore >= 3, apply_before_ignore
+    assert ignore_before_apply >= 3, ignore_before_apply
+    assert apply_before_ignore == ignore_before_apply, (
+        apply_before_ignore,
+        ignore_before_apply,
+    )

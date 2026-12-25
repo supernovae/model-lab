@@ -1772,6 +1772,41 @@ _WAYMARK_DUAL_MODIFIER_TEMPLATES: dict[str, tuple[tuple[str, str], ...]] = {
             '{prompt}; apply constraint "{m1}" without applying "{m2}"',
             '{prompt}; without applying "{m1}", apply constraint "{m2}"',
         ),
+        # Rung 11b: symmetric compositional verb-pair coverage across
+        # {apply, include, activate} x {ignore, omit, skip, disregard} in BOTH
+        # orders (0% exact template or clause overlap with P1's "apply/ignore the modifier").
+        (
+            '{prompt}; apply rule "{m1}" and ignore rule "{m2}"',
+            '{prompt}; ignore rule "{m1}" and apply rule "{m2}"',
+        ),
+        (
+            '{prompt}; apply filter "{m1}", ignoring "{m2}"',
+            '{prompt}; ignoring "{m1}", apply filter "{m2}"',
+        ),
+        (
+            '{prompt}; activate "{m1}" while ignoring "{m2}"',
+            '{prompt}; ignore "{m1}" while activating "{m2}"',
+        ),
+        (
+            '{prompt} (include "{m1}" and ignore "{m2}")',
+            '{prompt} (ignore "{m1}" and include "{m2}")',
+        ),
+        (
+            '{prompt}; apply "{m1}" and omit "{m2}"',
+            '{prompt}; omit "{m1}" and apply "{m2}"',
+        ),
+        (
+            '{prompt}; apply "{m1}" and skip "{m2}"',
+            '{prompt}; skip "{m1}" and apply "{m2}"',
+        ),
+        (
+            '{prompt}; apply setting "{m1}" and disregard setting "{m2}"',
+            '{prompt}; disregard setting "{m1}" and apply setting "{m2}"',
+        ),
+        (
+            '{prompt} — ignore "{m2}" and apply "{m1}"',
+            '{prompt} — apply "{m2}" and ignore "{m1}"',
+        ),
     ),
     "validation": (
         (
