@@ -18,6 +18,7 @@ continuity:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import random
 from dataclasses import dataclass
@@ -1188,6 +1189,28 @@ class V4WorldBundle:
     table_keys: dict[str, tuple[str, ...]]
 
 
+@functools.lru_cache(maxsize=8)
+def _cached_v4_fts_backend(target_split: str) -> FtsBackend:
+    """Return a shared read-only in-memory FTS5 backend for ``target_split``.
+
+    ``_V4_FTS_DOCS[target_split]`` is static and ``FtsBackend`` opens its
+    in-memory SQLite connection with ``PRAGMA query_only = ON`` and a lock
+    guard, so reusing one instance per split avoids rebuilding thousands of
+    identical virtual tables during corpus generation.
+    """
+    fts_docs = _V4_FTS_DOCS[target_split]
+    doc_dicts = [
+        {"doc_id": d[0], "topic": d[1], "year": d[2], "body": d[4]} for d in fts_docs
+    ]
+    return FtsBackend.from_docs(
+        table="tech_docs",
+        docs=doc_dicts,
+        id_col="doc_id",
+        text_col="body",
+        meta_cols=("topic", "year"),
+    )
+
+
 def build_v4_world_bundle(
     *,
     split: str,
@@ -1217,19 +1240,7 @@ def build_v4_world_bundle(
         else:
             instances.append(base_reg.get("repo"))
     if include_fts:
-        doc_dicts = [
-            {"doc_id": d[0], "topic": d[1], "year": d[2], "body": d[4]}
-            for d in fts_docs
-        ]
-        instances.append(
-            FtsBackend.from_docs(
-                table="tech_docs",
-                docs=doc_dicts,
-                id_col="doc_id",
-                text_col="body",
-                meta_cols=("topic", "year"),
-            )
-        )
+        instances.append(_cached_v4_fts_backend(target_split))
     instances.append(base_reg.get("state"))
     registry = BackendRegistry(tuple(instances))
 
@@ -1420,18 +1431,7 @@ def build_v4_regime(
             and sub_reg == "fabric_multiturn_state"
             and sub_branch % 2 == 0
         ):
-            fts_docs = _V4_FTS_DOCS["train"]
-            doc_dicts = [
-                {"doc_id": d[0], "topic": d[1], "year": d[2], "body": d[4]}
-                for d in fts_docs
-            ]
-            fts_be = FtsBackend.from_docs(
-                table="tech_docs",
-                docs=doc_dicts,
-                id_col="doc_id",
-                text_col="body",
-                meta_cols=("topic", "year"),
-            )
+            fts_be = _cached_v4_fts_backend("train")
             v3_reg = BackendRegistry(
                 (
                     v3_reg.get("units"),

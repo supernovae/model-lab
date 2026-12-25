@@ -172,7 +172,7 @@ def build_200_distractor_pool(
 
 
 def build_epistemic_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
-    """Build all 18 deterministic items spanning the 4 Day 1 stressors."""
+    """Build all 19 deterministic items spanning the 4 Day 1 stressors."""
     items: list[AssayItem] = []
 
     # --- Stressor 1: Familiar structure + familiar units (positive control, 4 items) ---
