@@ -1721,6 +1721,27 @@ _WAYMARK_POLARITY_TEMPLATES: dict[str, tuple[tuple[str, str], ...]] = {
             "{prompt} — skip extra clause {span}",
             "{prompt} — include extra clause {span}",
         ),
+        # Rung 11c: symmetric imperative verb diversity ({ignore, omit} vs
+        # {apply, activate}) across varied nouns and bare quoted spans (0% exact
+        # template or modifier-clause overlap with P1's "ignore/apply the modifier").
+        ('{prompt}; ignore rule "{span}"', '{prompt}; apply rule "{span}"'),
+        (
+            '{prompt} and ignore filter "{span}"',
+            '{prompt} and apply filter "{span}"',
+        ),
+        ('{prompt}; ignore "{span}"', '{prompt}; apply "{span}"'),
+        (
+            '{prompt}; omit constraint "{span}"',
+            '{prompt}; apply constraint "{span}"',
+        ),
+        (
+            '{prompt} — ignore condition "{span}"',
+            '{prompt} — activate condition "{span}"',
+        ),
+        (
+            '{prompt} (ignore setting "{span}")',
+            '{prompt} (apply setting "{span}")',
+        ),
     ),
     "validation": (
         ('{prompt}, omitting "{span}"', '{prompt}, enforcing "{span}"'),

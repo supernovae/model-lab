@@ -666,3 +666,49 @@ def test_rung11b_dual_modifier_template_symmetry_and_zero_p1_overlap() -> None:
         apply_before_ignore,
         ignore_before_apply,
     )
+
+
+def test_rung11c_single_polarity_imperative_symmetry_and_zero_p1_overlap() -> None:
+    """Rung 11c Gate 1: symmetric imperative ignore/apply polarity coverage with 0% P1 overlap."""
+    import re
+
+    from klab.corpus.logic_v3 import _WAYMARK_POLARITY_TEMPLATES
+    from klab.ir import check_zero_identity_lexicon
+    from klab.probes.concordance import (
+        build_p1_crossed_polarity_groups,
+        build_p1_sufficiency_challenge_panel,
+    )
+
+    train_pairs = _WAYMARK_POLARITY_TEMPLATES["train"]
+    p1_xor_prompts = {it.prompt.lower() for it in build_p1_crossed_polarity_groups()}
+    p1_panel_prompts = {
+        it.prompt.lower() for it in build_p1_sufficiency_challenge_panel()
+    }
+    forbidden_clauses = (
+        "ignore the modifier",
+        "apply the modifier",
+    )
+
+    imp_ignore = 0
+    imp_apply = 0
+    for neg_tpl, pos_tpl in train_pairs:
+        for tpl in (neg_tpl, pos_tpl):
+            low = tpl.lower()
+            assert "{prompt}" in tpl and "{span}" in tpl
+            for clause in forbidden_clauses:
+                assert clause not in low
+            rendered = tpl.format(
+                prompt="Determine load_w at rail R1001",
+                span="excluding readings above 3 sigma",
+            )
+            assert rendered.lower() not in p1_xor_prompts
+            assert rendered.lower() not in p1_panel_prompts
+            assert check_zero_identity_lexicon(rendered) == ()
+        if re.search(r"\bignore\b", neg_tpl.lower()):
+            imp_ignore += 1
+        if re.search(r"\bapply\b", pos_tpl.lower()):
+            imp_apply += 1
+
+    assert imp_ignore >= 4, imp_ignore
+    assert imp_apply >= 4, imp_apply
+    assert imp_ignore == imp_apply, (imp_ignore, imp_apply)
