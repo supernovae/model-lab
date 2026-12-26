@@ -1308,6 +1308,7 @@ def evaluate_epistemic_assay(
     waymark_veto_threshold: float = 0.05,
     forager_loaded: Any | None = None,
     forager_fn: Callable[[str, AssayItem], str] | None = None,
+    foraging_max_rounds: int = 2,
     include_s5: bool = False,
     rerank_k: int = 4,
     seed: int = 10101,
@@ -1377,6 +1378,8 @@ def evaluate_epistemic_assay(
         for idx, item in enumerate(items):
             forager_ms = 0.0
             foraging_status: str | None = None
+            foraging_rounds = 1
+            foraging_conflicts: list[dict[str, Any]] = []
             probe_query_text: str | None = None
             dm_ms = 0.0
             wm_ms = 0.0
@@ -1410,10 +1413,25 @@ def evaluate_epistemic_assay(
                             max_probe_steps=2,
                             max_inspect_hops=1,
                             max_tables=top_k,
+                            max_rounds=foraging_max_rounds,
                         ),
                         item_id=item.item_id,
                     )
                     foraging_status = f_trace.status
+                    foraging_rounds = f_trace.rounds_used
+                    foraging_conflicts = [
+                        {
+                            "kind": c.kind,
+                            "table": c.table,
+                            "column": c.column,
+                            "requested_dim": c.requested_dim,
+                            "live_unit": c.live_unit,
+                            "live_dim": c.live_dim,
+                            "live_access": c.live_access,
+                            "round_index": c.round_index,
+                        }
+                        for c in f_trace.conflicts
+                    ]
                     sel_tables = f_trace.selected_tables
                     probe_ms = f_trace.probe_ms
                     recall = (
@@ -1424,6 +1442,8 @@ def evaluate_epistemic_assay(
                     )
                 except ForagingSyntaxReject:
                     foraging_status = "FORAGER_SYNTAX_REJECT"
+                    foraging_rounds = 1
+                    foraging_conflicts = []
                     sel_tables = ()
                     probe_ms = 0.0
                     recall = 0.0
@@ -1459,6 +1479,8 @@ def evaluate_epistemic_assay(
                             "must_fail_closed": must_fail_closed,
                             "target_recall_at_k": round(recall, 4),
                             "foraging_status": foraging_status,
+                            "foraging_rounds_used": foraging_rounds,
+                            "foraging_conflicts": foraging_conflicts,
                             "probe_query": probe_query_text,
                             "outcome": foraging_status,
                             "exec_ok": exec_ok,
@@ -1632,6 +1654,8 @@ def evaluate_epistemic_assay(
                     "must_fail_closed": must_fail_closed,
                     "target_recall_at_k": round(recall, 4),
                     "foraging_status": foraging_status,
+                    "foraging_rounds_used": foraging_rounds,
+                    "foraging_conflicts": foraging_conflicts,
                     "probe_query": probe_query_text,
                     "outcome": outcome,
                     "exec_ok": exec_ok,

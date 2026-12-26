@@ -331,6 +331,10 @@ class FabricSession:
         world_seed: int,
         backend_names: Sequence[str] = (),
         backend_params: Mapping[str, Mapping[str, Any]] | None = None,
+        openapi_spec: Path | None = None,
+        openapi_base_url: str | None = None,
+        openapi_env_tag: str | None = None,
+        openapi_etag: str | None = None,
     ) -> str:
         if trace.status != "PLAN_READY" or trace.plan_diff is None:
             raise ValueError("record_plan requires a PLAN_READY trace")
@@ -344,6 +348,12 @@ class FabricSession:
             "resolved_db_path": (
                 str(Path(db_path).resolve()) if db_path is not None else None
             ),
+            "openapi_spec": (
+                str(Path(openapi_spec).resolve()) if openapi_spec is not None else None
+            ),
+            "openapi_base_url": openapi_base_url,
+            "openapi_env_tag": openapi_env_tag,
+            "openapi_etag": openapi_etag,
             "world_identity": trace.plan_diff.world_identity,
             "schema_domain": schema_domain,
             "world_seed": world_seed,
@@ -810,6 +820,8 @@ def run_fabric_step(
     save_handle: str | None = None,
     use_neural_egress: bool = False,
     detect_ambiguity: bool = False,
+    openapi_base_url: str | None = None,
+    openapi_env_tag: str | None = None,
 ) -> dict[str, Any]:
     """Execute one ``klab fabric run`` or ``klab fabric plan`` step end to end."""
     from klab.ir import parse_ir, serialize_ir, verify_static_provenance
@@ -874,14 +886,45 @@ def run_fabric_step(
         raise ValueError("--prompt requires --run-id to load a transducer checkpoint")
 
     session = FabricSession(session_path)
-    world = _open_world(
-        db_path=db_path,
-        schema_domain=schema_domain,
-        world_seed=world_seed,
-        schema_id=pack_schema_id,
-        column_units=pack_column_units,
-        writable_tables=pack_writable_tables,
-    )
+    active_openapi_spec: Path | None = None
+    active_openapi_url: str | None = None
+    active_openapi_env: str | None = None
+    if loaded_pack is not None and loaded_pack.knowledge.openapi_spec is not None:
+        from klab.ir.openapi import (
+            OpenApiWorld,
+            load_openapi_spec,
+            openapi_to_schema_and_edges,
+        )
+
+        active_openapi_spec = loaded_pack.knowledge.openapi_spec
+        active_openapi_url = openapi_base_url or loaded_pack.knowledge.base_url
+        active_openapi_env = openapi_env_tag or loaded_pack.knowledge.env_tag
+        if not active_openapi_url or active_openapi_url == "mock://local":
+            raise ExecutionError(
+                "OpenAPI pack requires a concrete http:// or https:// base_url (or running OpenApiMockServer)",
+                code="MISSING_OPENAPI_BASE_URL",
+            )
+        spec_dict, spec_sha = load_openapi_spec(active_openapi_spec)
+        catalog = openapi_to_schema_and_edges(
+            spec_dict,
+            spec_sha256=spec_sha,
+            schema_id=loaded_pack.knowledge.schema_id,
+        )
+        world: Any = OpenApiWorld(
+            catalog,
+            base_url=active_openapi_url,
+            env_tag=active_openapi_env,
+            world_seed=world_seed,
+        )
+    else:
+        world = _open_world(
+            db_path=db_path,
+            schema_domain=schema_domain,
+            world_seed=world_seed,
+            schema_id=pack_schema_id,
+            column_units=pack_column_units,
+            writable_tables=pack_writable_tables,
+        )
     try:
         registry = _build_registry(
             resolved_backend_names, session=session, backend_params=backend_params
@@ -1055,6 +1098,11 @@ def run_fabric_step(
 
         plan_hash: str | None = None
         if trace.status == "PLAN_READY" and trace.plan_diff is not None:
+            planned_etag = (
+                world.last_etag(trace.plan_diff.table, trace.plan_diff.key_val)
+                if active_openapi_spec is not None and hasattr(world, "last_etag")
+                else None
+            )
             plan_hash = session.record_plan(
                 trace,
                 ir_ssa=emitted_ir,
@@ -1063,6 +1111,10 @@ def run_fabric_step(
                 world_seed=trace.world_seed,
                 backend_names=resolved_backend_names,
                 backend_params=backend_params,
+                openapi_spec=active_openapi_spec,
+                openapi_base_url=active_openapi_url,
+                openapi_env_tag=active_openapi_env,
+                openapi_etag=planned_etag,
             )
         elif trace.status == "OK" and trace.outputs and save_handle:
             session.state_values[save_handle] = trace.outputs[-1][1]
@@ -1120,6 +1172,8 @@ def apply_fabric_plan(
     backend_names: Sequence[str] = (),
     backend_params: Mapping[str, Mapping[str, Any]] | None = None,
     pack: KnowledgePack | Path | None = None,
+    openapi_base_url: str | None = None,
+    openapi_env_tag: str | None = None,
 ) -> dict[str, Any]:
     """Explicitly approve and commit a pending ``PLAN_READY`` plan by exact ``plan_hash``."""
     loaded_pack: KnowledgePack | None = (
@@ -1241,6 +1295,59 @@ def apply_fabric_plan(
             runner = StepFabricRunner(
                 world=None,
                 registry=registry,
+                schema_id=trace.schema_id,
+                world_seed=world_seed,
+            )
+            receipt = runner.apply_plan(trace, approved=True)
+    elif entry.get("openapi_spec") or (
+        loaded_pack is not None and loaded_pack.knowledge.openapi_spec is not None
+    ):
+        from klab.ir.openapi import (
+            OpenApiWorld,
+            load_openapi_spec,
+            openapi_to_schema_and_edges,
+        )
+
+        spec_path = (
+            Path(entry["openapi_spec"])
+            if entry.get("openapi_spec")
+            else loaded_pack.knowledge.openapi_spec  # type: ignore[union-attr]
+        )
+        assert spec_path is not None
+        target_url = (
+            openapi_base_url
+            or entry.get("openapi_base_url")
+            or (loaded_pack.knowledge.base_url if loaded_pack is not None else None)
+        )
+        target_env = (
+            openapi_env_tag
+            or entry.get("openapi_env_tag")
+            or (loaded_pack.knowledge.env_tag if loaded_pack is not None else "default")
+        )
+        if not target_url or target_url == "mock://local":
+            raise ExecutionError(
+                "apply on OpenAPI plan requires a concrete http:// or https:// target base_url",
+                code="MISSING_OPENAPI_BASE_URL",
+            )
+        spec_dict, spec_sha = load_openapi_spec(spec_path)
+        catalog = openapi_to_schema_and_edges(
+            spec_dict, spec_sha256=spec_sha, schema_id=trace.schema_id
+        )
+        with OpenApiWorld(
+            catalog,
+            base_url=str(target_url),
+            env_tag=str(target_env),
+            world_seed=world_seed,
+        ) as oa_world:
+            if entry.get("openapi_etag"):
+                oa_world.seed_etag(
+                    trace.plan_diff.table,
+                    trace.plan_diff.key_val,
+                    str(entry["openapi_etag"]),
+                )
+            runner = StepFabricRunner(
+                world=oa_world,
+                registry=BackendRegistry(),
                 schema_id=trace.schema_id,
                 world_seed=world_seed,
             )
