@@ -1960,7 +1960,7 @@ def _compile_one_skeleton(
         prompt, prog, branch_key, active_keys = build_halt_residual(
             domain, branch_idx, rng, split=split
         )
-    elif regime in REGIMES_V4:
+    elif regime in REGIMES_V4 or regime == "v4_idiom_unit_grounding":
         from klab.corpus.logic_v4 import build_v4_regime
 
         prompt, prog, branch_key, world_schema, registry, _writable = build_v4_regime(
@@ -2599,7 +2599,7 @@ def _waymark_records_for_skeleton(
             scope_ok=scope_ok,
             op_entailment_ok=op_ok,
         )
-    elif sk.regime in REGIMES_V4:
+    elif sk.regime in REGIMES_V4 or sk.regime == "v4_idiom_unit_grounding":
         from klab.corpus.logic_v4 import (
             waymark_minimal_pairs_for_v4_skeleton,
             waymark_negative_for_v4_skeleton,
@@ -2998,10 +2998,35 @@ def compile_logic_corpus(
             val_items.append((sk, domain))
             idx += 1
 
+    # Rung 14: strictly additive train-only crossed relational & idiom skeletons (+15%)
+    # appended AFTER base REGIMES_V4 so explicit multi-table & validation splits stay 100% intact.
+    if corpus_version == "v4":
+        from klab.corpus.logic_v4 import (
+            V4_ADDITIVE_IDIOM_FRACTION,
+            V4_ADDITIVE_IDIOM_REGIME,
+        )
+
+        additive_count = max(1, round(skeletons * V4_ADDITIVE_IDIOM_FRACTION))
+        for add_i in range(additive_count):
+            domain = train_domains[add_i % len(train_domains)]
+            sk = _compile_one_skeleton(
+                skeleton_idx=idx,
+                domain=domain,
+                regime=V4_ADDITIVE_IDIOM_REGIME,  # type: ignore[arg-type]
+                branch_idx=add_i,
+                seed=seed ^ 0x1D104F,
+                split="train",
+                oov_byte_symbol_fraction=oov_byte_symbol_fraction,
+                minimal_lookup_fields=True,
+            )
+            train_items.append((sk, domain))
+            idx += 1
+
     # Deterministic seeded shuffle within each disjoint split.
-    rng = random.Random(seed)
-    rng.shuffle(train_items)
-    rng.shuffle(val_items)
+    rng_train = random.Random(seed)
+    rng_train.shuffle(train_items)
+    rng_val = random.Random(seed ^ 0x1F1F1F1F)
+    rng_val.shuffle(val_items)
 
     ssa_all: list[dict[str, Any]] = []
     sexpr_all: list[dict[str, Any]] = []
@@ -3017,10 +3042,12 @@ def compile_logic_corpus(
     domain_counts: Counter[str] = Counter()
     trace_hashes: list[str] = []
 
-    waymark_rng = random.Random(seed ^ 0x5A5A5A5A)
+    waymark_rng_train = random.Random(seed ^ 0x5A5A5A5A)
+    waymark_rng_val = random.Random(seed ^ 0x6B6B6B6B)
     train_egress_prompts: set[str] = set()
 
     for split_name, bucket in (("train", train_items), ("validation", val_items)):
+        split_wm_rng = waymark_rng_train if split_name == "train" else waymark_rng_val
         for sk, domain in bucket:
             regime_counts[sk.regime] += 1
             branch_counts[sk.branch_key] += 1
@@ -3051,7 +3078,7 @@ def compile_logic_corpus(
             wm_rows = _waymark_records_for_skeleton(
                 sk,
                 domain,
-                waymark_rng,
+                split_wm_rng,
                 split=split_name,
                 waymark_gate_bits=waymark_gate_bits,
             )

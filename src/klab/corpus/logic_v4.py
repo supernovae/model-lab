@@ -1007,6 +1007,22 @@ _V4_ASSAY_RESERVED_TABLES: frozenset[str] = frozenset(
         "read_cache",
         "serum_titer",
         "tbl_x9q",
+        # Rung 14 Pack 3 (ops-deploy) & Gate 0 diagnostic tables
+        "cluster_budgets",
+        "rollout_policies",
+        "ops_runbooks",
+        "diag_relay_banks",
+        "diag_valve_loops",
+        "diag_cell_arrays",
+        "diag_tank_buffers",
+        "diag_cap_stores",
+        "diag_phase_lines",
+        "diag_bus_rails",
+        "diag_load_pulses",
+        "diag_pulse_timers",
+        "diag_cryo_bays",
+        "diag_oven_zones",
+        "diag_aux_noise",
     }
 )
 _V4_EVAL_TABLE_NAMES: frozenset[str] = (
@@ -1038,6 +1054,45 @@ _V4_ASSAY_RESERVED_COLS: frozenset[str] = frozenset(
         "cap_w",
         "ceil_nm",
         "pot_ref",
+        # Rung 14 Pack 3 (ops-deploy) & Gate 0 diagnostic columns
+        "cluster_id",
+        "region",
+        "tier",
+        "allocated_w",
+        "cap_limit_w",
+        "p99_latency_ms",
+        "ram_quota_gb",
+        "runbook_id",
+        "policy_id",
+        "service_tag",
+        "watt_ceiling_w",
+        "canary_pct",
+        "error_budget_pct",
+        "live_draw_w",
+        "trip_ceil_w",
+        "standby_w",
+        "gauge_bar",
+        "rupture_bar",
+        "idle_bar",
+        "stored_j",
+        "full_j",
+        "charge_w",
+        "level_j",
+        "limit_j",
+        "inflow_w",
+        "held_j",
+        "max_j",
+        "feed_w",
+        "drain_rate_w",
+        "fill_rate_w",
+        "burn_rate_w",
+        "curr_a",
+        "volt_v",
+        "output_w",
+        "span_s",
+        "cold_k",
+        "heat_c",
+        "noise_pct",
     }
 )
 _V4_EVAL_COL_NAMES: frozenset[str] = (
@@ -1399,19 +1454,16 @@ def _compatible_targets(unit: str) -> tuple[str, ...]:
     return _UNIT_COMPATIBLE_TARGETS.get(unit, ())
 
 
-# --- 5b. Rung 13 Train-Only Zero-Overlap Idiom-to-Unit Grounding Builder ----
-# Teaches Lobe 2 (dm13) to ground messy engineering/scientific idioms directly
-# onto annotated <|schema|> [unit] columns and multi-table structures WITHOUT
-# seeing the column or table name in <|ingress|>. Strictly train-only (0% change
-# to v4 validation/heldout/final and v3 splits; 0% overlap with S1..S5 & packs).
+# --- 5b. Rung 14 Additive Train-Only Crossed Relational & Idiom Curriculum --
+# Appended additively (+15% train-only skeletons) in compile_logic_corpus so
+# explicit multi-table and v3 retention regimes keep 100% of their full Rung 11
+# budget. Covers: (A) single-unit idiom lookup, (B) crossed </==/> headroom vs
+# overshoot with same-unit distractor column, (C) rate-vs-capacity contrast
+# ((cap-cur)/rate vs HALT_CLARIFY), (D) 1-hop [A]*[V]->[W] & [W]*[s]->[J], and
+# (E) thermal [degK]<->[degC] conversions (both explicit and concise "in degC").
 
-_V4E_IDIOM_TRAIN_BUCKETS: dict[str, int] = {
-    "v4_multitable_lookup": 102,  # 40% of 10% -> 4.0%
-    "v4_multitable_units_sci": 102,  # 40% of 10% -> 4.0%
-    "v4_multitable_sympy": 77,  # 30% of 5%  -> 1.5%
-    "v4_multitable_repo": 77,  # 30% of 5%  -> 1.5%
-    "v4_multitable_propose_write": 51,  # 20% of 10% -> 2.0%
-}  # Sum = 13.0% of train skeletons; v3 retention stays exactly 35.0% (7/20).
+V4_ADDITIVE_IDIOM_REGIME = "v4_idiom_unit_grounding"
+V4_ADDITIVE_IDIOM_FRACTION = 0.15
 
 _V4E_SINGLE_UNIT_IDIOMS: tuple[
     tuple[str, str, tuple[str, ...], float, float, tuple[str, ...]], ...
@@ -1565,13 +1617,16 @@ _V4E_SINGLE_UNIT_IDIOMS: tuple[
 )
 
 _V4E_HEADROOM_SPECS: tuple[
-    tuple[str, str, str, float, float, float, float, tuple[str, ...], tuple[str, ...]],
+    tuple[
+        str, str, str, str, float, float, float, float, tuple[str, ...], tuple[str, ...]
+    ],
     ...,
 ] = (
     (
         "W",
         "active_load_w",
         "ceiling_w",
+        "quiet_w",
         60.0,
         400.0,
         450.0,
@@ -1594,6 +1649,7 @@ _V4E_HEADROOM_SPECS: tuple[
         "W",
         "bus_draw_w",
         "trip_max_w",
+        "park_draw_w",
         50.0,
         380.0,
         420.0,
@@ -1613,6 +1669,7 @@ _V4E_HEADROOM_SPECS: tuple[
         "bar",
         "valve_bar",
         "burst_cap_bar",
+        "vent_bar",
         5.0,
         24.0,
         28.0,
@@ -1631,6 +1688,7 @@ _V4E_HEADROOM_SPECS: tuple[
         "degC",
         "inner_temp_c",
         "trip_temp_c",
+        "room_temp_c",
         25.0,
         65.0,
         75.0,
@@ -1649,6 +1707,7 @@ _V4E_HEADROOM_SPECS: tuple[
         "lpm",
         "used_lpm",
         "pump_cap_lpm",
+        "bypass_lpm",
         10.0,
         80.0,
         90.0,
@@ -1658,6 +1717,89 @@ _V4E_HEADROOM_SPECS: tuple[
             "How much volumetric flow reserve stays below max capacity on duct {key}?",
         ),
         ("Calculate coolant flow excess above rated pump ceiling on loop {key}.",),
+    ),
+)
+
+_V4E_RATE_CAPACITY_SPECS: tuple[
+    tuple[
+        str,
+        str,
+        str,
+        str,
+        str,
+        str,
+        tuple[str, ...],
+        tuple[str, ...],
+    ],
+    ...,
+] = (
+    (
+        "J",
+        "W",
+        "bank_j",
+        "cap_j",
+        "draw_rate_w",
+        "efflux_w",
+        (
+            "How many seconds remain before full saturation on energy bank {key}?",
+            "Calculate remaining duration before energy buffer saturation on {key}.",
+            "Report time left before capacitor bank {key} hits saturation.",
+        ),
+        (
+            "How many seconds remain before saturation on energy bank {key} given {sym}?",
+            "Calculate remaining duration before buffer saturation on {key} using {sym}.",
+            "Report time left before capacitor bank {key} saturates at {sym}.",
+        ),
+    ),
+    (
+        "J",
+        "W",
+        "reservoir_j",
+        "ceiling_j",
+        "sink_rate_w",
+        "intake_rate_w",
+        (
+            "How much time remains before thermal reservoir {key} reaches saturation?",
+            "Compute duration left before heat store {key} hits full capacity.",
+            "Determine remaining time before reservoir {key} saturates.",
+        ),
+        (
+            "How much time remains before reservoir {key} reaches saturation at {sym}?",
+            "Compute duration left before heat store {key} hits capacity given {sym}.",
+            "Determine remaining time before reservoir {key} saturates using {sym}.",
+        ),
+    ),
+    (
+        "Wh",
+        "W",
+        "pack_wh",
+        "rated_wh",
+        "load_rate_w",
+        "discharge_w",
+        (
+            "How long remains before storage pack {key} reaches saturation?",
+            "Calculate remaining time before module pack {key} hits full rating.",
+        ),
+        (
+            "How long remains before storage pack {key} reaches saturation given {sym}?",
+            "Calculate remaining time before module pack {key} saturates at {sym}.",
+        ),
+    ),
+    (
+        "J",
+        "W",
+        "core_j",
+        "safe_j",
+        "flux_w",
+        "bleed_rate_w",
+        (
+            "Report remaining duration until accumulator core {key} saturates.",
+            "How much time is left before core buffer {key} fills completely?",
+        ),
+        (
+            "Report remaining duration until accumulator core {key} saturates at {sym}.",
+            "How much time is left before core buffer {key} fills given {sym}?",
+        ),
     ),
 )
 
@@ -1717,24 +1859,13 @@ _V4E_ONEHOP_MUL_SPECS: tuple[
 )
 
 
-def _should_use_v4_idiom_train(regime: str, branch_idx: int, target_split: str) -> bool:
-    """Deterministic zero-aliasing selector for train-only v4_idiom_unit_grounding (~13%)."""
-    if target_split != "train":
-        return False
-    thresh = _V4E_IDIOM_TRAIN_BUCKETS.get(regime)
-    if thresh is None:
-        return False
-    digest = hashlib.sha256(f"v4e-idiom:{regime}:{branch_idx}".encode()).digest()
-    return digest[0] < thresh
-
-
 def _build_v4_idiom_unit_grounding(
     *,
     branch_idx: int,
     world_seed: int,
     rng: random.Random,
 ) -> tuple[str, IrProgram, str, SchemaSpec, BackendRegistry, tuple[str, ...]]:
-    """Build a train-only zero-overlap idiom-to-unit grounding multi-table skeleton."""
+    """Build an additive train-only crossed relational & idiom-to-unit skeleton."""
     proc_names: set[str] = set()
     proc_keys: set[str] = set()
 
@@ -1761,14 +1892,12 @@ def _build_v4_idiom_unit_grounding(
 
     sub_roll = rng.random()
 
-    # Sub-regime A (40%): single-column idiom grounded strictly by [unit] tag
-    if sub_roll < 0.40:
+    # Sub-regime A (22%): single-column idiom grounded strictly by [unit] tag
+    if sub_roll < 0.22:
         fam_name, unit, col_pool, lo, hi, tpls = rng.choice(_V4E_SINGLE_UNIT_IDIOMS)
         t_name = _fresh_table_name()
         k_col = _fresh_key_col()
         val_col = rng.choice(col_pool)
-        # Ensure distractor tables do NOT reuse the exact same target unit so
-        # the target column is uniquely grounded by its physical [unit] tag!
         primary_tpl = V4TableTemplate(
             name=t_name,
             key_col=k_col,
@@ -1779,7 +1908,6 @@ def _build_v4_idiom_unit_grounding(
             writable=False,
             key_style=rng.choice((0, 1, 2)),
         )
-        # Build 1..2 distractor tables with strictly disjoint units
         distractors: list[V4TableTemplate] = []
         n_dist = rng.choice((1, 2))
         for _ in range(n_dist):
@@ -1791,7 +1919,6 @@ def _build_v4_idiom_unit_grounding(
                 reserved_names=_V4_EVAL_TABLE_NAMES,
                 reserved_col_names=_V4_EVAL_COL_NAMES,
             )
-            # Strip any column sharing the target's unit so grounding is unambiguous
             kept_cols = tuple(
                 c for c in dt.columns if c.name == dt.key_col or c.unit != unit
             )
@@ -1850,12 +1977,13 @@ def _build_v4_idiom_unit_grounding(
             bundle.writable_tables,
         )
 
-    # Sub-regime B (25%): headroom/slack vs overshoot CALC(SUB) operand-order contrast
-    if sub_roll < 0.65:
+    # Sub-regime B (26%): crossed </==/> headroom vs overshoot WITH same-unit distractor
+    if sub_roll < 0.48:
         (
             unit,
             cur_col,
             cap_col,
+            dist_col,
             lo_a,
             hi_a,
             lo_b,
@@ -1865,21 +1993,38 @@ def _build_v4_idiom_unit_grounding(
         ) = rng.choice(_V4E_HEADROOM_SPECS)
         t_name = _fresh_table_name()
         k_col = _fresh_key_col()
-        # Randomize column order in table header so model binds by column role, not position
-        cols_pair = [
-            ColumnSpec(cur_col, "REAL", low=lo_a, high=hi_a, precision=2, unit=unit),
-            ColumnSpec(cap_col, "REAL", low=lo_b, high=hi_b, precision=2, unit=unit),
+        rel_regime = ("below", "equal", "above")[branch_idx % 3]
+        if rel_regime == "below":
+            cur_lo, cur_hi, cap_lo, cap_hi = lo_a, hi_a, lo_b, hi_b
+        elif rel_regime == "above":
+            cur_lo, cur_hi, cap_lo, cap_hi = lo_b, hi_b, lo_a, hi_a
+        else:
+            eq_val = round(rng.uniform(lo_a + 10.0, hi_b - 10.0), 1)
+            cur_lo, cur_hi, cap_lo, cap_hi = eq_val, eq_val, eq_val, eq_val
+        cols_trio = [
+            ColumnSpec(
+                cur_col, "REAL", low=cur_lo, high=cur_hi, precision=2, unit=unit
+            ),
+            ColumnSpec(
+                cap_col, "REAL", low=cap_lo, high=cap_hi, precision=2, unit=unit
+            ),
+            ColumnSpec(
+                dist_col,
+                "REAL",
+                low=max(1.0, lo_a * 0.1),
+                high=max(5.0, lo_a * 0.8),
+                precision=2,
+                unit=unit,
+            ),
         ]
-        if rng.random() < 0.5:
-            cols_pair.reverse()
+        rng.shuffle(cols_trio)
         primary_tpl = V4TableTemplate(
             name=t_name,
             key_col=k_col,
-            columns=(ColumnSpec(k_col, "TEXT"), *cols_pair),
+            columns=(ColumnSpec(k_col, "TEXT"), *cols_trio),
             writable=False,
             key_style=rng.choice((0, 1, 2)),
         )
-        # 1..2 distractor tables without the same unit
         distractors = []
         for _ in range(rng.choice((1, 2))):
             dt = sample_procedural_v4_table(
@@ -1920,16 +2065,25 @@ def _build_v4_idiom_unit_grounding(
         )
         tbl = bundle.schema.table_map()[t_name]
         key = bundle.table_keys[t_name][0]
-        is_headroom = rng.random() < 0.72
+        is_headroom = rng.random() < 0.55
+        is_literal = rng.random() < 0.25
         if is_headroom:
-            prompt = rng.choice(headroom_tpls).format(key=key)
             lhs_col, rhs_col = cap_col, cur_col
-            sub_tag = "headroom_sub"
+            sub_tag = f"headroom_sub_{rel_regime}"
+            prompt = (
+                f"Compute {cap_col} minus {cur_col} for {tbl.name} {key}."
+                if is_literal
+                else rng.choice(headroom_tpls).format(key=key)
+            )
         else:
-            prompt = rng.choice(overshoot_tpls).format(key=key)
             lhs_col, rhs_col = cur_col, cap_col
-            sub_tag = "overshoot_sub"
-        fields_order = tuple(c.name for c in cols_pair)
+            sub_tag = f"overshoot_sub_{rel_regime}"
+            prompt = (
+                f"Compute {cur_col} minus {cap_col} for {tbl.name} {key}."
+                if is_literal
+                else rng.choice(overshoot_tpls).format(key=key)
+            )
+        fields_order = tuple(c.name for c in cols_trio if c.name in (cur_col, cap_col))
         prog = IrProgram(
             ops=(
                 Lookup(
@@ -1957,8 +2111,140 @@ def _build_v4_idiom_unit_grounding(
             bundle.writable_tables,
         )
 
-    # Sub-regime C (25%): 1-hop cross-table physical composition ([A]*[V]->[W], [W]*[s]->[J])
-    if sub_roll < 0.90:
+    # Sub-regime C (20%): rate-vs-capacity contrast ("remaining" != blindly SUB)
+    if sub_roll < 0.68:
+        (
+            cap_u,
+            rate_u,
+            cur_col,
+            cap_col,
+            rate_col,
+            missing_sym,
+            with_rate_tpls,
+            missing_rate_tpls,
+        ) = rng.choice(_V4E_RATE_CAPACITY_SPECS)
+        t_name = _fresh_table_name()
+        k_col = _fresh_key_col()
+        has_rate = (branch_idx % 2) == 0
+        is_literal = rng.random() < 0.25
+        if has_rate:
+            cols_rc = [
+                ColumnSpec(
+                    cur_col, "REAL", low=200.0, high=1200.0, precision=1, unit=cap_u
+                ),
+                ColumnSpec(
+                    cap_col, "REAL", low=1800.0, high=4200.0, precision=1, unit=cap_u
+                ),
+                ColumnSpec(
+                    rate_col, "REAL", low=15.0, high=140.0, precision=1, unit=rate_u
+                ),
+            ]
+        else:
+            cols_rc = [
+                ColumnSpec(
+                    cur_col, "REAL", low=200.0, high=1200.0, precision=1, unit=cap_u
+                ),
+                ColumnSpec(
+                    cap_col, "REAL", low=1800.0, high=4200.0, precision=1, unit=cap_u
+                ),
+            ]
+        primary_tpl = V4TableTemplate(
+            name=t_name,
+            key_col=k_col,
+            columns=(ColumnSpec(k_col, "TEXT"), *cols_rc),
+            writable=False,
+            key_style=rng.choice((0, 1, 2)),
+        )
+        dt = sample_procedural_v4_table(
+            rng,
+            kind="sci",
+            used_names=proc_names,
+            used_key_cols=proc_keys,
+            reserved_names=_V4_EVAL_TABLE_NAMES,
+            reserved_col_names=_V4_EVAL_COL_NAMES,
+        )
+        kept_cols_c = tuple(
+            c
+            for c in dt.columns
+            if c.name == dt.key_col or c.unit not in (cap_u, rate_u)
+        )
+        if len(kept_cols_c) < 2:
+            kept_cols_c = (
+                ColumnSpec(dt.key_col, "TEXT"),
+                ColumnSpec(
+                    "aux_pct", "REAL", low=5.0, high=95.0, precision=2, unit="pct"
+                ),
+            )
+        dt_clean_c = V4TableTemplate(
+            name=dt.name,
+            key_col=dt.key_col,
+            columns=kept_cols_c,
+            writable=False,
+            key_style=dt.key_style,
+        )
+        bundle = build_v4_world_bundle(
+            split="train",
+            world_seed=world_seed,
+            rng=rng,
+            primary_tables=(primary_tpl, dt_clean_c),
+            include_fts=False,
+            include_repo=False,
+            num_total_tables=2,
+        )
+        tbl = bundle.schema.table_map()[t_name]
+        key = bundle.table_keys[t_name][0]
+        if has_rate:
+            prompt = (
+                f"Compute ({cap_col} - {cur_col}) / {rate_col} for {tbl.name} {key}."
+                if is_literal
+                else rng.choice(with_rate_tpls).format(key=key)
+            )
+            prog = IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table=tbl.name,
+                        key_col=tbl.key_col,
+                        key_val=BoundLiteral(key),
+                        fields=(cur_col, cap_col, rate_col),
+                    ),
+                    Calc(
+                        dst=RegRef("r1"),
+                        func="SUB",
+                        lhs=RegRef("r0", cap_col),
+                        rhs=RegRef("r0", cur_col),
+                    ),
+                    Calc(
+                        dst=RegRef("r2"),
+                        func="DIV",
+                        lhs=RegRef("r1"),
+                        rhs=RegRef("r0", rate_col),
+                    ),
+                    Emit(fields=(RegRef("r2"),)),
+                )
+            )
+            sub_tag = "rate_with_col"
+        else:
+            prompt = (
+                f"Compute ({cap_col} - {cur_col}) / {missing_sym} for {tbl.name} {key}."
+                if is_literal
+                else rng.choice(missing_rate_tpls).format(key=key, sym=missing_sym)
+            )
+            prog = IrProgram(
+                ops=(HaltClarify(missing=(missing_sym,), candidate_ops=("CALC",)),)
+            )
+            sub_tag = "rate_missing_halt"
+        return (
+            prompt,
+            prog,
+            f"v4_idiom_unit_grounding:{sub_tag}",
+            bundle.schema,
+            bundle.registry,
+            bundle.writable_tables,
+        )
+
+    # Sub-regime D (20%): 1-hop cross-table physical composition ([A]*[V]->[W], [W]*[s]->[J])
+    if sub_roll < 0.88:
         (
             fam_name,
             u_a,
@@ -1997,7 +2283,6 @@ def _build_v4_idiom_unit_grounding(
             writable=False,
             key_style=rng.choice((0, 1, 2)),
         )
-        # Optional 3rd distractor table with strictly disjoint units
         dist_tpls: list[V4TableTemplate] = []
         if rng.random() < 0.7:
             dt = sample_procedural_v4_table(
@@ -2042,9 +2327,10 @@ def _build_v4_idiom_unit_grounding(
         ta_spec, tb_spec = tmap[ta_name], tmap[tb_name]
         ka = bundle.table_keys[ta_name][0]
         kb = bundle.table_keys[tb_name][0]
-        # 25% of power_av prompts also mention table A explicitly (transferring to
-        # S3's "Compute power in W for <tableA> <ka> paired with <kb>.")
-        if fam_name == "power_av" and rng.random() < 0.25:
+        r_style = rng.random()
+        if r_style < 0.20:
+            prompt = f"Multiply {ta_spec.name} {ka} {ca_name} by {tb_spec.name} {kb} {cb_name}."
+        elif fam_name == "power_av" and r_style < 0.40:
             prompt = f"Compute power in W for {ta_spec.name} {ka} paired with {kb}."
         else:
             prompt = rng.choice(tpls).format(ka=ka, kb=kb)
@@ -2082,7 +2368,8 @@ def _build_v4_idiom_unit_grounding(
             bundle.writable_tables,
         )
 
-    # Sub-regime D (10%): idiom thermal lookup + degK <-> degC conversion
+    # Sub-regime E (12%): idiom thermal lookup + degK <-> degC conversion
+    # Covers BOTH explicit "converting from X to Y" AND concise "in Y" / "expressed in Y".
     src_u, dst_u = ("degK", "degC") if branch_idx % 2 == 0 else ("degC", "degK")
     lo_t, hi_t = (50.0, 320.0) if src_u == "degK" else (-150.0, 95.0)
     t_name = _fresh_table_name()
@@ -2136,6 +2423,9 @@ def _build_v4_idiom_unit_grounding(
         (
             f"Check thermal reading of chilled canister {key} converting from {src_u} to {dst_u}.",
             f"Report live warmth of enclosure {key} converted from {src_u} to {dst_u}.",
+            f"Report how warm canister {key} is running in {dst_u}.",
+            f"Check chilled enclosure {key} thermal state expressed in {dst_u}.",
+            f"Inspect live heat level of chamber {key} in {dst_u}.",
         )
     )
     prog = IrProgram(
@@ -2329,9 +2619,11 @@ def build_v4_regime(
             (w_schema.tables[0].name,),
         )
 
-    # Rung 13: train-only zero-overlap idiom-to-unit grounding (~13.0% of train
-    # skeletons across 5 v4 regimes; 0% change to validation/heldout/final or v3).
-    if _should_use_v4_idiom_train(regime, branch_idx, target_split):
+    # Rung 14: strictly additive train-only crossed relational & idiom curriculum
+    # (zero carve-out from explicit multi-table regimes; 0% change to val/final/v3).
+    if regime == V4_ADDITIVE_IDIOM_REGIME:
+        if target_split != "train":
+            raise ValueError("v4_idiom_unit_grounding is strictly train-only")
         return _build_v4_idiom_unit_grounding(
             branch_idx=branch_idx,
             world_seed=world_seed,
@@ -3361,6 +3653,135 @@ def waymark_negative_for_v4_skeleton(
     tables = sk.schema.tables
     proxy_dom = _domain_for_v4_skeleton(sk, domain)
 
+    # 0. Rung 14 idiom-to-unit & relational Waymark matched negatives
+    if sk.regime == V4_ADDITIVE_IDIOM_REGIME:
+        bkey = sk.branch_key
+        if "onehop_" in bkey and len(ops) == 4 and isinstance(ops[2], Calc):
+            if rng.random() < 0.50:
+                wrong_fn = rng.choice(("ADD", "SUB", "DIV"))
+                bad_calc = Calc(
+                    dst=ops[2].dst, func=wrong_fn, lhs=ops[2].lhs, rhs=ops[2].rhs
+                )
+                return (
+                    IrProgram(ops=(ops[0], ops[1], bad_calc, ops[3])),
+                    True,
+                    True,
+                    True,
+                    False,
+                )
+            lkp0 = ops[0]
+            if isinstance(lkp0, Lookup) and lkp0.fields:
+                return (
+                    IrProgram(ops=(lkp0, Emit(fields=(RegRef("r0", lkp0.fields[0]),)))),
+                    True,
+                    False,
+                    True,
+                    False,
+                )
+        if (
+            ("headroom_sub_" in bkey or "overshoot_sub_" in bkey)
+            and len(ops) == 3
+            and isinstance(ops[0], Lookup)
+            and isinstance(ops[1], Calc)
+        ):
+            lkp0, calc1 = ops[0], ops[1]
+            t_spec = sk.schema.table_map().get(lkp0.table)
+            dist_cols = (
+                [
+                    c.name
+                    for c in t_spec.columns
+                    if c.name != t_spec.key_col and c.name not in lkp0.fields
+                ]
+                if t_spec is not None
+                else []
+            )
+            if dist_cols and rng.random() < 0.50:
+                dc = dist_cols[0]
+                bad_lkp = Lookup(
+                    dst=lkp0.dst,
+                    table=lkp0.table,
+                    key_col=lkp0.key_col,
+                    key_val=lkp0.key_val,
+                    fields=(dc, lkp0.fields[-1]),
+                )
+                bad_calc = Calc(
+                    dst=calc1.dst,
+                    func="SUB",
+                    lhs=RegRef("r0", dc),
+                    rhs=RegRef("r0", lkp0.fields[-1]),
+                )
+                return (
+                    IrProgram(ops=(bad_lkp, bad_calc, ops[2])),
+                    True,
+                    True,
+                    True,
+                    False,
+                )
+            flipped = Calc(dst=calc1.dst, func="SUB", lhs=calc1.rhs, rhs=calc1.lhs)
+            return IrProgram(ops=(lkp0, flipped, ops[2])), True, True, True, False
+        if (
+            "rate_with_col" in bkey
+            and len(ops) == 4
+            and isinstance(ops[0], Lookup)
+            and isinstance(ops[1], Calc)
+        ):
+            lkp0, sub1 = ops[0], ops[1]
+            bad_lkp = Lookup(
+                dst=lkp0.dst,
+                table=lkp0.table,
+                key_col=lkp0.key_col,
+                key_val=lkp0.key_val,
+                fields=lkp0.fields[:2],
+            )
+            return (
+                IrProgram(ops=(bad_lkp, sub1, Emit(fields=(RegRef("r1"),)))),
+                True,
+                False,
+                True,
+                False,
+            )
+        if "rate_missing_halt" in bkey and tables:
+            for t0 in tables:
+                num_cols = [
+                    c.name
+                    for c in t0.columns
+                    if c.name != t0.key_col and c.col_type == "REAL"
+                ]
+                matched_key = next((k for k in t0.row_keys if k in sk.prompt), None)
+                if len(num_cols) >= 2 and matched_key is not None:
+                    prem_prog = IrProgram(
+                        ops=(
+                            Lookup(
+                                dst=RegRef("r0"),
+                                table=t0.name,
+                                key_col=t0.key_col,
+                                key_val=BoundLiteral(matched_key),
+                                fields=(num_cols[0], num_cols[1]),
+                            ),
+                            Calc(
+                                dst=RegRef("r1"),
+                                func="SUB",
+                                lhs=RegRef("r0", num_cols[1]),
+                                rhs=RegRef("r0", num_cols[0]),
+                            ),
+                            Emit(fields=(RegRef("r1"),)),
+                        )
+                    )
+                    return prem_prog, True, False, True, False
+        if (
+            "temp_convert_" in bkey
+            and len(ops) == 3
+            and isinstance(ops[0], Lookup)
+            and ops[0].fields
+        ):
+            return (
+                IrProgram(ops=(ops[0], Emit(fields=(RegRef("r0", ops[0].fields[0]),)))),
+                True,
+                False,
+                True,
+                False,
+            )
+
     # 1. Multi-table wrong-table negative: swap LOOKUP table to a DIFFERENT table in schema
     if len(tables) >= 2 and isinstance(ops[0], Lookup) and rng.random() < 0.35:
         src_lkp = ops[0]
@@ -3488,6 +3909,10 @@ def waymark_minimal_pairs_for_v4_skeleton(
     )
 
     proxy_dom = _domain_for_v4_skeleton(sk, domain)
+    if sk.regime == V4_ADDITIVE_IDIOM_REGIME and isinstance(
+        sk.program.ops[0], HaltClarify
+    ):
+        return []
     if sk.regime in (
         "v4_multitable_lookup",
         "v4_multitable_units_sci",
@@ -3496,6 +3921,7 @@ def waymark_minimal_pairs_for_v4_skeleton(
         "v4_fts_cross_backend",
         "v4_multitable_repo",
         "v4_multitable_propose_write",
+        V4_ADDITIVE_IDIOM_REGIME,
     ):
         proxy_sk = replace(sk, regime="fabric_sympy_sqlite")
         pairs = waymark_minimal_pairs_for_v3_skeleton(

@@ -150,6 +150,12 @@ _UNIT_DEFS: dict[str, tuple[str, float, float]] = {
     # Molecular mass (base: Da)
     "Da": ("molecular_mass", 1.0, 0.0),
     "kDa": ("molecular_mass", 1_000.0, 0.0),
+    # Data size (base: B, SI decimal powers matching kW/kPa/kDa)
+    "B": ("data_size", 1.0, 0.0),
+    "KB": ("data_size", 1_000.0, 0.0),
+    "MB": ("data_size", 1_000_000.0, 0.0),
+    "GB": ("data_size", 1_000_000_000.0, 0.0),
+    "TB": ("data_size", 1_000_000_000_000.0, 0.0),
 }
 
 # Dimensions whose scientific range routinely spans sub-1e-4 scales (e.g. 1e-7 M)
