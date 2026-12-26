@@ -70,19 +70,47 @@ _BIOTECH_FORBIDDEN_EXACT = {
     "btk",
 }
 
+_OPS_DEPLOY_FORBIDDEN_EXACT = {
+    "cluster_budgets",
+    "rollout_policies",
+    "ops_runbooks",
+    "cluster_id",
+    "allocated_w",
+    "cap_limit_w",
+    "p99_latency_ms",
+    "ram_quota_gb",
+    "runbook_id",
+    "policy_id",
+    "service_tag",
+    "watt_ceiling_w",
+    "canary_pct",
+    "error_budget_pct",
+    "checkout_api",
+    "search_gateway",
+    "ingest_worker",
+    "index_builder",
+}
+
 _FORBIDDEN_KEY_PATTERNS = (
     re.compile(r"\bRUNG\d", re.IGNORECASE),
     re.compile(r"\bNOTE-\w+", re.IGNORECASE),
     re.compile(r"\bCHEMBL\d+", re.IGNORECASE),
     re.compile(r"\bLAB-\d+", re.IGNORECASE),
     re.compile(r"\bPMID:\d+", re.IGNORECASE),
+    re.compile(r"\bCLU-[A-Z]+-\d+", re.IGNORECASE),
+    re.compile(r"\bPOL-[A-Z]+-\d+", re.IGNORECASE),
+    re.compile(r"\bRB-2\d\d\b", re.IGNORECASE),
 )
 
 
 def _assert_zero_pack_overlap(text: str, context: str) -> None:
     low = text.lower()
     tokens = set(re.findall(r"[a-z0-9_.-]+", low))
-    for bad in _LAB_REPO_FORBIDDEN_EXACT | _BIOTECH_FORBIDDEN_EXACT:
+    for bad in (
+        _LAB_REPO_FORBIDDEN_EXACT
+        | _BIOTECH_FORBIDDEN_EXACT
+        | _OPS_DEPLOY_FORBIDDEN_EXACT
+    ):
         assert bad not in tokens and bad not in low, (
             f"v4 pack-overlap leak {bad!r} found in {context}: {text[:200]!r}"
         )
@@ -138,7 +166,11 @@ def test_v4_corpus_compile_antishortcut_multitable_and_zero_leakage(
     assert manifest["parse_errors"] == 0
     assert manifest["lexicon_violations"] == 0
     assert manifest["bytelevel_alignment_warnings"] == 0
-    assert set(manifest["regime_counts"].keys()) == set(REGIMES_V4)
+    from klab.corpus.logic_v4 import V4_ADDITIVE_IDIOM_REGIME
+
+    assert set(manifest["regime_counts"].keys()) == set(REGIMES_V4) | {
+        V4_ADDITIVE_IDIOM_REGIME
+    }
 
     # Anti-shortcut controls: prompt_blind & candidate_blind stay near majority/chance
     wc = manifest["waymark_controls"]
@@ -420,7 +452,9 @@ def test_v4b_procedural_high_cardinality_and_v3_retention_share() -> None:
 
 
 def test_v4_small_skeleton_counts_match_exact_total(tmp_path: Path) -> None:
-    """compile_logic_corpus(v4) emits exact train+val==skeletons even at floor counts (48, 60)."""
+    """compile_logic_corpus(v4) emits exact base + additive (+15%) train+val counts at floor counts (48, 60)."""
+    from klab.corpus.logic_v4 import V4_ADDITIVE_IDIOM_FRACTION
+
     for skel in (48, 60):
         out_dir = tmp_path / f"v4_{skel}"
         manifest = compile_logic_corpus(
@@ -430,9 +464,13 @@ def test_v4_small_skeleton_counts_match_exact_total(tmp_path: Path) -> None:
             corpus_version="v4",
             waymark_gate_bits=4,
         )
+        expected_total = skel + max(1, round(skel * V4_ADDITIVE_IDIOM_FRACTION))
         assert manifest["skeletons"] == skel
-        assert sum(manifest["regime_counts"].values()) == skel
-        assert manifest["train_skeletons"] + manifest["validation_skeletons"] == skel
+        assert sum(manifest["regime_counts"].values()) == expected_total
+        assert (
+            manifest["train_skeletons"] + manifest["validation_skeletons"]
+            == expected_total
+        )
 
 
 def test_v4c_nested_repo_paths_and_waymark_dual_modifier_floor(tmp_path: Path) -> None:
@@ -840,19 +878,20 @@ def test_rung11e_tag_bare_residual_and_followup_drop_controls(tmp_path: Path) ->
         assert not _has_train_tag(ing), ing
 
 
-def test_rung13_v4e_idiom_unit_grounding_train_only_zero_leakage(
+def test_rung14_v4f_additive_relational_curriculum_zero_leakage(
     tmp_path: Path,
 ) -> None:
-    """Rung 13 Gate 1: v4_idiom_unit_grounding is train-only (~12-15%) with 0% S1..S5 & pack overlap."""
+    """Rung 14 Gate 1: additive v4f crossed relational + rate-vs-capacity + idiom curriculum with 0% overlap."""
     from klab.corpus.logic_compiler import default_domains
     from klab.corpus.logic_v4 import (
         _V4_EVAL_COL_NAMES,
         _V4_EVAL_TABLE_NAMES,
         _V4E_HEADROOM_SPECS,
         _V4E_ONEHOP_MUL_SPECS,
+        _V4E_RATE_CAPACITY_SPECS,
         _V4E_SINGLE_UNIT_IDIOMS,
-        V4_REGIME_WEIGHTS,
-        _should_use_v4_idiom_train,
+        V4_ADDITIVE_IDIOM_FRACTION,
+        V4_ADDITIVE_IDIOM_REGIME,
         build_v4_regime,
     )
     from klab.probes.epistemic_assay import (
@@ -880,19 +919,23 @@ def test_rung13_v4e_idiom_unit_grounding_train_only_zero_leakage(
         if c.name != t.key_col
     }.issubset(eval_cols_lower)
 
-    # 0. Verify ALL hardcoded _V4E_* idiom column specs are disjoint from v4 validation/final/assay cols
+    # 0. Verify ALL hardcoded _V4E_* column specs are disjoint from v4 val/final/assay/packs/Gate0
     hardcoded_idiom_cols: set[str] = {"canister_k", "canister_c"}
     for entry in _V4E_SINGLE_UNIT_IDIOMS:
         hardcoded_idiom_cols.update(entry[2])
     for entry in _V4E_HEADROOM_SPECS:
-        hardcoded_idiom_cols.add(entry[1])
-        hardcoded_idiom_cols.add(entry[2])
+        hardcoded_idiom_cols.update((entry[1], entry[2], entry[3]))
+    for entry in _V4E_RATE_CAPACITY_SPECS:
+        hardcoded_idiom_cols.update((entry[2], entry[3], entry[4], entry[5]))
     for entry in _V4E_ONEHOP_MUL_SPECS:
         hardcoded_idiom_cols.update(entry[3])
         hardcoded_idiom_cols.update(entry[4])
     assert hardcoded_idiom_cols.isdisjoint(_V4_EVAL_COL_NAMES), (
         hardcoded_idiom_cols & _V4_EVAL_COL_NAMES
     )
+    for col in hardcoded_idiom_cols:
+        _assert_zero_pack_overlap(col, "v4f_hardcoded_col")
+
     forbidden_s5_phrases = (
         "electrical juice throughput",
         "binding potency for molecule",
@@ -903,30 +946,15 @@ def test_rung13_v4e_idiom_unit_grounding_train_only_zero_leakage(
         "acoustic resonance damping",
     )
 
-    # 1. Verify ~12-15% deterministic train share & 0% validation/final trigger
-    total_w = sum(V4_REGIME_WEIGHTS.values())
-    weighted_hits = 0.0
-    for reg, w in V4_REGIME_WEIGHTS.items():
-        hits = sum(1 for b in range(500) if _should_use_v4_idiom_train(reg, b, "train"))
-        weighted_hits += (hits / 500.0) * (w / total_w)
-        assert not any(
-            _should_use_v4_idiom_train(reg, b, "validation") for b in range(50)
-        )
-        assert not any(_should_use_v4_idiom_train(reg, b, "final") for b in range(50))
-    assert 0.11 <= weighted_hits <= 0.16, (
-        f"expected 12-15% idiom train share, got {weighted_hits:.4f}"
-    )
-
-    # 2. Sample 300 train idiom-grounding skeletons and verify 0% overlap with v4 val/final + S1..S5 + packs
-    rng = random.Random(202613)
+    # 1. Sample 350 additive train-only v4_idiom_unit_grounding skeletons: verify all subkinds,
+    #    crossed </==/> headroom + same-unit distractor, rate_with_col & rate_missing_halt, 0% overlap
+    rng = random.Random(202614)
     doms = default_domains()
     seen_subkinds: set[str] = set()
-    checked = 0
-    for b in range(1500):
-        if not _should_use_v4_idiom_train("v4_multitable_lookup", b, "train"):
-            continue
+    seen_rel: set[str] = set()
+    for b in range(350):
         prompt, _prog, bkey, schema, _reg, _wr = build_v4_regime(
-            regime="v4_multitable_lookup",
+            regime=V4_ADDITIVE_IDIOM_REGIME,  # type: ignore[arg-type]
             domain=doms[b % len(doms)],
             branch_idx=b,
             world_seed=1000 + b,
@@ -934,7 +962,21 @@ def test_rung13_v4e_idiom_unit_grounding_train_only_zero_leakage(
             split="train",
         )
         assert bkey.startswith("v4_idiom_unit_grounding:")
-        seen_subkinds.add(bkey.split(":", 1)[1].split("_")[0])
+        sub = bkey.split(":", 1)[1]
+        seen_subkinds.add(sub.split("_")[0])
+        if sub.startswith(("headroom_sub_", "overshoot_sub_")):
+            seen_rel.add(sub.rsplit("_", 1)[1])
+            # Verify same-unit distractor column is present (3 numeric columns with matching unit)
+            assert isinstance(_prog.ops[0], Lookup)
+            primary_t = schema.table_map()[_prog.ops[0].table]
+            num_units = [
+                c.unit for c in primary_t.columns if c.name != primary_t.key_col
+            ]
+            assert len(set(num_units)) == 1 and len(num_units) == 3, num_units
+        if sub == "rate_with_col":
+            seen_subkinds.add("rate_with_col")
+        if sub == "rate_missing_halt":
+            seen_subkinds.add("rate_missing_halt")
         _assert_zero_pack_overlap(prompt, bkey)
         assert prompt.lower() not in assay_prompts, prompt
         for phrase in forbidden_s5_phrases:
@@ -956,16 +998,23 @@ def test_rung13_v4e_idiom_unit_grounding_train_only_zero_leakage(
                 if col.unit == src_u
             ]
             assert len(matching_unit_cols) == 1, matching_unit_cols
-        checked += 1
-        if checked >= 300:
-            break
-    assert checked == 300
-    assert {"single", "headroom", "overshoot", "onehop", "temp"}.issubset(seen_subkinds)
+    assert {
+        "single",
+        "headroom",
+        "overshoot",
+        "rate_with_col",
+        "rate_missing_halt",
+        "onehop",
+        "temp",
+    }.issubset(seen_subkinds), seen_subkinds
+    assert seen_rel == {"below", "equal", "above"}, seen_rel
 
-    # 3. Full compile_logic_corpus smoke: 0 parse errors, 0 lexicon violations, 0 bytelevel warnings
+    # 2. Full compile_logic_corpus smoke: verify STRICTLY ADDITIVE (+15%) train skeletons
+    #    with zero carve-out from base REGIMES_V4, 0 parse/lex/bytelevel errors, and healthy Waymark controls
+    base_sk = len(REGIMES_V4) * 20
     manifest = compile_logic_corpus(
-        tmp_path / "v4e_smoke",
-        skeletons=len(REGIMES_V4) * 20,
+        tmp_path / "v4f_smoke",
+        skeletons=base_sk,
         seed=42,
         validation_fraction=0.10,
         waymark_gate_bits=4,
@@ -974,3 +1023,15 @@ def test_rung13_v4e_idiom_unit_grounding_train_only_zero_leakage(
     assert manifest["parse_errors"] == 0
     assert manifest["lexicon_violations"] == 0
     assert manifest["bytelevel_alignment_warnings"] == 0
+    expected_add = round(base_sk * V4_ADDITIVE_IDIOM_FRACTION)
+    assert manifest["regime_counts"][V4_ADDITIVE_IDIOM_REGIME] == expected_add
+    assert manifest["train_skeletons"] == (
+        base_sk - manifest["validation_skeletons"] + expected_add
+    )
+    # Verify explicit multi-table regimes were NOT carved out (each gets full weight share)
+    assert manifest["regime_counts"]["v4_multitable_lookup"] == base_sk // 10
+    assert manifest["regime_counts"]["v4_multitable_units_sci"] == base_sk // 10
+    # Verify shallow Waymark controls remain near chance (no shortcut leakage)
+    wm_ctrl = manifest["waymark_controls"]
+    assert wm_ctrl["prompt_blind_ir_only"]["joint_accuracy"] < 0.65, wm_ctrl
+    assert wm_ctrl["candidate_blind_prompt_only"]["joint_accuracy"] < 0.65, wm_ctrl

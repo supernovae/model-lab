@@ -150,12 +150,18 @@ _UNIT_DEFS: dict[str, tuple[str, float, float]] = {
     # Molecular mass (base: Da)
     "Da": ("molecular_mass", 1.0, 0.0),
     "kDa": ("molecular_mass", 1_000.0, 0.0),
+    # Data size (base: B, SI decimal powers matching kW/kPa/kDa)
+    "B": ("data_size", 1.0, 0.0),
+    "KB": ("data_size", 1_000.0, 0.0),
+    "MB": ("data_size", 1_000_000.0, 0.0),
+    "GB": ("data_size", 1_000_000_000.0, 0.0),
+    "TB": ("data_size", 1_000_000_000_000.0, 0.0),
 }
 
-# Dimensions whose scientific range routinely spans sub-1e-4 scales (e.g. 1e-7 M)
+# Dimensions whose scale spans many orders of magnitude (e.g. 1e-7 M or B->TB)
 # and must preserve exact IEEE-754 float64 precision without 4-decimal rounding.
 _EXACT_FLOAT64_DIMENSIONS: frozenset[str] = frozenset(
-    {"molarity", "mass_concentration", "mass_dose", "molecular_mass"}
+    {"molarity", "mass_concentration", "mass_dose", "molecular_mass", "data_size"}
 )
 
 
