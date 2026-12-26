@@ -59,6 +59,13 @@ def _no_constant(value: str) -> None:
     raise ValueError(f"non-finite JSON number: {value}")
 
 
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"non-finite JSON number: {value}")
+    return number
+
+
 def strict_json(path: Path) -> dict[str, Any]:
     """Read a JSON object while rejecting duplicate keys and non-finite values."""
 
@@ -66,6 +73,7 @@ def strict_json(path: Path) -> dict[str, Any]:
         path.read_text(encoding="utf-8"),
         object_pairs_hook=reject_duplicate_keys,
         parse_constant=_no_constant,
+        parse_float=_finite_float,
     )
     if not isinstance(value, dict):
         raise TypeError("JSON root must be an object")
