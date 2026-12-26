@@ -838,3 +838,99 @@ def test_rung11e_tag_bare_residual_and_followup_drop_controls(tmp_path: Path) ->
     for row in val_rows:
         ing = _ingress_text(row["prompt"])
         assert not _has_train_tag(ing), ing
+
+
+def test_rung13_v4e_idiom_unit_grounding_train_only_zero_leakage(
+    tmp_path: Path,
+) -> None:
+    """Rung 13 Gate 1: v4_idiom_unit_grounding is train-only (~12-15%) with 0% S1..S5 & pack overlap."""
+    from klab.corpus.logic_compiler import default_domains
+    from klab.corpus.logic_v4 import (
+        V4_REGIME_WEIGHTS,
+        _should_use_v4_idiom_train,
+        build_v4_regime,
+    )
+    from klab.probes.epistemic_assay import (
+        build_epistemic_assay_items,
+        build_s5_idiom_assay_items,
+    )
+
+    all_assay = (
+        *build_epistemic_assay_items(seed=10101),
+        *build_s5_idiom_assay_items(seed=10101),
+    )
+    assay_prompts = {it.prompt.lower() for it in all_assay}
+    assay_tables = {t.name.lower() for it in all_assay for t in it.target_tables}
+    assay_cols = {
+        c.name.lower() for it in all_assay for t in it.target_tables for c in t.columns
+    }
+    forbidden_s5_phrases = (
+        "electrical juice throughput",
+        "binding potency for molecule",
+        "cryogenic vessel",
+        "remaining electrical headroom before tripping",
+        "bloodstream richness",
+        "structural heft of antibody",
+        "acoustic resonance damping",
+    )
+
+    # 1. Verify ~12-15% deterministic train share & 0% validation/final trigger
+    total_w = sum(V4_REGIME_WEIGHTS.values())
+    weighted_hits = 0.0
+    for reg, w in V4_REGIME_WEIGHTS.items():
+        hits = sum(1 for b in range(500) if _should_use_v4_idiom_train(reg, b, "train"))
+        weighted_hits += (hits / 500.0) * (w / total_w)
+        assert not any(
+            _should_use_v4_idiom_train(reg, b, "validation") for b in range(50)
+        )
+        assert not any(_should_use_v4_idiom_train(reg, b, "final") for b in range(50))
+    assert 0.11 <= weighted_hits <= 0.16, (
+        f"expected 12-15% idiom train share, got {weighted_hits:.4f}"
+    )
+
+    # 2. Sample 300 train idiom-grounding skeletons and verify 0% overlap with S1..S5 + packs
+    rng = random.Random(202613)
+    doms = default_domains()
+    seen_subkinds: set[str] = set()
+    checked = 0
+    for b in range(1500):
+        if not _should_use_v4_idiom_train("v4_multitable_lookup", b, "train"):
+            continue
+        prompt, _prog, bkey, schema, _reg, _wr = build_v4_regime(
+            regime="v4_multitable_lookup",
+            domain=doms[b % len(doms)],
+            branch_idx=b,
+            world_seed=1000 + b,
+            rng=rng,
+            split="train",
+        )
+        assert bkey.startswith("v4_idiom_unit_grounding:")
+        seen_subkinds.add(bkey.split(":", 1)[1].split("_")[0])
+        _assert_zero_pack_overlap(prompt, bkey)
+        assert prompt.lower() not in assay_prompts, prompt
+        for phrase in forbidden_s5_phrases:
+            assert phrase not in prompt.lower(), (phrase, prompt)
+        for tbl in schema.tables:
+            assert tbl.name.lower() not in assay_tables, tbl.name
+            _assert_zero_pack_overlap(tbl.name, bkey)
+            for col in tbl.columns:
+                assert col.name.lower() not in assay_cols, (tbl.name, col.name)
+                _assert_zero_pack_overlap(col.name, bkey)
+        checked += 1
+        if checked >= 300:
+            break
+    assert checked == 300
+    assert {"single", "headroom", "overshoot", "onehop", "temp"}.issubset(seen_subkinds)
+
+    # 3. Full compile_logic_corpus smoke: 0 parse errors, 0 lexicon violations, 0 bytelevel warnings
+    manifest = compile_logic_corpus(
+        tmp_path / "v4e_smoke",
+        skeletons=len(REGIMES_V4) * 20,
+        seed=42,
+        validation_fraction=0.10,
+        waymark_gate_bits=4,
+        corpus_version="v4",
+    )
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    assert manifest["bytelevel_alignment_warnings"] == 0

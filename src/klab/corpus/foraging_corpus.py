@@ -149,7 +149,7 @@ _IDIOM_FAMILIES: tuple[_IdiomFamily, ...] = (
             "Report live thermal reading inside cooled tank {key}.",
         ),
     ),
-    # 5. Mass concentration / solution thickness / bloodstream richness (mg/mL, g/L)
+    # 5. Mass concentration / solution thickness / plasma richness (mg/mL, g/L)
     _IdiomFamily(
         family="mass_concentration_idiom",
         dims=("mg/mL", "g/L"),
@@ -165,10 +165,19 @@ _IDIOM_FAMILIES: tuple[_IdiomFamily, ...] = (
             "Evaluate plasma richness of draw {key}.",
             "Inspect liquid suspension concentration for lot {key}.",
             "How thick is the dissolved formulation in flask {key}?",
+            "Measure fluid richness inside specimen {key}.",
+            "Check circulatory plasma thickness for sample {key}.",
+            "Report dissolved solute richness in broth {key}.",
+            "How rich is the aqueous extract in tube {key}?",
+            "Inspect liquid payload thickness for draw {key}.",
+            "Determine suspension mass density inside vial {key}.",
+            "Evaluate biofluid richness for aliquot {key}.",
+            "Report gram-per-liter thickness of liquid batch {key}.",
         ),
         val_templates=(
             "Measure dissolved richness inside liquid aliquot {key}.",
             "Check suspension concentration for vial {key}.",
+            "Evaluate plasma thickness for liquid draw {key}.",
         ),
     ),
     # 6. Molecular mass / macromolecule heft / weight idioms (kDa, Da)
@@ -187,10 +196,19 @@ _IDIOM_FAMILIES: tuple[_IdiomFamily, ...] = (
             "Inspect macromolecular weight of complex {key}.",
             "How massive is the purified peptide {key}?",
             "Check molecular size weight of binder {key}.",
+            "Measure physical heft of engineered biologic {key}.",
+            "Evaluate kilodalton bulk of immunoglobulin {key}.",
+            "How hefty is the folded macromolecule {key}?",
+            "Report molecular heft of purified Fab fragment {key}.",
+            "Inspect dalton mass scale of therapeutic conjugate {key}.",
+            "Determine folded chain bulk for biologic {key}.",
+            "Check kilodalton weight scale of recombinant domain {key}.",
+            "Assess macromolecular bulk of purified fusion {key}.",
         ),
         val_templates=(
             "Report macromolecular heft for purified construct {key}.",
             "Measure structural weight scale of peptide {key}.",
+            "Check kilodalton bulk of engineered conjugate {key}.",
         ),
     ),
     # 7. Mass / payload / weight budget (kg, g)
@@ -357,13 +375,59 @@ def _rand_opaque_ident(rng: random.Random, prefix: str, *, split: str) -> str:
     return f"{prefix}_{c1}{d1}{c2}"
 
 
+# Synthetic deceptive-stem column identifiers for hostile-counterfactual neutrality
+# (strictly disjoint from S4's mass_tag, edit_log, read_cache). When a prompt names
+# an explicit table + column without requesting a unit conversion, PROBE MUST emit
+# dims=[] so live schema [unit] metadata overrides misleading identifier stems.
+_DECEPTIVE_NEUTRAL_COLS: tuple[str, ...] = (
+    "mass_code",
+    "temp_flag",
+    "vol_tag",
+    "volt_label",
+    "amp_marker",
+    "molar_slot",
+    "dose_label",
+    "flow_tag",
+    "press_code",
+    "weight_label",
+    "watt_flag",
+    "kelvin_slot",
+    "ligand_code",
+    "solute_flag",
+)
+_DECEPTIVE_NEUTRAL_TABLES: tuple[str, ...] = (
+    "audit_cache",
+    "write_buffer",
+    "read_journal",
+    "staging_view",
+    "archive_slot",
+    "scratch_log",
+    "mirror_table",
+    "ledger_cache",
+)
+
+
 def _sample_record(rng: random.Random, *, split: str) -> tuple[str, ProbeQuery, str]:
     """Sample one (user_prompt, gold_probe_query, category) training/validation item."""
     roll = rng.random()
 
-    # 1. Zero-overlap idiom queries (42% — primary Rung 12 generalization engine)
-    if roll < 0.42:
-        fam = rng.choice(_IDIOM_FAMILIES)
+    # 1. Zero-overlap idiom queries (44% — primary Rung 12/13 generalization engine)
+    # Give mass_concentration and molecular_mass slightly higher weight alongside
+    # molarity so bio-dimension boundaries are cleanly separated.
+    if roll < 0.44:
+        fam_weights = (
+            1.0,  # electrical_power_idiom
+            1.0,  # power_headroom_idiom
+            1.1,  # molarity_potency_idiom
+            1.0,  # temperature_thermal_idiom
+            1.5,  # mass_concentration_idiom
+            1.5,  # molecular_mass_idiom
+            0.8,  # macro_mass_idiom
+            0.7,  # pressure_idiom
+            0.7,  # flow_idiom
+            1.0,  # exotic_acoustic_idiom
+        )
+        fam = rng.choices(_IDIOM_FAMILIES, weights=fam_weights, k=1)[0]
         tpls = fam.train_templates if split == "train" else fam.val_templates
         tpl = rng.choice(tpls)
         k1 = _rand_key(rng, split=split)
@@ -377,13 +441,16 @@ def _sample_record(rng: random.Random, *, split: str) -> tuple[str, ProbeQuery, 
         )
         return prompt, q, f"idiom:{fam.family}"
 
-    # 2. Exact-identifier schema + unit conversion / lookup queries (24%)
+    # 2. Exact-identifier schema + unit conversion / lookup queries (22%)
+    # Only emit dims when the prompt explicitly requests a unit conversion or physical
+    # target unit; plain explicit table/column lookups emit dims=() so live schema
+    # metadata is never contradicted by inferred column-name dimensions.
     if roll < 0.66:
         tbl = f"{rng.choice(_SYNTH_TBL_A)}_{rng.choice(_SYNTH_TBL_B)}"
         col, u1, u2 = rng.choice(_SYNTH_UNIT_COLS)
         k1 = _rand_key(rng, split=split)
         sub = rng.random()
-        if sub < 0.45:
+        if sub < 0.42:
             prompt = f"Convert {tbl} {k1} {col} from {u1} to {u2}."
             q = ProbeQuery(
                 terms=(tbl, col),
@@ -394,15 +461,14 @@ def _sample_record(rng: random.Random, *, split: str) -> tuple[str, ProbeQuery, 
             return prompt, q, "exact_units_convert"
         if sub < 0.70:
             prompt = f"Report {tbl} {k1} {col}."
-            q = ProbeQuery(terms=(tbl, col), dims=(u1,), access="ro")
+            q = ProbeQuery(terms=(tbl, col), dims=(), access="ro")
             return prompt, q, "exact_lookup"
         if sub < 0.85:
             tbl2 = f"{rng.choice(_SYNTH_TBL_A)}_{rng.choice(_SYNTH_TBL_B)}"
-            col2, u_b, _ = rng.choice(_SYNTH_UNIT_COLS)
+            col2, _u_b, _ = rng.choice(_SYNTH_UNIT_COLS)
             k2 = _rand_key(rng, split=split)
             prompt = f"Compute the ratio of {tbl} {k1} {col} to {tbl2} {k2} {col2}."
-            dims = (u1,) if u1 == u_b else (u1, u_b)
-            q = ProbeQuery(terms=(tbl, col, tbl2, col2), dims=dims, access="ro")
+            q = ProbeQuery(terms=(tbl, col, tbl2, col2), dims=(), access="ro")
             return prompt, q, "exact_multitable_join"
         # 1-hop dimensional power join mentioning only first table + W
         tbl_a = f"{rng.choice(_SYNTH_TBL_A)}_currents"
@@ -418,10 +484,10 @@ def _sample_record(rng: random.Random, *, split: str) -> tuple[str, ProbeQuery, 
         )
         return prompt, q, "exact_onehop_dim_join"
 
-    # 3. Write / staging plan queries (12% -> access=rw)
-    if roll < 0.78:
+    # 3. Write / staging plan queries (10% -> access=rw, dims=() for identifier neutrality)
+    if roll < 0.76:
         tbl = f"{rng.choice(_SYNTH_TBL_A)}_{rng.choice(('overrides', 'setpoints', 'limits', 'cache', 'log'))}"
-        col, u1, _ = rng.choice(_SYNTH_UNIT_COLS)
+        col, _u1, _ = rng.choice(_SYNTH_UNIT_COLS)
         k1 = _rand_key(rng, split=split)
         val = rng.randint(25, 600)
         tpl = rng.choice(
@@ -432,11 +498,31 @@ def _sample_record(rng: random.Random, *, split: str) -> tuple[str, ProbeQuery, 
             )
         )
         prompt = tpl.format(tbl=tbl, k1=k1, col=col, val=val)
-        q = ProbeQuery(terms=(tbl, col), dims=(u1,), access="rw")
+        q = ProbeQuery(terms=(tbl, col), dims=(), access="rw")
         return prompt, q, "exact_propose_write"
 
-    # 4. Opaque counterfactual identifier passthrough (10% -> S4a/S4b transfer)
-    if roll < 0.88:
+    # 4. Hostile-neutral misleading-stem explicit identifiers (8% -> dims=()!)
+    if roll < 0.84:
+        tbl = rng.choice(_DECEPTIVE_NEUTRAL_TABLES)
+        col = rng.choice(_DECEPTIVE_NEUTRAL_COLS)
+        k1 = _rand_key(rng, split=split)
+        if rng.random() < 0.55:
+            val = rng.randint(15, 500)
+            tpl = rng.choice(
+                (
+                    "Stage a dry-run write setting {tbl} {k1} {col} to {val}.",
+                    "Propose setting {tbl} {k1} {col} to {val}.",
+                )
+            )
+            prompt = tpl.format(tbl=tbl, k1=k1, col=col, val=val)
+            q = ProbeQuery(terms=(tbl, col), dims=(), access="rw")
+            return prompt, q, "hostile_neutral_write"
+        prompt = f"Report {tbl} {k1} {col}."
+        q = ProbeQuery(terms=(tbl, col), dims=(), access="ro")
+        return prompt, q, "hostile_neutral_lookup"
+
+    # 5. Opaque counterfactual identifier passthrough (6% -> S4a/S4b transfer)
+    if roll < 0.90:
         tbl = _rand_opaque_ident(rng, "tbl", split=split)
         col = _rand_opaque_ident(rng, "col", split=split)
         num = rng.randint(10, 69) if split == "train" else rng.randint(70, 99)
@@ -455,7 +541,7 @@ def _sample_record(rng: random.Random, *, split: str) -> tuple[str, ProbeQuery, 
         q = ProbeQuery(terms=(tbl, col), dims=(), access="ro")
         return prompt, q, "opaque_lookup"
 
-    # 5. Capability-declaring requests (12% -> backends=[ fts | repo | sympy ])
+    # 6. Capability-declaring requests (10% -> backends=[ fts | repo | sympy ])
     sub = rng.random()
     if sub < 0.35:
         topics = (
@@ -522,14 +608,14 @@ def _sample_record(rng: random.Random, *, split: str) -> tuple[str, ProbeQuery, 
         return prompt, q, "capability_repo"
 
     tbl = f"{rng.choice(_SYNTH_TBL_A)}_{rng.choice(_SYNTH_TBL_B)}"
-    col, u1, _ = rng.choice(_SYNTH_UNIT_COLS)
+    col, _u1, _ = rng.choice(_SYNTH_UNIT_COLS)
     k1 = _rand_key(rng, split=split)
     a = rng.randint(2, 9)
     b = rng.randint(4, 24)
     prompt = f"Solve {a} * x + {b} = {col} for {tbl} {k1}."
     q = ProbeQuery(
         terms=(tbl, col),
-        dims=(u1,),
+        dims=(),
         access="ro",
         required_backends=("sympy",),
     )

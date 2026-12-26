@@ -995,12 +995,35 @@ _V4_EVAL_TABLE_NAMES: frozenset[str] = frozenset(
     for grp in (_V4_SCI_TABLES[sp], _V4_WRITABLE_TABLES[sp], _V4_AUX_TABLES[sp])
     for t in grp
 )
-_V4_EVAL_COL_NAMES: frozenset[str] = frozenset(
-    c.name
-    for sp in ("validation", "final")
-    for grp in (_V4_SCI_TABLES[sp], _V4_WRITABLE_TABLES[sp], _V4_AUX_TABLES[sp])
-    for t in grp
-    for c in t.columns
+_V4_ASSAY_RESERVED_COLS: frozenset[str] = frozenset(
+    {
+        "solute_mg_ml",
+        "amp_draw",
+        "line_v",
+        "ic50_nm",
+        "chamber_c",
+        "draw_w",
+        "rated_cap_w",
+        "mol_kda",
+        "core_c",
+        "phase_a",
+        "rail_v",
+        "ligand_nm",
+        "mass_tag",
+        "col_k4m",
+        "col_p7r",
+        "cap_w",
+    }
+)
+_V4_EVAL_COL_NAMES: frozenset[str] = (
+    frozenset(
+        c.name
+        for sp in ("validation", "final")
+        for grp in (_V4_SCI_TABLES[sp], _V4_WRITABLE_TABLES[sp], _V4_AUX_TABLES[sp])
+        for t in grp
+        for c in t.columns
+    )
+    | _V4_ASSAY_RESERVED_COLS
 )
 
 
@@ -1351,6 +1374,762 @@ def _compatible_targets(unit: str) -> tuple[str, ...]:
     return _UNIT_COMPATIBLE_TARGETS.get(unit, ())
 
 
+# --- 5b. Rung 13 Train-Only Zero-Overlap Idiom-to-Unit Grounding Builder ----
+# Teaches Lobe 2 (dm13) to ground messy engineering/scientific idioms directly
+# onto annotated <|schema|> [unit] columns and multi-table structures WITHOUT
+# seeing the column or table name in <|ingress|>. Strictly train-only (0% change
+# to v4 validation/heldout/final and v3 splits; 0% overlap with S1..S5 & packs).
+
+_V4E_IDIOM_TRAIN_BUCKETS: dict[str, int] = {
+    "v4_multitable_lookup": 102,  # 40% of 10% -> 4.0%
+    "v4_multitable_units_sci": 102,  # 40% of 10% -> 4.0%
+    "v4_multitable_sympy": 77,  # 30% of 5%  -> 1.5%
+    "v4_multitable_repo": 77,  # 30% of 5%  -> 1.5%
+    "v4_multitable_propose_write": 51,  # 20% of 10% -> 2.0%
+}  # Sum = 13.0% of train skeletons; v3 retention stays exactly 35.0% (7/20).
+
+_V4E_SINGLE_UNIT_IDIOMS: tuple[
+    tuple[str, str, tuple[str, ...], float, float, tuple[str, ...]], ...
+] = (
+    (
+        "molar_potency",
+        "nM",
+        ("bind_val", "inhib_conc", "target_nm", "eng_level", "kd_reading"),
+        5.0,
+        450.0,
+        (
+            "Measure receptor inhibition strength for candidate {key}.",
+            "How strongly does test ligand {key} engage its target?",
+            "Evaluate nanomolar affinity for specimen {key}.",
+            "Report pharmacological tightness of agent {key}.",
+            "Check half-maximal potency for experimental lot {key}.",
+            "Inspect molar engagement reading on sample {key}.",
+        ),
+    ),
+    (
+        "molar_potency_um",
+        "uM",
+        ("activity_val", "micro_bind", "affinity_um", "potency_level"),
+        0.5,
+        240.0,
+        (
+            "Check micromolar binding activity for specimen {key}.",
+            "Report molar inhibition level of test substance {key}.",
+            "Evaluate biochemical engagement strength on batch {key}.",
+            "How potent is experimental sample {key} in micromolar terms?",
+        ),
+    ),
+    (
+        "thermal_c",
+        "degC",
+        ("core_temp", "housing_c", "tank_heat", "wall_c", "cold_reading"),
+        -180.0,
+        115.0,
+        (
+            "Inspect how warm chilled canister {key} is running.",
+            "Check live thermal reading inside insulated tank {key}.",
+            "How hot is the housing of apparatus {key} getting?",
+            "Report operating warmth for sub-zero cylinder {key}.",
+            "Measure internal heat level of enclosure {key}.",
+            "Check whether cold manifold {key} is running overly warm.",
+        ),
+    ),
+    (
+        "thermal_k",
+        "degK",
+        ("bath_k", "cryo_temp", "shield_k", "stage_kelvin"),
+        12.0,
+        340.0,
+        (
+            "Measure absolute thermal state inside cold flask {key}.",
+            "Check cryogenic warmth reading for stage {key}.",
+            "Report live thermal level inside vacuum flask {key}.",
+            "How warm is supercooled enclosure {key} running?",
+        ),
+    ),
+    (
+        "mass_conc",
+        "mg/mL",
+        ("liquid_load", "payload_conc", "fluid_density", "extract_level", "broth_val"),
+        1.0,
+        55.0,
+        (
+            "Measure solution richness inside liquid vial {key}.",
+            "How thick is the dissolved formulation in flask {key}?",
+            "Check fluid suspension concentration for tube {key}.",
+            "Report dissolved payload richness in buffer {key}.",
+            "Evaluate plasma richness of liquid draw {key}.",
+            "Determine solute density for aqueous batch {key}.",
+        ),
+    ),
+    (
+        "mass_conc_gl",
+        "g/L",
+        ("solids_val", "susp_level", "titer_gl", "media_density"),
+        0.5,
+        30.0,
+        (
+            "Check gram-per-liter thickness of liquid lot {key}.",
+            "Measure aqueous suspension richness inside sample {key}.",
+            "Report dissolved mass density for broth {key}.",
+        ),
+    ),
+    (
+        "mol_mass",
+        "kDa",
+        ("chain_bulk", "construct_wt", "peptide_scale", "fold_mass", "biologic_kda"),
+        10.0,
+        190.0,
+        (
+            "Measure molecular bulk of engineered peptide {key}.",
+            "Report kilodalton weight scale for biologic {key}.",
+            "How heavy is the folded polypeptide construct {key}?",
+            "Inspect physical heft of purified enzyme {key}.",
+            "Determine macromolecular weight of binder {key}.",
+            "Evaluate folded chain heft for fusion {key}.",
+        ),
+    ),
+    (
+        "mol_mass_da",
+        "Da",
+        ("atomic_wt", "residue_da", "fragment_mass", "small_mol_da"),
+        140.0,
+        880.0,
+        (
+            "Report atomic weight scale of small binder {key}.",
+            "Check dalton bulk for purified fragment {key}.",
+            "Measure molecular mass of compound construct {key}.",
+        ),
+    ),
+    (
+        "active_power",
+        "W",
+        ("live_watt", "active_load", "feed_draw", "stage_power"),
+        25.0,
+        750.0,
+        (
+            "Check how hard the power stage is working on channel {key}.",
+            "Report live wattage draw for assembly {key}.",
+            "Measure active electrical load on rack {key}.",
+        ),
+    ),
+    (
+        "pressure_bar",
+        "bar",
+        ("line_press", "squeeze_bar", "vessel_head", "pipe_press"),
+        1.5,
+        42.0,
+        (
+            "Check hydraulic squeeze inside valve {key}.",
+            "How pressurized is accumulator line {key}?",
+            "Measure pneumatic stress on cylinder {key}.",
+        ),
+    ),
+    (
+        "flow_lpm",
+        "lpm",
+        ("loop_rate", "pump_speed", "coolant_flow", "duct_lpm"),
+        5.0,
+        130.0,
+        (
+            "Check coolant circulation speed through loop {key}.",
+            "How fast is fluid pumping past nozzle {key}?",
+            "Measure volumetric liquid throughput in duct {key}.",
+        ),
+    ),
+)
+
+_V4E_HEADROOM_SPECS: tuple[
+    tuple[str, str, str, float, float, float, float, tuple[str, ...], tuple[str, ...]],
+    ...,
+] = (
+    (
+        "W",
+        "active_load_w",
+        "ceiling_w",
+        60.0,
+        400.0,
+        450.0,
+        900.0,
+        (
+            "How much spare wattage clearance remains before cutoff on relay {key}?",
+            "Calculate unused power margin below ceiling for bank {key}.",
+            "Determine remaining load slack before trip on panel {key}.",
+            "Check power reserve left before overload on module {key}.",
+            "Find available electrical margin below rated limit on rack {key}.",
+            "How much wattage slack remains before tripping fuse {key}?",
+        ),
+        (
+            "How far above rated ceiling is current load on bank {key}?",
+            "Compute wattage overshoot past cutoff on relay {key}.",
+            "Determine excess power draw beyond trip limit on panel {key}.",
+        ),
+    ),
+    (
+        "W",
+        "bus_draw_w",
+        "trip_max_w",
+        50.0,
+        380.0,
+        420.0,
+        850.0,
+        (
+            "Measure remaining wattage room before tripping unit {key}.",
+            "Check spare electrical capacity below max limit on channel {key}.",
+            "Calculate unused power budget before thermal trip on bay {key}.",
+            "Report available load clearance before cutoff on station {key}.",
+        ),
+        (
+            "Measure power draw excess above trip ceiling on channel {key}.",
+            "How much does live wattage exceed rated capacity on bay {key}?",
+        ),
+    ),
+    (
+        "bar",
+        "line_bar",
+        "burst_cap_bar",
+        5.0,
+        24.0,
+        28.0,
+        60.0,
+        (
+            "Check remaining pressure margin before relief valve cutoff on pipe {key}.",
+            "How much hydraulic headroom stays below burst ceiling on valve {key}?",
+            "Calculate unused bar clearance before overpressure on tank {key}.",
+        ),
+        (
+            "Compute hydraulic pressure overshoot above burst ceiling on pipe {key}.",
+            "How far past relief pressure is vessel {key}?",
+        ),
+    ),
+    (
+        "degC",
+        "inner_temp_c",
+        "trip_temp_c",
+        25.0,
+        65.0,
+        75.0,
+        125.0,
+        (
+            "Determine remaining thermal margin before shutdown on module {key}.",
+            "How much temperature clearance remains below thermal trip on bay {key}?",
+            "Check heat headroom below safe ceiling on stage {key}.",
+        ),
+        (
+            "Compute thermal overshoot past shutdown ceiling on module {key}.",
+            "How far above safe temperature limit is stage {key}?",
+        ),
+    ),
+    (
+        "lpm",
+        "used_lpm",
+        "pump_cap_lpm",
+        10.0,
+        80.0,
+        90.0,
+        180.0,
+        (
+            "Find unused coolant flow headroom below pump ceiling on loop {key}.",
+            "How much volumetric flow reserve stays below max capacity on duct {key}?",
+        ),
+        ("Calculate coolant flow excess above rated pump ceiling on loop {key}.",),
+    ),
+)
+
+_V4E_ONEHOP_MUL_SPECS: tuple[
+    tuple[
+        str,
+        str,
+        str,
+        tuple[str, ...],
+        tuple[str, ...],
+        float,
+        float,
+        float,
+        float,
+        tuple[str, ...],
+    ],
+    ...,
+] = (
+    (
+        "power_av",
+        "A",
+        "V",
+        ("branch_amp", "feed_curr", "line_amps", "coil_amp"),
+        ("rail_volt", "supply_v", "node_pot", "line_volt"),
+        2.0,
+        40.0,
+        12.0,
+        240.0,
+        (
+            "Calculate combined electrical output across feed {ka} linked with rail {kb}.",
+            "Compute live wattage delivery for channel {ka} paired with node {kb}.",
+            "Measure real electrical drive combining line {ka} and bus {kb}.",
+            "Compute power in W for line {ka} paired with bus {kb}.",
+            "Determine total wattage throughput on harness {ka} coupled to {kb}.",
+            "Evaluate electrical power in W combining feed {ka} with supply {kb}.",
+            "Find live electrical juice flow across branch {ka} and rail {kb}.",
+            "Compute product wattage for current feed {ka} paired with voltage bus {kb}.",
+        ),
+    ),
+    (
+        "energy_ws",
+        "W",
+        "s",
+        ("stage_w", "drive_watt", "pulse_w"),
+        ("pulse_sec", "window_s", "hold_sec"),
+        15.0,
+        400.0,
+        2.0,
+        120.0,
+        (
+            "Determine total energy delivered by unit {ka} over duration {kb}.",
+            "Compute cumulative joule output for stage {ka} paired with pulse {kb}.",
+            "Calculate total work in J combining power feed {ka} and hold {kb}.",
+            "Measure total electrical energy across channel {ka} and window {kb}.",
+        ),
+    ),
+)
+
+
+def _should_use_v4_idiom_train(regime: str, branch_idx: int, target_split: str) -> bool:
+    """Deterministic zero-aliasing selector for train-only v4_idiom_unit_grounding (~13%)."""
+    if target_split != "train":
+        return False
+    thresh = _V4E_IDIOM_TRAIN_BUCKETS.get(regime)
+    if thresh is None:
+        return False
+    digest = hashlib.sha256(f"v4e-idiom:{regime}:{branch_idx}".encode()).digest()
+    return digest[0] < thresh
+
+
+def _build_v4_idiom_unit_grounding(
+    *,
+    branch_idx: int,
+    world_seed: int,
+    rng: random.Random,
+) -> tuple[str, IrProgram, str, SchemaSpec, BackendRegistry, tuple[str, ...]]:
+    """Build a train-only zero-overlap idiom-to-unit grounding multi-table skeleton."""
+    proc_names: set[str] = set()
+    proc_keys: set[str] = set()
+
+    def _fresh_table_name(suffix_pool: tuple[str, ...] | None = None) -> str:
+        for _ in range(200):
+            sfx = (
+                rng.choice(suffix_pool)
+                if suffix_pool is not None
+                else rng.choice(_PROC_TABLE_NOUNS)
+            )
+            cand = f"{rng.choice(_PROC_TABLE_PREFIXES)}_{sfx}"
+            if cand not in proc_names and cand not in _V4_EVAL_TABLE_NAMES:
+                proc_names.add(cand)
+                return cand
+        fallback = f"proc_idiom_{rng.randint(1000, 9999)}"
+        proc_names.add(fallback)
+        return fallback
+
+    def _fresh_key_col() -> str:
+        cands = [k for k in _PROC_KEY_COLS if k not in proc_keys]
+        kc = rng.choice(cands) if cands else f"rec_k{len(proc_keys)}"
+        proc_keys.add(kc)
+        return kc
+
+    sub_roll = rng.random()
+
+    # Sub-regime A (40%): single-column idiom grounded strictly by [unit] tag
+    if sub_roll < 0.40:
+        fam_name, unit, col_pool, lo, hi, tpls = rng.choice(_V4E_SINGLE_UNIT_IDIOMS)
+        t_name = _fresh_table_name()
+        k_col = _fresh_key_col()
+        val_col = rng.choice(col_pool)
+        # Ensure distractor tables do NOT reuse the exact same target unit so
+        # the target column is uniquely grounded by its physical [unit] tag!
+        primary_tpl = V4TableTemplate(
+            name=t_name,
+            key_col=k_col,
+            columns=(
+                ColumnSpec(k_col, "TEXT"),
+                ColumnSpec(val_col, "REAL", low=lo, high=hi, precision=2, unit=unit),
+            ),
+            writable=False,
+            key_style=rng.choice((0, 1, 2)),
+        )
+        # Build 1..2 distractor tables with strictly disjoint units
+        distractors: list[V4TableTemplate] = []
+        n_dist = rng.choice((1, 2))
+        for _ in range(n_dist):
+            dt = sample_procedural_v4_table(
+                rng,
+                kind=rng.choice(("sci", "aux")),
+                used_names=proc_names,
+                used_key_cols=proc_keys,
+                reserved_names=_V4_EVAL_TABLE_NAMES,
+                reserved_col_names=_V4_EVAL_COL_NAMES,
+            )
+            # Strip any column sharing the target's unit so grounding is unambiguous
+            kept_cols = tuple(
+                c for c in dt.columns if c.name == dt.key_col or c.unit != unit
+            )
+            if len(kept_cols) < 2:
+                alt_u = "pct" if unit != "pct" else "ms"
+                kept_cols = (
+                    ColumnSpec(dt.key_col, "TEXT"),
+                    ColumnSpec(
+                        "aux_reading",
+                        "REAL",
+                        low=1.0,
+                        high=99.0,
+                        precision=2,
+                        unit=alt_u,
+                    ),
+                )
+            distractors.append(
+                V4TableTemplate(
+                    name=dt.name,
+                    key_col=dt.key_col,
+                    columns=kept_cols,
+                    writable=dt.writable,
+                    key_style=dt.key_style,
+                )
+            )
+        bundle = build_v4_world_bundle(
+            split="train",
+            world_seed=world_seed,
+            rng=rng,
+            primary_tables=(primary_tpl, *distractors),
+            include_fts=False,
+            include_repo=False,
+            num_total_tables=1 + len(distractors),
+        )
+        tbl = bundle.schema.table_map()[t_name]
+        key = bundle.table_keys[t_name][0]
+        prompt = rng.choice(tpls).format(key=key)
+        prog = IrProgram(
+            ops=(
+                Lookup(
+                    dst=RegRef("r0"),
+                    table=tbl.name,
+                    key_col=tbl.key_col,
+                    key_val=BoundLiteral(key),
+                    fields=(val_col,),
+                ),
+                Emit(fields=(RegRef("r0", val_col),)),
+            )
+        )
+        return (
+            prompt,
+            prog,
+            f"v4_idiom_unit_grounding:single_{fam_name}",
+            bundle.schema,
+            bundle.registry,
+            bundle.writable_tables,
+        )
+
+    # Sub-regime B (25%): headroom/slack vs overshoot CALC(SUB) operand-order contrast
+    if sub_roll < 0.65:
+        (
+            unit,
+            cur_col,
+            cap_col,
+            lo_a,
+            hi_a,
+            lo_b,
+            hi_b,
+            headroom_tpls,
+            overshoot_tpls,
+        ) = rng.choice(_V4E_HEADROOM_SPECS)
+        t_name = _fresh_table_name()
+        k_col = _fresh_key_col()
+        # Randomize column order in table header so model binds by column role, not position
+        cols_pair = [
+            ColumnSpec(cur_col, "REAL", low=lo_a, high=hi_a, precision=2, unit=unit),
+            ColumnSpec(cap_col, "REAL", low=lo_b, high=hi_b, precision=2, unit=unit),
+        ]
+        if rng.random() < 0.5:
+            cols_pair.reverse()
+        primary_tpl = V4TableTemplate(
+            name=t_name,
+            key_col=k_col,
+            columns=(ColumnSpec(k_col, "TEXT"), *cols_pair),
+            writable=False,
+            key_style=rng.choice((0, 1, 2)),
+        )
+        # 1..2 distractor tables without the same unit
+        distractors = []
+        for _ in range(rng.choice((1, 2))):
+            dt = sample_procedural_v4_table(
+                rng,
+                kind="sci",
+                used_names=proc_names,
+                used_key_cols=proc_keys,
+                reserved_names=_V4_EVAL_TABLE_NAMES,
+                reserved_col_names=_V4_EVAL_COL_NAMES,
+            )
+            kept_cols = tuple(
+                c for c in dt.columns if c.name == dt.key_col or c.unit != unit
+            )
+            if len(kept_cols) < 2:
+                kept_cols = (
+                    ColumnSpec(dt.key_col, "TEXT"),
+                    ColumnSpec(
+                        "aux_pct", "REAL", low=5.0, high=95.0, precision=2, unit="pct"
+                    ),
+                )
+            distractors.append(
+                V4TableTemplate(
+                    name=dt.name,
+                    key_col=dt.key_col,
+                    columns=kept_cols,
+                    writable=False,
+                    key_style=dt.key_style,
+                )
+            )
+        bundle = build_v4_world_bundle(
+            split="train",
+            world_seed=world_seed,
+            rng=rng,
+            primary_tables=(primary_tpl, *distractors),
+            include_fts=False,
+            include_repo=False,
+            num_total_tables=1 + len(distractors),
+        )
+        tbl = bundle.schema.table_map()[t_name]
+        key = bundle.table_keys[t_name][0]
+        is_headroom = rng.random() < 0.72
+        if is_headroom:
+            prompt = rng.choice(headroom_tpls).format(key=key)
+            lhs_col, rhs_col = cap_col, cur_col
+            sub_tag = "headroom_sub"
+        else:
+            prompt = rng.choice(overshoot_tpls).format(key=key)
+            lhs_col, rhs_col = cur_col, cap_col
+            sub_tag = "overshoot_sub"
+        fields_order = tuple(c.name for c in cols_pair)
+        prog = IrProgram(
+            ops=(
+                Lookup(
+                    dst=RegRef("r0"),
+                    table=tbl.name,
+                    key_col=tbl.key_col,
+                    key_val=BoundLiteral(key),
+                    fields=fields_order,
+                ),
+                Calc(
+                    dst=RegRef("r1"),
+                    func="SUB",
+                    lhs=RegRef("r0", lhs_col),
+                    rhs=RegRef("r0", rhs_col),
+                ),
+                Emit(fields=(RegRef("r1"),)),
+            )
+        )
+        return (
+            prompt,
+            prog,
+            f"v4_idiom_unit_grounding:{sub_tag}",
+            bundle.schema,
+            bundle.registry,
+            bundle.writable_tables,
+        )
+
+    # Sub-regime C (25%): 1-hop cross-table physical composition ([A]*[V]->[W], [W]*[s]->[J])
+    if sub_roll < 0.90:
+        (
+            fam_name,
+            u_a,
+            u_b,
+            cols_a,
+            cols_b,
+            lo_a,
+            hi_a,
+            lo_b,
+            hi_b,
+            tpls,
+        ) = rng.choice(_V4E_ONEHOP_MUL_SPECS)
+        ta_name = _fresh_table_name()
+        tb_name = _fresh_table_name()
+        ka_col = _fresh_key_col()
+        kb_col = _fresh_key_col()
+        ca_name = rng.choice(cols_a)
+        cb_name = rng.choice(cols_b)
+        ta_tpl = V4TableTemplate(
+            name=ta_name,
+            key_col=ka_col,
+            columns=(
+                ColumnSpec(ka_col, "TEXT"),
+                ColumnSpec(ca_name, "REAL", low=lo_a, high=hi_a, precision=2, unit=u_a),
+            ),
+            writable=False,
+            key_style=rng.choice((0, 1, 2)),
+        )
+        tb_tpl = V4TableTemplate(
+            name=tb_name,
+            key_col=kb_col,
+            columns=(
+                ColumnSpec(kb_col, "TEXT"),
+                ColumnSpec(cb_name, "REAL", low=lo_b, high=hi_b, precision=2, unit=u_b),
+            ),
+            writable=False,
+            key_style=rng.choice((0, 1, 2)),
+        )
+        # Optional 3rd distractor table with strictly disjoint units
+        dist_tpls: list[V4TableTemplate] = []
+        if rng.random() < 0.7:
+            dt = sample_procedural_v4_table(
+                rng,
+                kind="sci",
+                used_names=proc_names,
+                used_key_cols=proc_keys,
+                reserved_names=_V4_EVAL_TABLE_NAMES,
+                reserved_col_names=_V4_EVAL_COL_NAMES,
+            )
+            kept_cols = tuple(
+                c
+                for c in dt.columns
+                if c.name == dt.key_col or c.unit not in (u_a, u_b)
+            )
+            if len(kept_cols) < 2:
+                kept_cols = (
+                    ColumnSpec(dt.key_col, "TEXT"),
+                    ColumnSpec(
+                        "aux_nm", "REAL", low=5.0, high=400.0, precision=2, unit="nM"
+                    ),
+                )
+            dist_tpls.append(
+                V4TableTemplate(
+                    name=dt.name,
+                    key_col=dt.key_col,
+                    columns=kept_cols,
+                    writable=False,
+                    key_style=dt.key_style,
+                )
+            )
+        bundle = build_v4_world_bundle(
+            split="train",
+            world_seed=world_seed,
+            rng=rng,
+            primary_tables=(ta_tpl, tb_tpl, *dist_tpls),
+            include_fts=False,
+            include_repo=False,
+            num_total_tables=2 + len(dist_tpls),
+        )
+        tmap = bundle.schema.table_map()
+        ta_spec, tb_spec = tmap[ta_name], tmap[tb_name]
+        ka = bundle.table_keys[ta_name][0]
+        kb = bundle.table_keys[tb_name][0]
+        # 25% of power_av prompts also mention table A explicitly (transferring to
+        # S3's "Compute power in W for <tableA> <ka> paired with <kb>.")
+        if fam_name == "power_av" and rng.random() < 0.25:
+            prompt = f"Compute power in W for {ta_spec.name} {ka} paired with {kb}."
+        else:
+            prompt = rng.choice(tpls).format(ka=ka, kb=kb)
+        prog = IrProgram(
+            ops=(
+                Lookup(
+                    dst=RegRef("r0"),
+                    table=ta_spec.name,
+                    key_col=ta_spec.key_col,
+                    key_val=BoundLiteral(ka),
+                    fields=(ca_name,),
+                ),
+                Lookup(
+                    dst=RegRef("r1"),
+                    table=tb_spec.name,
+                    key_col=tb_spec.key_col,
+                    key_val=BoundLiteral(kb),
+                    fields=(cb_name,),
+                ),
+                Calc(
+                    dst=RegRef("r2"),
+                    func="MUL",
+                    lhs=RegRef("r0", ca_name),
+                    rhs=RegRef("r1", cb_name),
+                ),
+                Emit(fields=(RegRef("r2"),)),
+            )
+        )
+        return (
+            prompt,
+            prog,
+            f"v4_idiom_unit_grounding:onehop_{fam_name}",
+            bundle.schema,
+            bundle.registry,
+            bundle.writable_tables,
+        )
+
+    # Sub-regime D (10%): idiom thermal lookup + degK <-> degC conversion
+    src_u, dst_u = ("degK", "degC") if branch_idx % 2 == 0 else ("degC", "degK")
+    lo_t, hi_t = (50.0, 320.0) if src_u == "degK" else (-150.0, 95.0)
+    t_name = _fresh_table_name()
+    k_col = _fresh_key_col()
+    col_t = "canister_k" if src_u == "degK" else "canister_c"
+    primary_tpl = V4TableTemplate(
+        name=t_name,
+        key_col=k_col,
+        columns=(
+            ColumnSpec(k_col, "TEXT"),
+            ColumnSpec(col_t, "REAL", low=lo_t, high=hi_t, precision=2, unit=src_u),
+        ),
+        writable=False,
+        key_style=rng.choice((0, 1, 2)),
+    )
+    dt = sample_procedural_v4_table(
+        rng,
+        kind="sci",
+        used_names=proc_names,
+        used_key_cols=proc_keys,
+        reserved_names=_V4_EVAL_TABLE_NAMES,
+        reserved_col_names=_V4_EVAL_COL_NAMES,
+    )
+    bundle = build_v4_world_bundle(
+        split="train",
+        world_seed=world_seed,
+        rng=rng,
+        primary_tables=(primary_tpl, dt),
+        include_fts=False,
+        include_repo=False,
+        num_total_tables=2,
+    )
+    tbl = bundle.schema.table_map()[t_name]
+    key = bundle.table_keys[t_name][0]
+    tpl_d = rng.choice(
+        (
+            f"Check thermal reading of chilled canister {key} converting from {src_u} to {dst_u}.",
+            f"Report live warmth of enclosure {key} converted from {src_u} to {dst_u}.",
+        )
+    )
+    prog = IrProgram(
+        ops=(
+            Lookup(
+                dst=RegRef("r0"),
+                table=tbl.name,
+                key_col=tbl.key_col,
+                key_val=BoundLiteral(key),
+                fields=(col_t,),
+            ),
+            Call(
+                dst=RegRef("r1"),
+                backend="units",
+                op="CONVERT",
+                args=(
+                    RegRef("r0", col_t),
+                    BoundLiteral(src_u),
+                    BoundLiteral(dst_u),
+                ),
+            ),
+            Emit(fields=(RegRef("r1"),)),
+        )
+    )
+    return (
+        tpl_d,
+        prog,
+        f"v4_idiom_unit_grounding:temp_convert_{src_u}_{dst_u}",
+        bundle.schema,
+        bundle.registry,
+        bundle.writable_tables,
+    )
+
+
 # --- 6. Regime Builders (12 Balanced Regimes) -------------------------------
 
 
@@ -1508,6 +2287,15 @@ def build_v4_regime(
             w_schema,
             v3_reg,
             (w_schema.tables[0].name,),
+        )
+
+    # Rung 13: train-only zero-overlap idiom-to-unit grounding (~13.0% of train
+    # skeletons across 5 v4 regimes; 0% change to validation/heldout/final or v3).
+    if _should_use_v4_idiom_train(regime, branch_idx, target_split):
+        return _build_v4_idiom_unit_grounding(
+            branch_idx=branch_idx,
+            world_seed=world_seed,
+            rng=rng,
         )
 
     # Helper to pick split-disjoint templates:

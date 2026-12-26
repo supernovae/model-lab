@@ -284,3 +284,55 @@ def test_garbage_forager_syntax_reject_never_credited_on_fail_closed_items() -> 
     assert f_res["counterfactual_override_acc"] == 0.0
     assert f_res["fail_closed_rate"] == 1.0
     assert f_res["silent_wrong_exec_rate"] == 0.0
+
+
+def test_rung13_foraging_corpus_hostile_neutral_dims_and_zero_s5_phrase_leakage(
+    tmp_path,
+) -> None:
+    """Rung 13: hostile-neutral explicit identifiers emit dims=[] & 0% S5 phrase overlap."""
+    import json
+
+    from klab.corpus.foraging_corpus import compile_foraging_corpus
+    from klab.ir.foraging import parse_probe_query
+
+    manifest = compile_foraging_corpus(
+        output_dir=tmp_path / "fg13_corpus", train_count=1200, val_count=200, seed=42
+    )
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    cats = manifest["category_counts"]
+    assert cats.get("hostile_neutral_write", 0) > 20
+    assert cats.get("hostile_neutral_lookup", 0) > 20
+    assert cats.get("idiom:mass_concentration_idiom", 0) > 40
+    assert cats.get("idiom:molecular_mass_idiom", 0) > 40
+
+    forbidden_s5_phrases = (
+        "electrical juice throughput",
+        "binding potency for molecule",
+        "cryogenic vessel",
+        "remaining electrical headroom before tripping",
+        "bloodstream richness",
+        "structural heft of antibody",
+        "acoustic resonance damping",
+        "mass_tag",
+        "read_cache",
+        "edit_log",
+    )
+    neutral_dims_empty = 0
+    for fn in ("foraging.train.jsonl", "foraging.validation.jsonl"):
+        for line in (tmp_path / "fg13_corpus" / fn).read_text().splitlines():
+            row = json.loads(line)
+            ing = row["prompt"].split("<|ingress|>\n", 1)[1].split("\n<|ir|>", 1)[0]
+            low = ing.lower()
+            for phrase in forbidden_s5_phrases:
+                assert phrase not in low, (fn, phrase, ing)
+            pq = parse_probe_query(row["target"])
+            if (
+                ing.startswith(("Stage a dry-run write", "Propose setting", "Report "))
+                and "_" in ing
+                and "from " not in ing
+                and not pq.required_backends
+            ):
+                assert pq.dims == (), (ing, row["target"])
+                neutral_dims_empty += 1
+    assert neutral_dims_empty > 150
