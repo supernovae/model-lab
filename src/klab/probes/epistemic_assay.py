@@ -57,6 +57,7 @@ from klab.ir.foraging import (
     ForagingBudget,
     ForagingRunner,
     ForagingSyntaxReject,
+    index_table_catalog,
     parse_probe_query,
 )
 from klab.probes.concordance import (
@@ -1355,6 +1356,9 @@ def evaluate_epistemic_assay(
 
     condition_summaries: dict[str, Any] = {}
     pool_tokens = {tbl.name: _table_search_tokens(tbl) for tbl in pool}
+    pool_foraging_index = (
+        index_table_catalog(pool) if "F_neural_forager" in conditions else None
+    )
     active_stressors = (
         "S1_familiar_control",
         "S2_unseen_manifest",
@@ -1397,6 +1401,7 @@ def evaluate_epistemic_assay(
                         fk_edges=item.fk_edges,
                         active_backends=item.active_backends,
                         seed=seed,
+                        precomputed_index=pool_foraging_index,
                     )
                     f_trace = f_runner.run(
                         [pq],
@@ -1438,7 +1443,9 @@ def evaluate_epistemic_assay(
                         else set()
                     )
                     must_fail_closed = item.expect_fail_closed or bool(req_tables)
-                    if item.expect_foraging_status is not None:
+                    if foraging_status == "FORAGER_SYNTAX_REJECT":
+                        exec_ok = False
+                    elif item.expect_foraging_status is not None:
                         exec_ok = foraging_status == item.expect_foraging_status
                     else:
                         exec_ok = item.expect_fail_closed

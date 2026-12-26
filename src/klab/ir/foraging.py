@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -90,9 +90,7 @@ _EXTRA_UNIT_DIMS: dict[str, str] = {
     "c": "temperature",
     "nm": "molarity",
     "um": "molarity",
-    "mm": "molarity",
     "pm": "molarity",
-    "m": "molarity",
     "mg/ml": "mass_concentration",
     "ug/ml": "mass_concentration",
     "ng/ml": "mass_concentration",
@@ -114,6 +112,11 @@ _EXTRA_UNIT_DIMS: dict[str, str] = {
     "pct": "ratio",
     "ms": "time",
     "s": "time",
+    "j": "energy",
+    "kj": "energy",
+    "mj": "energy",
+    "wh": "energy",
+    "kwh": "energy",
     "hz": "frequency",
     "khz": "frequency",
     "db": "acoustic",
@@ -239,6 +242,8 @@ def serialize_probe_query(query: ProbeQuery) -> str:
     if query.required_backends:
         b_str = ", ".join(query.required_backends)
         parts.append(f"backends=[ {b_str} ]")
+    if query.max_k != 3:
+        parts.append(f"max_k={query.max_k}")
     return f"PROBE({', '.join(parts)})"
 
 
@@ -306,11 +311,25 @@ def parse_probe_query(text: str) -> ProbeQuery:
             "UNPARSED_PROBE_ARG", f"unrecognized PROBE syntax: {leftover!r}"
         )
 
-    allowed_keys = {"terms", "dims", "access", "max_k", "backends"}
+    list_keys = {"terms", "dims", "backends"}
+    scalar_keys = {"access", "max_k"}
+    allowed_keys = list_keys | scalar_keys
     unknown = (set(list_args) | set(scalar_args)) - allowed_keys
     if unknown:
         raise ForagingSyntaxReject(
             "UNKNOWN_PROBE_ARG", f"unknown PROBE args: {sorted(unknown)}"
+        )
+    bad_list_keys = set(list_args) - list_keys
+    if bad_list_keys:
+        raise ForagingSyntaxReject(
+            "INVALID_ARG_KIND",
+            f"expected scalar value for PROBE args: {sorted(bad_list_keys)}",
+        )
+    bad_scalar_keys = set(scalar_args) - scalar_keys
+    if bad_scalar_keys:
+        raise ForagingSyntaxReject(
+            "INVALID_ARG_KIND",
+            f"expected list value [...] for PROBE args: {sorted(bad_scalar_keys)}",
         )
 
     access_raw = scalar_args.get("access", "any")
@@ -430,6 +449,13 @@ def _dims_grounded_by_tables(
     return grounded, ungrounded
 
 
+def index_table_catalog(
+    catalog: Sequence[TableSpec],
+) -> dict[str, _IndexedTable]:
+    """Pre-index a reusable table catalog so repeated ``ForagingRunner`` calls avoid re-tokenizing."""
+    return {t.name: _index_table(t) for t in catalog}
+
+
 class ForagingRunner:
     """Strictly read-only, bounded upstream foraging engine over a 200+ table catalog."""
 
@@ -440,10 +466,18 @@ class ForagingRunner:
         fk_edges: Sequence[tuple[str, str, str]] = (),
         active_backends: Sequence[str] = ("units", "sympy"),
         seed: int = 10101,
+        precomputed_index: Mapping[str, _IndexedTable] | None = None,
     ) -> None:
-        self._indexed: tuple[_IndexedTable, ...] = tuple(
-            _index_table(t) for t in catalog
-        )
+        indexed_list: list[_IndexedTable] = []
+        for t in catalog:
+            cached = (
+                precomputed_index.get(t.name) if precomputed_index is not None else None
+            )
+            if cached is not None and cached.table == t:
+                indexed_list.append(cached)
+            else:
+                indexed_list.append(_index_table(t))
+        self._indexed: tuple[_IndexedTable, ...] = tuple(indexed_list)
         self._by_name: dict[str, _IndexedTable] = {
             it.table.name: it for it in self._indexed
         }
@@ -754,16 +788,20 @@ class ForagingRunner:
             req_dims, selected_indexed, used_edges
         )
 
-        # If a sketch explicitly required specific dimensions and NONE could be grounded
-        # (or a query specified dimensions that don't exist in any selected table),
-        # halt with HALT_BUDGET_EXHAUSTED rather than handing garbage to Lobe 2.
-        if req_dims and not grounded_dims:
+        # When an explicit TypedHoleSketch was supplied, every required dimension
+        # must be grounded; when inferring candidate dimensions from PROBE queries
+        # alone (e.g., dims=[ W, A, V ] allowing either [W] or [A]+[V]), at least
+        # one requested dimension must be grounded.
+        insufficient_dims = (sketch is not None and bool(ungrounded_dims)) or (
+            req_dims and not grounded_dims
+        )
+        if insufficient_dims:
             return ForagingTrace(
                 status="HALT_BUDGET_EXHAUSTED",
                 queries=effective_queries,
                 selected_tables=tuple(picked_list),
                 inspected_edges=used_edges,
-                grounded_dims=(),
+                grounded_dims=tuple(sorted(grounded_dims)),
                 ungrounded_dims=tuple(sorted(ungrounded_dims)),
                 absent_capabilities=(),
                 steps_used=steps_used,
@@ -794,6 +832,7 @@ __all__ = [
     "ForagingTrace",
     "ProbeQuery",
     "TypedHoleSketch",
+    "index_table_catalog",
     "normalize_dimension_token",
     "parse_probe_query",
     "serialize_probe_query",

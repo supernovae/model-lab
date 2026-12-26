@@ -177,3 +177,55 @@ def test_foraging_seeded_hash_tie_breaking_not_alphabetical() -> None:
     assert normalize_dimension_token("nM") == "molarity"
     assert normalize_dimension_token("degC") == "temperature"
     assert normalize_dimension_token("W") == "power"
+    assert normalize_dimension_token("kJ") == "energy"
+    assert normalize_dimension_token("kWh") == "energy"
+
+
+def test_foraging_strict_arg_kinds_max_k_roundtrip_and_explicit_sketch_partial_dims() -> (
+    None
+):
+    from klab.ir.foraging import index_table_catalog
+
+    # Mismatched arg kinds MUST fail loudly (zero silent drop to default/empty)
+    for bad in (
+        "PROBE(terms=foo, dims=[ W ], access=ro)",
+        "PROBE(terms=[ foo ], access=[ ro ])",
+        "PROBE(terms=[ foo ], max_k=[ 5 ])",
+        "PROBE(terms=[ foo ], dims=W, access=ro)",
+        "PROBE(terms=[ foo ], backends=fts, access=ro)",
+    ):
+        with pytest.raises(ForagingSyntaxReject) as exc:
+            parse_probe_query(bad)
+        assert exc.value.code == "INVALID_ARG_KIND"
+
+    # Non-default max_k round-trips losslessly; default max_k=3 stays compact
+    q7 = ProbeQuery(terms=("foo",), dims=("W",), access="ro", max_k=7)
+    s7 = serialize_probe_query(q7)
+    assert "max_k=7" in s7
+    assert parse_probe_query(s7) == q7
+    q3 = ProbeQuery(terms=("foo",), dims=("W",), access="ro", max_k=3)
+    assert "max_k=" not in serialize_probe_query(q3)
+
+    # Explicit multi-dim TypedHoleSketch fails closed if any required dim is ungrounded
+    pool = build_200_distractor_pool(seed=10101, count=50)
+    power_tbl = TableSpec(
+        name="power_supply_unit",
+        key_col="psu_id",
+        columns=(
+            ColumnSpec("psu_id", "TEXT"),
+            ColumnSpec("load_w", "REAL", low=10.0, high=500.0, precision=2, unit="W"),
+        ),
+        row_keys=("PSU-1",),
+        writable=False,
+    )
+    pre = index_table_catalog(pool)
+    runner = ForagingRunner([power_tbl, *pool], seed=10101, precomputed_index=pre)
+    tr = runner.run(
+        [ProbeQuery(terms=("power", "acoustic"), dims=("W", "dB"), access="ro")],
+        sketch=TypedHoleSketch(required_dims=("W", "dB"), access="ro"),
+        budget=ForagingBudget(max_probe_steps=2, max_inspect_hops=1, max_tables=3),
+        item_id="partial_sketch_test",
+    )
+    assert tr.status == "HALT_BUDGET_EXHAUSTED"
+    assert tr.grounded_dims == ("power",)
+    assert tr.ungrounded_dims == ("acoustic",)

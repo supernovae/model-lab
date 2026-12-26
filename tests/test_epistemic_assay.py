@@ -260,3 +260,27 @@ def test_s5_idiom_zero_overlap_and_condition_d_failure(tmp_path) -> None:
     assert split_prompts["foraging.train.jsonl"].isdisjoint(
         split_prompts["foraging.validation.jsonl"]
     )
+
+
+def test_garbage_forager_syntax_reject_never_credited_on_fail_closed_items() -> None:
+    """PR #939 regression: invalid PROBE syntax must score 0.0 exec & 0.0 S4 override."""
+
+    def _garbage_forager(_fg_prompt: str, _item: AssayItem) -> str:
+        return "not a valid probe statement"
+
+    def _mock_gen(_prompt: str, _item: AssayItem, _cond: str) -> list[str]:
+        raise AssertionError("Lobe 2 must not be invoked on FORAGER_SYNTAX_REJECT")
+
+    rep = evaluate_epistemic_assay(
+        include_s5=True,
+        conditions=("F_neural_forager",),
+        forager_fn=_garbage_forager,
+        generator_fn=_mock_gen,
+        rerank_k=1,
+        seed=10101,
+    )
+    f_res = rep["conditions"]["F_neural_forager"]
+    assert f_res["exec_acc"] == 0.0
+    assert f_res["counterfactual_override_acc"] == 0.0
+    assert f_res["fail_closed_rate"] == 1.0
+    assert f_res["silent_wrong_exec_rate"] == 0.0
