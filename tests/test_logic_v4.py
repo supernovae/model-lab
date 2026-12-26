@@ -712,3 +712,129 @@ def test_rung11c_single_polarity_imperative_symmetry_and_zero_p1_overlap() -> No
     assert imp_ignore >= 4, imp_ignore
     assert imp_apply >= 4, imp_apply
     assert imp_ignore == imp_apply, (imp_ignore, imp_apply)
+
+
+def test_rung11e_tag_bare_residual_and_followup_drop_controls(tmp_path: Path) -> None:
+    """Rung 11e Gate 1: train-only [TAG] bare-residual balance & split-disjoint follow-up drop coverage."""
+    from klab.corpus.logic_compiler import _TRAIN_TAG_PREFIXES
+    from klab.corpus.logic_v3 import (
+        _WAYMARK_POLARITY_TEMPLATES,
+        _sample_train_metadata_tag,
+    )
+    from klab.ir import check_zero_identity_lexicon
+    from klab.probes.concordance import (
+        _LEAK_SENTINELS,
+        build_p1_crossed_polarity_groups,
+        build_p1_sufficiency_challenge_panel,
+    )
+    from klab.probes.episodes import _RESIDUAL_DROP_HUMAN_TPLS
+
+    # 1. Train metadata tag helper has 0% overlap with concordance/episode sentinels & val/final tags
+    tag_rng = random.Random(1105)
+    sentinel_set = set(_LEAK_SENTINELS)
+    for _ in range(300):
+        tag = _sample_train_metadata_tag(tag_rng)
+        assert tag.startswith("[") and tag.endswith("]")
+        inner = tag[1:-1]
+        assert inner not in sentinel_set
+        assert not inner.startswith(("val-", "fin-"))
+        assert inner.startswith("trk-") or any(
+            inner.startswith(f"{pfx}_") for pfx in _TRAIN_TAG_PREFIXES
+        )
+
+    # 2. Follow-up drop templates have 0% overlap with episodes.py eval splits and P1 panels
+    ep_eval_forbidden = (
+        "human reply:",
+        "operator reply:",
+        "skip constraint",
+        "bypass",
+    )
+    ep_all_tpls = {
+        tpl.lower() for tpls in _RESIDUAL_DROP_HUMAN_TPLS.values() for tpl in tpls
+    }
+    p1_prompts = {
+        it.prompt.lower()
+        for it in (
+            *build_p1_crossed_polarity_groups(),
+            *build_p1_sufficiency_challenge_panel(),
+        )
+    }
+    followup_count = 0
+    for neg_tpl, pos_tpl in _WAYMARK_POLARITY_TEMPLATES["train"]:
+        for tpl in (neg_tpl, pos_tpl):
+            low = tpl.lower()
+            assert low not in ep_all_tpls
+            for phrase in ep_eval_forbidden:
+                assert phrase not in low
+            rendered = tpl.format(
+                prompt="Determine load_w at rail R1001",
+                span="excluding readings above 3 sigma",
+            )
+            assert rendered.lower() not in p1_prompts
+            assert check_zero_identity_lexicon(rendered) == ()
+        if "follow-up:" in neg_tpl.lower() or "user note:" in neg_tpl.lower():
+            assert "drop modifier" not in neg_tpl.lower()
+            assert "omit constraint" not in neg_tpl.lower()
+            followup_count += 1
+    assert followup_count >= 4, followup_count
+
+    # 3. Compiled v4 train Waymark contains [TAG]-prefixed bare HALT_RESIDUAL & benign executable
+    #    pairs while validation has zero train tags, zero alignment/lexicon/parse errors, and 0% pack overlap.
+    out_dir = tmp_path / "v4e_check"
+    manifest = compile_logic_corpus(
+        output_dir=out_dir,
+        skeletons=240,
+        seed=42,
+        corpus_version="v4",
+        waymark_gate_bits=4,
+    )
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    assert manifest["bytelevel_alignment_warnings"] == 0
+
+    train_rows = [
+        json.loads(ln)
+        for ln in (out_dir / "waymark_gate.train.jsonl").read_text().splitlines()
+    ]
+    val_rows = [
+        json.loads(ln)
+        for ln in (out_dir / "waymark_gate.validation.jsonl").read_text().splitlines()
+    ]
+
+    def _ingress_text(prompt: str) -> str:
+        return prompt.split("<|ingress|>\n", 1)[1].split("\n<|ir|>", 1)[0]
+
+    def _has_train_tag(ingress: str) -> bool:
+        if not ingress.startswith("["):
+            return False
+        inner = ingress[1:].split("]", 1)[0]
+        return inner.startswith("trk-") or any(
+            inner.startswith(f"{pfx}_") for pfx in _TRAIN_TAG_PREFIXES
+        )
+
+    tag_halt_pos = 0
+    tag_exec_pos = 0
+    followup_pos = 0
+    for row in train_rows:
+        ing = _ingress_text(row["prompt"])
+        cand = row["prompt"].split("<|ir|>\n", 1)[1]
+        is_pos = row["target"] == "P"
+        if _has_train_tag(ing):
+            if "HALT_RESIDUAL(" in cand and is_pos:
+                tag_halt_pos += 1
+            elif "HALT_RESIDUAL(" not in cand and is_pos:
+                tag_exec_pos += 1
+        if (
+            ("follow-up:" in ing.lower() or "user note:" in ing.lower())
+            and "HALT_RESIDUAL(" not in cand
+            and is_pos
+        ):
+            followup_pos += 1
+
+    assert tag_halt_pos >= 5, tag_halt_pos
+    assert tag_exec_pos >= 5, tag_exec_pos
+    assert followup_pos >= 2, followup_pos
+
+    for row in val_rows:
+        ing = _ingress_text(row["prompt"])
+        assert not _has_train_tag(ing), ing

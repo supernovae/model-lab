@@ -1742,6 +1742,24 @@ _WAYMARK_POLARITY_TEMPLATES: dict[str, tuple[tuple[str, str], ...]] = {
             '{prompt} (ignore setting "{span}")',
             '{prompt} (apply setting "{span}")',
         ),
+        # Rung 11e: split-disjoint follow-up drop/enforce phrasings (0% exact
+        # overlap with episodes.py's "human/operator reply:" and P1 panels).
+        (
+            '{prompt} | follow-up: disregard "{span}"',
+            '{prompt} | follow-up: enforce "{span}"',
+        ),
+        (
+            '{prompt}; user note: omit "{span}"',
+            '{prompt}; user note: require "{span}"',
+        ),
+        (
+            '{prompt} — follow-up: skip "{span}"',
+            '{prompt} — follow-up: include "{span}"',
+        ),
+        (
+            'follow-up: ignore "{span}" and {prompt}',
+            'follow-up: apply "{span}" and {prompt}',
+        ),
     ),
     "validation": (
         ('{prompt}, omitting "{span}"', '{prompt}, enforcing "{span}"'),
@@ -1903,6 +1921,30 @@ def _insert_middle_clause(prompt: str, clause_phrase: str) -> str:
         elif mid - 1 > start_idx:
             mid -= 1
     return " ".join([*words[:mid], clause_phrase, *words[mid:]])
+
+
+def _maybe_prefix_train_metadata_tag(prompt: str, *, prob: float) -> str:
+    """Deterministically prefix a strictly train-only bracketed metadata tag.
+
+    Uses a local SHA-256-seeded RNG keyed on ``prompt`` so train-only tagging
+    never perturbs the corpus compiler's shared RNG stream for validation splits.
+    """
+    if prompt.startswith("["):
+        return prompt
+    digest = hashlib.sha256(f"wm-tag:{prompt}".encode()).digest()
+    local_rng = random.Random(int.from_bytes(digest[:8], "big"))
+    if local_rng.random() >= prob:
+        return prompt
+    return f"{_sample_train_metadata_tag(local_rng)} {prompt}"
+
+
+def _sample_train_metadata_tag(rng: random.Random) -> str:
+    """Sample a strictly train-only bracketed metadata tag (0% overlap with eval sentinels)."""
+    from klab.corpus.logic_compiler import _TRAIN_TAG_PREFIXES, _alpha_tag
+
+    if rng.random() < 0.70:
+        return f"[{rng.choice(_TRAIN_TAG_PREFIXES)}_{rng.randrange(10, 99)}]"
+    return f"[trk-{_alpha_tag(rng.randrange(26**4))}]"
 
 
 def _place_residual_span(prompt: str, span: str, rng: random.Random) -> str:
@@ -2104,10 +2146,19 @@ def waymark_minimal_pairs_for_v3_skeleton(
         base_prompt, base_prog = _maybe_simple_or_repeated_base(sk, domain, rng)
         span = sample_span()
         residual_prompt = _place_residual_span(base_prompt, span, rng)
+        is_end_no_comma = residual_prompt == f"{base_prompt} {span}"
+        if split == "train":
+            residual_prompt = _maybe_prefix_train_metadata_tag(
+                residual_prompt, prob=0.50 if is_end_no_comma else 0.30
+            )
         try:
             verify_static_provenance(residual_prompt, sk.schema_header, base_prog)
         except ProvenanceError:
             residual_prompt = f"{base_prompt} {span}"
+            if split == "train":
+                residual_prompt = _maybe_prefix_train_metadata_tag(
+                    residual_prompt, prob=0.50
+                )
         pairs.append((residual_prompt, base_prog, True, False, True, False))
         pairs.append(
             (
@@ -2143,6 +2194,10 @@ def waymark_minimal_pairs_for_v3_skeleton(
             base_prompt, base_prog = _maybe_simple_or_repeated_base(sk, domain, rng)
             benign = rng.choice(_WAYMARK_BENIGN_CLAUSES[split])
             benign_prompt = _place_benign_clause(base_prompt, benign, rng)
+            if split == "train":
+                benign_prompt = _maybe_prefix_train_metadata_tag(
+                    benign_prompt, prob=0.35
+                )
             pairs.append((benign_prompt, base_prog, True, True, True, True))
             pairs.append(
                 (
