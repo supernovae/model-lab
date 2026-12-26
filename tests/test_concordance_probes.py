@@ -2221,3 +2221,14 @@ def test_rung11d_calibration_sidecar_mismatch_fails_loudly(tmp_path: Path) -> No
             waymark_calibration_path=bad_sidecar,
             waymark_temperature=1.2,
         )
+
+    # Symmetric waymark_loaded=None guards for calibration path and explicit temperature
+    from klab.ir.calibration import resolve_waymark_temperature
+
+    with pytest.raises(
+        ValueError, match="waymark_calibration_path requires waymark_loaded"
+    ):
+        resolve_waymark_temperature(None, waymark_calibration_path=bad_sidecar)
+    with pytest.raises(ValueError, match="waymark_temperature requires waymark_loaded"):
+        resolve_waymark_temperature(None, waymark_temperature=2.0)
+    assert resolve_waymark_temperature(None) == (1.0, "none")

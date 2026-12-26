@@ -3956,7 +3956,7 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         "--waymark-calibration",
         type=Path,
         default=None,
-        help="Path to checkpoint-bound WaymarkCalibration JSON sidecar for --concordance-ir or --multiturn-episodes (auto-discovered adjacent to checkpoint if omitted)",
+        help="Path to checkpoint-bound WaymarkCalibration JSON sidecar for --concordance-ir or --multiturn-episodes (auto-discovered adjacent to checkpoint if omitted; probes apply temperature T* from the sidecar while keeping CLI threshold/policy flags authoritative)",
     )
     evaluation.add_argument(
         "--concordance-suite",

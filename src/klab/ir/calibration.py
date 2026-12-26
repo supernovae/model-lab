@@ -216,6 +216,8 @@ def resolve_waymark_temperature(
     if waymark_loaded is None:
         if waymark_calibration_path is not None:
             raise ValueError("waymark_calibration_path requires waymark_loaded")
+        if waymark_temperature is not None:
+            raise ValueError("waymark_temperature requires waymark_loaded")
         return (1.0, "none")
     if waymark_calibration_path is not None:
         cal = load_waymark_calibration(Path(waymark_calibration_path), waymark_loaded)
