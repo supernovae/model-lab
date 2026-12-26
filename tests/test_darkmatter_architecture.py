@@ -673,8 +673,7 @@ def test_pointer_head_generation_disables_kv_cache_and_applies_mix_logits(
     cfg = RunConfig.model_validate(raw)
     torch.manual_seed(7)
     model = DenseLM(cfg.model, cfg.attention).eval()
-    assert not model.incremental_cache_capability.supported
-    assert "CPLMPointerHead" in (model.incremental_cache_capability.reason or "")
+    assert model.incremental_cache_capability.supported
 
     # Force strong pointer copy gate so mix_logits visibly changes generation vs raw output head.
     with torch.no_grad():
@@ -707,3 +706,231 @@ def test_pointer_head_generation_disables_kv_cache_and_applies_mix_logits(
     # Every generated token must come from the prompt vocabulary when copy gate ~0.95.
     prompt_ids = set(tok.encode(prompt, add_special_tokens=False).ids)
     assert any(tid in prompt_ids for tid in ids_cached)
+
+
+@pytest.mark.parametrize("with_engram_and_bus", [False, True])
+@pytest.mark.parametrize("exceed_window", [False, True])
+def test_pointer_kv_cache_exact_parity_window_engram_bus_and_batch(
+    tmp_path: Path, with_engram_and_bus: bool, exceed_window: bool
+) -> None:
+    """Verify exact fp32 parity (<1e-5) for PointerKVCache across prefill, decode, window wrap, dual-Engram, SubspaceBus, and B>1."""
+    from klab.config.models import AttentionConfig, ModelConfig
+
+    max_window = 16 if exceed_window else 48
+    max_seq_len = 36
+    model_kwargs: dict[str, Any] = {
+        "vocab_size": 264,
+        "hidden_dim": 32,
+        "num_layers": 4,
+        "num_heads": 4,
+        "num_kv_heads": 2,
+        "ffn_dim": 64,
+        "max_seq_len": max_seq_len,
+        "tie_embeddings": False,
+        "pointer_head": {
+            "enabled": True,
+            "proj_dim": 16,
+            "max_window": max_window,
+            "max_copy_prob": 0.9,
+        },
+    }
+    if with_engram_and_bus:
+        model_kwargs.update(
+            {
+                "subspace_bus": {"enabled": True, "memory_fraction": 0.25},
+                "memory": "ngram",
+                "memory_injection": "after_block",
+                "memory_block_indices": [1, 3],
+                "memory_ngram_size": 3,
+                "memory_ngram_orders": [2, 3],
+                "memory_hash_heads": 2,
+                "memory_dim": 16,
+                "memory_conv_kernel_size": 4,
+                "memory_table_size": 67,
+            }
+        )
+
+    torch.manual_seed(1501)
+    model = DenseLM(
+        ModelConfig.model_validate(model_kwargs),
+        AttentionConfig(kind="dense", implementation="sdpa"),
+    ).eval()
+    assert model.incremental_cache_capability.supported
+
+    # Activate non-zero pointer gate, SubspaceBus cross-talk gates, and Engram weights.
+    with torch.no_grad():
+        assert model.pointer_head is not None
+        model.pointer_head.gate_bias.fill_(2.0)
+        model.pointer_head.gate_proj.weight.normal_(0.0, 0.25)
+        for blk in model.blocks:
+            if blk.bus_mixer is not None:
+                blk.bus_mixer.gate_mem_to_work.fill_(0.35)
+                blk.bus_mixer.gate_work_to_mem.fill_(-0.25)
+                blk.bus_mixer.direct_work_gate.fill_(0.2)
+
+    batch_size = 3
+    seq = torch.randint(4, 250, (batch_size, 24))
+    expected_full = model(seq)
+
+    # Multi-token prefill (10) + multi-token chunk (6) + single-token steps (8) = 24 > max_window=16
+    cap = 28
+    p0, cache = model.forward_cached(seq[:, :10], cache_capacity=cap)
+    assert cache.pointer is not None
+    key_ptr = cache.pointer.key.untyped_storage().data_ptr()
+    ids_ptr = cache.pointer.token_ids.untyped_storage().data_ptr()
+    assert float((p0 - expected_full[:, :10]).abs().max().item()) < 1e-5
+
+    p1, cache = model.forward_cached(seq[:, 10:16], cache=cache)
+    assert float((p1 - expected_full[:, 10:16]).abs().max().item()) < 1e-5
+
+    for pos in range(16, 24):
+        step_logits, cache = model.forward_cached(seq[:, pos : pos + 1], cache=cache)
+        diff = float((step_logits[:, 0] - expected_full[:, pos]).abs().max().item())
+        assert diff < 1e-5, f"pos={pos} max_abs_diff={diff}"
+
+    # Zero reallocation on PointerKVCache and exact allocated_bytes accounting.
+    assert cache.pointer is not None
+    assert cache.pointer.length == 24
+    assert cache.pointer.capacity == cap
+    assert cache.pointer.key.untyped_storage().data_ptr() == key_ptr
+    assert cache.pointer.token_ids.untyped_storage().data_ptr() == ids_ptr
+    expected_ptr_bytes = batch_size * cap * (16 * 4 + 8)
+    assert cache.pointer.allocated_bytes == expected_ptr_bytes
+    expected_total_bytes = (
+        cache.input_ids.numel() * cache.input_ids.element_size()
+        + sum(layer.allocated_bytes for layer in cache.layers)
+        + (
+            cache.memory_history.numel() * cache.memory_history.element_size()
+            if cache.memory_history is not None
+            else 0
+        )
+        + sum(v.numel() * v.element_size() for v in cache.memory_histories.values())
+        + expected_ptr_bytes
+    )
+    assert cache.allocated_bytes == expected_total_bytes
+
+
+def test_pointer_kv_cache_validation_overflow_rewind_and_batched_candidates() -> None:
+    """Verify PointerKVCache error checks, rewind sync, and B=K batched candidate parity."""
+    from tokenizers import Tokenizer
+    from tokenizers.decoders import ByteLevel as ByteLevelDecoder
+    from tokenizers.models import BPE
+    from tokenizers.pre_tokenizers import ByteLevel
+    from tokenizers.trainers import BpeTrainer
+
+    from klab.config.models import AttentionConfig, ModelConfig
+    from klab.evaluation.generation import (
+        generate_candidates_with_token_ids,
+        generate_with_token_ids,
+    )
+
+    tok = Tokenizer(BPE(unk_token="<unk>"))
+    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)
+    tok.decoder = ByteLevelDecoder()
+    tok.train_from_iterator(
+        ["LOOKUP table= metrics key= M-101 CALC SUB r0. a r0. b EMIT r1"],
+        trainer=BpeTrainer(
+            vocab_size=264,
+            min_frequency=1,
+            initial_alphabet=ByteLevel.alphabet(),
+            special_tokens=["<pad>", "<unk>", "<bos>", "<eos>", "<|end|>"],
+        ),
+    )
+
+    torch.manual_seed(1502)
+    model = DenseLM(
+        ModelConfig.model_validate(
+            {
+                "vocab_size": tok.get_vocab_size(),
+                "hidden_dim": 32,
+                "num_layers": 2,
+                "num_heads": 4,
+                "num_kv_heads": 2,
+                "ffn_dim": 64,
+                "max_seq_len": 48,
+                "subspace_bus": {"enabled": True, "memory_fraction": 0.25},
+                "memory": "ngram",
+                "memory_injection": "after_block",
+                "memory_block_indices": [0, 1],
+                "memory_ngram_size": 3,
+                "memory_ngram_orders": [2, 3],
+                "memory_hash_heads": 2,
+                "memory_dim": 16,
+                "memory_conv_kernel_size": 4,
+                "memory_table_size": 67,
+                "pointer_head": {
+                    "enabled": True,
+                    "proj_dim": 16,
+                    "max_window": 16,
+                    "max_copy_prob": 0.85,
+                },
+            }
+        ),
+        AttentionConfig(kind="dense", implementation="sdpa"),
+    ).eval()
+    with torch.no_grad():
+        assert model.pointer_head is not None
+        model.pointer_head.gate_bias.fill_(2.5)
+        for blk in model.blocks:
+            if blk.bus_mixer is not None:
+                blk.bus_mixer.gate_mem_to_work.fill_(0.3)
+
+    # 1. Capacity overflow & batch mismatch fail loudly on PointerKVCache.append
+    _, cache = model.forward_cached(torch.tensor([[5, 6, 7]]), cache_capacity=4)
+    assert cache.pointer is not None
+    with pytest.raises(ValueError, match="batch size"):
+        cache.pointer.append(
+            torch.zeros((2, 1, 16), dtype=torch.float32),
+            torch.zeros((2, 1), dtype=torch.int64),
+        )
+    with pytest.raises(ValueError, match="capacity exceeded"):
+        cache.pointer.append(
+            torch.zeros((1, 2, 16), dtype=torch.float32),
+            torch.zeros((1, 2), dtype=torch.int64),
+        )
+    with pytest.raises(ValueError, match="capacity exceeded"):
+        model.forward_cached(torch.tensor([[8, 9]]), cache=cache)
+
+    # 2. Rewind keeps cache.pointer.length synchronized with cache.length
+    hist_main = (
+        cache.memory_history.clone() if cache.memory_history is not None else None
+    )
+    hist_extra = {k: v.clone() for k, v in cache.memory_histories.items()}
+    _, cache = model.forward_cached(torch.tensor([[8]]), cache=cache)
+    assert cache.length == 4 and cache.pointer.length == 4
+    cache.rewind(3, memory_history=hist_main, memory_histories=hist_extra)
+    assert cache.length == 3 and cache.pointer.length == 3
+    rewound_logits, _ = model.forward_cached(torch.tensor([[10]]), cache=cache)
+    ref_logits = model(torch.tensor([[5, 6, 7, 10]]))[:, -1:]
+    assert float((rewound_logits - ref_logits).abs().max().item()) < 1e-5
+
+    # 3. Batched K=4 shared-prefill decode matches independent B=1 runs token-for-token
+    prompt = "LOOKUP table= metrics key= M-101"
+    specs = [(0.0, 1.0, 0), (0.6, 0.9, 101), (0.6, 0.9, 102), (0.6, 0.9, 103)]
+    batched = generate_candidates_with_token_ids(
+        model,
+        tok,
+        prompt,
+        48,
+        12,
+        torch.device("cpu"),
+        specs=specs,
+        skip_special_tokens=False,
+    )
+    individual = [
+        generate_with_token_ids(
+            model,
+            tok,
+            prompt,
+            48,
+            12,
+            torch.device("cpu"),
+            temperature=t,
+            top_p=tp,
+            seed=s,
+            use_cache=False,
+            skip_special_tokens=False,
+        )
+        for t, tp, s in specs
+    ]
+    assert batched == individual

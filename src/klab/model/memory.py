@@ -476,6 +476,7 @@ class TokenNgramMemory(nn.Module):
         history: Tensor | None = None,
         position_mask: Tensor | None = None,
         observation_shifts: list[Tensor] | None = None,
+        record_diagnostics: bool = True,
     ) -> tuple[Tensor, Tensor | None]:
         observer = (
             active_engram_observer.get() if observation_shifts is not None else None
@@ -508,53 +509,55 @@ class TokenNgramMemory(nn.Module):
         gate = torch.sigmoid(self.gate(hidden, self.key(concatenated)))
         if observer is not None:
             observer.record(self, observation_shifts, addresses, gate, position_mask)
-        stream_diagnostics = tuple(
-            _diagnostics(address, gate, value, hidden, size, position_mask)
-            for address, value, size in zip(
-                addresses, retrieved, self.table_sizes, strict=True
-            )
-        )
-        if position_mask is not None:
-            combined = stream_diagnostics
-            first = combined[0]
-            weights = position_mask.to(torch.float32)
-            self.last_diagnostics = replace(
-                first,
-                lookup_count=sum(d.lookup_count for d in combined),
-                unique_addresses=sum(d.unique_addresses for d in combined),
-                collision_count=sum(d.collision_count for d in combined),
-                bucket_reuse_rate=torch.stack(
-                    [d.bucket_reuse_rate for d in combined]
-                ).mean(),
-                table_utilization=sum(
-                    d.table_utilization * size
-                    for d, size in zip(combined, self.table_sizes, strict=True)
+        if record_diagnostics:
+            stream_diagnostics = tuple(
+                _diagnostics(address, gate, value, hidden, size, position_mask)
+                for address, value, size in zip(
+                    addresses, retrieved, self.table_sizes, strict=True
                 )
-                / sum(self.table_sizes),
-                maximum_address_fraction=torch.stack(
-                    [d.maximum_address_fraction for d in combined]
-                ).mean(),
-                value_norm=(
-                    (values.norm(dim=-1) * weights).sum() / weights.sum().clamp_min(1)
-                ).detach(),
-                streams=stream_diagnostics,
             )
-        else:
-            self.last_diagnostics = replace(
-                _diagnostics(
-                    torch.cat(
-                        [
-                            address.flatten() + sum(self.table_sizes[:index])
-                            for index, address in enumerate(addresses)
-                        ]
+            if position_mask is not None:
+                combined = stream_diagnostics
+                first = combined[0]
+                weights = position_mask.to(torch.float32)
+                self.last_diagnostics = replace(
+                    first,
+                    lookup_count=sum(d.lookup_count for d in combined),
+                    unique_addresses=sum(d.unique_addresses for d in combined),
+                    collision_count=sum(d.collision_count for d in combined),
+                    bucket_reuse_rate=torch.stack(
+                        [d.bucket_reuse_rate for d in combined]
+                    ).mean(),
+                    table_utilization=sum(
+                        d.table_utilization * size
+                        for d, size in zip(combined, self.table_sizes, strict=True)
+                    )
+                    / sum(self.table_sizes),
+                    maximum_address_fraction=torch.stack(
+                        [d.maximum_address_fraction for d in combined]
+                    ).mean(),
+                    value_norm=(
+                        (values.norm(dim=-1) * weights).sum()
+                        / weights.sum().clamp_min(1)
+                    ).detach(),
+                    streams=stream_diagnostics,
+                )
+            else:
+                self.last_diagnostics = replace(
+                    _diagnostics(
+                        torch.cat(
+                            [
+                                address.flatten() + sum(self.table_sizes[:index])
+                                for index, address in enumerate(addresses)
+                            ]
+                        ),
+                        gate,
+                        values,
+                        hidden,
+                        sum(self.table_sizes),
                     ),
-                    gate,
-                    values,
-                    hidden,
-                    sum(self.table_sizes),
-                ),
-                streams=stream_diagnostics,
-            )
+                    streams=stream_diagnostics,
+                )
         gated = gate * values
         next_history = None
         if self.conv is not None:
@@ -633,6 +636,7 @@ class TokenNgramMemory(nn.Module):
             addresses,
             convolution_history,
             observation_shifts=observation_shifts,
+            record_diagnostics=False,
         )
 
 

@@ -16,6 +16,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from klab.model.cache import PointerKVCache
 from klab.model.norm import RMSNorm
 
 if TYPE_CHECKING:
@@ -449,6 +450,80 @@ class CPLMPointerHead(nn.Module):
             )
             ctx_blk = safe_ids[:, None, k0:q1].expand(bsz, q1 - q0, q1 - k0)
             copy_vocab[:, q0:q1, :].scatter_add_(-1, ctx_blk, probs_blk)
+        p_vocab = log_p_vocab.exp()
+        mixed = ((1.0 - gate) * p_vocab + gate * copy_vocab).clamp_min(1e-12)
+        return mixed.log().to(dtype=vocab_logits.dtype)
+
+    def create_cache(
+        self,
+        batch: int,
+        capacity: int,
+        *,
+        device: torch.device,
+    ) -> PointerKVCache:
+        """Allocate bounded inference-only pointer key and token-ID storage."""
+        if capacity <= 0:
+            raise ValueError("pointer cache capacity must be positive")
+        return PointerKVCache(
+            key=torch.empty(
+                (batch, capacity, self.proj_dim), device=device, dtype=torch.float32
+            ),
+            token_ids=torch.empty((batch, capacity), device=device, dtype=torch.int64),
+            length=0,
+        )
+
+    def mix_logits_cached(
+        self,
+        vocab_logits: Tensor,
+        hidden_chunk: Tensor,
+        token_ids_chunk: Tensor,
+        pointer_cache: PointerKVCache,
+    ) -> Tensor:
+        """Incremental causal pointer-copy mixing backed by ``PointerKVCache``."""
+        bsz, seq_len, _ = hidden_chunk.shape
+        offset = pointer_cache.length
+        q, k, gate = self._gate_and_qk(hidden_chunk)
+        safe_chunk_ids = token_ids_chunk.to(dtype=torch.int64).clamp(
+            0, self.vocab_size - 1
+        )
+        pointer_cache.append(k, safe_chunk_ids)
+        total_len = pointer_cache.length
+        scale = self.proj_dim**-0.5
+        w = self.max_window
+        log_p_vocab = F.log_softmax(vocab_logits.float(), dim=-1)
+        copy_vocab = torch.zeros_like(log_p_vocab)
+
+        if seq_len == 1:
+            k0 = max(0, total_len - w)
+            k_win = pointer_cache.key[:, k0:total_len, :]
+            ids_win = pointer_cache.token_ids[:, k0:total_len]
+            scores = torch.matmul(q, k_win.transpose(-1, -2)) * scale
+            probs = torch.softmax(scores, dim=-1)
+            copy_vocab.scatter_add_(-1, ids_win.unsqueeze(1), probs)
+        else:
+            bq = self.query_block_size
+            for local_q0 in range(0, seq_len, bq):
+                local_q1 = min(seq_len, local_q0 + bq)
+                q0 = offset + local_q0
+                q1 = offset + local_q1
+                k0 = max(0, q0 - w + 1)
+                k_blk = pointer_cache.key[:, k0:q1, :]
+                probs_blk = self._block_window_probs(
+                    q[:, local_q0:local_q1, :],
+                    k_blk,
+                    q0=q0,
+                    q1=q1,
+                    k0=k0,
+                    max_window=w,
+                    scale=scale,
+                )
+                ctx_blk = (
+                    pointer_cache.token_ids[:, k0:q1]
+                    .unsqueeze(1)
+                    .expand(bsz, local_q1 - local_q0, q1 - k0)
+                )
+                copy_vocab[:, local_q0:local_q1, :].scatter_add_(-1, ctx_blk, probs_blk)
+
         p_vocab = log_p_vocab.exp()
         mixed = ((1.0 - gate) * p_vocab + gate * copy_vocab).clamp_min(1e-12)
         return mixed.log().to(dtype=vocab_logits.dtype)

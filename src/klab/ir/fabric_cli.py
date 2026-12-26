@@ -647,6 +647,7 @@ def _compile_neural_ir(
     from klab.ir import parse_ir, serialize_ir, verify_static_provenance
     from klab.probes.concordance import (
         _generate_candidate,
+        _generate_candidates_batched,
         _greedy_generate,
         _resolve_waymark_gate_bits,
         score_waymark_candidates,
@@ -666,10 +667,10 @@ def _compile_neural_ir(
 
     ingress_prompt = format_ingress_prompt(schema_header, prompt)
     t_ing0 = time.perf_counter()
-    greedy_ir = _greedy_generate(
-        loaded, ingress_prompt, max_new_tokens=max_ingress_tokens
-    )
     if rerank_k <= 1 and waymark_loaded is None:
+        greedy_ir = _greedy_generate(
+            loaded, ingress_prompt, max_new_tokens=max_ingress_tokens
+        )
         if timing_out is not None:
             timing_out["ingress_ms"] = round((time.perf_counter() - t_ing0) * 1000.0, 3)
         surv: list[IrProgram] = []
@@ -686,17 +687,20 @@ def _compile_neural_ir(
             timing_out["waymark_ms"] = 0.0
         return _ret(greedy_ir, False, None, surv)
 
+    raw_batch = _generate_candidates_batched(
+        loaded,
+        ingress_prompt,
+        max_new_tokens=max_ingress_tokens,
+        sample_seeds=[1009 + idx * 37 for idx in range(1, max(1, rerank_k))],
+        temperature=rerank_temperature,
+        top_p=rerank_top_p,
+        greedy_fn=_greedy_generate,
+        sample_fn=_generate_candidate,
+    )
+    greedy_ir = raw_batch[0]
     candidates = [greedy_ir]
     seen = {greedy_ir}
-    for idx in range(1, max(1, rerank_k)):
-        cand = _generate_candidate(
-            loaded,
-            ingress_prompt,
-            max_new_tokens=max_ingress_tokens,
-            temperature=rerank_temperature,
-            top_p=rerank_top_p,
-            seed=1009 + idx * 37,
-        )
+    for cand in raw_batch[1:]:
         if cand not in seen:
             seen.add(cand)
             candidates.append(cand)
