@@ -846,6 +846,11 @@ def test_rung13_v4e_idiom_unit_grounding_train_only_zero_leakage(
     """Rung 13 Gate 1: v4_idiom_unit_grounding is train-only (~12-15%) with 0% S1..S5 & pack overlap."""
     from klab.corpus.logic_compiler import default_domains
     from klab.corpus.logic_v4 import (
+        _V4_EVAL_COL_NAMES,
+        _V4_EVAL_TABLE_NAMES,
+        _V4E_HEADROOM_SPECS,
+        _V4E_ONEHOP_MUL_SPECS,
+        _V4E_SINGLE_UNIT_IDIOMS,
         V4_REGIME_WEIGHTS,
         _should_use_v4_idiom_train,
         build_v4_regime,
@@ -864,6 +869,30 @@ def test_rung13_v4e_idiom_unit_grounding_train_only_zero_leakage(
     assay_cols = {
         c.name.lower() for it in all_assay for t in it.target_tables for c in t.columns
     }
+    eval_tables_lower = {t.lower() for t in _V4_EVAL_TABLE_NAMES}
+    eval_cols_lower = {c.lower() for c in _V4_EVAL_COL_NAMES}
+    assert assay_tables.issubset(eval_tables_lower)
+    assert {
+        c.name.lower()
+        for it in all_assay
+        for t in it.target_tables
+        for c in t.columns
+        if c.name != t.key_col
+    }.issubset(eval_cols_lower)
+
+    # 0. Verify ALL hardcoded _V4E_* idiom column specs are disjoint from v4 validation/final/assay cols
+    hardcoded_idiom_cols: set[str] = {"canister_k", "canister_c"}
+    for entry in _V4E_SINGLE_UNIT_IDIOMS:
+        hardcoded_idiom_cols.update(entry[2])
+    for entry in _V4E_HEADROOM_SPECS:
+        hardcoded_idiom_cols.add(entry[1])
+        hardcoded_idiom_cols.add(entry[2])
+    for entry in _V4E_ONEHOP_MUL_SPECS:
+        hardcoded_idiom_cols.update(entry[3])
+        hardcoded_idiom_cols.update(entry[4])
+    assert hardcoded_idiom_cols.isdisjoint(_V4_EVAL_COL_NAMES), (
+        hardcoded_idiom_cols & _V4_EVAL_COL_NAMES
+    )
     forbidden_s5_phrases = (
         "electrical juice throughput",
         "binding potency for molecule",
@@ -888,7 +917,7 @@ def test_rung13_v4e_idiom_unit_grounding_train_only_zero_leakage(
         f"expected 12-15% idiom train share, got {weighted_hits:.4f}"
     )
 
-    # 2. Sample 300 train idiom-grounding skeletons and verify 0% overlap with S1..S5 + packs
+    # 2. Sample 300 train idiom-grounding skeletons and verify 0% overlap with v4 val/final + S1..S5 + packs
     rng = random.Random(202613)
     doms = default_domains()
     seen_subkinds: set[str] = set()
@@ -911,11 +940,22 @@ def test_rung13_v4e_idiom_unit_grounding_train_only_zero_leakage(
         for phrase in forbidden_s5_phrases:
             assert phrase not in prompt.lower(), (phrase, prompt)
         for tbl in schema.tables:
-            assert tbl.name.lower() not in assay_tables, tbl.name
+            assert tbl.name.lower() not in eval_tables_lower, tbl.name
             _assert_zero_pack_overlap(tbl.name, bkey)
             for col in tbl.columns:
+                if col.name != tbl.key_col:
+                    assert col.name.lower() not in eval_cols_lower, (tbl.name, col.name)
                 assert col.name.lower() not in assay_cols, (tbl.name, col.name)
                 _assert_zero_pack_overlap(col.name, bkey)
+        if bkey.startswith("v4_idiom_unit_grounding:temp_convert_"):
+            src_u = bkey.rsplit("_", 2)[1]
+            matching_unit_cols = [
+                (tbl.name, col.name)
+                for tbl in schema.tables
+                for col in tbl.columns
+                if col.unit == src_u
+            ]
+            assert len(matching_unit_cols) == 1, matching_unit_cols
         checked += 1
         if checked >= 300:
             break

@@ -989,11 +989,34 @@ _V4_AUX_TABLES: dict[str, tuple[V4TableTemplate, ...]] = {
     ),
 }
 
-_V4_EVAL_TABLE_NAMES: frozenset[str] = frozenset(
-    t.name
-    for sp in ("validation", "final")
-    for grp in (_V4_SCI_TABLES[sp], _V4_WRITABLE_TABLES[sp], _V4_AUX_TABLES[sp])
-    for t in grp
+_V4_ASSAY_RESERVED_TABLES: frozenset[str] = frozenset(
+    {
+        "breaker_load",
+        "bus_limits",
+        "bus_potential",
+        "bus_telemetry",
+        "cryostat_kinetics",
+        "cryostat_overrides",
+        "dewar_thermals",
+        "dose_response_nm",
+        "edit_log",
+        "feeder_currents",
+        "pdu_branch_amps",
+        "protein_scaffold",
+        "rail_potentials",
+        "read_cache",
+        "serum_titer",
+        "tbl_x9q",
+    }
+)
+_V4_EVAL_TABLE_NAMES: frozenset[str] = (
+    frozenset(
+        t.name
+        for sp in ("validation", "final")
+        for grp in (_V4_SCI_TABLES[sp], _V4_WRITABLE_TABLES[sp], _V4_AUX_TABLES[sp])
+        for t in grp
+    )
+    | _V4_ASSAY_RESERVED_TABLES
 )
 _V4_ASSAY_RESERVED_COLS: frozenset[str] = frozenset(
     {
@@ -1013,6 +1036,8 @@ _V4_ASSAY_RESERVED_COLS: frozenset[str] = frozenset(
         "col_k4m",
         "col_p7r",
         "cap_w",
+        "ceil_nm",
+        "pot_ref",
     }
 )
 _V4_EVAL_COL_NAMES: frozenset[str] = (
@@ -1586,7 +1611,7 @@ _V4E_HEADROOM_SPECS: tuple[
     ),
     (
         "bar",
-        "line_bar",
+        "valve_bar",
         "burst_cap_bar",
         5.0,
         24.0,
@@ -2081,11 +2106,26 @@ def _build_v4_idiom_unit_grounding(
         reserved_names=_V4_EVAL_TABLE_NAMES,
         reserved_col_names=_V4_EVAL_COL_NAMES,
     )
+    kept_cols_d = tuple(
+        c for c in dt.columns if c.name == dt.key_col or c.unit != src_u
+    )
+    if len(kept_cols_d) < 2:
+        kept_cols_d = (
+            dt.columns[0],
+            ColumnSpec("aux_pct", "REAL", low=10.0, high=90.0, precision=1, unit="pct"),
+        )
+    dt_clean = V4TableTemplate(
+        name=dt.name,
+        key_col=dt.key_col,
+        columns=kept_cols_d,
+        writable=False,
+        key_style=dt.key_style,
+    )
     bundle = build_v4_world_bundle(
         split="train",
         world_seed=world_seed,
         rng=rng,
-        primary_tables=(primary_tpl, dt),
+        primary_tables=(primary_tpl, dt_clean),
         include_fts=False,
         include_repo=False,
         num_total_tables=2,
