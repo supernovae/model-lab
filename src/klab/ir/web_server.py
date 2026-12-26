@@ -519,11 +519,12 @@ class FabricWebState:
                     if mock_srv is not None:
                         diff = entry["trace"]["plan_diff"]
                         before = diff["before"]
-                        mutated = (
-                            float(before) + 777.0
-                            if not isinstance(before, str)
-                            else f"{before}_mutated"
-                        )
+                        if isinstance(before, (bool, str)):
+                            mutated: int | float | str = f"{before}_mutated"
+                        elif isinstance(before, int):
+                            mutated = before + 777
+                        else:
+                            mutated = float(before) + 777.0
                         mock_srv.mutate_row(
                             diff["table"], diff["key_val"], {diff["field"]: mutated}
                         )
@@ -533,14 +534,15 @@ class FabricWebState:
                     conn = sqlite3.connect(str(db_file))
                     try:
                         before = diff["before"]
-                        mutated = (
-                            float(before) + 777.0
-                            if not isinstance(before, str)
-                            else f"{before}_mutated"
-                        )
+                        if isinstance(before, (bool, str)):
+                            mutated_db: int | float | str = f"{before}_mutated"
+                        elif isinstance(before, int):
+                            mutated_db = before + 777
+                        else:
+                            mutated_db = float(before) + 777.0
                         conn.execute(
                             f'UPDATE "{diff["table"]}" SET "{diff["field"]}" = ? WHERE "{diff["key_col"]}" = ?',
-                            (mutated, diff["key_val"]),
+                            (mutated_db, diff["key_val"]),
                         )
                         conn.commit()
                     finally:

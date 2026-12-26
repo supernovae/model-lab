@@ -481,6 +481,146 @@ def test_openapi_pack_cli_web_server_and_zero_flop_macro(tmp_path: Path) -> None
         web_state.close()
 
 
+def test_openapi_blocks_3xx_redirects_get_delete_writes_and_url_edge_cases(
+    tmp_path: Path,
+) -> None:
+    """PR #945 security regressions: block HTTP 3xx SSRF redirects, GET+DELETE writes, and bad URLs."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from klab.ir.openapi import validate_http_base_url
+
+    # 1. validate_http_base_url edge cases
+    for bad_url in (
+        "http://@127.0.0.1:8080",
+        "http://:8080",
+        "http://127.0.0.1:8080\r\nX-Bad: 1",
+        "http://127.0.0.1:8080 extra",
+    ):
+        with pytest.raises(ValueError):
+            validate_http_base_url(bad_url)
+
+    # 2. GET+DELETE-only resource MUST project as [ro] (never send HTTP DELETE on field updates)
+    del_spec: dict[str, Any] = {
+        "openapi": "3.0.3",
+        "paths": {
+            "/v1/sessions/{session_id}": {
+                "x-klab-table": "sessions",
+                "x-klab-seed-rows": [
+                    {"session_id": "s1", "status": "active", "ttl_s": 60}
+                ],
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "ok",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "session_id": {"type": "string"},
+                                            "status": {"type": "string"},
+                                            "ttl_s": {"type": "integer"},
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    }
+                },
+                "delete": {"responses": {"204": {"description": "deleted"}}},
+            }
+        },
+    }
+    del_catalog = openapi_to_schema_and_edges(del_spec, schema_id="del_test")
+    assert del_catalog.endpoint_count == 2
+    assert del_catalog.resources["sessions"].writable is False
+    assert del_catalog.resources["sessions"].write_method is None
+    assert "sessions" not in del_catalog.writable_tables
+    with OpenApiMockServer(del_catalog) as del_srv:
+        del_world = OpenApiWorld(
+            del_catalog, base_url=del_srv.base_url, env_tag="staging"
+        )
+        with pytest.raises(ExecutionError) as exc_ro:
+            del_world.apply_checked_update(
+                table="sessions",
+                key_col="session_id",
+                key_val="s1",
+                field="status",
+                expected_before="active",
+                new_value="paused",
+            )
+        assert exc_ro.value.code == "READ_ONLY_TABLE"
+        assert len(del_srv.request_log) == 0
+
+    # 3. Live 302 redirect from API server to off-origin victim MUST be blocked with 0 victim hits
+    victim_hits: list[str] = []
+
+    class _VictimHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+        def do_GET(self) -> None:
+            victim_hits.append(self.path)
+            body = b'{"session_id": "s1", "status": "LEAKED", "ttl_s": 1}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    victim_srv = ThreadingHTTPServer(("127.0.0.1", 0), _VictimHandler)
+    victim_port = victim_srv.server_address[1]
+    victim_t = threading.Thread(target=victim_srv.serve_forever, daemon=True)
+    victim_t.start()
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+        def do_GET(self) -> None:
+            self.send_response(302)
+            self.send_header(
+                "Location", f"http://127.0.0.1:{victim_port}/latest/meta-data/secret"
+            )
+            self.end_headers()
+
+    redir_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    redir_port = redir_srv.server_address[1]
+    redir_t = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+    redir_t.start()
+
+    try:
+        world_redir = OpenApiWorld(
+            del_catalog,
+            base_url=f"http://127.0.0.1:{redir_port}",
+            env_tag="staging",
+        )
+        with pytest.raises(ExecutionError) as exc_redir:
+            world_redir.lookup_fields(
+                table="sessions",
+                key_col="session_id",
+                key_val="s1",
+                fields=("status",),
+            )
+        assert exc_redir.value.code == "HTTP_REDIRECT_BLOCKED"
+        assert victim_hits == []
+    finally:
+        redir_srv.shutdown()
+        redir_srv.server_close()
+        victim_srv.shutdown()
+        victim_srv.server_close()
+
+    # 4. Cached load_openapi_spec returns isolated caller-owned dicts without mutation leakage
+    spec_path = tmp_path / "cached.yaml"
+    spec_path.write_text(yaml.safe_dump(del_spec, sort_keys=False), encoding="utf-8")
+    spec1, sha1 = load_openapi_spec(spec_path)
+    spec1["paths"].clear()
+    spec2, sha2 = load_openapi_spec(spec_path)
+    assert sha1 == sha2
+    assert "/v1/sessions/{session_id}" in spec2["paths"]
+
+
 def test_zero_domain_vertical_strings_in_openapi_and_backends() -> None:
     """Enforce zero domain-vertical hardcoding in generic kernel modules."""
     root = Path(__file__).resolve().parents[1] / "src" / "klab" / "ir"

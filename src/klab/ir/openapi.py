@@ -12,6 +12,7 @@ outbound network calls unless explicitly directed at a validated HTTP(S) base UR
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -19,6 +20,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -37,7 +39,37 @@ from klab.ir.world import ColumnSpec, ColumnType, SchemaSpec, TableSpec
 _PATH_PARAM_RE = re.compile(r"\{([A-Za-z0-9_.\-]+)\}")
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-:]+$")
 _ALLOWED_HTTP_SCHEMES = frozenset({"http", "https"})
-_MUTATING_METHODS = ("patch", "put", "post", "delete")
+# Field-level updates use PATCH/PUT/POST; DELETE is excluded so GET+DELETE-only
+# endpoints remain read-only ([ro]) and never trigger resource deletion on updates.
+_MUTATING_METHODS = ("patch", "put", "post")
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_SPEC_CACHE_MAX = 64
+_SPEC_CACHE_LOCK = threading.RLock()
+# Maps (resolved_path, mtime_ns, size) -> (spec_sha256, serialized_json_or_none, spec_dict)
+_SPEC_CACHE: OrderedDict[
+    tuple[Path, int, int], tuple[str, str | None, dict[str, Any]]
+] = OrderedDict()
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block all HTTP 3xx redirects so OpenApiWorld cannot follow off-spec hosts/paths."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise ExecutionError(
+            f"HTTP redirect blocked ({code}) on {req.get_method()} {req.full_url}",
+            code="HTTP_REDIRECT_BLOCKED",
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
 
 
 def _normalize_ident(raw: str, label: str) -> str:
@@ -49,18 +81,26 @@ def _normalize_ident(raw: str, label: str) -> str:
 
 def validate_http_base_url(base_url: str) -> str:
     """Validate and canonicalize an HTTP(S) base URL (blocks non-HTTP schemes and SSRF tricks)."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in base_url):
+        raise ValueError("OpenAPI base_url must not contain control characters")
     raw = base_url.strip()
     if not raw:
         raise ValueError("base_url must be a non-empty http:// or https:// URL")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError("OpenAPI base_url must not contain whitespace")
     parsed = urllib.parse.urlparse(raw)
     if parsed.scheme.lower() not in _ALLOWED_HTTP_SCHEMES:
         raise ValueError(
             f"unsupported OpenAPI server scheme {parsed.scheme!r}; only http and https are permitted"
         )
-    if not parsed.netloc:
+    if not parsed.netloc or not parsed.hostname:
         raise ValueError(f"OpenAPI base_url missing host/netloc: {base_url!r}")
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username or parsed.password:
         raise ValueError("OpenAPI base_url must not embed credentials")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid port in OpenAPI base_url: {base_url!r}") from exc
     if parsed.query or parsed.fragment:
         raise ValueError("OpenAPI base_url must not contain query or fragment")
     return raw.rstrip("/")
@@ -71,9 +111,20 @@ def load_openapi_spec(path: Path | str) -> tuple[dict[str, Any], str]:
     spec_path = Path(path).resolve()
     if not spec_path.is_file():
         raise FileNotFoundError(f"OpenAPI spec not found: {spec_path}")
+    st = spec_path.stat()
+    cache_key = (spec_path, st.st_mtime_ns, st.st_size)
+    with _SPEC_CACHE_LOCK:
+        cached = _SPEC_CACHE.get(cache_key)
+        if cached is not None:
+            _SPEC_CACHE.move_to_end(cache_key)
+            cached_sha, cached_json, cached_dict = cached
+            if cached_json is not None:
+                return json.loads(cached_json), cached_sha
+            return copy.deepcopy(cached_dict), cached_sha
+
     raw_bytes = spec_path.read_bytes()
     spec_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    spec = yaml.safe_load(raw_bytes.decode("utf-8"))
+    spec = yaml.load(raw_bytes.decode("utf-8"), Loader=_YAML_LOADER)
     if not isinstance(spec, Mapping):
         raise TypeError(f"OpenAPI spec must be a YAML/JSON mapping: {spec_path}")
     version = str(spec.get("openapi") or "").strip()
@@ -89,7 +140,24 @@ def load_openapi_spec(path: Path | str) -> tuple[dict[str, Any], str]:
     for srv in spec.get("servers") or ():
         if isinstance(srv, Mapping) and srv.get("url"):
             validate_http_base_url(str(srv["url"]))
-    return dict(spec), spec_sha256
+    spec_dict = dict(spec)
+    try:
+        serialized: str | None = json.dumps(spec_dict)
+    except TypeError:
+        serialized = None
+    with _SPEC_CACHE_LOCK:
+        _SPEC_CACHE[cache_key] = (
+            spec_sha256,
+            serialized,
+            spec_dict if serialized is None else {},
+        )
+        _SPEC_CACHE.move_to_end(cache_key)
+        while len(_SPEC_CACHE) > _SPEC_CACHE_MAX:
+            _SPEC_CACHE.popitem(last=False)
+    return (
+        json.loads(serialized) if serialized is not None else copy.deepcopy(spec_dict),
+        spec_sha256,
+    )
 
 
 def _resolve_schema_node(
@@ -492,8 +560,13 @@ class OpenApiWorld:
             req_headers.update(headers)
         req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout_s) as resp:
                 status = int(resp.status)
+                if 300 <= status < 400:
+                    raise ExecutionError(
+                        f"HTTP redirect blocked ({status}) on {method} {url}",
+                        code="HTTP_REDIRECT_BLOCKED",
+                    )
                 etag = resp.headers.get("ETag")
                 raw = resp.read().decode("utf-8")
                 payload = json.loads(raw) if raw.strip() else {}
@@ -505,6 +578,11 @@ class OpenApiWorld:
                 return status, dict(payload), etag
         except urllib.error.HTTPError as err:
             code_num = int(err.code)
+            if 300 <= code_num < 400:
+                raise ExecutionError(
+                    f"HTTP redirect blocked ({code_num}) on {method} {url}",
+                    code="HTTP_REDIRECT_BLOCKED",
+                ) from None
             if code_num == 404:
                 raise ExecutionError(
                     f"OpenAPI resource not found ({method} {url})",
@@ -673,7 +751,14 @@ class OpenApiMockServer:
         self._lock = threading.RLock()
         self.request_log: list[dict[str, Any]] = []
         self._store: dict[str, dict[str, dict[str, int | float | str]]] = {}
-        self._route_patterns: list[tuple[re.Pattern[str], OpenApiResourceSpec]] = []
+        # O(1) route index for standard single-segment path params:
+        # (segment_count, param_idx) -> {static_segments_tuple: OpenApiResourceSpec}
+        self._indexed_routes: dict[
+            tuple[int, int], dict[tuple[str, ...], OpenApiResourceSpec]
+        ] = {}
+        self._fallback_route_patterns: list[
+            tuple[re.Pattern[str], OpenApiResourceSpec]
+        ] = []
 
         merged_seeds: dict[str, Sequence[Mapping[str, Any]]] = dict(
             catalog.seed_rows_map()
@@ -687,10 +772,19 @@ class OpenApiMockServer:
                 kval = str(row[res.key_col])
                 table_rows[kval] = {c.name: row[c.name] for c in res.columns}
             self._store[name] = table_rows
-            escaped = re.escape(res.path_template).replace(
-                re.escape(f"{{{res.key_param}}}"), r"(?P<key>[^/]+)"
-            )
-            self._route_patterns.append((re.compile(f"^{escaped}$"), res))
+            placeholder = f"{{{res.key_param}}}"
+            segs = res.path_template.strip("/").split("/")
+            if placeholder in segs:
+                param_idx = segs.index(placeholder)
+                static_key = tuple(s for i, s in enumerate(segs) if i != param_idx)
+                self._indexed_routes.setdefault((len(segs), param_idx), {})[
+                    static_key
+                ] = res
+            else:
+                escaped = re.escape(res.path_template).replace(
+                    re.escape(placeholder), r"(?P<key>[^/]+)"
+                )
+                self._fallback_route_patterns.append((re.compile(f"^{escaped}$"), res))
 
         mock = self
 
@@ -716,7 +810,18 @@ class OpenApiMockServer:
 
             def _match(self) -> tuple[OpenApiResourceSpec, str] | None:
                 path = urllib.parse.urlparse(self.path).path
-                for pat, res in mock._route_patterns:
+                req_segs = path.strip("/").split("/")
+                seg_count = len(req_segs)
+                for (r_len, param_idx), bucket in mock._indexed_routes.items():
+                    if r_len != seg_count:
+                        continue
+                    static_key = tuple(
+                        s for i, s in enumerate(req_segs) if i != param_idx
+                    )
+                    res = bucket.get(static_key)
+                    if res is not None:
+                        return res, urllib.parse.unquote(req_segs[param_idx])
+                for pat, res in mock._fallback_route_patterns:
                     m = pat.fullmatch(path)
                     if m is not None:
                         return res, urllib.parse.unquote(m.group("key"))
