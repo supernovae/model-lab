@@ -77,6 +77,7 @@ from klab.ir import (
     serialize_ir,
     verify_static_provenance,
 )
+from klab.ir.calibration import resolve_waymark_temperature
 
 REQUIRED_TRANSDUCER_TOKENS: tuple[str, ...] = (
     "<|schema|>",
@@ -1220,6 +1221,8 @@ def evaluate_concordance_ir(
     waymark_veto_only: bool = False,
     waymark_veto_then_joint: bool = False,
     waymark_veto_threshold: float = 0.5,
+    waymark_calibration_path: Path | None = None,
+    waymark_temperature: float | None = None,
     memory_ablation: str = "full",
     engram_telemetry: bool = False,
 ) -> dict[str, Any]:
@@ -1274,6 +1277,11 @@ def evaluate_concordance_ir(
             f"memory_ablation must be 'full', 'zero_engram', 'zero_all_memory', "
             f"'swapped_engram_shard', or 'zero_engram_site:<idx>'; got {memory_ablation!r}"
         ) from err
+    resolved_wm_temp, resolved_wm_cal_source = resolve_waymark_temperature(
+        waymark_loaded,
+        waymark_calibration_path=waymark_calibration_path,
+        waymark_temperature=waymark_temperature,
+    )
     resolved_wm_bits: int | None = None
     if waymark_loaded is not None and (
         getattr(waymark_loaded, "config", None) is not None
@@ -1425,7 +1433,10 @@ def evaluate_concordance_ir(
         # avoiding repeated per-item disk metadata reads and tiny forward passes.
         flat_wm_scores: list[dict[str, Any]] = (
             score_waymark_candidates(
-                waymark_loaded, flat_wm_prompts, gate_bits=resolved_wm_bits
+                waymark_loaded,
+                flat_wm_prompts,
+                gate_bits=resolved_wm_bits,
+                temperature=resolved_wm_temp,
             )
             if (waymark_loaded is not None and flat_wm_prompts)
             else []
@@ -1799,6 +1810,8 @@ def evaluate_concordance_ir(
         "waymark_veto_only": waymark_veto_only,
         "waymark_veto_then_joint": waymark_veto_then_joint,
         "waymark_veto_threshold": waymark_veto_threshold,
+        "waymark_temperature": resolved_wm_temp,
+        "waymark_calibration_source": resolved_wm_cal_source,
         "memory_ablation": memory_ablation,
         "n": n,
         "syntax_valid_rate": syntax_valid_rate,

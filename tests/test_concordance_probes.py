@@ -1939,3 +1939,285 @@ def test_p1_dual_modifier_binding_128_case_audit_and_controls(monkeypatch) -> No
     assert perf["p_structural"]["item_accuracy"] == pytest.approx(1.0)
     assert perf["p_structural"]["group_exact_count"] == 32
     assert perf["p_accept"]["group_exact_count"] == 32
+
+
+def test_rung11d_calibration_sidecar_auto_discovery_and_veto_parity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Rung 11d Gate 1: auto-discovered T* sidecar reaches concordance & episodes and flips borderline vetoes."""
+    import math
+
+    from klab.ir import IrFormat, render_canonical_egress, serialize_ir
+    from klab.ir.calibration import WaymarkCalibration
+    from klab.probes.episodes import (
+        build_multiturn_episodes,
+        evaluate_multiturn_episodes,
+    )
+
+    wm_run = tmp_path / "wm_run"
+    ckpt_dir = wm_run / "checkpoints"
+    ckpt_dir.mkdir(parents=True)
+    ckpt_sha = "sha256-rung11d-valid-checkpoint"
+    cal = WaymarkCalibration(
+        checkpoint_identity=ckpt_sha,
+        temperature=2.5,
+        veto_threshold=0.05,
+        gate_bits=4,
+        selection_policy="veto_then_joint",
+    )
+    sidecar_path = ckpt_dir / "step_0001.waymark_calibration.json"
+    cal.save(sidecar_path)
+
+    fake_wm = SimpleNamespace(
+        run=wm_run,
+        identity={
+            "checkpoint_sha256": ckpt_sha,
+            "checkpoint_relative_path": "checkpoints/step_0001.json",
+        },
+        config=SimpleNamespace(name="wm11c-4bit"),
+    )
+
+    # Borderline logits: at T=1.0, p_structural = exp(-3.5)/(1+exp(-3.5)) ~ 0.029 < 0.05 (VETO);
+    # at T*=2.5, p_structural = exp(-1.4)/(1+exp(-1.4)) ~ 0.198 >= 0.05 (PASS).
+    seen_temps: list[float] = []
+
+    def temp_sensitive_scorer(
+        _wm,
+        prompts: list[str],
+        *,
+        gate_bits: int | None = None,
+        temperature: float = 1.0,
+        **_kw,
+    ):
+        del gate_bits
+        seen_temps.append(float(temperature))
+        p_struct = 1.0 / (1.0 + math.exp(3.5 / float(temperature)))
+        return [{"p_structural": p_struct, "p_accept": p_struct} for _ in prompts]
+
+    monkeypatch.setattr(
+        "klab.probes.concordance.score_waymark_candidates", temp_sensitive_scorer
+    )
+    monkeypatch.setattr(
+        "klab.probes.episodes.score_waymark_candidates", temp_sensitive_scorer
+    )
+
+    # --- 1. evaluate_concordance_ir ---
+    items = build_concordance_items("dev", eval_salt=0)
+    by_ingress = {
+        f"<|schema|>\n{it.schema_header}\n<|ingress|>\n{it.prompt}\n<|ir|>\n": it
+        for it in items
+    }
+    by_egress = {it.egress_prompt: it for it in items}
+    fake_dm = SimpleNamespace(
+        config=SimpleNamespace(
+            name="dm11-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+        )
+    )
+
+    def oracle_concord(_loaded, prompt: str, *, max_new_tokens: int, **_kw) -> str:
+        del max_new_tokens
+        if prompt in by_egress:
+            return render_canonical_egress(by_egress[prompt].gold_trace)
+        return by_ingress[prompt].gold_ssa
+
+    monkeypatch.setattr("klab.probes.concordance._generate_candidate", oracle_concord)
+
+    res_t1 = evaluate_concordance_ir(
+        fake_dm,
+        split="dev",
+        ir_format="ssa",
+        rerank_k=2,
+        waymark_loaded=fake_wm,
+        waymark_gate_bits=4,
+        waymark_veto_then_joint=True,
+        waymark_veto_threshold=0.05,
+        waymark_temperature=1.0,
+    )
+    assert res_t1["waymark_temperature"] == pytest.approx(1.0)
+    assert res_t1["waymark_calibration_source"] == "explicit_temperature"
+    assert res_t1["gate_exhausted_count"] == len(items)
+    assert res_t1["counterfactual_exec_acc"] == pytest.approx(0.0)
+
+    res_auto = evaluate_concordance_ir(
+        fake_dm,
+        split="dev",
+        ir_format="ssa",
+        rerank_k=2,
+        waymark_loaded=fake_wm,
+        waymark_gate_bits=4,
+        waymark_veto_then_joint=True,
+        waymark_veto_threshold=0.05,
+    )
+    assert res_auto["waymark_temperature"] == pytest.approx(2.5)
+    assert res_auto["waymark_calibration_source"] == "sidecar_auto"
+    assert res_auto["gate_exhausted_count"] == 0
+    assert res_auto["counterfactual_exec_acc"] == pytest.approx(1.0)
+
+    res_explicit_file = evaluate_concordance_ir(
+        fake_dm,
+        split="dev",
+        ir_format="ssa",
+        rerank_k=2,
+        waymark_loaded=fake_wm,
+        waymark_gate_bits=4,
+        waymark_veto_then_joint=True,
+        waymark_veto_threshold=0.05,
+        waymark_calibration_path=sidecar_path,
+    )
+    assert res_explicit_file["waymark_temperature"] == pytest.approx(2.5)
+    assert res_explicit_file["waymark_calibration_source"] == f"file:{sidecar_path}"
+    assert res_explicit_file["gate_exhausted_count"] == 0
+
+    # --- 2. evaluate_multiturn_episodes ---
+    eps = build_multiturn_episodes("heldout", eval_salt=0)[:1]
+    monkeypatch.setattr(
+        "klab.probes.episodes.build_multiturn_episodes",
+        lambda _split, eval_salt=0: eps,
+    )
+    turn_gold = {
+        turn.prompt: serialize_ir(turn.gold_program, IrFormat.SSA)
+        for ep in eps
+        for turn in ep.turns
+    }
+
+    def oracle_ep_gen(_loaded, prompt: str, *, max_new_tokens: int, **_kw) -> str:
+        del max_new_tokens
+        if "<|egress|>" in prompt:
+            # Echo the trace's exact missing symbol or emit value cleanly.
+            for line in prompt.splitlines():
+                if line.startswith("missing:"):
+                    return f"Clarification required: missing {line.split(':', 1)[1].strip()}."
+                if line.startswith("emit:"):
+                    return f"Result: {line.split(':', 1)[1].strip()}."
+            return "Clarification required."
+        ing = prompt.split("<|ingress|>\n", 1)[1].split("\n<|ir|>", 1)[0]
+        return turn_gold[ing]
+
+    monkeypatch.setattr("klab.probes.episodes._greedy_generate", oracle_ep_gen)
+    monkeypatch.setattr("klab.probes.episodes._generate_candidate", oracle_ep_gen)
+
+    ep_t1 = evaluate_multiturn_episodes(
+        fake_dm,
+        split="heldout",
+        eval_salt=0,
+        ir_format="ssa",
+        rerank_k=2,
+        waymark_loaded=fake_wm,
+        waymark_gate_bits=4,
+        waymark_veto_then_joint=True,
+        waymark_veto_threshold=0.05,
+        waymark_temperature=1.0,
+    )
+    assert ep_t1["waymark_temperature"] == pytest.approx(1.0)
+    assert ep_t1["waymark_calibration_source"] == "explicit_temperature"
+    assert ep_t1["gate_exhausted_count"] == len(eps[0].turns)
+    assert ep_t1["episode_pass_rate"] == pytest.approx(0.0)
+
+    ep_auto = evaluate_multiturn_episodes(
+        fake_dm,
+        split="heldout",
+        eval_salt=0,
+        ir_format="ssa",
+        rerank_k=2,
+        waymark_loaded=fake_wm,
+        waymark_gate_bits=4,
+        waymark_veto_then_joint=True,
+        waymark_veto_threshold=0.05,
+    )
+    assert ep_auto["waymark_temperature"] == pytest.approx(2.5)
+    assert ep_auto["waymark_calibration_source"] == "sidecar_auto"
+    assert ep_auto["gate_exhausted_count"] == 0
+    assert ep_auto["episode_pass_rate"] == pytest.approx(1.0)
+    assert 2.5 in seen_temps
+
+
+def test_rung11d_calibration_sidecar_mismatch_fails_loudly(tmp_path: Path) -> None:
+    """Rung 11d Gate 1: mismatched checkpoint_sha256 raises ValueError loudly with zero silent fallback."""
+    from klab.ir.calibration import WaymarkCalibration
+    from klab.probes.episodes import evaluate_multiturn_episodes
+
+    wm_run = tmp_path / "wm_bad_run"
+    ckpt_dir = wm_run / "checkpoints"
+    ckpt_dir.mkdir(parents=True)
+    bad_sidecar = ckpt_dir / "step_0001.waymark_calibration.json"
+    WaymarkCalibration(
+        checkpoint_identity="sha256-WRONG-CHECKPOINT",
+        temperature=1.5,
+        veto_threshold=0.05,
+        gate_bits=4,
+    ).save(bad_sidecar)
+
+    fake_wm = SimpleNamespace(
+        run=wm_run,
+        identity={
+            "checkpoint_sha256": "sha256-ACTUAL-CHECKPOINT",
+            "checkpoint_relative_path": "checkpoints/step_0001.json",
+        },
+        config=SimpleNamespace(name="wm11c-4bit"),
+    )
+    fake_dm = SimpleNamespace(
+        config=SimpleNamespace(
+            name="dm11-ssa",
+            dataset=SimpleNamespace(train_path="corpus_ssa.train.jsonl"),
+        )
+    )
+
+    # Auto-discovered mismatch fails loudly in BOTH harnesses (no silent fallback to 1.0)
+    with pytest.raises(ValueError, match="does not match loaded checkpoint"):
+        evaluate_concordance_ir(
+            fake_dm,
+            split="dev",
+            ir_format="ssa",
+            rerank_k=2,
+            waymark_loaded=fake_wm,
+            waymark_gate_bits=4,
+            waymark_veto_then_joint=True,
+            waymark_veto_threshold=0.05,
+        )
+    with pytest.raises(ValueError, match="does not match loaded checkpoint"):
+        evaluate_multiturn_episodes(
+            fake_dm,
+            split="heldout",
+            ir_format="ssa",
+            rerank_k=2,
+            waymark_loaded=fake_wm,
+            waymark_gate_bits=4,
+            waymark_veto_then_joint=True,
+            waymark_veto_threshold=0.05,
+        )
+
+    # Explicit sidecar path mismatch also fails loudly in BOTH harnesses
+    with pytest.raises(ValueError, match="does not match loaded checkpoint"):
+        evaluate_concordance_ir(
+            fake_dm,
+            split="dev",
+            ir_format="ssa",
+            rerank_k=2,
+            waymark_loaded=fake_wm,
+            waymark_gate_bits=4,
+            waymark_calibration_path=bad_sidecar,
+        )
+    with pytest.raises(ValueError, match="does not match loaded checkpoint"):
+        evaluate_multiturn_episodes(
+            fake_dm,
+            split="heldout",
+            ir_format="ssa",
+            rerank_k=2,
+            waymark_loaded=fake_wm,
+            waymark_gate_bits=4,
+            waymark_calibration_path=bad_sidecar,
+        )
+
+    # Mutually exclusive explicit file + explicit temperature fails loudly
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        evaluate_concordance_ir(
+            fake_dm,
+            split="dev",
+            ir_format="ssa",
+            rerank_k=2,
+            waymark_loaded=fake_wm,
+            waymark_gate_bits=4,
+            waymark_calibration_path=bad_sidecar,
+            waymark_temperature=1.2,
+        )

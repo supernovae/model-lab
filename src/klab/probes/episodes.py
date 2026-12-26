@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import random
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from klab.corpus.logic_compiler import (
@@ -74,6 +75,7 @@ from klab.ir import (
     serialize_ir,
     verify_static_provenance,
 )
+from klab.ir.calibration import resolve_waymark_temperature
 from klab.probes.concordance import (
     _LEAK_SENTINELS,
     _egress_matches_trace,
@@ -445,6 +447,7 @@ def _select_candidate_ir(
     rerank_temperature: float,
     rerank_top_p: float,
     sample_seed_base: int,
+    waymark_temperature: float = 1.0,
 ) -> tuple[str, bool, float | None, int]:
     """Return ``(emitted_ir, gate_exhausted, selected_p_structural, individual_vetoes)``.
 
@@ -496,7 +499,10 @@ def _select_candidate_ir(
         for _, ast in valid
     ]
     scores = score_waymark_candidates(
-        waymark_loaded, wm_prompts, gate_bits=resolved_wm_bits
+        waymark_loaded,
+        wm_prompts,
+        gate_bits=resolved_wm_bits,
+        temperature=waymark_temperature,
     )
     indiv_vetoes = sum(
         1
@@ -551,6 +557,8 @@ def evaluate_multiturn_episodes(
     waymark_veto_only: bool = False,
     waymark_veto_then_joint: bool = False,
     waymark_veto_threshold: float = 0.5,
+    waymark_calibration_path: Path | None = None,
+    waymark_temperature: float | None = None,
     rerank_temperature: float = 0.6,
     rerank_top_p: float = 0.9,
 ) -> dict[str, Any]:
@@ -573,6 +581,11 @@ def evaluate_multiturn_episodes(
         )
     if waymark_veto_then_joint and rerank_k < 2:
         raise ValueError("waymark_veto_then_joint requires rerank_k >= 2")
+    resolved_wm_temp, resolved_wm_cal_source = resolve_waymark_temperature(
+        waymark_loaded,
+        waymark_calibration_path=waymark_calibration_path,
+        waymark_temperature=waymark_temperature,
+    )
     resolved_wm_bits: int | None = None
     if waymark_loaded is not None and (
         getattr(waymark_loaded, "config", None) is not None
@@ -686,6 +699,7 @@ def evaluate_multiturn_episodes(
                         waymark_veto_only=waymark_veto_only,
                         waymark_veto_then_joint=waymark_veto_then_joint,
                         waymark_veto_threshold=waymark_veto_threshold,
+                        waymark_temperature=resolved_wm_temp,
                         rerank_temperature=rerank_temperature,
                         rerank_top_p=rerank_top_p,
                         sample_seed_base=eval_salt * 10007
@@ -871,6 +885,9 @@ def evaluate_multiturn_episodes(
         "rerank_k": rerank_k,
         "waymark_veto_only": waymark_veto_only,
         "waymark_veto_then_joint": waymark_veto_then_joint,
+        "waymark_veto_threshold": waymark_veto_threshold,
+        "waymark_temperature": resolved_wm_temp,
+        "waymark_calibration_source": resolved_wm_cal_source,
         "episodes": n_ep,
         "episode_pass_rate": ep_passed / n_ep if n_ep else 0.0,
         "turns": total_turns,

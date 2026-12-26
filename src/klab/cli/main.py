@@ -1269,6 +1269,12 @@ def _eval(args: argparse.Namespace) -> None:
             and not args.symbolic_op_enum
         ):
             raise ValueError("--waymark-veto-then-joint requires --rerank-k >= 2")
+        if args.waymark_calibration is not None and args.waymark_rerank is None:
+            raise ValueError("--waymark-calibration requires --waymark-rerank")
+    elif args.waymark_calibration is not None:
+        raise ValueError(
+            "--waymark-calibration requires --concordance-ir or --multiturn-episodes"
+        )
     if args.waymark_controls and args.waymark_gate is None:
         raise ValueError("--waymark-controls requires --waymark-gate")
     if args.waymark_controls_train is not None and not args.waymark_controls:
@@ -1382,6 +1388,7 @@ def _eval(args: argparse.Namespace) -> None:
             waymark_veto_only=args.waymark_veto_only,
             waymark_veto_then_joint=args.waymark_veto_then_joint,
             waymark_veto_threshold=args.waymark_veto_threshold,
+            waymark_calibration_path=args.waymark_calibration,
             memory_ablation=args.memory_ablation,
             engram_telemetry=args.engram_telemetry,
         )
@@ -1433,6 +1440,7 @@ def _eval(args: argparse.Namespace) -> None:
             waymark_veto_only=args.waymark_veto_only,
             waymark_veto_then_joint=args.waymark_veto_then_joint,
             waymark_veto_threshold=args.waymark_veto_threshold,
+            waymark_calibration_path=args.waymark_calibration,
             rerank_temperature=args.rerank_temperature,
             rerank_top_p=args.rerank_top_p,
         )
@@ -3943,6 +3951,12 @@ def build_parser(work_dir: Path | None = None) -> argparse.ArgumentParser:
         type=float,
         default=0.5,
         help="Minimum structural probability P(prov=1, suff=1, scope=1) for --waymark-veto-only acceptance (default 0.5)",
+    )
+    evaluation.add_argument(
+        "--waymark-calibration",
+        type=Path,
+        default=None,
+        help="Path to checkpoint-bound WaymarkCalibration JSON sidecar for --concordance-ir or --multiturn-episodes (auto-discovered adjacent to checkpoint if omitted)",
     )
     evaluation.add_argument(
         "--concordance-suite",
