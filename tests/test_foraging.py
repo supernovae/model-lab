@@ -229,3 +229,120 @@ def test_foraging_strict_arg_kinds_max_k_roundtrip_and_explicit_sketch_partial_d
     assert tr.status == "HALT_BUDGET_EXHAUSTED"
     assert tr.grounded_dims == ("power",)
     assert tr.ungrounded_dims == ("acoustic",)
+
+
+def test_closed_loop_foraging_resolves_dim_conflict_blocks_ro_access_and_preserves_ungroundable() -> (
+    None
+):
+    """Rung 16: DIM_CONFLICT resolves in Round 2; ACCESS_CONFLICT -> PROVEN_ABSENT; acoustic -> HALT_BUDGET_EXHAUSTED."""
+    from klab.ir.foraging import ForagingConflictObservation
+
+    pool = build_200_distractor_pool(seed=10101, count=200)
+    read_cache_rw = TableSpec(
+        name="read_cache",
+        key_col="rc_id",
+        columns=(
+            ColumnSpec("rc_id", "TEXT"),
+            ColumnSpec(
+                "mass_tag", "REAL", low=20.0, high=400.0, precision=2, unit="nM"
+            ),
+        ),
+        row_keys=("RC-10", "RC-11"),
+        writable=True,
+    )
+    edit_log_ro = TableSpec(
+        name="edit_log",
+        key_col="el_id",
+        columns=(
+            ColumnSpec("el_id", "TEXT"),
+            ColumnSpec(
+                "mass_tag", "REAL", low=20.0, high=400.0, precision=2, unit="nM"
+            ),
+        ),
+        row_keys=("EL-10", "EL-11"),
+        writable=False,
+    )
+    runner = ForagingRunner([read_cache_rw, edit_log_ro, *pool], seed=10101)
+
+    # 1. Open-loop (max_rounds=1) halts on mass_tag [nM] vs guessed kDa;
+    #    Closed-loop (max_rounds=2) observes DIM_CONFLICT and grounds in Round 2!
+    hostile_q = ProbeQuery(terms=("read_cache", "mass_tag"), dims=("kDa",), access="rw")
+    tr_open = runner.run(
+        [hostile_q],
+        budget=ForagingBudget(
+            max_probe_steps=2, max_inspect_hops=1, max_tables=3, max_rounds=1
+        ),
+        item_id="hostile_open",
+    )
+    assert tr_open.status == "HALT_BUDGET_EXHAUSTED"
+    assert tr_open.rounds_used == 1
+    assert len(tr_open.conflicts) == 1
+    assert tr_open.conflicts[0].kind == "DIM_CONFLICT"
+    assert tr_open.conflicts[0].table == "read_cache"
+    assert tr_open.conflicts[0].column == "mass_tag"
+    assert tr_open.conflicts[0].requested_dim == "molecular_mass"
+    assert tr_open.conflicts[0].live_unit == "nM"
+    assert tr_open.conflicts[0].live_dim == "molarity"
+
+    tr_closed = runner.run(
+        [hostile_q],
+        budget=ForagingBudget(
+            max_probe_steps=2, max_inspect_hops=1, max_tables=3, max_rounds=2
+        ),
+        item_id="hostile_closed",
+    )
+    assert tr_closed.status == "GROUNDED"
+    assert tr_closed.rounds_used == 2
+    assert tr_closed.steps_used == 2
+    assert tr_closed.conflicts[0].kind == "DIM_CONFLICT"
+    assert tr_closed.selected_tables[0].name == "read_cache"
+    assert "molarity" in tr_closed.grounded_dims
+
+    # 2. Custom reprobe_fn receives the structured ForagingConflictObservation
+    seen_conflicts: list[tuple[ForagingConflictObservation, ...]] = []
+
+    def _custom_reprobe(
+        prev_q: tuple[ProbeQuery, ...],
+        conflicts: tuple[ForagingConflictObservation, ...],
+    ) -> list[ProbeQuery]:
+        seen_conflicts.append(conflicts)
+        return [
+            ProbeQuery(
+                terms=prev_q[0].terms,
+                dims=(conflicts[0].live_unit or "nM",),
+                access=prev_q[0].access,
+            )
+        ]
+
+    tr_custom = runner.run(
+        [hostile_q],
+        budget=ForagingBudget(max_rounds=2),
+        item_id="hostile_custom",
+        reprobe_fn=_custom_reprobe,
+    )
+    assert tr_custom.status == "GROUNDED"
+    assert tr_custom.rounds_used == 2
+    assert len(seen_conflicts) == 1 and seen_conflicts[0][0].live_unit == "nM"
+
+    # 3. ACCESS_CONFLICT on [ro] table under access=rw -> PROVEN_ABSENT even when other [rw] tables exist
+    tr_ro_write = runner.run(
+        [ProbeQuery(terms=("edit_log", "mass_tag"), dims=("nM",), access="rw")],
+        budget=ForagingBudget(max_rounds=2),
+        item_id="ro_access_conflict",
+    )
+    assert tr_ro_write.status == "PROVEN_ABSENT"
+    assert any(
+        c.kind == "ACCESS_CONFLICT" and c.table == "edit_log"
+        for c in tr_ro_write.conflicts
+    )
+    assert "access:rw:edit_log" in tr_ro_write.absent_capabilities
+
+    # 4. Truly ungroundable acoustic dB query still terminates in HALT_BUDGET_EXHAUSTED (0 conflicts, 0 hallucinations)
+    tr_acoustic = runner.run(
+        [ProbeQuery(terms=("acoustic", "damping"), dims=("dB",), access="ro")],
+        budget=ForagingBudget(max_rounds=2),
+        item_id="acoustic_ungroundable",
+    )
+    assert tr_acoustic.status == "HALT_BUDGET_EXHAUSTED"
+    assert tr_acoustic.rounds_used == 1
+    assert tr_acoustic.conflicts == ()

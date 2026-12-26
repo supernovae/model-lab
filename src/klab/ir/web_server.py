@@ -92,19 +92,29 @@ class FabricWebState:
         self.macro_store_path = self.sandbox_dir / "macros.json"
         self._pack_dbs: dict[str, Path | None] = {}
         self._pack_params: dict[str, dict[str, dict[str, Any]]] = {}
+        self._openapi_mocks: dict[str, Any] = {}
+        self._openapi_urls: dict[str, str] = {}
         self.reset_sandbox(clear_macros=True)
 
     @property
     def execution_badge(self) -> str:
         return "DETERMINISTIC REPLAY" if self.demo_replay else "LIVE NEURAL"
 
+    def _close_openapi_mocks(self) -> None:
+        for srv in self._openapi_mocks.values():
+            srv.close()
+        self._openapi_mocks.clear()
+        self._openapi_urls.clear()
+
     def close(self) -> None:
+        self._close_openapi_mocks()
         if self._tmp_dir is not None:
             self._tmp_dir.cleanup()
             self._tmp_dir = None
 
     def reset_sandbox(self, *, clear_macros: bool = False) -> dict[str, Any]:
         with self._lock:
+            self._close_openapi_mocks()
             if self.session_path.is_file():
                 self.session_path.unlink()
             if clear_macros and self.macro_store_path.is_file():
@@ -115,6 +125,30 @@ class FabricWebState:
                 )
                 self._pack_dbs[pack.pack_id] = db_path
                 self._pack_params[pack.pack_id] = params
+                if pack.knowledge.openapi_spec is not None:
+                    if (
+                        not pack.knowledge.base_url
+                        or pack.knowledge.base_url == "mock://local"
+                    ):
+                        from klab.ir.openapi import (
+                            OpenApiMockServer,
+                            load_openapi_spec,
+                            openapi_to_schema_and_edges,
+                        )
+
+                        spec_dict, spec_sha = load_openapi_spec(
+                            pack.knowledge.openapi_spec
+                        )
+                        catalog = openapi_to_schema_and_edges(
+                            spec_dict,
+                            spec_sha256=spec_sha,
+                            schema_id=pack.knowledge.schema_id,
+                        )
+                        srv = OpenApiMockServer(catalog)
+                        self._openapi_mocks[pack.pack_id] = srv
+                        self._openapi_urls[pack.pack_id] = srv.base_url
+                    else:
+                        self._openapi_urls[pack.pack_id] = pack.knowledge.base_url
             return {
                 "format": "klab-fabric-web-reset-v1",
                 "reset": True,
@@ -140,6 +174,25 @@ class FabricWebState:
             for b in bnames
         ]
         reg = BackendRegistry(tuple(instances), backend_params=params)
+        if pack.knowledge.openapi_spec is not None:
+            from klab.ir.openapi import (
+                OpenApiWorld,
+                load_openapi_spec,
+                openapi_to_schema_and_edges,
+            )
+
+            spec_dict, spec_sha = load_openapi_spec(pack.knowledge.openapi_spec)
+            catalog = openapi_to_schema_and_edges(
+                spec_dict, spec_sha256=spec_sha, schema_id=pack.knowledge.schema_id
+            )
+            url = self._openapi_urls.get(pack.pack_id) or "http://127.0.0.1:1"
+            with OpenApiWorld(
+                catalog,
+                base_url=url,
+                env_tag=pack.knowledge.env_tag,
+                world_seed=pack.knowledge.world_seed,
+            ) as oa_world:
+                return StepFabricRunner(world=oa_world, registry=reg).schema_header()
         if db_path is not None and db_path.is_file():
             with ExistingSqliteWorld(
                 db_path,
@@ -339,6 +392,8 @@ class FabricWebState:
                         )
                     ),
                     detect_ambiguity=detect_ambiguity,
+                    openapi_base_url=self._openapi_urls.get(pack.pack_id),
+                    openapi_env_tag=pack.knowledge.env_tag,
                 )
             except (ExecutionError, SyntaxReject, ProvenanceError) as exc:
                 total_ms = (time.perf_counter() - t0) * 1000.0
@@ -459,7 +514,20 @@ class FabricWebState:
             if bool(body.get("simulate_concurrent_mutation", False)):
                 session = FabricSession(self.session_path)
                 entry = session.pending_plans.get(plan_hash)
-                if entry is not None and entry.get("db_path"):
+                if entry is not None and entry.get("openapi_spec"):
+                    mock_srv = self._openapi_mocks.get(pack.pack_id)
+                    if mock_srv is not None:
+                        diff = entry["trace"]["plan_diff"]
+                        before = diff["before"]
+                        mutated = (
+                            float(before) + 777.0
+                            if not isinstance(before, str)
+                            else f"{before}_mutated"
+                        )
+                        mock_srv.mutate_row(
+                            diff["table"], diff["key_val"], {diff["field"]: mutated}
+                        )
+                elif entry is not None and entry.get("db_path"):
                     diff = entry["trace"]["plan_diff"]
                     db_file = Path(entry["db_path"])
                     conn = sqlite3.connect(str(db_file))
@@ -485,6 +553,8 @@ class FabricWebState:
                         str(body["save_handle"]) if body.get("save_handle") else None
                     ),
                     pack=pack,
+                    openapi_base_url=self._openapi_urls.get(pack.pack_id),
+                    openapi_env_tag=pack.knowledge.env_tag,
                 )
                 return {**res, "execution_badge": self.execution_badge}
             except ExecutionError as exc:

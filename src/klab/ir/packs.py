@@ -68,7 +68,7 @@ class PackFtsSpec:
 
 @dataclass(frozen=True, slots=True)
 class KnowledgeGraphSpec:
-    """Graph 1: Knowledge sources (SQLite tables, units, FTS5 index, repo root)."""
+    """Graph 1: Knowledge sources (SQLite tables, units, FTS5 index, repo root, or OpenAPI 3.x)."""
 
     schema_id: str
     db_path: Path | None = None
@@ -76,6 +76,12 @@ class KnowledgeGraphSpec:
     fts: PackFtsSpec | None = None
     repo_root: Path | None = None
     world_seed: int = 42
+    openapi_spec: Path | None = None
+    base_url: str | None = None
+    env_tag: str = "default"
+    fk_edges: tuple[tuple[str, str, str], ...] = ()
+    openapi_spec_sha256: str | None = None
+    openapi_endpoint_count: int = 0
 
     def column_units_map(self) -> dict[str, dict[str, str]]:
         out: dict[str, dict[str, str]] = {}
@@ -190,6 +196,15 @@ class KnowledgePack:
                     if self.knowledge.repo_root is not None
                     else None
                 ),
+                "openapi_spec": (
+                    str(self.knowledge.openapi_spec)
+                    if self.knowledge.openapi_spec is not None
+                    else None
+                ),
+                "base_url": self.knowledge.base_url,
+                "env_tag": self.knowledge.env_tag,
+                "openapi_endpoint_count": self.knowledge.openapi_endpoint_count,
+                "fk_edge_count": len(self.knowledge.fk_edges),
                 "world_seed": self.knowledge.world_seed,
             },
             "capability": {
@@ -263,11 +278,54 @@ def load_pack(path: Path | str) -> KnowledgePack:
     _require_sql_ident(schema_id, "schema_id")
     db_path = _resolve_rel(base_dir, k_raw.get("db_path"))
     repo_root = _resolve_rel(base_dir, k_raw.get("repo_root"))
+    openapi_spec = _resolve_rel(base_dir, k_raw.get("openapi_spec"))
+    raw_base_url = str(k_raw.get("base_url") or "").strip() or None
+    env_tag = str(k_raw.get("env_tag") or "default").strip() or "default"
     world_seed = int(k_raw.get("world_seed", 42))
 
     tables: list[PackTableSpec] = []
     seen_tables: set[str] = set()
     writable_from_tables: list[str] = []
+    fk_edges: tuple[tuple[str, str, str], ...] = ()
+    openapi_spec_sha256: str | None = None
+    openapi_endpoint_count = 0
+
+    if openapi_spec is not None:
+        from klab.ir.openapi import (
+            load_openapi_spec,
+            openapi_to_schema_and_edges,
+            validate_http_base_url,
+        )
+
+        spec_dict, spec_sha = load_openapi_spec(openapi_spec)
+        catalog = openapi_to_schema_and_edges(
+            spec_dict, spec_sha256=spec_sha, schema_id=schema_id
+        )
+        openapi_spec_sha256 = catalog.spec_sha256
+        openapi_endpoint_count = catalog.endpoint_count
+        fk_edges = catalog.fk_edges
+        if raw_base_url is None and catalog.base_url:
+            raw_base_url = catalog.base_url
+        if raw_base_url is not None and raw_base_url != "mock://local":
+            raw_base_url = validate_http_base_url(raw_base_url)
+        for res in catalog.resources.values():
+            seen_tables.add(res.table_name)
+            if res.writable:
+                writable_from_tables.append(res.table_name)
+            tables.append(
+                PackTableSpec(
+                    name=res.table_name,
+                    key_col=res.key_col,
+                    columns=res.columns,
+                    writable=res.writable,
+                    seed_rows=res.seed_rows,
+                )
+            )
+    elif raw_base_url is not None:
+        from klab.ir.openapi import validate_http_base_url
+
+        if raw_base_url != "mock://local":
+            raw_base_url = validate_http_base_url(raw_base_url)
     for t_raw in k_raw.get("tables") or ():
         if not isinstance(t_raw, Mapping):
             raise TypeError(f"pack {pack_id!r}: table entry must be a mapping")
@@ -368,6 +426,12 @@ def load_pack(path: Path | str) -> KnowledgePack:
         fts=fts_spec,
         repo_root=repo_root,
         world_seed=world_seed,
+        openapi_spec=openapi_spec,
+        base_url=raw_base_url,
+        env_tag=env_tag,
+        fk_edges=fk_edges,
+        openapi_spec_sha256=openapi_spec_sha256,
+        openapi_endpoint_count=openapi_endpoint_count,
     )
 
     # --- Graph 2: Capability Graph ---
@@ -549,8 +613,15 @@ def resolve_pack_runtime_params(
     materializes declarative ``seed_rows`` / ``seed_docs`` into ``sandbox_dir``.
     """
     db_path: Path | None = pack.knowledge.db_path
-    if (db_path is None or not db_path.is_file() or sandbox_dir is not None) and (
-        pack.knowledge.tables or pack.knowledge.fts is not None
+    is_pure_openapi = (
+        pack.knowledge.openapi_spec is not None
+        and pack.knowledge.fts is None
+        and db_path is None
+    )
+    if (
+        not is_pure_openapi
+        and (db_path is None or not db_path.is_file() or sandbox_dir is not None)
+        and (pack.knowledge.tables or pack.knowledge.fts is not None)
     ):
         base = (
             Path(sandbox_dir).resolve()
@@ -617,6 +688,9 @@ def validate_pack(path: Path | str) -> dict[str, Any]:
         "tables": len(pack.knowledge.tables),
         "has_fts": pack.knowledge.fts is not None,
         "has_repo_root": pack.knowledge.repo_root is not None,
+        "has_openapi": pack.knowledge.openapi_spec is not None,
+        "openapi_endpoints": pack.knowledge.openapi_endpoint_count,
+        "fk_edges": len(pack.knowledge.fk_edges),
         "backends": list(pack.capability.backends),
         "writable_tables": list(pack.capability.writable_tables),
         "presets": len(pack.presets),

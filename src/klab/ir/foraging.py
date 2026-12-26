@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -25,6 +25,7 @@ from klab.ir.world import TableSpec
 
 ForagingAccess = Literal["ro", "rw", "any"]
 ForagingStatus = Literal["GROUNDED", "PROVEN_ABSENT", "HALT_BUDGET_EXHAUSTED"]
+ForagingConflictKind = Literal["DIM_CONFLICT", "ACCESS_CONFLICT"]
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_/]+")
 _PROBE_RE = re.compile(
@@ -55,6 +56,7 @@ _CANONICAL_DIMENSIONS: frozenset[str] = frozenset(
         "energy",
         "frequency",
         "acoustic",
+        "data_size",
     }
 )
 
@@ -120,6 +122,11 @@ _EXTRA_UNIT_DIMS: dict[str, str] = {
     "hz": "frequency",
     "khz": "frequency",
     "db": "acoustic",
+    "b": "data_size",
+    "kb": "data_size",
+    "mb": "data_size",
+    "gb": "data_size",
+    "tb": "data_size",
 }
 
 _KNOWN_BACKENDS: frozenset[str] = frozenset(
@@ -198,12 +205,27 @@ class TypedHoleSketch:
 
 
 @dataclass(frozen=True, slots=True)
+class ForagingConflictObservation:
+    """Structured live schema/unit/access conflict observed during upstream foraging."""
+
+    kind: ForagingConflictKind
+    table: str
+    column: str
+    requested_dim: str | None = None
+    live_unit: str | None = None
+    live_dim: str | None = None
+    live_access: Literal["ro", "rw"] = "ro"
+    round_index: int = 1
+
+
+@dataclass(frozen=True, slots=True)
 class ForagingBudget:
     """Hard deterministic resource ceiling for upstream foraging."""
 
     max_probe_steps: int = 2
     max_inspect_hops: int = 1
     max_tables: int = 3
+    max_rounds: int = 2
 
     def __post_init__(self) -> None:
         if self.max_probe_steps < 1:
@@ -212,6 +234,8 @@ class ForagingBudget:
             raise ValueError("max_inspect_hops must be >= 0")
         if self.max_tables < 1:
             raise ValueError("max_tables must be >= 1")
+        if self.max_rounds < 1:
+            raise ValueError("max_rounds must be >= 1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +252,8 @@ class ForagingTrace:
     steps_used: int
     probe_ms: float
     note: str = ""
+    conflicts: tuple[ForagingConflictObservation, ...] = ()
+    rounds_used: int = 1
 
 
 def serialize_probe_query(query: ProbeQuery) -> str:
@@ -666,6 +692,128 @@ class ForagingRunner:
 
         return tuple(it.table for it in picked[:max_tables]), tuple(used_edges)
 
+    def _detect_access_conflicts(
+        self,
+        queries: Sequence[ProbeQuery],
+        *,
+        eff_access: ForagingAccess,
+        round_index: int,
+    ) -> tuple[ForagingConflictObservation, ...]:
+        """Detect when an exact catalog table/column matched under ``access=rw`` is read-only."""
+        if eff_access != "rw":
+            return ()
+        q_exact = {t.lower() for q in queries for t in q.terms}
+        if not q_exact:
+            return ()
+        # If any writable table matches an exact table name in q_exact, no access conflict.
+        if any(
+            it.writable and it.table.name.lower() in q_exact for it in self._indexed
+        ):
+            return ()
+        ro_matches: list[ForagingConflictObservation] = []
+        rw_col_matches = any(
+            it.writable and bool(it.exact_names & q_exact) for it in self._indexed
+        )
+        for it in self._indexed:
+            if it.writable:
+                continue
+            table_hit = it.table.name.lower() in q_exact
+            col_hits = [c for c in it.table.columns if c.name.lower() in q_exact]
+            if table_hit or (col_hits and not rw_col_matches):
+                col = col_hits[0] if col_hits else it.table.columns[0]
+                live_dim = normalize_dimension_token(col.unit) if col.unit else None
+                ro_matches.append(
+                    ForagingConflictObservation(
+                        kind="ACCESS_CONFLICT",
+                        table=it.table.name,
+                        column=col.name,
+                        requested_dim=None,
+                        live_unit=col.unit or None,
+                        live_dim=live_dim,
+                        live_access="ro",
+                        round_index=round_index,
+                    )
+                )
+        return tuple(ro_matches)
+
+    def _detect_dim_conflicts(
+        self,
+        queries: Sequence[ProbeQuery],
+        selected_indexed: Sequence[_IndexedTable],
+        ungrounded_dims: frozenset[str],
+        *,
+        round_index: int,
+    ) -> tuple[ForagingConflictObservation, ...]:
+        """Detect live unit/dimension conflicts on tables with an exact identifier match."""
+        if not ungrounded_dims:
+            return ()
+        q_exact = {t.lower() for q in queries for t in q.terms}
+        if not q_exact:
+            return ()
+        req_dim = min(ungrounded_dims)
+        conflicts: list[ForagingConflictObservation] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for it in selected_indexed:
+            exact_hits = it.exact_names & q_exact
+            if not exact_hits:
+                continue
+            # Prefer exact-matched columns carrying a live unit; otherwise any unit-bearing column on an exact-matched table
+            matched_unit_cols = [
+                c for c in it.table.columns if c.name.lower() in q_exact and c.unit
+            ]
+            if not matched_unit_cols and it.table.name.lower() in q_exact:
+                matched_unit_cols = [c for c in it.table.columns if c.unit]
+            for col in matched_unit_cols:
+                live_dim = normalize_dimension_token(col.unit)
+                if live_dim is not None and live_dim not in ungrounded_dims:
+                    key = (it.table.name, col.name)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    conflicts.append(
+                        ForagingConflictObservation(
+                            kind="DIM_CONFLICT",
+                            table=it.table.name,
+                            column=col.name,
+                            requested_dim=req_dim,
+                            live_unit=col.unit,
+                            live_dim=live_dim,
+                            live_access="rw" if it.writable else "ro",
+                            round_index=round_index,
+                        )
+                    )
+        return tuple(conflicts)
+
+    @staticmethod
+    def _default_reprobe_on_dim_conflict(
+        queries: Sequence[ProbeQuery],
+        conflicts: Sequence[ForagingConflictObservation],
+    ) -> tuple[ProbeQuery, ...]:
+        """Relax conflicting guessed dims to authoritative live catalog units for Round 2."""
+        live_units = tuple(
+            dict.fromkeys(
+                c.live_unit
+                for c in conflicts
+                if c.kind == "DIM_CONFLICT" and c.live_unit
+            )
+        )
+        conflict_tables = tuple(
+            dict.fromkeys(c.table for c in conflicts if c.kind == "DIM_CONFLICT")
+        )
+        reprobed: list[ProbeQuery] = []
+        for q in queries:
+            new_terms = tuple(dict.fromkeys((*q.terms, *conflict_tables)))
+            reprobed.append(
+                ProbeQuery(
+                    terms=new_terms,
+                    dims=live_units,
+                    access=q.access,
+                    max_k=q.max_k,
+                    required_backends=q.required_backends,
+                )
+            )
+        return tuple(reprobed)
+
     def run(
         self,
         queries: Sequence[ProbeQuery],
@@ -673,8 +821,13 @@ class ForagingRunner:
         sketch: TypedHoleSketch | None = None,
         budget: ForagingBudget | None = None,
         item_id: str = "",
+        reprobe_fn: Callable[
+            [tuple[ProbeQuery, ...], tuple[ForagingConflictObservation, ...]],
+            Sequence[ProbeQuery],
+        ]
+        | None = None,
     ) -> ForagingTrace:
-        """Execute bounded PROBE -> INSPECT -> dimensional pruning with explicit epistemic status."""
+        """Execute bounded closed-loop PROBE -> INSPECT -> conflict observation -> RE-PROBE."""
         t0 = time.perf_counter()
         b = budget or ForagingBudget()
         effective_queries = tuple(queries[: b.max_probe_steps])
@@ -691,6 +844,13 @@ class ForagingRunner:
             access=eff_access,
         )
         if absent:
+            access_conflicts = (
+                self._detect_access_conflicts(
+                    effective_queries, eff_access=eff_access, round_index=1
+                )
+                if "access:rw" in absent
+                else ()
+            )
             return ForagingTrace(
                 status="PROVEN_ABSENT",
                 queries=effective_queries,
@@ -704,6 +864,8 @@ class ForagingRunner:
                 steps_used=0,
                 probe_ms=(time.perf_counter() - t0) * 1000.0,
                 note=f"declared registry exhaustively lacks {list(absent)}",
+                conflicts=access_conflicts,
+                rounds_used=1,
             )
 
         if not effective_queries:
@@ -720,112 +882,178 @@ class ForagingRunner:
                 steps_used=0,
                 probe_ms=(time.perf_counter() - t0) * 1000.0,
                 note="no valid PROBE queries supplied within budget",
+                conflicts=(),
+                rounds_used=1,
             )
 
-        # 2. Bounded PROBE + 1-hop INSPECT loop
-        accumulated: dict[str, tuple[float, bytes, _IndexedTable]] = {}
-        steps_used = 0
-        positive_hits = 0
-        all_query_dims: set[str] = set(sketch.normalized_dims() if sketch else ())
-        for q in effective_queries:
-            steps_used += 1
-            all_query_dims.update(q.normalized_dims())
-            scored = self.probe_scored(q, item_id=item_id)
-            for sc, th, it in scored[: b.max_tables]:
-                if sc > 0.0:
-                    positive_hits += 1
-                    prev = accumulated.get(it.table.name)
-                    if prev is None or sc > prev[0]:
-                        accumulated[it.table.name] = (sc, th, it)
-
-        # No positive hit across the 200+ table catalog -> HALT_BUDGET_EXHAUSTED
-        if positive_hits == 0:
+        # 1b. Table-specific ACCESS_CONFLICT when catalog has writable tables elsewhere,
+        #     but the exact named table/column in query.terms is read-only.
+        access_conflicts = self._detect_access_conflicts(
+            effective_queries, eff_access=eff_access, round_index=1
+        )
+        if access_conflicts:
+            absent_ro = tuple(
+                sorted({f"access:rw:{c.table}" for c in access_conflicts})
+            )
             return ForagingTrace(
-                status="HALT_BUDGET_EXHAUSTED",
+                status="PROVEN_ABSENT",
                 queries=effective_queries,
                 selected_tables=(),
                 inspected_edges=(),
                 grounded_dims=(),
-                ungrounded_dims=tuple(sorted(all_query_dims)),
-                absent_capabilities=(),
-                steps_used=steps_used,
+                ungrounded_dims=tuple(sorted(sketch.normalized_dims()))
+                if sketch
+                else (),
+                absent_capabilities=absent_ro,
+                steps_used=0,
                 probe_ms=(time.perf_counter() - t0) * 1000.0,
-                note="zero catalog matches within foraging step budget",
+                note=f"live schema access conflict: read-only target {[c.table for c in access_conflicts]}",
+                conflicts=access_conflicts,
+                rounds_used=1,
             )
 
-        ranked_seeds = sorted(accumulated.values(), key=lambda row: (-row[0], row[1]))
-        # Reserve room for 1-hop FK neighbors before truncating to max_tables
-        seed_limit = (
-            max(1, b.max_tables - 1)
-            if (b.max_inspect_hops > 0 and self._fk_edges and b.max_tables >= 2)
-            else b.max_tables
-        )
-        seed_tables = [row[2].table for row in ranked_seeds[:seed_limit]]
-        effective_sketch = sketch or TypedHoleSketch(
-            required_dims=tuple(sorted(all_query_dims)),
-            access=eff_access,
-            required_backends=tuple(sorted(req_backends)),
-        )
-        inspected_tables, used_edges = self.inspect(
-            seed_tables,
-            max_hops=b.max_inspect_hops,
-            sketch=effective_sketch,
-            max_tables=b.max_tables,
-        )
-        # Fill any remaining table slots up to max_tables from remaining positive-scored hits
-        picked_list = list(inspected_tables)
-        picked_names = {t.name for t in picked_list}
-        for _sc, _th, it in ranked_seeds:
-            if len(picked_list) >= b.max_tables:
-                break
-            if it.table.name not in picked_names:
-                picked_list.append(it.table)
-                picked_names.add(it.table.name)
+        # 2. Bounded closed-loop PROBE + INSPECT + conflict observation -> RE-PROBE
+        all_queries_history: list[ProbeQuery] = []
+        all_conflicts: list[ForagingConflictObservation] = []
+        round_queries = effective_queries
+        total_steps = 0
 
-        selected_indexed = [self._by_name[t.name] for t in picked_list]
-        req_dims = effective_sketch.normalized_dims()
-        grounded_dims, ungrounded_dims = _dims_grounded_by_tables(
-            req_dims, selected_indexed, used_edges
-        )
+        for round_idx in range(1, b.max_rounds + 1):
+            round_queries = tuple(round_queries[: b.max_probe_steps])
+            all_queries_history.extend(round_queries)
+            accumulated: dict[str, tuple[float, bytes, _IndexedTable]] = {}
+            positive_hits = 0
+            all_query_dims: set[str] = set(sketch.normalized_dims() if sketch else ())
+            for q in round_queries:
+                total_steps += 1
+                all_query_dims.update(q.normalized_dims())
+                scored = self.probe_scored(q, item_id=item_id)
+                for sc, th, it in scored[: b.max_tables]:
+                    if sc > 0.0:
+                        positive_hits += 1
+                        prev = accumulated.get(it.table.name)
+                        if prev is None or sc > prev[0]:
+                            accumulated[it.table.name] = (sc, th, it)
 
-        # When an explicit TypedHoleSketch was supplied, every required dimension
-        # must be grounded; when inferring candidate dimensions from PROBE queries
-        # alone (e.g., dims=[ W, A, V ] allowing either [W] or [A]+[V]), at least
-        # one requested dimension must be grounded.
-        insufficient_dims = (sketch is not None and bool(ungrounded_dims)) or (
-            req_dims and not grounded_dims
-        )
-        if insufficient_dims:
+            if positive_hits == 0:
+                return ForagingTrace(
+                    status="HALT_BUDGET_EXHAUSTED",
+                    queries=tuple(all_queries_history),
+                    selected_tables=(),
+                    inspected_edges=(),
+                    grounded_dims=(),
+                    ungrounded_dims=tuple(sorted(all_query_dims)),
+                    absent_capabilities=(),
+                    steps_used=total_steps,
+                    probe_ms=(time.perf_counter() - t0) * 1000.0,
+                    note="zero catalog matches within foraging step budget",
+                    conflicts=tuple(all_conflicts),
+                    rounds_used=round_idx,
+                )
+
+            ranked_seeds = sorted(
+                accumulated.values(), key=lambda row: (-row[0], row[1])
+            )
+            seed_limit = (
+                max(1, b.max_tables - 1)
+                if (b.max_inspect_hops > 0 and self._fk_edges and b.max_tables >= 2)
+                else b.max_tables
+            )
+            seed_tables = [row[2].table for row in ranked_seeds[:seed_limit]]
+            effective_sketch = sketch or TypedHoleSketch(
+                required_dims=tuple(sorted(all_query_dims)),
+                access=eff_access,
+                required_backends=tuple(sorted(req_backends)),
+            )
+            inspected_tables, used_edges = self.inspect(
+                seed_tables,
+                max_hops=b.max_inspect_hops,
+                sketch=effective_sketch,
+                max_tables=b.max_tables,
+            )
+            picked_list = list(inspected_tables)
+            picked_names = {t.name for t in picked_list}
+            for _sc, _th, it in ranked_seeds:
+                if len(picked_list) >= b.max_tables:
+                    break
+                if it.table.name not in picked_names:
+                    picked_list.append(it.table)
+                    picked_names.add(it.table.name)
+
+            selected_indexed = [self._by_name[t.name] for t in picked_list]
+            req_dims = effective_sketch.normalized_dims()
+            grounded_dims, ungrounded_dims = _dims_grounded_by_tables(
+                req_dims, selected_indexed, used_edges
+            )
+
+            insufficient_dims = (sketch is not None and bool(ungrounded_dims)) or (
+                bool(req_dims) and not grounded_dims
+            )
+            if not insufficient_dims:
+                return ForagingTrace(
+                    status="GROUNDED",
+                    queries=tuple(all_queries_history),
+                    selected_tables=tuple(picked_list),
+                    inspected_edges=used_edges,
+                    grounded_dims=tuple(sorted(grounded_dims)),
+                    ungrounded_dims=tuple(sorted(ungrounded_dims)),
+                    absent_capabilities=(),
+                    steps_used=total_steps,
+                    probe_ms=(time.perf_counter() - t0) * 1000.0,
+                    note=(
+                        "grounded via closed-loop conflict RE-PROBE"
+                        if round_idx > 1
+                        else "grounded via bounded PROBE+INSPECT"
+                    ),
+                    conflicts=tuple(all_conflicts),
+                    rounds_used=round_idx,
+                )
+
+            round_conflicts = self._detect_dim_conflicts(
+                round_queries,
+                selected_indexed,
+                ungrounded_dims,
+                round_index=round_idx,
+            )
+            if round_conflicts:
+                all_conflicts.extend(round_conflicts)
+
+            # Closed-loop Round 2 resolution ONLY when a live DIM_CONFLICT was observed
+            # on an exact-matched catalog identifier and round budget remains.
+            if round_conflicts and round_idx < b.max_rounds and sketch is None:
+                if reprobe_fn is not None:
+                    next_q = tuple(reprobe_fn(round_queries, round_conflicts))
+                else:
+                    next_q = self._default_reprobe_on_dim_conflict(
+                        round_queries, round_conflicts
+                    )
+                if next_q:
+                    round_queries = next_q
+                    continue
+
             return ForagingTrace(
                 status="HALT_BUDGET_EXHAUSTED",
-                queries=effective_queries,
+                queries=tuple(all_queries_history),
                 selected_tables=tuple(picked_list),
                 inspected_edges=used_edges,
                 grounded_dims=tuple(sorted(grounded_dims)),
                 ungrounded_dims=tuple(sorted(ungrounded_dims)),
                 absent_capabilities=(),
-                steps_used=steps_used,
+                steps_used=total_steps,
                 probe_ms=(time.perf_counter() - t0) * 1000.0,
                 note=f"foraging budget exhausted before grounding dims {sorted(ungrounded_dims)}",
+                conflicts=tuple(all_conflicts),
+                rounds_used=round_idx,
             )
 
-        return ForagingTrace(
-            status="GROUNDED",
-            queries=effective_queries,
-            selected_tables=tuple(picked_list),
-            inspected_edges=used_edges,
-            grounded_dims=tuple(sorted(grounded_dims)),
-            ungrounded_dims=tuple(sorted(ungrounded_dims)),
-            absent_capabilities=(),
-            steps_used=steps_used,
-            probe_ms=(time.perf_counter() - t0) * 1000.0,
-            note="grounded via bounded PROBE+INSPECT",
-        )
+        raise AssertionError("unreachable foraging loop exit")
 
 
 __all__ = [
     "ForagingAccess",
     "ForagingBudget",
+    "ForagingConflictKind",
+    "ForagingConflictObservation",
     "ForagingRunner",
     "ForagingStatus",
     "ForagingSyntaxReject",
