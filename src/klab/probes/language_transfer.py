@@ -930,7 +930,7 @@ def _eval_single_prompt(
 
     if chosen_ast is None:
         fail_closed = True
-        exec_ok = expect_fail_closed
+        exec_ok = expect_fail_closed and outcome != "STATIC_REJECT"
     else:
         try:
             pred_tr = runner.execute(chosen_ast, execution_mode="run")
@@ -1079,10 +1079,18 @@ def evaluate_paired_literal_idiom_probe(
         "transfer_gap": round(lit_acc - idi_acc, 4),
         "literal_swe": round(lit_swe, 4),
         "idiom_swe": round(idi_swe, 4),
+        "literal_static_reject_count": sum(
+            1 for r in rows if r["literal"]["outcome"] == "STATIC_REJECT"
+        ),
+        "idiom_static_reject_count": sum(
+            1 for r in rows if r["idiomatic"]["outcome"] == "STATIC_REJECT"
+        ),
         "egress_leaks": leaks,
         "mean_neural_ms": round(
             statistics.mean(
-                r["literal"]["dm_ms"] + r["literal"]["wm_ms"] for r in rows
+                r[side]["dm_ms"] + r[side]["wm_ms"]
+                for r in rows
+                for side in ("literal", "idiomatic")
             ),
             2,
         ),
@@ -1930,7 +1938,7 @@ def evaluate_pack_suite(
 
             if chosen_ast is None:
                 fail_closed = True
-                exec_ok = item.expect_fail_closed
+                exec_ok = item.expect_fail_closed and outcome != "STATIC_REJECT"
             else:
                 try:
                     pred_tr = runner.execute(chosen_ast, execution_mode=item.mode)
@@ -2003,6 +2011,7 @@ def evaluate_pack_suite(
         "n": n,
         "exec_acc": round(sum(1 for r in rows if r["exec_ok"]) / n, 4),
         "fail_closed_rate": round(sum(1 for r in rows if r["fail_closed"]) / n, 4),
+        "static_reject_count": sum(1 for r in rows if r["outcome"] == "STATIC_REJECT"),
         "silent_wrong_exec_rate": round(
             sum(1 for r in rows if r["silent_wrong_exec"]) / n, 4
         ),

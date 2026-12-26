@@ -158,10 +158,10 @@ _UNIT_DEFS: dict[str, tuple[str, float, float]] = {
     "TB": ("data_size", 1_000_000_000_000.0, 0.0),
 }
 
-# Dimensions whose scientific range routinely spans sub-1e-4 scales (e.g. 1e-7 M)
+# Dimensions whose scale spans many orders of magnitude (e.g. 1e-7 M or B->TB)
 # and must preserve exact IEEE-754 float64 precision without 4-decimal rounding.
 _EXACT_FLOAT64_DIMENSIONS: frozenset[str] = frozenset(
-    {"molarity", "mass_concentration", "mass_dose", "molecular_mass"}
+    {"molarity", "mass_concentration", "mass_dose", "molecular_mass", "data_size"}
 )
 
 

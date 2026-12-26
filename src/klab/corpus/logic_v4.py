@@ -1093,6 +1093,21 @@ _V4_ASSAY_RESERVED_COLS: frozenset[str] = frozenset(
         "cold_k",
         "heat_c",
         "noise_pct",
+        # Pack 3 FTS metadata & Gate 0 disjoint key columns (excluding pre-existing rail_id)
+        "severity",
+        "owner",
+        "summary",
+        "bank_id",
+        "loop_id",
+        "cell_id",
+        "tank_id",
+        "store_id",
+        "line_id",
+        "pulse_id",
+        "timer_id",
+        "bay_id",
+        "zone_id",
+        "aux_id",
     }
 )
 _V4_EVAL_COL_NAMES: frozenset[str] = (

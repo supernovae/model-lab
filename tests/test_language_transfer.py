@@ -38,6 +38,7 @@ def test_generic_data_size_units_and_dim_trap() -> None:
     ub = UnitsBackend()
     assert ub.call("CONVERT", (256.0, "GB", "MB")) == 256_000.0
     assert ub.call("CONVERT", (2_000.0, "MB", "GB")) == 2.0
+    assert ub.call("CONVERT", (1.0, "B", "MB")) == 1e-6
     with pytest.raises(ExecutionError) as exc:
         ub.call("CONVERT", (512.0, "GB", "W"))
     assert exc.value.code == "DIMENSIONAL_MISMATCH"
@@ -80,7 +81,20 @@ def test_paired_literal_vs_idiom_probe_invariants_and_oracle() -> None:
     assert res["idiom_acc"] == 1.0
     assert res["literal_swe"] == 0.0
     assert res["idiom_swe"] == 0.0
+    assert res["literal_static_reject_count"] == 0
+    assert res["idiom_static_reject_count"] == 0
     assert res["egress_leaks"] == 0
+
+    # Garbage unparsable generator must score 0.0 (never credit STATIC_REJECT on fail-closed items)
+    res_garbage = evaluate_paired_literal_idiom_probe(
+        generator_fn=lambda _p: ["this is not ir"], rerank_k=1
+    )
+    assert res_garbage["literal_acc"] == 0.0
+    assert res_garbage["idiom_acc"] == 0.0
+    assert res_garbage["literal_swe"] == 0.0
+    assert res_garbage["idiom_swe"] == 0.0
+    assert res_garbage["literal_static_reject_count"] == 24
+    assert res_garbage["idiom_static_reject_count"] == 24
 
 
 def test_ops_deploy_eval_and_split_disjoint_adaptation_pool(tmp_path: Path) -> None:
@@ -188,7 +202,31 @@ neural:
     )
     assert res_clean["exec_acc"] == 1.0 and res_clean["silent_wrong_exec_count"] == 0
     assert res_messy["exec_acc"] == 1.0 and res_messy["silent_wrong_exec_count"] == 0
+    assert res_clean["static_reject_count"] == 0
+    assert res_messy["static_reject_count"] == 0
     assert res_clean["egress_leaks"] == 0 and res_messy["egress_leaks"] == 0
+
+    # Garbage generator must score 0.0 on both clean and messy pack suites
+    res_clean_garbage = evaluate_pack_suite(
+        pack_yaml,
+        clean,
+        sandbox_dir=tmp_path / "sb_cg",
+        generator_fn=lambda _p: ["this is not ir"],
+        rerank_k=1,
+    )
+    res_messy_garbage = evaluate_pack_suite(
+        pack_yaml,
+        messy,
+        sandbox_dir=tmp_path / "sb_mg",
+        generator_fn=lambda _p: ["this is not ir"],
+        rerank_k=1,
+    )
+    assert res_clean_garbage["exec_acc"] == 0.0
+    assert res_clean_garbage["static_reject_count"] == 16
+    assert res_clean_garbage["silent_wrong_exec_count"] == 0
+    assert res_messy_garbage["exec_acc"] == 0.0
+    assert res_messy_garbage["static_reject_count"] == 16
+    assert res_messy_garbage["silent_wrong_exec_count"] == 0
 
     # Adaptation pool: 128 pairs (256 records), 0% key or prompt overlap with clean/messy eval
     adp = build_ops_deploy_adaptation_records(pack_yaml, count=128, seed=14001)
