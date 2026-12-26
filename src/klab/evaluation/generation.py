@@ -96,9 +96,16 @@ def _token_distribution(
     blocked_ids: set[int],
     logits_processor: Any = None,
 ) -> torch.Tensor:
-    if not torch.isfinite(logits).all():
+    if logits_processor is None:
+        scores = (
+            logits.detach().float().clone()
+            if logits.device.type == "cpu"
+            else logits.detach().float().cpu()
+        )
+    else:
+        scores = logits.float().clone()
+    if not torch.isfinite(scores).all():
         raise ValueError("generation logits must be finite")
-    scores = logits.float().clone()
     if logits_processor is not None:
         scores = logits_processor(scores)
     for token_id in blocked_ids:
@@ -611,3 +618,192 @@ def generate_with_token_ids(
     for stop in stop_sequences:
         completion = completion.split(stop, 1)[0]
     return prompt + completion, generated
+
+
+def generate_candidates_with_token_ids(
+    model: Any,
+    tokenizer: Tokenizer,
+    prompt: str,
+    max_seq_len: int,
+    max_new_tokens: int,
+    device: torch.device | str,
+    *,
+    specs: Sequence[tuple[float, float, int]],
+    top_k: int = 0,
+    stop_sequences: Sequence[str] = (),
+    stop_token_ids: Sequence[int] = (),
+    use_cache: bool = True,
+    engine: MLXEngine | None = None,
+    skip_special_tokens: bool | None = None,
+) -> list[tuple[str, list[int]]]:
+    """Generate ``K`` candidate continuations sharing one prompt prefill and batched decode.
+
+    Each entry in ``specs`` is ``(temperature, top_p, seed)``. When incremental
+    KV-cache decoding is supported and the prompt plus ``max_new_tokens`` fits
+    within ``max_seq_len`` (without byte-addressed memory), the prompt is
+    prefilled once at ``B = 1``, expanded to ``B = K``, and decoded in lockstep
+    with independent per-candidate CPU RNG generators. Otherwise falls back to
+    calling :func:`generate_with_token_ids` per candidate.
+    """
+    if not specs:
+        return []
+    for temp, tp, cand_seed in specs:
+        _validate_generation_options(
+            max_seq_len=max_seq_len,
+            max_new_tokens=max_new_tokens,
+            temperature=temp,
+            top_k=top_k,
+            top_p=tp,
+            seed=cand_seed,
+            stop_sequences=stop_sequences,
+        )
+    k = len(specs)
+    byte_memory = engine is None and getattr(model.config, "memory", "none") == "byte"
+    cache_enabled = (
+        engine is None
+        and use_cache
+        and not byte_memory
+        and _cache_capability(model)[0]
+        and isinstance(device, torch.device)
+    )
+    if k == 1 or max_new_tokens == 0 or not cache_enabled:
+        return [
+            generate_with_token_ids(
+                model,
+                tokenizer,
+                prompt,
+                max_seq_len,
+                max_new_tokens,
+                device,
+                temperature=temp,
+                top_k=top_k,
+                top_p=tp,
+                seed=cand_seed,
+                stop_sequences=stop_sequences,
+                stop_token_ids=stop_token_ids,
+                use_cache=use_cache,
+                engine=engine,
+                skip_special_tokens=skip_special_tokens,
+            )
+            for temp, tp, cand_seed in specs
+        ]
+
+    ids = tokenizer.encode(prompt, add_special_tokens=False).ids
+    if not ids:
+        bos = tokenizer.token_to_id("<bos>")
+        if bos is None:
+            raise ValueError("tokenizer has no <bos> token")
+        ids = [bos]
+    if len(ids) + max_new_tokens > max_seq_len:
+        return [
+            generate_with_token_ids(
+                model,
+                tokenizer,
+                prompt,
+                max_seq_len,
+                max_new_tokens,
+                device,
+                temperature=temp,
+                top_k=top_k,
+                top_p=tp,
+                seed=cand_seed,
+                stop_sequences=stop_sequences,
+                stop_token_ids=stop_token_ids,
+                use_cache=use_cache,
+                engine=engine,
+                skip_special_tokens=skip_special_tokens,
+            )
+            for temp, tp, cand_seed in specs
+        ]
+
+    decode_skip_special = True if skip_special_tokens is None else skip_special_tokens
+    blocked_ids = {
+        token_id
+        for name in ("<pad>", "<bos>", "<unk>")
+        if (token_id := tokenizer.token_to_id(name)) is not None
+    }
+    eos = tokenizer.token_to_id("<eos>")
+    stop_ids = frozenset(stop_token_ids) | ({eos} if eos is not None else set())
+    generators = [
+        torch.Generator(device="cpu").manual_seed(cand_seed)
+        for _, _, cand_seed in specs
+    ]
+    generated: list[list[int]] = [[] for _ in range(k)]
+    finished = [False] * k
+    filler_token = eos if eos is not None else ids[-1]
+    last_tokens = [filler_token] * k
+
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.inference_mode():
+            capacity = min(max_seq_len, len(ids) + max_new_tokens)
+            prefill_logits, cache_one = model.forward_cached(
+                torch.tensor([ids], device=device), cache_capacity=capacity
+            )
+            first_logits = prefill_logits[0, -1].detach().float().cpu()
+            for i, (temp, tp, _) in enumerate(specs):
+                tok = _next_token(
+                    first_logits,
+                    temperature=temp,
+                    top_k=top_k,
+                    top_p=tp,
+                    blocked_ids=blocked_ids,
+                    generator=generators[i],
+                )
+                if tok in stop_ids:
+                    finished[i] = True
+                else:
+                    generated[i].append(tok)
+                    last_tokens[i] = tok
+                    if stop_sequences:
+                        decoded = tokenizer.decode(
+                            generated[i], skip_special_tokens=decode_skip_special
+                        )
+                        if any(stop in decoded for stop in stop_sequences):
+                            finished[i] = True
+
+            if not all(finished) and max_new_tokens > 1:
+                cache = cache_one.expand_batch(k)
+                del cache_one
+                for _ in range(1, max_new_tokens):
+                    next_ids = torch.tensor(
+                        [[tok] for tok in last_tokens], device=device
+                    )
+                    step_logits, cache = model.forward_cached(next_ids, cache=cache)
+                    logits_cpu = step_logits[:, -1].detach().float().cpu()
+                    for i, (temp, tp, _) in enumerate(specs):
+                        if finished[i]:
+                            continue
+                        tok = _next_token(
+                            logits_cpu[i],
+                            temperature=temp,
+                            top_k=top_k,
+                            top_p=tp,
+                            blocked_ids=blocked_ids,
+                            generator=generators[i],
+                        )
+                        if tok in stop_ids:
+                            finished[i] = True
+                        else:
+                            generated[i].append(tok)
+                            last_tokens[i] = tok
+                            if stop_sequences:
+                                decoded = tokenizer.decode(
+                                    generated[i],
+                                    skip_special_tokens=decode_skip_special,
+                                )
+                                if any(stop in decoded for stop in stop_sequences):
+                                    finished[i] = True
+                    if all(finished):
+                        break
+    finally:
+        model.train(was_training)
+
+    results: list[tuple[str, list[int]]] = []
+    for cand_gen in generated:
+        completion = tokenizer.decode(cand_gen, skip_special_tokens=decode_skip_special)
+        for stop in stop_sequences:
+            completion = completion.split(stop, 1)[0]
+        results.append((prompt + completion, cand_gen))
+    return results

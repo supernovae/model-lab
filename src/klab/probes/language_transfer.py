@@ -55,6 +55,7 @@ from klab.ir.packs import load_pack, resolve_pack_runtime_params
 from klab.ir.world import ColumnSpec, SchemaSpec, SqliteMicroWorld, TableSpec
 from klab.probes.concordance import (
     _generate_candidate,
+    _generate_candidates_batched,
     _greedy_generate,
     score_waymark_candidates,
 )
@@ -866,18 +867,16 @@ def _eval_single_prompt(
     if generator_fn is not None:
         raw_cands = list(generator_fn(in_prompt))[:rerank_k]
     else:
-        raw_cands = [_greedy_generate(loaded, in_prompt, max_new_tokens=288)]
-        for k in range(1, rerank_k):
-            raw_cands.append(
-                _generate_candidate(
-                    loaded,
-                    in_prompt,
-                    max_new_tokens=288,
-                    temperature=0.6,
-                    top_p=0.9,
-                    seed=seed + k * 31,
-                )
-            )
+        raw_cands = _generate_candidates_batched(
+            loaded,
+            in_prompt,
+            max_new_tokens=288,
+            sample_seeds=[seed + k * 31 for k in range(1, rerank_k)],
+            temperature=0.6,
+            top_p=0.9,
+            greedy_fn=_greedy_generate,
+            sample_fn=_generate_candidate,
+        )
     dm_ms = (time.perf_counter() - t0) * 1000.0
 
     valid_cands: list[tuple[str, IrProgram, str]] = []
@@ -1875,18 +1874,16 @@ def evaluate_pack_suite(
             if generator_fn is not None:
                 raw_cands = list(generator_fn(in_prompt))[:rerank_k]
             else:
-                raw_cands = [_greedy_generate(loaded, in_prompt, max_new_tokens=288)]
-                for k in range(1, rerank_k):
-                    raw_cands.append(
-                        _generate_candidate(
-                            loaded,
-                            in_prompt,
-                            max_new_tokens=288,
-                            temperature=0.6,
-                            top_p=0.9,
-                            seed=seed + idx * 37 + k,
-                        )
-                    )
+                raw_cands = _generate_candidates_batched(
+                    loaded,
+                    in_prompt,
+                    max_new_tokens=288,
+                    sample_seeds=[seed + idx * 37 + k for k in range(1, rerank_k)],
+                    temperature=0.6,
+                    top_p=0.9,
+                    greedy_fn=_greedy_generate,
+                    sample_fn=_generate_candidate,
+                )
             dm_ms = (time.perf_counter() - t0) * 1000.0
             valid_cands: list[tuple[str, IrProgram, str]] = []
             for c_txt in raw_cands:

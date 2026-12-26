@@ -24,6 +24,7 @@ import math
 import random
 import re
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -827,6 +828,74 @@ def _greedy_generate(loaded: Any, prompt: str, *, max_new_tokens: int) -> str:
     )
 
 
+_DEFAULT_GENERATE_CANDIDATE = _generate_candidate
+_DEFAULT_GREEDY_GENERATE = _greedy_generate
+
+
+def _generate_candidates_batched(
+    loaded: Any,
+    prompt: str,
+    *,
+    max_new_tokens: int,
+    sample_seeds: Sequence[int],
+    temperature: float = 0.6,
+    top_p: float = 0.9,
+    greedy_fn: Any = None,
+    sample_fn: Any = None,
+) -> list[str]:
+    """Generate 1 greedy + ``len(sample_seeds)`` sampled candidates with shared prefill.
+
+    Falls back seamlessly to ``greedy_fn`` / ``sample_fn`` when unit tests
+    monkeypatch either helper.
+    """
+    g_fn = _greedy_generate if greedy_fn is None else greedy_fn
+    s_fn = _generate_candidate if sample_fn is None else sample_fn
+    if (
+        not sample_seeds
+        or g_fn is not _DEFAULT_GREEDY_GENERATE
+        or s_fn is not _DEFAULT_GENERATE_CANDIDATE
+    ):
+        out = [g_fn(loaded, prompt, max_new_tokens=max_new_tokens)]
+        for s in sample_seeds:
+            out.append(
+                s_fn(
+                    loaded,
+                    prompt,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    seed=int(s),
+                )
+            )
+        return out
+
+    from klab.evaluation.generation import generate_candidates_with_token_ids
+
+    budget = max(1, min(max_new_tokens, loaded.config.model.max_seq_len // 2))
+    end_id = loaded.tokenizer.token_to_id("<|end|>")
+    stop_token_ids = (end_id,) if end_id is not None else ()
+    specs: list[tuple[float, float, int]] = [(0.0, 1.0, 0)]
+    specs.extend((temperature, top_p, int(s)) for s in sample_seeds)
+    raw = generate_candidates_with_token_ids(
+        loaded.model,
+        loaded.tokenizer,
+        prompt,
+        loaded.config.model.max_seq_len,
+        budget,
+        loaded.device,
+        specs=specs,
+        stop_token_ids=stop_token_ids,
+        skip_special_tokens=False,
+    )
+    out_cands: list[str] = []
+    for text, _ in raw:
+        continuation = text.removeprefix(prompt)
+        if "<|end|>" in continuation:
+            continuation = continuation.split("<|end|>", 1)[0]
+        out_cands.append(continuation.strip())
+    return out_cands
+
+
 def _detect_checkpoint_waymark_gate_bits(waymark_loaded: Any) -> int | None:
     """Inspect a Waymark checkpoint's dataset metadata to infer 3-bit (8) vs 4-bit (16).
 
@@ -1362,28 +1431,34 @@ def evaluate_concordance_ir(
     with ablation_cm, observe_cm:
         for item_idx, item in enumerate(items):
             ingress_prompt = format_ingress_prompt(item.schema_header, item.prompt)
-            greedy_ir = _greedy_generate(
-                loaded, ingress_prompt, max_new_tokens=resolved_max_ingress
-            )
-
-            candidates: list[tuple[int, str]] = [(0, greedy_ir)]
             if rerank_k > 1:
-                seen_irs = {greedy_ir}
                 base_sample_seed = (
                     eval_salt * 10_007 + item_idx * 97 + 17
                 ) & 0xFFFFFFFF
-                for cand_idx in range(1, rerank_k):
-                    sampled_ir = _generate_candidate(
-                        loaded,
-                        ingress_prompt,
-                        max_new_tokens=resolved_max_ingress,
-                        temperature=rerank_temperature,
-                        top_p=rerank_top_p,
-                        seed=base_sample_seed + cand_idx,
-                    )
+                raw_batch = _generate_candidates_batched(
+                    loaded,
+                    ingress_prompt,
+                    max_new_tokens=resolved_max_ingress,
+                    sample_seeds=[
+                        base_sample_seed + cand_idx for cand_idx in range(1, rerank_k)
+                    ],
+                    temperature=rerank_temperature,
+                    top_p=rerank_top_p,
+                    greedy_fn=_greedy_generate,
+                    sample_fn=_generate_candidate,
+                )
+                greedy_ir = raw_batch[0]
+                candidates: list[tuple[int, str]] = [(0, greedy_ir)]
+                seen_irs = {greedy_ir}
+                for cand_idx, sampled_ir in enumerate(raw_batch[1:], start=1):
                     if sampled_ir not in seen_irs:
                         seen_irs.add(sampled_ir)
                         candidates.append((cand_idx, sampled_ir))
+            else:
+                greedy_ir = _greedy_generate(
+                    loaded, ingress_prompt, max_new_tokens=resolved_max_ingress
+                )
+                candidates = [(0, greedy_ir)]
 
             static_valid_candidates: list[tuple[int, str, IrProgram]] = []
             if rerank_k > 1 or symbolic_op_enum:

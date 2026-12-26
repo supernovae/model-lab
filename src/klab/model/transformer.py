@@ -268,7 +268,10 @@ class DecoderBlock(nn.Module):
             )
         attention, next_cache = self.attention.forward_cached(attention_input, cache)
         x = x + attention
-        return x + self.ffn(self.norm2(x)), next_cache
+        x = x + self.ffn(self.norm2(x))
+        if self.bus_mixer is not None:
+            x = self.bus_mixer(x)
+        return x, next_cache
 
     def forward(self, x: Tensor) -> Tensor:
         return self.forward_with_aux(x)[0]
@@ -904,12 +907,6 @@ class DenseLM(nn.Module):
     @property
     def incremental_cache_capability(self) -> IncrementalCacheCapability:
         """Describe whether this architecture can decode from projected K/V state."""
-        if self.pointer_head is not None:
-            return IncrementalCacheCapability(
-                False,
-                "CPLMPointerHead requires full-prefix hidden states for causal "
-                "pointer-copy mixing; generation recomputes the active prefix",
-            )
         backends: list[str] = []
         for block in self.blocks:
             backend = block.cache_backend
@@ -990,6 +987,15 @@ class DenseLM(nn.Module):
                 )
                 for block in self.blocks
             ]
+            pointer = (
+                self.pointer_head.create_cache(
+                    input_ids.shape[0],
+                    cache_capacity,
+                    device=input_ids.device,
+                )
+                if self.pointer_head is not None
+                else None
+            )
             cache = GenerationCache(
                 layers=layers,
                 input_ids=torch.empty(
@@ -1004,6 +1010,7 @@ class DenseLM(nn.Module):
                 batch_size=input_ids.shape[0],
                 device=input_ids.device,
                 input_dtype=input_ids.dtype,
+                pointer=pointer,
             )
         else:
             if cache_capacity is not None:
@@ -1058,6 +1065,28 @@ class DenseLM(nn.Module):
                     raise ValueError(
                         "generation cache layer shape, device, or dtype is invalid"
                     )
+            if self.pointer_head is not None:
+                ptr = cache.pointer
+                if ptr is None:
+                    raise ValueError("generation cache is missing pointer cache")
+                if (
+                    ptr.length != cache.length
+                    or ptr.capacity != cache.capacity
+                    or ptr.key.shape
+                    != (cache.batch_size, cache.capacity, self.pointer_head.proj_dim)
+                    or ptr.token_ids.shape != (cache.batch_size, cache.capacity)
+                    or ptr.key.device != input_ids.device
+                    or ptr.token_ids.device != input_ids.device
+                    or ptr.key.dtype != torch.float32
+                    or ptr.token_ids.dtype != torch.int64
+                    or ptr.key.requires_grad
+                    or ptr.key.grad_fn is not None
+                    or ptr.token_ids.requires_grad
+                    or ptr.token_ids.grad_fn is not None
+                ):
+                    raise ValueError("generation cache pointer state is invalid")
+            elif cache.pointer is not None:
+                raise ValueError("generation cache contains unexpected pointer cache")
         if getattr(self.memory, "address_source", "tokens") == "bytes":
             if byte_addresses is None:
                 raise ValueError(
@@ -1151,9 +1180,16 @@ class DenseLM(nn.Module):
         if self.config.memory_injection == "final":
             x = self._apply_memory(x, full_ids, byte_addresses, cache=cache)
         self._last_cached_hidden = x if self.mtp is not None else None
+        raw_post_norm_hidden = x
         if self.output_down is not None:
             x = self.output_down(x)
-        return self.output(x), cache
+        out_logits = self.output(x)
+        if self.pointer_head is not None:
+            assert cache.pointer is not None
+            out_logits = self.pointer_head.mix_logits_cached(
+                out_logits, raw_post_norm_hidden, input_ids, cache.pointer
+            )
+        return out_logits, cache
 
     @torch.no_grad()
     def predict_mtp_cached(

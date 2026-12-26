@@ -256,16 +256,39 @@ class DenseAttention(nn.Module):
         )
         keys = cache.key[:, :, cache.length - visible : cache.length]
         values = cache.value[:, :, cache.length - visible : cache.length]
-        query_positions = torch.arange(offset, offset + length, device=x.device)
-        key_positions = torch.arange(
-            offset + length - visible, offset + length, device=x.device
-        )
-        allowed = key_positions[None, :] <= query_positions[:, None]
-        if self.window_size is not None:
-            allowed &= (
-                key_positions[None, :] > query_positions[:, None] - self.window_size
+        if self.implementation in {"sdpa", "flex"} and length == 1:
+            output = functional.scaled_dot_product_attention(
+                query,
+                keys,
+                values,
+                dropout_p=0.0,
+                is_causal=False,
+                enable_gqa=(self.num_kv_heads != self.num_heads),
             )
-        output = self._masked_attention(query, keys, values, allowed)
+        elif (
+            self.implementation in {"sdpa", "flex"}
+            and offset == 0
+            and self.window_size is None
+        ):
+            output = functional.scaled_dot_product_attention(
+                query,
+                keys,
+                values,
+                dropout_p=0.0,
+                is_causal=True,
+                enable_gqa=(self.num_kv_heads != self.num_heads),
+            )
+        else:
+            query_positions = torch.arange(offset, offset + length, device=x.device)
+            key_positions = torch.arange(
+                offset + length - visible, offset + length, device=x.device
+            )
+            allowed = key_positions[None, :] <= query_positions[:, None]
+            if self.window_size is not None:
+                allowed &= (
+                    key_positions[None, :] > query_positions[:, None] - self.window_size
+                )
+            output = self._masked_attention(query, keys, values, allowed)
         return (
             self.out_proj(
                 output.transpose(1, 2).contiguous().view(batch, length, hidden)

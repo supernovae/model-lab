@@ -80,6 +80,7 @@ from klab.probes.concordance import (
     _LEAK_SENTINELS,
     _egress_matches_trace,
     _generate_candidate,
+    _generate_candidates_batched,
     _greedy_generate,
     _resolve_waymark_gate_bits,
     resolve_ir_format,
@@ -458,22 +459,28 @@ def _select_candidate_ir(
     candidates are ranked by highest 4-bit joint ``p_accept``.
     """
     ingress_prompt = format_ingress_prompt(schema_header, prompt)
-    greedy_ir = _greedy_generate(
-        loaded, ingress_prompt, max_new_tokens=max_ingress_tokens
-    )
     if rerank_k <= 1:
+        greedy_ir = _greedy_generate(
+            loaded, ingress_prompt, max_new_tokens=max_ingress_tokens
+        )
         return greedy_ir, False, None, 0
+    raw_batch = _generate_candidates_batched(
+        loaded,
+        ingress_prompt,
+        max_new_tokens=max_ingress_tokens,
+        sample_seeds=[
+            (sample_seed_base + cand_idx) & 0xFFFFFFFF
+            for cand_idx in range(1, rerank_k)
+        ],
+        temperature=rerank_temperature,
+        top_p=rerank_top_p,
+        greedy_fn=_greedy_generate,
+        sample_fn=_generate_candidate,
+    )
+    greedy_ir = raw_batch[0]
     candidates: list[str] = [greedy_ir]
     seen = {greedy_ir}
-    for cand_idx in range(1, rerank_k):
-        sampled = _generate_candidate(
-            loaded,
-            ingress_prompt,
-            max_new_tokens=max_ingress_tokens,
-            temperature=rerank_temperature,
-            top_p=rerank_top_p,
-            seed=(sample_seed_base + cand_idx) & 0xFFFFFFFF,
-        )
+    for sampled in raw_batch[1:]:
         if sampled not in seen:
             seen.add(sampled)
             candidates.append(sampled)
