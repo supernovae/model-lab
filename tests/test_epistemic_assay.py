@@ -116,3 +116,147 @@ def test_epistemic_assay_oracle_generator_and_fail_closed_invariants() -> None:
     assert e["exec_acc"] == 1.0
     assert e["silent_wrong_exec_rate"] == 0.0
     assert e["egress_leaks"] == 0
+
+
+def test_s5_idiom_zero_overlap_and_condition_d_failure(tmp_path) -> None:
+    """Rung 12 Gate 1: 0% prompt/target overlap on S5, Condition D < 0.25 recall, and 0% corpus leakage."""
+    import json
+
+    from klab.corpus.foraging_corpus import compile_foraging_corpus
+    from klab.probes.epistemic_assay import (
+        _table_search_tokens,
+        _tokenize_ident,
+        build_s5_idiom_assay_items,
+    )
+
+    pool = build_200_distractor_pool(seed=10101, count=200)
+    s5_items = build_s5_idiom_assay_items(seed=10101)
+    assert len(s5_items) == 7
+
+    groundable_s5 = [it for it in s5_items if it.target_tables]
+    assert len(groundable_s5) == 6
+    ungroundable_s5 = [it for it in s5_items if not it.target_tables]
+    assert len(ungroundable_s5) == 1
+    assert ungroundable_s5[0].expect_foraging_status == "HALT_BUDGET_EXHAUSTED"
+
+    # 1. Verify 0% token overlap between every S5 prompt and target table/column/unit identifiers
+    recalls_d: list[float] = []
+    for it in groundable_s5:
+        p_toks = _tokenize_ident(it.prompt)
+        for tbl in it.target_tables:
+            exact_names, sub_tokens, units_and_dims = _table_search_tokens(tbl)
+            overlap = p_toks & (exact_names | sub_tokens | units_and_dims)
+            assert not overlap, (it.item_id, tbl.name, overlap)
+        _, rec_d, _ = select_tables_for_condition(
+            it, pool, condition="D_probe_lexical_unit", top_k=3, seed=10101
+        )
+        recalls_d.append(rec_d)
+
+    mean_rec_d = sum(recalls_d) / len(recalls_d)
+    assert mean_rec_d < 0.25, f"Condition D unexpectedly solved S5: {recalls_d}"
+
+    # 2. Verify Condition F mock forager solves S5 cleanly and hits HALT_BUDGET_EXHAUSTED on ungroundable
+    def _mock_forager(_fg_prompt: str, item: AssayItem) -> str:
+        mapping = {
+            "s5_idiom_juice_power": "PROBE(terms=[ power, current, voltage ], dims=[ W, A, V ], access=ro)",
+            "s5_idiom_compound_potency": "PROBE(terms=[ potency, binding ], dims=[ nM, uM ], access=ro)",
+            "s5_idiom_cryo_running_hot": "PROBE(terms=[ thermal, temp ], dims=[ degC, degK ], access=ro)",
+            "s5_idiom_breaker_headroom": "PROBE(terms=[ power, headroom, load ], dims=[ W ], access=ro)",
+            "s5_idiom_serum_concentration": "PROBE(terms=[ concentration, solute ], dims=[ mg/mL, g/L ], access=ro)",
+            "s5_idiom_antibody_heft": "PROBE(terms=[ molecular, weight ], dims=[ kDa, Da ], access=ro)",
+            "s5_idiom_ungroundable_acoustic": "PROBE(terms=[ acoustic, resonance, damping ], dims=[ Hz, dB ], access=ro)",
+        }
+        if item.item_id in mapping:
+            return mapping[item.item_id]
+        # Simple passthrough for S1..S4
+        if "fts" in item.prompt.lower():
+            return "PROBE(terms=[ fts ], dims=[], access=ro, backends=[ fts ])"
+        if "docs/specs" in item.prompt.lower():
+            return "PROBE(terms=[ repo ], dims=[], access=ro, backends=[ repo ])"
+        if "stage a dry-run write" in item.prompt.lower():
+            toks = [t for t in item.prompt.replace(".", "").split() if "_" in t]
+            return f"PROBE(terms=[ {', '.join(toks[:2])} ], dims=[], access=rw)"
+        toks = [t for t in item.prompt.replace(".", "").split() if "_" in t]
+        backends = []
+        if "convert" in item.prompt.lower():
+            backends.append("units")
+        if "solve " in item.prompt.lower():
+            backends.append("sympy")
+        b_part = f", backends=[ {', '.join(backends)} ]" if backends else ""
+        d_part = (
+            "[ W, A, V ]"
+            if "power" in item.prompt.lower()
+            else ("[ nM, uM ]" if "nM" in item.prompt else "[]")
+        )
+        return f"PROBE(terms=[ {', '.join(toks[:3]) or 'table'} ], dims={d_part}{b_part}, access=ro)"
+
+    def _mock_gen(_prompt: str, item: AssayItem, _cond: str) -> list[str]:
+        if item.gold_program is not None:
+            return [serialize_ir(item.gold_program, IrFormat.SSA)]
+        return ['OUT_OF_SCOPE("UNSUPPORTED_DOMAIN")']
+
+    rep = evaluate_epistemic_assay(
+        include_s5=True,
+        conditions=("D_probe_lexical_unit", "F_neural_forager"),
+        forager_fn=_mock_forager,
+        generator_fn=_mock_gen,
+        rerank_k=1,
+        seed=10101,
+    )
+    assert rep["n_items"] == 26
+    f_res = rep["conditions"]["F_neural_forager"]
+    assert f_res["by_stressor"]["S5_idiom_zero_overlap"]["target_recall_at_k"] == 1.0
+    assert f_res["by_stressor"]["S5_idiom_zero_overlap"]["exec_acc"] == 1.0
+    assert f_res["by_stressor"]["S5_idiom_zero_overlap"]["budget_exhausted_count"] == 1
+    assert f_res["by_stressor"]["S5_idiom_zero_overlap"]["proven_absent_count"] == 0
+    assert f_res["proven_absent_count"] >= 4
+    assert f_res["silent_wrong_exec_rate"] == 0.0
+    assert f_res["counterfactual_override_acc"] == 1.0
+
+    # 3. Verify 0% overlap between foraging_corpus.py and S1..S5 assay items + vertical packs
+    manifest = compile_foraging_corpus(
+        output_dir=tmp_path / "fg_corpus", train_count=600, val_count=100, seed=42
+    )
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+
+    all_assay = (*build_epistemic_assay_items(seed=10101), *s5_items)
+    assay_prompts = {it.prompt.lower() for it in all_assay}
+    forbidden_idents = {
+        "rung_ledger",
+        "campaign_notes",
+        "chembl_assays",
+        "private_assays",
+        "pmc_abstracts",
+        "pdu_branch_amps",
+        "bus_potential",
+        "dose_response_nm",
+        "dewar_thermals",
+        "breaker_load",
+        "serum_titer",
+        "protein_scaffold",
+        "bus_telemetry",
+        "cryostat_kinetics",
+        "feeder_currents",
+        "rail_potentials",
+        "tbl_x9q",
+        "col_k4m",
+        "col_p7r",
+        "edit_log",
+        "read_cache",
+    }
+    split_prompts: dict[str, set[str]] = {}
+    for fn in ("foraging.train.jsonl", "foraging.validation.jsonl"):
+        seen_prompts: set[str] = set()
+        for line in (tmp_path / "fg_corpus" / fn).read_text().splitlines():
+            row = json.loads(line)
+            seen_prompts.add(row["prompt"])
+            ing = row["prompt"].split("<|ingress|>\n", 1)[1].split("\n<|ir|>", 1)[0]
+            assert ing.lower() not in assay_prompts
+            low = (ing + " " + row["target"]).lower()
+            for ident in forbidden_idents:
+                assert ident not in low, (fn, ident, ing)
+        split_prompts[fn] = seen_prompts
+    assert split_prompts["foraging.train.jsonl"].isdisjoint(
+        split_prompts["foraging.validation.jsonl"]
+    )

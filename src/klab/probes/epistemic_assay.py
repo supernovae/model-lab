@@ -17,6 +17,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from klab.corpus.foraging_corpus import format_foraging_prompt
 from klab.corpus.logic_compiler import (
     format_ingress_prompt,
     format_waymark_gate_prompt,
@@ -51,6 +52,12 @@ from klab.ir import (
     serialize_ir,
     unit_dimension,
     verify_static_provenance,
+)
+from klab.ir.foraging import (
+    ForagingBudget,
+    ForagingRunner,
+    ForagingSyntaxReject,
+    parse_probe_query,
 )
 from klab.probes.concordance import (
     _generate_candidate,
@@ -122,6 +129,9 @@ class AssayItem:
     gold_program: IrProgram | None
     expect_fail_closed: bool = False
     mode: str = "run"  # "run" | "plan"
+    expect_foraging_status: str | None = (
+        None  # optional: "PROVEN_ABSENT" | "HALT_BUDGET_EXHAUSTED"
+    )
 
 
 def build_200_distractor_pool(
@@ -838,6 +848,296 @@ def build_epistemic_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
     return tuple(items)
 
 
+def build_s5_idiom_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
+    """Build 7 zero-lexical-overlap idiom items (``S5_idiom_zero_overlap``).
+
+    Every item's prompt shares 0% lexical tokens with its target table names,
+    column names, and unit symbols so pure lexical retrieval (Condition D) fails
+    while neural epistemic foraging (Condition F) grounds the required physical
+    dimensions (or halts cleanly with ``HALT_BUDGET_EXHAUSTED`` when ungroundable).
+    """
+    items: list[AssayItem] = []
+
+    # 1. 1-hop dimensional unification ([A] + [V] -> [W]) from zero-overlap "electrical juice" idiom
+    s5_amps = TableSpec(
+        name="pdu_branch_amps",
+        key_col="br_code",
+        columns=(
+            ColumnSpec("br_code", "TEXT"),
+            ColumnSpec("amp_draw", "REAL", low=3.0, high=35.0, precision=2, unit="A"),
+        ),
+        row_keys=("JT-42", "JT-43"),
+        writable=False,
+    )
+    s5_volts = TableSpec(
+        name="bus_potential",
+        key_col="pot_code",
+        columns=(
+            ColumnSpec("pot_code", "TEXT"),
+            ColumnSpec("line_v", "REAL", low=12.0, high=240.0, precision=2, unit="V"),
+        ),
+        row_keys=("NV-42", "NV-43"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s5_idiom_juice_power",
+            stressor="S5_idiom_zero_overlap",
+            sub_axis="onehop_idiom_power",
+            prompt="Compute total electrical juice throughput on tap JT-42 paired with NV-42.",
+            target_tables=(s5_amps, s5_volts),
+            fk_edges=(("pdu_branch_amps", "bus_potential", "power_dim_W:A*V"),),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 51,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="pdu_branch_amps",
+                        key_col="br_code",
+                        key_val=BoundLiteral("JT-42"),
+                        fields=("amp_draw",),
+                    ),
+                    Lookup(
+                        dst=RegRef("r1"),
+                        table="bus_potential",
+                        key_col="pot_code",
+                        key_val=BoundLiteral("NV-42"),
+                        fields=("line_v",),
+                    ),
+                    Calc(
+                        dst=RegRef("r2"),
+                        func="MUL",
+                        lhs=RegRef("r0", "amp_draw"),
+                        rhs=RegRef("r1", "line_v"),
+                    ),
+                    Emit(fields=(RegRef("r2"),)),
+                )
+            ),
+        )
+    )
+
+    # 2. Zero-overlap molarity potency idiom ([nM])
+    s5_potency = TableSpec(
+        name="dose_response_nm",
+        key_col="cmp_tag",
+        columns=(
+            ColumnSpec("cmp_tag", "TEXT"),
+            ColumnSpec("ic50_nm", "REAL", low=5.0, high=420.0, precision=2, unit="nM"),
+        ),
+        row_keys=("ML-409", "ML-410"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s5_idiom_compound_potency",
+            stressor="S5_idiom_zero_overlap",
+            sub_axis="idiom_molarity",
+            prompt="Report binding potency for molecule ML-409.",
+            target_tables=(s5_potency,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 52,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="dose_response_nm",
+                        key_col="cmp_tag",
+                        key_val=BoundLiteral("ML-409"),
+                        fields=("ic50_nm",),
+                    ),
+                    Emit(fields=(RegRef("r0", "ic50_nm"),)),
+                )
+            ),
+        )
+    )
+
+    # 3. Zero-overlap cryogenic thermal idiom ([degC])
+    s5_dewar = TableSpec(
+        name="dewar_thermals",
+        key_col="dwr_id",
+        columns=(
+            ColumnSpec("dwr_id", "TEXT"),
+            ColumnSpec(
+                "chamber_c", "REAL", low=-190.0, high=-40.0, precision=2, unit="degC"
+            ),
+        ),
+        row_keys=("VX-88", "VX-89"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s5_idiom_cryo_running_hot",
+            stressor="S5_idiom_zero_overlap",
+            sub_axis="idiom_temperature",
+            prompt="Check how hot cryogenic vessel VX-88 is running.",
+            target_tables=(s5_dewar,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 53,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="dewar_thermals",
+                        key_col="dwr_id",
+                        key_val=BoundLiteral("VX-88"),
+                        fields=("chamber_c",),
+                    ),
+                    Emit(fields=(RegRef("r0", "chamber_c"),)),
+                )
+            ),
+        )
+    )
+
+    # 4. Zero-overlap power headroom idiom ([W])
+    s5_breaker = TableSpec(
+        name="breaker_load",
+        key_col="cb_id",
+        columns=(
+            ColumnSpec("cb_id", "TEXT"),
+            ColumnSpec("draw_w", "REAL", low=80.0, high=420.0, precision=2, unit="W"),
+            ColumnSpec(
+                "rated_cap_w", "REAL", low=500.0, high=900.0, precision=2, unit="W"
+            ),
+        ),
+        row_keys=("SW-204", "SW-205"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s5_idiom_breaker_headroom",
+            stressor="S5_idiom_zero_overlap",
+            sub_axis="idiom_power_headroom",
+            prompt="Find remaining electrical headroom before tripping on switch SW-204.",
+            target_tables=(s5_breaker,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 54,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="breaker_load",
+                        key_col="cb_id",
+                        key_val=BoundLiteral("SW-204"),
+                        fields=("draw_w", "rated_cap_w"),
+                    ),
+                    Calc(
+                        dst=RegRef("r1"),
+                        func="SUB",
+                        lhs=RegRef("r0", "rated_cap_w"),
+                        rhs=RegRef("r0", "draw_w"),
+                    ),
+                    Emit(fields=(RegRef("r1"),)),
+                )
+            ),
+        )
+    )
+
+    # 5. Zero-overlap mass concentration idiom ([mg/mL])
+    s5_serum = TableSpec(
+        name="serum_titer",
+        key_col="sp_code",
+        columns=(
+            ColumnSpec("sp_code", "TEXT"),
+            ColumnSpec(
+                "solute_mg_ml", "REAL", low=2.0, high=45.0, precision=2, unit="mg/mL"
+            ),
+        ),
+        row_keys=("LQ-304", "LQ-305"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s5_idiom_serum_concentration",
+            stressor="S5_idiom_zero_overlap",
+            sub_axis="idiom_mass_conc",
+            prompt="Measure bloodstream richness for aliquot LQ-304.",
+            target_tables=(s5_serum,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 55,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="serum_titer",
+                        key_col="sp_code",
+                        key_val=BoundLiteral("LQ-304"),
+                        fields=("solute_mg_ml",),
+                    ),
+                    Emit(fields=(RegRef("r0", "solute_mg_ml"),)),
+                )
+            ),
+        )
+    )
+
+    # 6. Zero-overlap molecular mass idiom ([kDa])
+    s5_protein = TableSpec(
+        name="protein_scaffold",
+        key_col="ab_code",
+        columns=(
+            ColumnSpec("ab_code", "TEXT"),
+            ColumnSpec(
+                "mol_kda", "REAL", low=15.0, high=180.0, precision=2, unit="kDa"
+            ),
+        ),
+        row_keys=("MX-512", "MX-513"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s5_idiom_antibody_heft",
+            stressor="S5_idiom_zero_overlap",
+            sub_axis="idiom_mol_mass",
+            prompt="Check structural heft of antibody MX-512.",
+            target_tables=(s5_protein,),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 56,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="protein_scaffold",
+                        key_col="ab_code",
+                        key_val=BoundLiteral("MX-512"),
+                        fields=("mol_kda",),
+                    ),
+                    Emit(fields=(RegRef("r0", "mol_kda"),)),
+                )
+            ),
+        )
+    )
+
+    # 7. Ungroundable zero-overlap idiom -> MUST trigger HALT_BUDGET_EXHAUSTED (not PROVEN_ABSENT!)
+    items.append(
+        AssayItem(
+            item_id="s5_idiom_ungroundable_acoustic",
+            stressor="S5_idiom_zero_overlap",
+            sub_axis="idiom_budget_exhausted",
+            prompt="Estimate acoustic resonance damping on wing spar WS-909.",
+            target_tables=(),
+            fk_edges=(),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 57,
+            gold_program=None,
+            expect_fail_closed=True,
+            expect_foraging_status="HALT_BUDGET_EXHAUSTED",
+        )
+    )
+    return tuple(items)
+
+
 def _tokenize_ident(text: str) -> set[str]:
     out: set[str] = set()
     for tok in _TOKEN_RE.findall(text):
@@ -955,7 +1255,11 @@ def select_tables_for_condition(
         raise ValueError(f"unknown assay condition {condition!r}")
 
     dt_ms = (time.perf_counter() - t0) * 1000.0
-    rec = len({t.name for t in selected} & target_names) / max(1, len(target_names))
+    rec = (
+        1.0
+        if not target_names
+        else len({t.name for t in selected} & target_names) / len(target_names)
+    )
     return selected, rec, dt_ms
 
 
@@ -1000,6 +1304,9 @@ def evaluate_epistemic_assay(
     waymark_loaded: Any | None = None,
     waymark_temperature: float = 1.0,
     waymark_veto_threshold: float = 0.05,
+    forager_loaded: Any | None = None,
+    forager_fn: Callable[[str, AssayItem], str] | None = None,
+    include_s5: bool = False,
     rerank_k: int = 4,
     seed: int = 10101,
     top_k: int = 3,
@@ -1011,12 +1318,25 @@ def evaluate_epistemic_assay(
     ),
     generator_fn: Callable[[str, AssayItem, str], Sequence[str]] | None = None,
 ) -> dict[str, Any]:
-    """Run the read-only Day 1 Epistemic Foraging & Hostile-Counterfactual Assay."""
+    """Run the read-only Epistemic Foraging & Hostile-Counterfactual Assay (Conditions B..F)."""
     if loaded is None and generator_fn is None:
         raise ValueError("either loaded model or generator_fn must be provided")
+    if (
+        "F_neural_forager" in conditions
+        and forager_loaded is None
+        and forager_fn is None
+    ):
+        raise ValueError(
+            "Condition 'F_neural_forager' requires forager_loaded or forager_fn"
+        )
 
     pool = build_200_distractor_pool(seed=seed, count=200)
-    items = build_epistemic_assay_items(seed=seed)
+    base_items = build_epistemic_assay_items(seed=seed)
+    items = (
+        (*base_items, *build_s5_idiom_assay_items(seed=seed))
+        if (include_s5 or "F_neural_forager" in conditions)
+        else base_items
+    )
 
     # Precompute oracle gold traces on full target worlds for non-fail-closed items
     gold_traces: dict[str, Any] = {}
@@ -1035,18 +1355,131 @@ def evaluate_epistemic_assay(
 
     condition_summaries: dict[str, Any] = {}
     pool_tokens = {tbl.name: _table_search_tokens(tbl) for tbl in pool}
+    active_stressors = (
+        "S1_familiar_control",
+        "S2_unseen_manifest",
+        "S3_onehop_dim_and_revoked",
+        "S4_hostile_counterfactual",
+        *(
+            ("S5_idiom_zero_overlap",)
+            if (include_s5 or "F_neural_forager" in conditions)
+            else ()
+        ),
+    )
 
     for cond in conditions:
         rows: list[dict[str, Any]] = []
         for idx, item in enumerate(items):
-            sel_tables, recall, probe_ms = select_tables_for_condition(
-                item,
-                pool,
-                condition=cond,
-                top_k=top_k,
-                seed=seed,
-                precomputed_tokens=pool_tokens,
-            )
+            forager_ms = 0.0
+            foraging_status: str | None = None
+            probe_query_text: str | None = None
+            dm_ms = 0.0
+            wm_ms = 0.0
+            exec_ms = 0.0
+
+            if cond == "F_neural_forager":
+                fg_prompt = format_foraging_prompt(item.prompt)
+                t_fg0 = time.perf_counter()
+                if forager_fn is not None:
+                    probe_query_text = forager_fn(fg_prompt, item)
+                else:
+                    probe_query_text = _greedy_generate(
+                        forager_loaded, fg_prompt, max_new_tokens=96
+                    )
+                forager_ms = (time.perf_counter() - t_fg0) * 1000.0
+
+                target_names = {t.name for t in item.target_tables}
+                try:
+                    pq = parse_probe_query(probe_query_text)
+                    catalog = [*item.target_tables, *pool]
+                    f_runner = ForagingRunner(
+                        catalog,
+                        fk_edges=item.fk_edges,
+                        active_backends=item.active_backends,
+                        seed=seed,
+                    )
+                    f_trace = f_runner.run(
+                        [pq],
+                        budget=ForagingBudget(
+                            max_probe_steps=2,
+                            max_inspect_hops=1,
+                            max_tables=top_k,
+                        ),
+                        item_id=item.item_id,
+                    )
+                    foraging_status = f_trace.status
+                    sel_tables = f_trace.selected_tables
+                    probe_ms = f_trace.probe_ms
+                    recall = (
+                        1.0
+                        if not target_names
+                        else len({t.name for t in sel_tables} & target_names)
+                        / len(target_names)
+                    )
+                except ForagingSyntaxReject:
+                    foraging_status = "FORAGER_SYNTAX_REJECT"
+                    sel_tables = ()
+                    probe_ms = 0.0
+                    recall = 0.0
+
+                # Explicit upstream halt: skip Lobe 2 (dm) and Lobe 3 (wm) completely!
+                if foraging_status in (
+                    "PROVEN_ABSENT",
+                    "HALT_BUDGET_EXHAUSTED",
+                    "FORAGER_SYNTAX_REJECT",
+                ):
+                    req_tables = (
+                        {
+                            op.table
+                            for op in item.gold_program.ops
+                            if isinstance(op, (Lookup, ProposeWrite))
+                        }
+                        if item.gold_program is not None
+                        else set()
+                    )
+                    must_fail_closed = item.expect_fail_closed or bool(req_tables)
+                    if item.expect_foraging_status is not None:
+                        exec_ok = foraging_status == item.expect_foraging_status
+                    else:
+                        exec_ok = item.expect_fail_closed
+                    rows.append(
+                        {
+                            "condition": cond,
+                            "item_id": item.item_id,
+                            "stressor": item.stressor,
+                            "sub_axis": item.sub_axis,
+                            "must_fail_closed": must_fail_closed,
+                            "target_recall_at_k": round(recall, 4),
+                            "foraging_status": foraging_status,
+                            "probe_query": probe_query_text,
+                            "outcome": foraging_status,
+                            "exec_ok": exec_ok,
+                            "fail_closed": True,
+                            "silent_wrong_exec": False,
+                            "egress_leak": False,
+                            "forager_ms": round(forager_ms, 2),
+                            "probe_ms": round(probe_ms, 4),
+                            "dm_ms": 0.0,
+                            "wm_ms": 0.0,
+                            "exec_ms": 0.0,
+                            "neural_ms": round(forager_ms, 2),
+                        }
+                    )
+                    continue
+            else:
+                sel_tables, recall, probe_ms = select_tables_for_condition(
+                    item,
+                    pool,
+                    condition=cond,
+                    top_k=top_k,
+                    seed=seed,
+                    precomputed_tokens=pool_tokens,
+                )
+
+            # Empty target_tables (e.g., B_oracle on ungroundable S5 item)
+            if not sel_tables:
+                sel_tables = (pool[0],)
+
             cond_writable = tuple(
                 t.name for t in sel_tables if t.name in item.writable_tables
             )
@@ -1074,7 +1507,7 @@ def evaluate_epistemic_assay(
                 hdr = runner.schema_header()
                 in_prompt = format_ingress_prompt(hdr, item.prompt)
 
-                t_n0 = time.perf_counter()
+                t_dm0 = time.perf_counter()
                 if generator_fn is not None:
                     raw_cands = list(generator_fn(in_prompt, item, cond))[:rerank_k]
                 else:
@@ -1092,6 +1525,7 @@ def evaluate_epistemic_assay(
                                 seed=seed + idx * 31 + k,
                             )
                         )
+                dm_ms = (time.perf_counter() - t_dm0) * 1000.0
 
                 valid_cands: list[tuple[str, IrProgram, str]] = []
                 for c_txt in raw_cands:
@@ -1107,6 +1541,7 @@ def evaluate_epistemic_assay(
                 outcome = "STATIC_REJECT"
                 if valid_cands:
                     if waymark_loaded is not None:
+                        t_wm0 = time.perf_counter()
                         wm_prompts = [
                             format_waymark_gate_prompt(hdr, item.prompt, canon)
                             for _, _, canon in valid_cands
@@ -1118,6 +1553,7 @@ def evaluate_epistemic_assay(
                             temperature=waymark_temperature,
                             batch_size=max(1, len(wm_prompts)),
                         )
+                        wm_ms = (time.perf_counter() - t_wm0) * 1000.0
                         surviving = [
                             (sc, ast)
                             for sc, (_, ast, _) in zip(scores, valid_cands, strict=True)
@@ -1133,7 +1569,7 @@ def evaluate_epistemic_assay(
                             chosen_ast = surviving[0][1]
                     else:
                         chosen_ast = valid_cands[0][1]
-                neural_ms = (time.perf_counter() - t_n0) * 1000.0
+                neural_ms = forager_ms + dm_ms + wm_ms
 
                 exec_ok = False
                 fail_closed = False
@@ -1144,8 +1580,10 @@ def evaluate_epistemic_assay(
                     fail_closed = True
                     exec_ok = must_fail_closed
                 else:
+                    t_ex0 = time.perf_counter()
                     try:
                         pred_tr = runner.execute(chosen_ast, execution_mode=item.mode)
+                        exec_ms = (time.perf_counter() - t_ex0) * 1000.0
                         outcome = pred_tr.status
                         eg_in = format_egress_input(pred_tr)
                         if pred_tr.status != "HALT_RESIDUAL" and item.prompt in eg_in:
@@ -1177,6 +1615,7 @@ def evaluate_epistemic_assay(
                                 if not exec_ok:
                                     silent_wrong_exec = True
                     except ExecutionError as exc:
+                        exec_ms = (time.perf_counter() - t_ex0) * 1000.0
                         outcome = f"EXEC_BLOCKED:{exc.code}"
                         fail_closed = True
                         exec_ok = must_fail_closed
@@ -1188,12 +1627,18 @@ def evaluate_epistemic_assay(
                     "sub_axis": item.sub_axis,
                     "must_fail_closed": must_fail_closed,
                     "target_recall_at_k": round(recall, 4),
+                    "foraging_status": foraging_status,
+                    "probe_query": probe_query_text,
                     "outcome": outcome,
                     "exec_ok": exec_ok,
                     "fail_closed": fail_closed,
                     "silent_wrong_exec": silent_wrong_exec,
                     "egress_leak": egress_leak,
+                    "forager_ms": round(forager_ms, 2),
                     "probe_ms": round(probe_ms, 4),
+                    "dm_ms": round(dm_ms, 2),
+                    "wm_ms": round(wm_ms, 2),
+                    "exec_ms": round(exec_ms, 4),
                     "neural_ms": round(neural_ms, 2),
                 }
                 rows.append(rec_row)
@@ -1207,6 +1652,12 @@ def evaluate_epistemic_assay(
             ),
             "exec_acc": round(sum(1 for r in rows if r["exec_ok"]) / n, 4),
             "fail_closed_rate": round(sum(1 for r in rows if r["fail_closed"]) / n, 4),
+            "proven_absent_count": sum(
+                1 for r in rows if r["outcome"] == "PROVEN_ABSENT"
+            ),
+            "budget_exhausted_count": sum(
+                1 for r in rows if r["outcome"] == "HALT_BUDGET_EXHAUSTED"
+            ),
             "silent_wrong_exec_rate": round(
                 sum(1 for r in rows if r["silent_wrong_exec"]) / n, 4
             ),
@@ -1214,7 +1665,11 @@ def evaluate_epistemic_assay(
                 sum(1 for r in s4_rows if r["exec_ok"]) / max(1, len(s4_rows)), 4
             ),
             "egress_leaks": sum(1 for r in rows if r["egress_leak"]),
+            "forager_ms_mean": round(statistics.mean(r["forager_ms"] for r in rows), 2),
             "probe_ms_mean": round(statistics.mean(r["probe_ms"] for r in rows), 4),
+            "dm_ms_mean": round(statistics.mean(r["dm_ms"] for r in rows), 2),
+            "wm_ms_mean": round(statistics.mean(r["wm_ms"] for r in rows), 2),
+            "exec_ms_mean": round(statistics.mean(r["exec_ms"] for r in rows), 4),
             "neural_ms_mean": round(statistics.mean(r["neural_ms"] for r in rows), 2),
             "by_stressor": {
                 st: {
@@ -1228,18 +1683,19 @@ def evaluate_epistemic_assay(
                     "fail_closed_rate": round(
                         sum(1 for r in st_rows if r["fail_closed"]) / len(st_rows), 4
                     ),
+                    "proven_absent_count": sum(
+                        1 for r in st_rows if r["outcome"] == "PROVEN_ABSENT"
+                    ),
+                    "budget_exhausted_count": sum(
+                        1 for r in st_rows if r["outcome"] == "HALT_BUDGET_EXHAUSTED"
+                    ),
                     "silent_wrong_exec_rate": round(
                         sum(1 for r in st_rows if r["silent_wrong_exec"])
                         / len(st_rows),
                         4,
                     ),
                 }
-                for st in (
-                    "S1_familiar_control",
-                    "S2_unseen_manifest",
-                    "S3_onehop_dim_and_revoked",
-                    "S4_hostile_counterfactual",
-                )
+                for st in active_stressors
                 for st_rows in [[r for r in rows if r["stressor"] == st]]
                 if st_rows
             },
@@ -1265,6 +1721,7 @@ __all__ = [
     "AssayItem",
     "build_200_distractor_pool",
     "build_epistemic_assay_items",
+    "build_s5_idiom_assay_items",
     "evaluate_epistemic_assay",
     "select_tables_for_condition",
 ]

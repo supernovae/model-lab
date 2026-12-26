@@ -1,0 +1,800 @@
+"""Bounded, read-only upstream Epistemic Foraging compiler stage (Rung 12).
+
+Sits strictly upstream of the executable flat-SSA transducer (Lobe 2), Rust
+compiler wall (``crates/klab-ir``), Waymark gate (Lobe 3), and
+``StepFabricRunner`` without modifying any downstream ABI or executing any
+state-mutating operation.
+
+Pipeline::
+
+    Prompt -> Lobe 1 (35M Forager: PROBE) -> ForagingRunner (INSPECT + dim pruning)
+           -> Grounded Mini-Schema | PROVEN_ABSENT | HALT_BUDGET_EXHAUSTED
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from klab.ir.backends import is_known_unit, unit_dimension
+from klab.ir.world import TableSpec
+
+ForagingAccess = Literal["ro", "rw", "any"]
+ForagingStatus = Literal["GROUNDED", "PROVEN_ABSENT", "HALT_BUDGET_EXHAUSTED"]
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_/]+")
+_PROBE_RE = re.compile(
+    r"^\s*PROBE\s*\((?P<body>.*)\)\s*$",
+    re.DOTALL,
+)
+_LIST_ARG_RE = re.compile(r"(?P<key>[a-z_]+)\s*=\s*\[(?P<val>[^\]]*)\]")
+_SCALAR_ARG_RE = re.compile(
+    r"(?P<key>[a-z_]+)\s*=\s*(?P<val>[A-Za-z0-9_]+)(?=\s*(?:,|$))"
+)
+
+_CANONICAL_DIMENSIONS: frozenset[str] = frozenset(
+    {
+        "power",
+        "current",
+        "voltage",
+        "temperature",
+        "mass",
+        "time",
+        "flow",
+        "pressure",
+        "ratio",
+        "molarity",
+        "mass_concentration",
+        "mass_dose",
+        "molecular_mass",
+        "length",
+        "energy",
+        "frequency",
+        "acoustic",
+    }
+)
+
+# Physical-dimension compositional unifications supported across 1-hop FK edges:
+# target_dim -> tuple of dimension sets whose union grounds target_dim.
+_DIM_UNIFICATIONS: dict[str, tuple[frozenset[str], ...]] = {
+    "power": (frozenset({"current", "voltage"}),),
+    "energy": (frozenset({"power", "time"}),),
+}
+
+# Unit aliases (canonical + lowercase) -> physical dimension name.
+# Extends UnitsBackend's known units with standard SI aliases so PROBE queries
+# like dims=[ A, V, W, K, degC, nM ] normalize cleanly without a master ontology.
+_EXTRA_UNIT_DIMS: dict[str, str] = {
+    "a": "current",
+    "ma": "current",
+    "amp": "current",
+    "amps": "current",
+    "v": "voltage",
+    "mv": "voltage",
+    "kv": "voltage",
+    "volt": "voltage",
+    "volts": "voltage",
+    "w": "power",
+    "kw": "power",
+    "mw": "power",
+    "watt": "power",
+    "watts": "power",
+    "k": "temperature",
+    "degk": "temperature",
+    "degc": "temperature",
+    "degf": "temperature",
+    "c": "temperature",
+    "nm": "molarity",
+    "um": "molarity",
+    "mm": "molarity",
+    "pm": "molarity",
+    "m": "molarity",
+    "mg/ml": "mass_concentration",
+    "ug/ml": "mass_concentration",
+    "ng/ml": "mass_concentration",
+    "g/l": "mass_concentration",
+    "mg/kg": "mass_dose",
+    "ug/kg": "mass_dose",
+    "g/kg": "mass_dose",
+    "da": "molecular_mass",
+    "kda": "molecular_mass",
+    "kg": "mass",
+    "g": "mass",
+    "lb": "mass",
+    "lpm": "flow",
+    "gpm": "flow",
+    "bar": "pressure",
+    "psi": "pressure",
+    "kpa": "pressure",
+    "pa": "pressure",
+    "pct": "ratio",
+    "ms": "time",
+    "s": "time",
+    "hz": "frequency",
+    "khz": "frequency",
+    "db": "acoustic",
+}
+
+_KNOWN_BACKENDS: frozenset[str] = frozenset(
+    {"units", "sympy", "fts", "repo", "state", "sqlite"}
+)
+
+
+class ForagingSyntaxReject(ValueError):
+    """Hard syntax rejection for malformed PROBE(...) expressions (zero soft fallback)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+def normalize_dimension_token(raw: str) -> str | None:
+    """Normalize a unit symbol or dimension name into a canonical physical dimension."""
+    tok = raw.strip()
+    if not tok:
+        return None
+    if is_known_unit(tok):
+        return unit_dimension(tok).lower()
+    low = tok.lower()
+    if low in _CANONICAL_DIMENSIONS:
+        return low
+    if low in _EXTRA_UNIT_DIMS:
+        return _EXTRA_UNIT_DIMS[low]
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeQuery:
+    """Strictly typed read-only upstream PROBE query."""
+
+    terms: tuple[str, ...] = ()
+    dims: tuple[str, ...] = ()
+    access: ForagingAccess = "any"
+    max_k: int = 3
+    required_backends: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.access not in ("ro", "rw", "any"):
+            raise ForagingSyntaxReject(
+                "INVALID_ACCESS",
+                f"access must be ro|rw|any, got {self.access!r}",
+            )
+        if self.max_k < 1 or self.max_k > 16:
+            raise ForagingSyntaxReject(
+                "INVALID_MAX_K",
+                f"max_k must be in [1, 16], got {self.max_k!r}",
+            )
+
+    def normalized_dims(self) -> frozenset[str]:
+        out: set[str] = set()
+        for d in self.dims:
+            norm = normalize_dimension_token(d)
+            out.add(norm if norm is not None else d.strip().lower())
+        return frozenset(x for x in out if x)
+
+
+@dataclass(frozen=True, slots=True)
+class TypedHoleSketch:
+    """Required physical dimensions, access mode, and capabilities for grounding."""
+
+    required_dims: tuple[str, ...] = ()
+    access: ForagingAccess = "any"
+    required_backends: tuple[str, ...] = ()
+
+    def normalized_dims(self) -> frozenset[str]:
+        out: set[str] = set()
+        for d in self.required_dims:
+            norm = normalize_dimension_token(d)
+            out.add(norm if norm is not None else d.strip().lower())
+        return frozenset(x for x in out if x)
+
+
+@dataclass(frozen=True, slots=True)
+class ForagingBudget:
+    """Hard deterministic resource ceiling for upstream foraging."""
+
+    max_probe_steps: int = 2
+    max_inspect_hops: int = 1
+    max_tables: int = 3
+
+    def __post_init__(self) -> None:
+        if self.max_probe_steps < 1:
+            raise ValueError("max_probe_steps must be >= 1")
+        if self.max_inspect_hops < 0:
+            raise ValueError("max_inspect_hops must be >= 0")
+        if self.max_tables < 1:
+            raise ValueError("max_tables must be >= 1")
+
+
+@dataclass(frozen=True, slots=True)
+class ForagingTrace:
+    """Immutable receipt of bounded read-only upstream foraging."""
+
+    status: ForagingStatus
+    queries: tuple[ProbeQuery, ...]
+    selected_tables: tuple[TableSpec, ...]
+    inspected_edges: tuple[tuple[str, str, str], ...]
+    grounded_dims: tuple[str, ...]
+    ungrounded_dims: tuple[str, ...]
+    absent_capabilities: tuple[str, ...]
+    steps_used: int
+    probe_ms: float
+    note: str = ""
+
+
+def serialize_probe_query(query: ProbeQuery) -> str:
+    """Serialize ``ProbeQuery`` with ByteLevel Ġ-aligned inner spacing."""
+    terms_str = ", ".join(query.terms)
+    dims_str = ", ".join(query.dims)
+    parts = [
+        f"terms=[ {terms_str} ]" if terms_str else "terms=[]",
+        f"dims=[ {dims_str} ]" if dims_str else "dims=[]",
+        f"access={query.access}",
+    ]
+    if query.required_backends:
+        b_str = ", ".join(query.required_backends)
+        parts.append(f"backends=[ {b_str} ]")
+    return f"PROBE({', '.join(parts)})"
+
+
+def parse_probe_query(text: str) -> ProbeQuery:
+    """Strictly parse a single ``PROBE(...)`` expression with zero soft fallback."""
+    stripped = text.strip()
+    if "\n" in stripped:
+        first_non_empty = next(
+            (ln.strip() for ln in stripped.splitlines() if ln.strip()), ""
+        )
+        # Reject multi-statement outputs unless all other lines are empty
+        non_empty = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+        if len(non_empty) != 1:
+            raise ForagingSyntaxReject(
+                "MULTI_LINE_PROBE",
+                f"expected single PROBE(...) statement, got {len(non_empty)} lines",
+            )
+        stripped = first_non_empty
+
+    m = _PROBE_RE.match(stripped)
+    if m is None:
+        raise ForagingSyntaxReject(
+            "INVALID_PROBE_SYNTAX",
+            f"expected PROBE(...), got {stripped[:80]!r}",
+        )
+    body = m.group("body").strip()
+    if not body:
+        raise ForagingSyntaxReject("EMPTY_PROBE", "PROBE() requires arguments")
+
+    list_args: dict[str, tuple[str, ...]] = {}
+    consumed_spans: list[tuple[int, int]] = []
+    for lm in _LIST_ARG_RE.finditer(body):
+        key = lm.group("key")
+        if key in list_args:
+            raise ForagingSyntaxReject("DUPLICATE_ARG", f"duplicate arg {key!r}")
+        raw_items = [x.strip() for x in lm.group("val").split(",") if x.strip()]
+        for item in raw_items:
+            if not re.fullmatch(r"[A-Za-z0-9_/\-]+", item):
+                raise ForagingSyntaxReject(
+                    "INVALID_TOKEN", f"illegal token {item!r} in {key}"
+                )
+        list_args[key] = tuple(raw_items)
+        consumed_spans.append(lm.span())
+
+    # Mask out parsed list args before scanning scalar args
+    chars = list(body)
+    for start, end in consumed_spans:
+        for i in range(start, end):
+            chars[i] = " "
+    rem = "".join(chars)
+
+    scalar_args: dict[str, str] = {}
+    for sm in _SCALAR_ARG_RE.finditer(rem):
+        key = sm.group("key")
+        if key in scalar_args or key in list_args:
+            raise ForagingSyntaxReject("DUPLICATE_ARG", f"duplicate arg {key!r}")
+        scalar_args[key] = sm.group("val")
+        s, e = sm.span()
+        for i in range(s, e):
+            chars[i] = " "
+
+    leftover = "".join(chars).replace(",", "").strip()
+    if leftover:
+        raise ForagingSyntaxReject(
+            "UNPARSED_PROBE_ARG", f"unrecognized PROBE syntax: {leftover!r}"
+        )
+
+    allowed_keys = {"terms", "dims", "access", "max_k", "backends"}
+    unknown = (set(list_args) | set(scalar_args)) - allowed_keys
+    if unknown:
+        raise ForagingSyntaxReject(
+            "UNKNOWN_PROBE_ARG", f"unknown PROBE args: {sorted(unknown)}"
+        )
+
+    access_raw = scalar_args.get("access", "any")
+    if access_raw not in ("ro", "rw", "any"):
+        raise ForagingSyntaxReject(
+            "INVALID_ACCESS", f"invalid access mode {access_raw!r}"
+        )
+    max_k = 3
+    if "max_k" in scalar_args:
+        try:
+            max_k = int(scalar_args["max_k"])
+        except ValueError as exc:
+            raise ForagingSyntaxReject(
+                "INVALID_MAX_K", f"max_k must be integer, got {scalar_args['max_k']!r}"
+            ) from exc
+
+    terms = list_args.get("terms", ())
+    dims = list_args.get("dims", ())
+    backends = list_args.get("backends", ())
+    if not terms and not dims and not backends:
+        raise ForagingSyntaxReject(
+            "EMPTY_PROBE_CRITERIA",
+            "PROBE must specify at least one term, dim, or backend",
+        )
+    return ProbeQuery(
+        terms=terms,
+        dims=dims,
+        access=access_raw,  # type: ignore[arg-type]
+        max_k=max_k,
+        required_backends=backends,
+    )
+
+
+def _tokenize_ident(text: str) -> set[str]:
+    out: set[str] = set()
+    for tok in _TOKEN_RE.findall(text):
+        low = tok.lower()
+        out.add(low)
+        if len(low) >= 4 and low.endswith("s") and not low.endswith("ss"):
+            out.add(low[:-1])
+        for part in low.split("_"):
+            if len(part) >= 2:
+                out.add(part)
+                if len(part) >= 4 and part.endswith("s") and not part.endswith("ss"):
+                    out.add(part[:-1])
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class _IndexedTable:
+    table: TableSpec
+    exact_names: frozenset[str]
+    sub_tokens: frozenset[str]
+    units_lower: frozenset[str]
+    dims: frozenset[str]
+    writable: bool
+
+
+def _index_table(tbl: TableSpec) -> _IndexedTable:
+    exact = frozenset(
+        {tbl.name.lower(), tbl.key_col.lower(), *(c.name.lower() for c in tbl.columns)}
+    )
+    sub = frozenset(_tokenize_ident(" ".join(exact)))
+    units: set[str] = set()
+    dims: set[str] = set()
+    for c in tbl.columns:
+        if c.unit:
+            units.add(c.unit.lower())
+            dim = normalize_dimension_token(c.unit)
+            if dim is not None:
+                dims.add(dim)
+    return _IndexedTable(
+        table=tbl,
+        exact_names=exact,
+        sub_tokens=sub,
+        units_lower=frozenset(units),
+        dims=frozenset(dims),
+        writable=bool(tbl.writable),
+    )
+
+
+def _dims_grounded_by_tables(
+    required_dims: frozenset[str],
+    tables: Sequence[_IndexedTable],
+    inspected_edges: Sequence[tuple[str, str, str]],
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Determine which required physical dimensions are grounded directly or via 1-hop unification."""
+    if not required_dims:
+        return frozenset(), frozenset()
+    available_dims: set[str] = set()
+    by_name = {it.table.name: it for it in tables}
+    for it in tables:
+        available_dims.update(it.dims)
+
+    # Check 1-hop dimensional unifications across linked tables (e.g., [A] + [V] -> [W])
+    unified_dims: set[str] = set()
+    for target_dim, combos in _DIM_UNIFICATIONS.items():
+        if target_dim in available_dims:
+            continue
+        for combo in combos:
+            if combo.issubset(available_dims):
+                # Require an actual FK link between tables supplying the component dims
+                # (or a single table supplying all component dims).
+                if any(combo.issubset(it.dims) for it in tables):
+                    unified_dims.add(target_dim)
+                    break
+                for src, dst, _rel in inspected_edges:
+                    if src in by_name and dst in by_name:
+                        pair_dims = by_name[src].dims | by_name[dst].dims
+                        if combo.issubset(pair_dims):
+                            unified_dims.add(target_dim)
+                            break
+
+    all_grounded = available_dims | unified_dims
+    grounded = frozenset(d for d in required_dims if d in all_grounded)
+    ungrounded = frozenset(d for d in required_dims if d not in all_grounded)
+    return grounded, ungrounded
+
+
+class ForagingRunner:
+    """Strictly read-only, bounded upstream foraging engine over a 200+ table catalog."""
+
+    def __init__(
+        self,
+        catalog: Sequence[TableSpec],
+        *,
+        fk_edges: Sequence[tuple[str, str, str]] = (),
+        active_backends: Sequence[str] = ("units", "sympy"),
+        seed: int = 10101,
+    ) -> None:
+        self._indexed: tuple[_IndexedTable, ...] = tuple(
+            _index_table(t) for t in catalog
+        )
+        self._by_name: dict[str, _IndexedTable] = {
+            it.table.name: it for it in self._indexed
+        }
+        self._fk_edges: tuple[tuple[str, str, str], ...] = tuple(fk_edges)
+        self._active_backends: frozenset[str] = frozenset(
+            b.lower() for b in active_backends
+        )
+        self._seed = int(seed)
+
+    @property
+    def active_backends(self) -> frozenset[str]:
+        return self._active_backends
+
+    def check_declared_capabilities(
+        self,
+        *,
+        required_backends: Sequence[str] = (),
+        access: ForagingAccess = "any",
+    ) -> tuple[str, ...]:
+        """Exhaustively check declared registry/catalog capabilities -> PROVEN_ABSENT causes."""
+        absent: list[str] = []
+        for b in required_backends:
+            b_low = b.strip().lower()
+            if (
+                b_low in _KNOWN_BACKENDS
+                and b_low != "sqlite"
+                and b_low not in self._active_backends
+            ):
+                absent.append(f"backend:{b_low}")
+        if access == "rw" and not any(it.writable for it in self._indexed):
+            absent.append("access:rw")
+        return tuple(sorted(set(absent)))
+
+    def probe_scored(
+        self,
+        query: ProbeQuery,
+        *,
+        item_id: str = "",
+    ) -> list[tuple[float, bytes, _IndexedTable]]:
+        """Score every table in the catalog deterministically with seeded SHA-256 tie-breaking."""
+        q_exact = {t.lower() for t in query.terms}
+        q_sub = _tokenize_ident(" ".join(query.terms))
+        q_units = {d.lower() for d in query.dims}
+        primary_unit = query.dims[0].lower() if query.dims else ""
+        q_dims = query.normalized_dims()
+
+        # Include component dimensions for composite requests (e.g., requesting W
+        # also boosts A and V tables so 1-hop INSPECT can unify them).
+        component_dims: set[str] = set()
+        for d in q_dims:
+            for combo in _DIM_UNIFICATIONS.get(d, ()):
+                component_dims.update(combo)
+
+        scored: list[tuple[float, bytes, _IndexedTable]] = []
+        for it in self._indexed:
+            # Strict access filter penalty/boost
+            if query.access == "rw" and not it.writable:
+                continue
+            score = 0.0
+            if it.table.name.lower() in q_exact:
+                score += 10.0
+            for col in it.table.columns:
+                if col.name.lower() in q_exact:
+                    score += 6.0
+            score += 2.0 * len(it.sub_tokens & q_sub)
+            score += 5.0 * len(it.units_lower & q_units)
+            if primary_unit and primary_unit in it.units_lower:
+                score += 1.5
+            score += 4.5 * len(it.dims & q_dims)
+            if component_dims:
+                score += 2.5 * len(it.dims & component_dims)
+            if query.access == "rw" and it.writable:
+                score += 1.5
+            elif query.access == "ro" and not it.writable:
+                score += 0.5
+            # Guard against scoring 0-match tables purely on access=="ro" bonus
+            if (
+                not (it.exact_names & q_exact)
+                and not (it.sub_tokens & q_sub)
+                and not (it.units_lower & q_units)
+                and not (it.dims & q_dims)
+                and not (it.dims & component_dims)
+            ):
+                score = 0.0
+
+            tie_hash = hashlib.sha256(
+                f"{self._seed}:{item_id}:{it.table.name}".encode()
+            ).digest()
+            scored.append((score, tie_hash, it))
+
+        scored.sort(key=lambda row: (-row[0], row[1]))
+        return scored
+
+    def probe(
+        self,
+        query: ProbeQuery,
+        *,
+        item_id: str = "",
+        max_k: int | None = None,
+    ) -> tuple[TableSpec, ...]:
+        """Return top-K tables for ``query`` (read-only)."""
+        k = max_k if max_k is not None else query.max_k
+        scored = self.probe_scored(query, item_id=item_id)
+        return tuple(row[2].table for row in scored[:k])
+
+    def inspect(
+        self,
+        seed_tables: Sequence[TableSpec],
+        *,
+        max_hops: int = 1,
+        sketch: TypedHoleSketch | None = None,
+        max_tables: int = 3,
+    ) -> tuple[tuple[TableSpec, ...], tuple[tuple[str, str, str], ...]]:
+        """Lazily expand up to ``max_hops`` FK neighbors, prioritizing dimensional unification."""
+        picked: list[_IndexedTable] = []
+        seen: set[str] = set()
+        for tbl in seed_tables:
+            if len(picked) >= max_tables:
+                break
+            it = self._by_name.get(tbl.name)
+            if it is not None and tbl.name not in seen:
+                picked.append(it)
+                seen.add(tbl.name)
+
+        # Record any direct FK edges already linking the initial seed tables
+        # so dimensional unification ([A] + [V] -> [W]) recognizes links between
+        # co-retrieved tables as well as 1-hop expanded neighbors.
+        used_edges: list[tuple[str, str, str]] = [
+            edge for edge in self._fk_edges if edge[0] in seen and edge[1] in seen
+        ]
+        if max_hops <= 0 or not self._fk_edges or len(picked) >= max_tables:
+            return tuple(it.table for it in picked), tuple(used_edges)
+
+        req_dims = sketch.normalized_dims() if sketch is not None else frozenset()
+        frontier = list(picked)
+        for _hop in range(max_hops):
+            if len(picked) >= max_tables or not frontier:
+                break
+            next_frontier: list[_IndexedTable] = []
+            for cur in frontier:
+                if len(picked) >= max_tables:
+                    break
+                cur_dims = {d for it in picked for d in it.dims}
+                # Gather 1-hop neighbors and prioritize those completing a typed-hole unification
+                cand_neighbors: list[
+                    tuple[int, str, _IndexedTable, tuple[str, str, str]]
+                ] = []
+                for edge in self._fk_edges:
+                    src, dst, _rel = edge
+                    nb_name = (
+                        dst
+                        if src == cur.table.name
+                        else (src if dst == cur.table.name else None)
+                    )
+                    if (
+                        nb_name is None
+                        or nb_name in seen
+                        or nb_name not in self._by_name
+                    ):
+                        continue
+                    nb = self._by_name[nb_name]
+                    if sketch is not None and sketch.access == "rw" and not nb.writable:
+                        # Still allow read-only lookup table needed for a join, just lower priority
+                        prio = 0
+                    else:
+                        prio = 1
+                    # Boost if neighbor directly supplies a missing required dim or completes a unification
+                    missing_dims = req_dims - cur_dims
+                    if nb.dims & missing_dims:
+                        prio += 10
+                    for md in missing_dims:
+                        for combo in _DIM_UNIFICATIONS.get(md, ()):
+                            if combo.issubset(cur_dims | nb.dims) and (nb.dims & combo):
+                                prio += 15
+                    cand_neighbors.append((prio, nb_name, nb, edge))
+                cand_neighbors.sort(key=lambda row: (-row[0], row[1]))
+                for _prio, nb_name, nb, edge in cand_neighbors:
+                    if len(picked) >= max_tables:
+                        break
+                    if nb_name not in seen:
+                        picked.append(nb)
+                        seen.add(nb_name)
+                        used_edges.append(edge)
+                        next_frontier.append(nb)
+            frontier = next_frontier
+
+        return tuple(it.table for it in picked[:max_tables]), tuple(used_edges)
+
+    def run(
+        self,
+        queries: Sequence[ProbeQuery],
+        *,
+        sketch: TypedHoleSketch | None = None,
+        budget: ForagingBudget | None = None,
+        item_id: str = "",
+    ) -> ForagingTrace:
+        """Execute bounded PROBE -> INSPECT -> dimensional pruning with explicit epistemic status."""
+        t0 = time.perf_counter()
+        b = budget or ForagingBudget()
+        effective_queries = tuple(queries[: b.max_probe_steps])
+
+        # 1. Exhaustive capability check -> PROVEN_ABSENT (never confused with budget exhaustion)
+        req_backends: set[str] = set(sketch.required_backends if sketch else ())
+        eff_access: ForagingAccess = sketch.access if sketch else "any"
+        for q in effective_queries:
+            req_backends.update(q.required_backends)
+            if eff_access == "any" and q.access != "any":
+                eff_access = q.access
+        absent = self.check_declared_capabilities(
+            required_backends=sorted(req_backends),
+            access=eff_access,
+        )
+        if absent:
+            return ForagingTrace(
+                status="PROVEN_ABSENT",
+                queries=effective_queries,
+                selected_tables=(),
+                inspected_edges=(),
+                grounded_dims=(),
+                ungrounded_dims=tuple(sorted(sketch.normalized_dims()))
+                if sketch
+                else (),
+                absent_capabilities=absent,
+                steps_used=0,
+                probe_ms=(time.perf_counter() - t0) * 1000.0,
+                note=f"declared registry exhaustively lacks {list(absent)}",
+            )
+
+        if not effective_queries:
+            return ForagingTrace(
+                status="HALT_BUDGET_EXHAUSTED",
+                queries=(),
+                selected_tables=(),
+                inspected_edges=(),
+                grounded_dims=(),
+                ungrounded_dims=tuple(sorted(sketch.normalized_dims()))
+                if sketch
+                else (),
+                absent_capabilities=(),
+                steps_used=0,
+                probe_ms=(time.perf_counter() - t0) * 1000.0,
+                note="no valid PROBE queries supplied within budget",
+            )
+
+        # 2. Bounded PROBE + 1-hop INSPECT loop
+        accumulated: dict[str, tuple[float, bytes, _IndexedTable]] = {}
+        steps_used = 0
+        positive_hits = 0
+        all_query_dims: set[str] = set(sketch.normalized_dims() if sketch else ())
+        for q in effective_queries:
+            steps_used += 1
+            all_query_dims.update(q.normalized_dims())
+            scored = self.probe_scored(q, item_id=item_id)
+            for sc, th, it in scored[: b.max_tables]:
+                if sc > 0.0:
+                    positive_hits += 1
+                    prev = accumulated.get(it.table.name)
+                    if prev is None or sc > prev[0]:
+                        accumulated[it.table.name] = (sc, th, it)
+
+        # No positive hit across the 200+ table catalog -> HALT_BUDGET_EXHAUSTED
+        if positive_hits == 0:
+            return ForagingTrace(
+                status="HALT_BUDGET_EXHAUSTED",
+                queries=effective_queries,
+                selected_tables=(),
+                inspected_edges=(),
+                grounded_dims=(),
+                ungrounded_dims=tuple(sorted(all_query_dims)),
+                absent_capabilities=(),
+                steps_used=steps_used,
+                probe_ms=(time.perf_counter() - t0) * 1000.0,
+                note="zero catalog matches within foraging step budget",
+            )
+
+        ranked_seeds = sorted(accumulated.values(), key=lambda row: (-row[0], row[1]))
+        # Reserve room for 1-hop FK neighbors before truncating to max_tables
+        seed_limit = (
+            max(1, b.max_tables - 1)
+            if (b.max_inspect_hops > 0 and self._fk_edges and b.max_tables >= 2)
+            else b.max_tables
+        )
+        seed_tables = [row[2].table for row in ranked_seeds[:seed_limit]]
+        effective_sketch = sketch or TypedHoleSketch(
+            required_dims=tuple(sorted(all_query_dims)),
+            access=eff_access,
+            required_backends=tuple(sorted(req_backends)),
+        )
+        inspected_tables, used_edges = self.inspect(
+            seed_tables,
+            max_hops=b.max_inspect_hops,
+            sketch=effective_sketch,
+            max_tables=b.max_tables,
+        )
+        # Fill any remaining table slots up to max_tables from remaining positive-scored hits
+        picked_list = list(inspected_tables)
+        picked_names = {t.name for t in picked_list}
+        for _sc, _th, it in ranked_seeds:
+            if len(picked_list) >= b.max_tables:
+                break
+            if it.table.name not in picked_names:
+                picked_list.append(it.table)
+                picked_names.add(it.table.name)
+
+        selected_indexed = [self._by_name[t.name] for t in picked_list]
+        req_dims = effective_sketch.normalized_dims()
+        grounded_dims, ungrounded_dims = _dims_grounded_by_tables(
+            req_dims, selected_indexed, used_edges
+        )
+
+        # If a sketch explicitly required specific dimensions and NONE could be grounded
+        # (or a query specified dimensions that don't exist in any selected table),
+        # halt with HALT_BUDGET_EXHAUSTED rather than handing garbage to Lobe 2.
+        if req_dims and not grounded_dims:
+            return ForagingTrace(
+                status="HALT_BUDGET_EXHAUSTED",
+                queries=effective_queries,
+                selected_tables=tuple(picked_list),
+                inspected_edges=used_edges,
+                grounded_dims=(),
+                ungrounded_dims=tuple(sorted(ungrounded_dims)),
+                absent_capabilities=(),
+                steps_used=steps_used,
+                probe_ms=(time.perf_counter() - t0) * 1000.0,
+                note=f"foraging budget exhausted before grounding dims {sorted(ungrounded_dims)}",
+            )
+
+        return ForagingTrace(
+            status="GROUNDED",
+            queries=effective_queries,
+            selected_tables=tuple(picked_list),
+            inspected_edges=used_edges,
+            grounded_dims=tuple(sorted(grounded_dims)),
+            ungrounded_dims=tuple(sorted(ungrounded_dims)),
+            absent_capabilities=(),
+            steps_used=steps_used,
+            probe_ms=(time.perf_counter() - t0) * 1000.0,
+            note="grounded via bounded PROBE+INSPECT",
+        )
+
+
+__all__ = [
+    "ForagingAccess",
+    "ForagingBudget",
+    "ForagingRunner",
+    "ForagingStatus",
+    "ForagingSyntaxReject",
+    "ForagingTrace",
+    "ProbeQuery",
+    "TypedHoleSketch",
+    "normalize_dimension_token",
+    "parse_probe_query",
+    "serialize_probe_query",
+]

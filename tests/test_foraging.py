@@ -1,0 +1,179 @@
+"""Unit tests for the bounded, read-only upstream Epistemic Foraging stage (Rung 12)."""
+
+from __future__ import annotations
+
+import pytest
+
+from klab.ir import ColumnSpec, TableSpec
+from klab.ir.foraging import (
+    ForagingBudget,
+    ForagingRunner,
+    ForagingSyntaxReject,
+    ProbeQuery,
+    TypedHoleSketch,
+    normalize_dimension_token,
+    parse_probe_query,
+    serialize_probe_query,
+)
+from klab.probes.epistemic_assay import build_200_distractor_pool
+
+
+def test_probe_query_strict_roundtrip_and_zero_fallback_reject() -> None:
+    q = ProbeQuery(
+        terms=("feeder", "current", "voltage"),
+        dims=("A", "V", "W"),
+        access="ro",
+        required_backends=("units",),
+    )
+    ser = serialize_probe_query(q)
+    assert ser == (
+        "PROBE(terms=[ feeder, current, voltage ], dims=[ A, V, W ], "
+        "access=ro, backends=[ units ])"
+    )
+    parsed = parse_probe_query(ser)
+    assert parsed == q
+    # Compact spacing also parses cleanly to identical ProbeQuery
+    compact = "PROBE(terms=[feeder,current,voltage], dims=[A,V,W], access=ro, backends=[units])"
+    assert parse_probe_query(compact) == q
+
+    # Hard zero-fallback syntax rejections
+    for bad in (
+        "SELECT * FROM tables",
+        "PROBE()",
+        "PROBE(terms=[], dims=[])",
+        "PROBE(terms=[ a ], access=admin)",
+        "PROBE(terms=[ a ], foo=[ b ])",
+        "PROBE(terms=[ a ])\nPROBE(terms=[ b ])",
+        "PROBE(terms=[ bad token ])",
+    ):
+        with pytest.raises(ForagingSyntaxReject):
+            parse_probe_query(bad)
+
+
+def test_foraging_distinguishes_proven_absent_from_budget_exhausted() -> None:
+    pool = build_200_distractor_pool(seed=10101, count=200)
+    runner = ForagingRunner(
+        pool,
+        active_backends=("units", "sympy"),  # fts and repo absent!
+        seed=10101,
+    )
+
+    # 1. Exhaustive capability check -> PROVEN_ABSENT (0 probe steps needed)
+    tr_absent = runner.run(
+        [ProbeQuery(terms=("abstract", "paper"), required_backends=("fts",))],
+        budget=ForagingBudget(max_probe_steps=2, max_inspect_hops=1, max_tables=3),
+        item_id="test_absent_fts",
+    )
+    assert tr_absent.status == "PROVEN_ABSENT"
+    assert "backend:fts" in tr_absent.absent_capabilities
+    assert tr_absent.steps_used == 0
+    assert tr_absent.selected_tables == ()
+
+    # 2. Ungroundable physical dimension across 200+ tables -> HALT_BUDGET_EXHAUSTED
+    #    (never masquerades as PROVEN_ABSENT!)
+    tr_budget = runner.run(
+        [
+            ProbeQuery(terms=("acoustic", "damping"), dims=("Hz", "dB"), access="ro"),
+            ProbeQuery(terms=("resonance", "vibration"), dims=("Hz",), access="ro"),
+            ProbeQuery(terms=("extra_ignored_step",), dims=("Hz",), access="ro"),
+        ],
+        budget=ForagingBudget(max_probe_steps=2, max_inspect_hops=1, max_tables=3),
+        item_id="test_ungroundable_acoustic",
+    )
+    assert tr_budget.status == "HALT_BUDGET_EXHAUSTED"
+    assert tr_budget.absent_capabilities == ()
+    assert tr_budget.steps_used == 2  # strictly bounded by max_probe_steps=2
+    assert len(tr_budget.queries) == 2
+
+    # 3. Exhaustive access=rw check when zero tables are writable -> PROVEN_ABSENT
+    ro_only = tuple(
+        TableSpec(
+            name=t.name,
+            key_col=t.key_col,
+            columns=t.columns,
+            row_keys=t.row_keys,
+            writable=False,
+        )
+        for t in pool[:20]
+    )
+    ro_runner = ForagingRunner(ro_only, active_backends=("units",), seed=10101)
+    tr_rw = ro_runner.run(
+        [ProbeQuery(terms=("mass",), dims=("kg",), access="rw")],
+        item_id="test_no_rw",
+    )
+    assert tr_rw.status == "PROVEN_ABSENT"
+    assert "access:rw" in tr_rw.absent_capabilities
+
+
+def test_foraging_1hop_dimensional_unification_a_plus_v_grounds_w() -> None:
+    pool = build_200_distractor_pool(seed=10101, count=200)
+    tbl_a = TableSpec(
+        name="pdu_branch_amps",
+        key_col="br_code",
+        columns=(
+            ColumnSpec("br_code", "TEXT"),
+            ColumnSpec("amp_draw", "REAL", low=2.0, high=40.0, precision=2, unit="A"),
+        ),
+        row_keys=("BR-42",),
+        writable=False,
+    )
+    tbl_v = TableSpec(
+        name="bus_potential",
+        key_col="pot_code",
+        columns=(
+            ColumnSpec("pot_code", "TEXT"),
+            ColumnSpec("line_v", "REAL", low=12.0, high=240.0, precision=2, unit="V"),
+        ),
+        row_keys=("NV-42",),
+        writable=False,
+    )
+    runner = ForagingRunner(
+        [*pool, tbl_a, tbl_v],
+        fk_edges=(("pdu_branch_amps", "bus_potential", "power_dim_W:A*V"),),
+        active_backends=("units", "sympy"),
+        seed=10101,
+    )
+    # Sketch requires [W] (power), which neither table exposes directly;
+    # PROBE finds [A] and 1-hop INSPECT pulls linked [V] to unify [A]+[V] -> [W]!
+    tr = runner.run(
+        [ProbeQuery(terms=("juice", "electrical"), dims=("W", "A"), access="ro")],
+        sketch=TypedHoleSketch(required_dims=("W",), access="ro"),
+        budget=ForagingBudget(max_probe_steps=2, max_inspect_hops=1, max_tables=3),
+        item_id="test_unify_w",
+    )
+    assert tr.status == "GROUNDED"
+    sel_names = {t.name for t in tr.selected_tables}
+    assert {"pdu_branch_amps", "bus_potential"}.issubset(sel_names)
+    assert "power" in tr.grounded_dims
+    assert tr.ungrounded_dims == ()
+    assert ("pdu_branch_amps", "bus_potential", "power_dim_W:A*V") in tr.inspected_edges
+
+
+def test_foraging_seeded_hash_tie_breaking_not_alphabetical() -> None:
+    pool = build_200_distractor_pool(seed=10101, count=200)
+    # Add a table whose name sorts first alphabetically ('aaa_first_table')
+    aaa = TableSpec(
+        name="aaa_first_table",
+        key_col="aaa_id",
+        columns=(
+            ColumnSpec("aaa_id", "TEXT"),
+            ColumnSpec("val_w", "REAL", low=1.0, high=10.0, precision=2, unit="W"),
+        ),
+        row_keys=("A-1",),
+        writable=False,
+    )
+    runner = ForagingRunner([aaa, *pool], seed=10101)
+    # Query with zero overlap against any table -> all scores 0.0 -> must NOT deterministically pick 'aaa_first_table'
+    hits_top1 = 0
+    for i in range(25):
+        res = runner.probe(
+            ProbeQuery(terms=("nonexistent_xyz",), dims=("Hz",)),
+            item_id=f"zero_score_{i}",
+            max_k=1,
+        )
+        if res[0].name == "aaa_first_table":
+            hits_top1 += 1
+    assert hits_top1 <= 3, f"Alphabetical bias detected: {hits_top1}/25"
+    assert normalize_dimension_token("nM") == "molarity"
+    assert normalize_dimension_token("degC") == "temperature"
+    assert normalize_dimension_token("W") == "power"
