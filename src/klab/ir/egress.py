@@ -39,6 +39,16 @@ _FORBIDDEN_WORD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+_FORBIDDEN_ANY_PATTERN: re.Pattern[str] = re.compile(
+    "|".join(f"(?:{pattern.pattern})" for _, pattern in _FORBIDDEN_WORD_PATTERNS),
+    re.IGNORECASE,
+)
+
+
+def has_zero_identity_violation(text: str) -> bool:
+    """Fast single-pass check returning True if ``text`` matches any forbidden pattern."""
+    return _FORBIDDEN_ANY_PATTERN.search(text) is not None
+
 
 def _fmt(val: float | str) -> str:
     if isinstance(val, str):
@@ -113,6 +123,8 @@ def check_zero_identity_lexicon(
             scan_text = scan_text[: -len(anchored_tail)] + "unmapped constraint: "
         elif quoted in scan_text:
             scan_text = scan_text.replace(quoted, '""', 1)
+    if _FORBIDDEN_ANY_PATTERN.search(scan_text) is None:
+        return ()
     violations: list[str] = []
     for label, pattern in _FORBIDDEN_WORD_PATTERNS:
         for match in pattern.finditer(scan_text):

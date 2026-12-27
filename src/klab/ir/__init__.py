@@ -80,6 +80,7 @@ from klab.ir.crystallize import (
 from klab.ir.egress import (
     check_zero_identity_lexicon,
     format_egress_input,
+    has_zero_identity_violation,
     render_canonical_egress,
     require_zero_identity,
 )
@@ -256,6 +257,7 @@ __all__ = [
     "format_egress_input",
     "format_number",
     "format_string",
+    "has_zero_identity_violation",
     "is_builtin_backend",
     "is_known_unit",
     "lint_ir_bytelevel_alignment",

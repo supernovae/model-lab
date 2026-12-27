@@ -294,6 +294,226 @@ def test_oov_byte_symbol_augmentation_and_zero_identity_lexical_filter(
     assert clean_b in all_texts and clean_c in all_texts
 
 
+def test_filter_zero_identity_b1_b2_b3_b4_and_hygiene_guards(
+    tmp_path: Path,
+) -> None:
+    from klab.corpus.logic_compiler import (
+        _chunk_zero_identity_text,
+        filter_zero_identity_lexical_corpus,
+    )
+
+    def _make_clean_chunks(prefix: str, count: int) -> list[str]:
+        return [
+            (
+                f"{prefix} record {i:04d}: thermodynamic equilibrium and algebraic "
+                f"conservation laws hold across isolated manifolds with index {i * 17 + 3} "
+                f"under stationary boundary conditions in classical continuum mechanics."
+            )
+            for i in range(count)
+        ]
+
+    # B1: duplicate basenames (d1/data.jsonl and d2/data.jsonl) keep distinct budgets & keys
+    d1 = tmp_path / "d1"
+    d2 = tmp_path / "d2"
+    d1.mkdir()
+    d2.mkdir()
+    f1 = d1 / "data.jsonl"
+    f2 = d2 / "data.jsonl"
+    f1.write_text(
+        "\n".join(json.dumps({"text": t}) for t in _make_clean_chunks("alpha", 120))
+        + "\n",
+        encoding="utf-8",
+    )
+    f2.write_text(
+        "\n".join(json.dumps({"text": t}) for t in _make_clean_chunks("beta", 360))
+        + "\n",
+        encoding="utf-8",
+    )
+    b1_dir = tmp_path / "out-b1"
+    m_b1 = filter_zero_identity_lexical_corpus(
+        [f1, f2],
+        b1_dir,
+        max_bytes=40_000,
+        weights=[1.0, 3.0],
+        validation_fraction=0.1,
+        workers=2,
+        seed=5,
+    )
+    assert set(m_b1["sources"].keys()) == {"d1/data.jsonl", "d2/data.jsonl"}
+    assert m_b1["sources"]["d1/data.jsonl"]["chunks_kept"] > 0
+    assert m_b1["sources"]["d2/data.jsonl"]["chunks_kept"] > 0
+    assert 0.20 <= m_b1["sources"]["d1/data.jsonl"]["achieved_byte_share"] <= 0.30
+    assert 0.70 <= m_b1["sources"]["d2/data.jsonl"]["achieved_byte_share"] <= 0.80
+
+    # Same parent/basename collision also disambiguates cleanly with #<index>
+    sub_a = tmp_path / "x" / "same"
+    sub_b = tmp_path / "y" / "same"
+    sub_a.mkdir(parents=True)
+    sub_b.mkdir(parents=True)
+    sa_file = sub_a / "data.jsonl"
+    sb_file = sub_b / "data.jsonl"
+    sa_file.write_text(
+        "\n".join(json.dumps({"text": t}) for t in _make_clean_chunks("gamma", 30))
+        + "\n",
+        encoding="utf-8",
+    )
+    sb_file.write_text(
+        "\n".join(json.dumps({"text": t}) for t in _make_clean_chunks("delta", 30))
+        + "\n",
+        encoding="utf-8",
+    )
+    m_b1_same = filter_zero_identity_lexical_corpus(
+        [sa_file, sb_file],
+        tmp_path / "out-b1-same",
+        max_bytes=8_000,
+        validation_fraction=0.1,
+        seed=5,
+    )
+    assert set(m_b1_same["sources"].keys()) == {
+        "same/data.jsonl#0",
+        "same/data.jsonl#1",
+    }
+
+    # B2: multi-file dir (dirty sibling + clean sibling) hits full source target & 1:1 weight
+    dirty_line = json.dumps(
+        {
+            "text": "Sorry, I think you should check your logs! As an AI assistant, I am happy to help you."
+        }
+    )
+    multi_dir = tmp_path / "multi_src"
+    multi_dir.mkdir()
+    (multi_dir / "00_dirty.jsonl").write_text(
+        "\n".join([dirty_line] * 400) + "\n", encoding="utf-8"
+    )
+    (multi_dir / "01_clean.jsonl").write_text(
+        "\n".join(json.dumps({"text": t}) for t in _make_clean_chunks("multi", 250))
+        + "\n",
+        encoding="utf-8",
+    )
+    single_src = tmp_path / "single_src.jsonl"
+    single_src.write_text(
+        "\n".join(json.dumps({"text": t}) for t in _make_clean_chunks("single", 250))
+        + "\n",
+        encoding="utf-8",
+    )
+    b2_w1 = tmp_path / "out-b2-w1"
+    b2_w2 = tmp_path / "out-b2-w2"
+    m_b2_w1 = filter_zero_identity_lexical_corpus(
+        [multi_dir, single_src],
+        b2_w1,
+        max_bytes=40_000,
+        weights=[1.0, 1.0],
+        validation_fraction=0.1,
+        workers=1,
+        seed=9,
+    )
+    m_b2_w2 = filter_zero_identity_lexical_corpus(
+        [multi_dir, single_src],
+        b2_w2,
+        max_bytes=40_000,
+        weights=[1.0, 1.0],
+        validation_fraction=0.1,
+        workers=2,
+        seed=9,
+    )
+    assert m_b2_w1["sources"]["multi_src"]["utf8_bytes"] >= 20_000
+    assert 0.45 <= m_b2_w1["sources"]["multi_src"]["achieved_byte_share"] <= 0.55
+    assert 0.45 <= m_b2_w1["sources"]["single_src.jsonl"]["achieved_byte_share"] <= 0.55
+    # Determinism across workers=1 and workers=2
+    assert m_b2_w1 == m_b2_w2
+    for fname in ("lexical_zero_id.train.jsonl", "lexical_zero_id.validation.jsonl"):
+        assert (b2_w1 / fname).read_bytes() == (b2_w2 / fname).read_bytes()
+
+    # B3 & B4: missing paths, broken symlinks, and empty directories fail loudly
+    missing_path = tmp_path / "does_not_exist.jsonl"
+    broken_link = tmp_path / "broken_link.jsonl"
+    broken_link.symlink_to(tmp_path / "nowhere.jsonl")
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+
+    with pytest.raises(FileNotFoundError):
+        filter_zero_identity_lexical_corpus([f1, missing_path], tmp_path / "err-s1")
+    with pytest.raises(FileNotFoundError):
+        filter_zero_identity_lexical_corpus([broken_link], tmp_path / "err-s2")
+    with pytest.raises(ValueError, match="zero readable files"):
+        filter_zero_identity_lexical_corpus([empty_dir], tmp_path / "err-s3")
+    with pytest.raises(FileNotFoundError):
+        filter_zero_identity_lexical_corpus(
+            [f1], tmp_path / "err-e1", exclude_jsonl=[missing_path]
+        )
+    with pytest.raises(FileNotFoundError):
+        filter_zero_identity_lexical_corpus(
+            [f1], tmp_path / "err-e2", exclude_jsonl=[broken_link]
+        )
+    with pytest.raises(ValueError, match="zero readable files"):
+        filter_zero_identity_lexical_corpus(
+            [f1], tmp_path / "err-e3", exclude_jsonl=[empty_dir]
+        )
+
+    # Hygiene: finite > 0 weights, overflow-safe weights, validation_max_bytes > 0
+    for bad_w in ([float("nan"), 1.0], [float("inf"), 1.0], [-1.0, 1.0], [0.0, 1.0]):
+        with pytest.raises(ValueError, match="finite numbers > 0"):
+            filter_zero_identity_lexical_corpus(
+                [f1, f2], tmp_path / "err-w", weights=bad_w
+            )
+    with pytest.raises(ValueError, match="validation_max_bytes must be > 0"):
+        filter_zero_identity_lexical_corpus(
+            [f1], tmp_path / "err-vmax", validation_max_bytes=0
+        )
+    m_huge = filter_zero_identity_lexical_corpus(
+        [f1, f2],
+        tmp_path / "out-huge-w",
+        max_bytes=16_000,
+        weights=[1e308, 1e308],
+        validation_fraction=0.1,
+        seed=3,
+    )
+    assert 0.45 <= m_huge["sources"]["d1/data.jsonl"]["achieved_byte_share"] <= 0.55
+
+    # Hygiene: mixed JSONL + .md directory ingests both file types
+    mixed_dir = tmp_path / "mixed_src"
+    mixed_dir.mkdir()
+    j_text = _make_clean_chunks("mixed_jsonl", 1)[0]
+    m_text = _make_clean_chunks("mixed_markdown", 1)[0]
+    (mixed_dir / "part.jsonl").write_text(
+        json.dumps({"text": j_text}) + "\n", encoding="utf-8"
+    )
+    (mixed_dir / "notes.md").write_text(m_text + "\n", encoding="utf-8")
+    mixed_out = tmp_path / "out-mixed"
+    filter_zero_identity_lexical_corpus(
+        [mixed_dir], mixed_out, max_bytes=20_000, validation_fraction=0.5, seed=7
+    )
+    mixed_texts = {
+        json.loads(line)["text"]
+        for fname in (
+            "lexical_zero_id.train.jsonl",
+            "lexical_zero_id.validation.jsonl",
+        )
+        for line in (mixed_out / fname).read_text(encoding="utf-8").splitlines()
+    }
+    assert j_text in mixed_texts and m_text in mixed_texts
+
+    # Hygiene: failed rerun never truncates existing outputs in output_dir
+    orig_train = (b1_dir / "lexical_zero_id.train.jsonl").read_bytes()
+    orig_val = (b1_dir / "lexical_zero_id.validation.jsonl").read_bytes()
+    orig_manifest = (b1_dir / "manifest.json").read_bytes()
+    dirty_only = tmp_path / "dirty_only.jsonl"
+    dirty_only.write_text(dirty_line + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="fewer than 2 clean chunks"):
+        filter_zero_identity_lexical_corpus([dirty_only], b1_dir, max_bytes=4_000)
+    assert (b1_dir / "lexical_zero_id.train.jsonl").read_bytes() == orig_train
+    assert (b1_dir / "lexical_zero_id.validation.jsonl").read_bytes() == orig_val
+    assert (b1_dir / "manifest.json").read_bytes() == orig_manifest
+    assert not list(b1_dir.glob("*.tmp"))
+
+    # Hygiene: combined lexicon regex still catches cross-paragraph forbidden phrases
+    cross_para = (
+        "Static pressure across a laminar duct remains constant as an\n\n"
+        "ai system computes fluid velocity along the centerline in steady flow."
+    )
+    assert _chunk_zero_identity_text(cross_para, min_chars=20, max_chars=500) == []
+
+
 def test_waymark_4bit_op_entailment_and_lexical_replay(tmp_path: Path) -> None:
     from klab.chat_template import resolve as resolve_chat_template
     from klab.corpus.logic_compiler import GATE4_LABELS

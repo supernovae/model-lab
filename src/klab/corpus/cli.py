@@ -1997,7 +1997,13 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     command.add_argument("--validation-fraction", type=float, default=0.02)
     command.add_argument("--validation-max-bytes", type=int, default=None)
     command.add_argument("--weights", type=float, nargs="+", default=None)
-    command.add_argument("--exclude-jsonl", type=Path, nargs="+", default=None)
+    command.add_argument(
+        "--exclude-jsonl",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="Existing pre-chunked JSONL/text splits to exclude via exact UTF-8 chunk hash matching",
+    )
     command.add_argument("--workers", type=int, default=1)
     command.add_argument("--seed", type=int, default=42)
     command.set_defaults(handler=_handle)
