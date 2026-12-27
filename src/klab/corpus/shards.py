@@ -155,7 +155,7 @@ def _commit(path: Path, result: Any) -> None:
 
 
 @contextmanager
-def _workers_without_main():
+def workers_without_main():
     """Start workers without re-running the caller's `__main__` script.
 
     Spawned workers only need this package's importable functions. Re-running an
@@ -173,6 +173,9 @@ def _workers_without_main():
         main.__spec__ = spec
         if file is not None:
             main.__file__ = file
+
+
+_workers_without_main = workers_without_main
 
 
 def _cpu_seconds() -> float:

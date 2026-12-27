@@ -3349,7 +3349,10 @@ def filter_zero_identity_lexical_corpus(
     via ``exclude_jsonl``), interleaves sources round-robin, and emits strictly disjoint
     ``lexical_zero_id.train.jsonl`` and ``lexical_zero_id.validation.jsonl``.
     """
+    import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
+
+    from klab.corpus.shards import workers_without_main
 
     if not sources:
         raise ValueError("sources must contain at least one path")
@@ -3440,9 +3443,13 @@ def filter_zero_identity_lexical_corpus(
         if workers == 1 or len(worker_args) <= 1:
             results = [_filter_file_to_shard(a) for a in worker_args]
         else:
-            with ProcessPoolExecutor(
-                max_workers=min(workers, len(worker_args))
-            ) as pool:
+            with (
+                workers_without_main(),
+                ProcessPoolExecutor(
+                    max_workers=min(workers, len(worker_args)),
+                    mp_context=multiprocessing.get_context("spawn"),
+                ) as pool,
+            ):
                 results = list(pool.map(_filter_file_to_shard, worker_args))
         for (_, src_name, _, _, _), (_, docs_scanned, _, _) in zip(
             file_jobs, results, strict=True
