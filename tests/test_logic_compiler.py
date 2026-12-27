@@ -254,6 +254,45 @@ def test_oov_byte_symbol_augmentation_and_zero_identity_lexical_filter(
             assert check_zero_identity_lexicon(text) == ()
             assert "<|" not in text
 
+    # Weighted multi-source streaming with plain-text (.md) ingestion & exclusion set
+    docs_dir = tmp_path / "tech_docs"
+    docs_dir.mkdir()
+    clean_c = (
+        "Hydraulic pressure across an incompressible fluid column increases linearly "
+        "with depth according to Pascal's principle, independent of vessel geometry "
+        "when temperature and gravitational acceleration remain constant."
+    )
+    (docs_dir / "reference.md").write_text(
+        f"{clean_c}\n\n{dirty_persona}\n", encoding="utf-8"
+    )
+    ex_file = tmp_path / "exclude.jsonl"
+    ex_file.write_text(json.dumps({"text": clean_a}) + "\n", encoding="utf-8")
+    weighted_dir = tmp_path / "lexical-weighted"
+    w_manifest = filter_zero_identity_lexical_corpus(
+        [raw_src, docs_dir],
+        weighted_dir,
+        max_bytes=50_000,
+        weights=[1.0, 2.0],
+        exclude_jsonl=[ex_file],
+        validation_fraction=0.5,
+        validation_max_bytes=10_000,
+        workers=2,
+        seed=11,
+    )
+    assert w_manifest["lexicon_violations"] == 0
+    assert w_manifest["excluded_chunks"] == 1
+    assert w_manifest["sources"]["tech_docs"]["chunks_kept"] == 1
+    all_texts = [
+        json.loads(line)["text"]
+        for fname in (
+            "lexical_zero_id.train.jsonl",
+            "lexical_zero_id.validation.jsonl",
+        )
+        for line in (weighted_dir / fname).read_text(encoding="utf-8").splitlines()
+    ]
+    assert clean_a not in all_texts
+    assert clean_b in all_texts and clean_c in all_texts
+
 
 def test_waymark_4bit_op_entailment_and_lexical_replay(tmp_path: Path) -> None:
     from klab.chat_template import resolve as resolve_chat_template

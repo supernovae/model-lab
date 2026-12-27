@@ -255,6 +255,10 @@ def _run(args: argparse.Namespace) -> None:
             args.output,
             max_bytes=args.max_bytes,
             validation_fraction=args.validation_fraction,
+            validation_max_bytes=args.validation_max_bytes,
+            weights=args.weights,
+            exclude_jsonl=args.exclude_jsonl,
+            workers=args.workers,
             seed=args.seed,
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
@@ -1985,12 +1989,16 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     command.set_defaults(handler=_handle)
     command = sub.add_parser(
         "filter-zero-identity",
-        help="Filter local JSONL sources through the hard Zero-Identity Lexicon Filter for persona-free lexical pretraining",
+        help="Filter local JSONL/text sources through the hard Zero-Identity Lexicon Filter for persona-free lexical pretraining",
     )
     command.add_argument("--sources", type=Path, nargs="+", required=True)
     command.add_argument("--output", type=Path, required=True)
     command.add_argument("--max-bytes", type=int, default=80_000_000)
     command.add_argument("--validation-fraction", type=float, default=0.02)
+    command.add_argument("--validation-max-bytes", type=int, default=None)
+    command.add_argument("--weights", type=float, nargs="+", default=None)
+    command.add_argument("--exclude-jsonl", type=Path, nargs="+", default=None)
+    command.add_argument("--workers", type=int, default=1)
     command.add_argument("--seed", type=int, default=42)
     command.set_defaults(handler=_handle)
     command = sub.add_parser("tokenizer-bakeoff")

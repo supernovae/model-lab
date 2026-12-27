@@ -3190,22 +3190,90 @@ def compile_logic_corpus(
     return manifest
 
 
+_PLAIN_TEXT_EXTS = frozenset({".md", ".rst", ".txt"})
+
+
+def _collect_source_files(source: Path) -> list[Path]:
+    """Return sorted readable text/JSONL files under ``source``."""
+    if source.is_file():
+        return [source]
+    jsonl_files = sorted(source.rglob("*.jsonl"))
+    if jsonl_files:
+        return jsonl_files
+    return sorted(
+        p
+        for p in source.rglob("*")
+        if p.is_file()
+        and p.suffix.lower() in _PLAIN_TEXT_EXTS
+        and p.name != "manifest.json"
+    )
+
+
 def _iter_jsonl_texts(source: Path):
-    """Yield raw ``text`` strings from a JSONL file or directory of JSONL files."""
-    files = [source] if source.is_file() else sorted(source.rglob("*.jsonl"))
-    for file_path in files:
-        with file_path.open("r", encoding="utf-8", errors="ignore") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
+    """Yield raw ``text`` strings from JSONL or plain-text/Markdown/RST files."""
+    for file_path in _collect_source_files(source):
+        if file_path.suffix.lower() == ".jsonl":
+            with file_path.open("r", encoding="utf-8", errors="ignore") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    text = obj.get("text") if isinstance(obj, dict) else None
+                    if isinstance(text, str) and text.strip():
+                        yield text
+        else:
+            raw = file_path.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw:
+                yield raw
+
+
+def _chunk_hash64(chunk_bytes: bytes) -> int:
+    return int.from_bytes(
+        hashlib.blake2b(chunk_bytes, digest_size=8).digest(), "little"
+    )
+
+
+def _split_bucket(seed: int, chunk_bytes: bytes) -> int:
+    h = hashlib.blake2b(
+        seed.to_bytes(8, "little", signed=True) + chunk_bytes, digest_size=8
+    ).digest()
+    return int.from_bytes(h, "little") % 10_000
+
+
+def _filter_file_to_shard(
+    args: tuple[str, str, int, int, int],
+) -> tuple[str, int, int, int]:
+    """Worker: stream-filter one source file into a temporary JSONL shard."""
+    file_str, shard_str, target_bytes, min_chars, max_chars = args
+    file_path = Path(file_str)
+    shard_path = Path(shard_str)
+    seen_local: set[int] = set()
+    kept_bytes = 0
+    docs_scanned = 0
+    chunks_kept = 0
+    with shard_path.open("w", encoding="utf-8") as out:
+        for raw_text in _iter_jsonl_texts(file_path):
+            docs_scanned += 1
+            for chunk in _chunk_zero_identity_text(
+                raw_text, min_chars=min_chars, max_chars=max_chars
+            ):
+                chunk_bytes = chunk.encode("utf-8")
+                h = _chunk_hash64(chunk_bytes)
+                if h in seen_local:
                     continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                text = obj.get("text") if isinstance(obj, dict) else None
-                if isinstance(text, str) and text.strip():
-                    yield text
+                seen_local.add(h)
+                out.write(json.dumps({"text": chunk}, ensure_ascii=False) + "\n")
+                kept_bytes += len(chunk_bytes)
+                chunks_kept += 1
+                if kept_bytes >= target_bytes:
+                    break
+            if kept_bytes >= target_bytes:
+                break
+    return shard_str, docs_scanned, chunks_kept, kept_bytes
 
 
 def _chunk_zero_identity_text(
@@ -3247,6 +3315,9 @@ def _chunk_zero_identity_text(
                 ):
                     chunks.append(piece)
             continue
+        if "<|" in para or "|>" in para or check_zero_identity_lexicon(para):
+            flush()
+            continue
         if buf_len + len(para) + 2 > max_chars:
             flush()
         buf.append(para)
@@ -3261,94 +3332,291 @@ def filter_zero_identity_lexical_corpus(
     *,
     max_bytes: int = 80_000_000,
     validation_fraction: float = 0.02,
+    validation_max_bytes: int | None = None,
+    weights: Sequence[float] | None = None,
+    exclude_jsonl: Sequence[Path] | None = None,
+    workers: int = 1,
     seed: int = 42,
     min_chunk_chars: int = 120,
     max_chunk_chars: int = 1800,
 ) -> dict[str, Any]:
-    """Build a strictly persona-free lexical pretraining corpus from local JSONL sources.
+    """Build a strictly persona-free lexical pretraining corpus from local JSONL/text sources.
 
-    Streams input sources round-robin, splits paragraphs into bounded chunks,
-    rejects every chunk failing :func:`klab.ir.check_zero_identity_lexicon` or
-    containing ``<|`` / ``|>`` markers, deduplicates by SHA-256, and emits
-    disjoint ``lexical_zero_id.train.jsonl`` and ``lexical_zero_id.validation.jsonl``.
+    Streams input sources with bounded memory (optional multiprocessing across source
+    files), splits paragraphs into bounded chunks, rejects every chunk failing
+    :func:`klab.ir.check_zero_identity_lexicon` or containing ``<|`` / ``|>`` markers,
+    deduplicates via 64-bit blake2b hashes (optionally excluding prior validation splits
+    via ``exclude_jsonl``), interleaves sources round-robin, and emits strictly disjoint
+    ``lexical_zero_id.train.jsonl`` and ``lexical_zero_id.validation.jsonl``.
     """
+    from concurrent.futures import ProcessPoolExecutor
+
     if not sources:
         raise ValueError("sources must contain at least one path")
     if max_bytes < 1024:
         raise ValueError("max_bytes must be at least 1024")
     if not 0.005 <= validation_fraction <= 0.5:
         raise ValueError("validation_fraction must be in [0.005, 0.5]")
+    if workers < 1:
+        raise ValueError("workers must be >= 1")
 
     source_paths = [Path(p) for p in sources]
-    per_source_target = max(1024, max_bytes // len(source_paths))
-    seen_digests: set[str] = set()
-    kept_chunks: list[str] = []
-    source_stats: dict[str, dict[str, int]] = {}
-    total_rejected_lexicon = 0
-
-    for src in source_paths:
-        src_bytes = 0
-        src_docs = 0
-        src_chunks = 0
-        for raw_text in _iter_jsonl_texts(src):
-            src_docs += 1
-            for chunk in _chunk_zero_identity_text(
-                raw_text, min_chars=min_chunk_chars, max_chars=max_chunk_chars
-            ):
-                digest = hashlib.sha256(chunk.encode("utf-8")).hexdigest()
-                if digest in seen_digests:
-                    continue
-                seen_digests.add(digest)
-                kept_chunks.append(chunk)
-                chunk_bytes = len(chunk.encode("utf-8"))
-                src_bytes += chunk_bytes
-                src_chunks += 1
-                if src_bytes >= per_source_target:
-                    break
-            if src_bytes >= per_source_target:
-                break
-        source_stats[src.name] = {
-            "docs_scanned": src_docs,
-            "chunks_kept": src_chunks,
-            "utf8_bytes": src_bytes,
-        }
-
-    if len(kept_chunks) < 2:
-        raise ValueError(
-            "filter_zero_identity_lexical_corpus retained fewer than 2 clean chunks"
-        )
-
-    rng = random.Random(seed)
-    rng.shuffle(kept_chunks)
-    val_count = max(1, round(len(kept_chunks) * validation_fraction))
-    if val_count >= len(kept_chunks):
-        val_count = 1
-    val_rows = [{"text": c} for c in kept_chunks[:val_count]]
-    train_rows = [{"text": c} for c in kept_chunks[val_count:]]
-
-    # Final safety verification over every emitted row.
-    for row in (*train_rows, *val_rows):
-        if check_zero_identity_lexicon(row["text"]):
-            total_rejected_lexicon += 1
-            raise ValueError("Zero-Identity Lexicon Filter violated in lexical corpus")
+    if weights is not None:
+        if len(weights) != len(source_paths):
+            raise ValueError(
+                f"weights length ({len(weights)}) must match sources length ({len(source_paths)})"
+            )
+        if any(w <= 0.0 for w in weights):
+            raise ValueError("all source weights must be > 0")
+        w_sum = float(sum(weights))
+        per_source_targets = [
+            max(1024, round(max_bytes * (float(w) / w_sum))) for w in weights
+        ]
+    else:
+        per_source_targets = [
+            max(1024, max_bytes // len(source_paths)) for _ in source_paths
+        ]
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    shard_dir = output_dir / ".zero_id_shards"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+
+    # Pre-seed dedup set with any explicitly excluded JSONL splits (e.g., Rung 6a val).
+    seen_hashes: set[int] = set()
+    excluded_chunks = 0
+    for ex_path in exclude_jsonl or ():
+        for raw_text in _iter_jsonl_texts(Path(ex_path)):
+            seen_hashes.add(_chunk_hash64(raw_text.encode("utf-8")))
+            excluded_chunks += 1
+
+    # Schedule file-level filtering tasks with proportional byte budgets per source.
+    source_stats: dict[str, dict[str, Any]] = {}
+    source_shards: list[tuple[str, int, list[Path]]] = []
+    file_jobs: list[tuple[int, str, Path, Path, int]] = []
+    job_counter = 0
+    for idx, (src, src_target) in enumerate(
+        zip(source_paths, per_source_targets, strict=True)
+    ):
+        src_files = _collect_source_files(src)
+        # Give a 1.15x buffer per file so global dedup doesn't under-fill target.
+        buffered_target = int(src_target * 1.15) + 65_536
+        shards_for_src: list[Path] = []
+        if len(src_files) > 32 and all(f.suffix.lower() != ".jsonl" for f in src_files):
+            shard_path = shard_dir / f"s{idx:03d}_f{job_counter:05d}.jsonl"
+            job_counter += 1
+            shards_for_src.append(shard_path)
+            file_jobs.append((idx, src.name, src, shard_path, buffered_target))
+        else:
+            file_sizes = [max(1, f.stat().st_size) for f in src_files]
+            total_file_size = sum(file_sizes) or 1
+            for fpath, fsize in zip(src_files, file_sizes, strict=True):
+                f_budget = (
+                    buffered_target
+                    if len(src_files) == 1
+                    else max(
+                        131_072,
+                        (buffered_target * fsize + total_file_size - 1)
+                        // total_file_size,
+                    )
+                )
+                shard_path = shard_dir / f"s{idx:03d}_f{job_counter:05d}.jsonl"
+                job_counter += 1
+                shards_for_src.append(shard_path)
+                file_jobs.append((idx, src.name, fpath, shard_path, f_budget))
+        source_shards.append((src.name, src_target, shards_for_src))
+        source_stats[src.name] = {
+            "docs_scanned": 0,
+            "chunks_kept": 0,
+            "utf8_bytes": 0,
+            "target_bytes": src_target,
+        }
+
+    try:
+        worker_args = [
+            (str(fpath), str(shard_path), f_budget, min_chunk_chars, max_chunk_chars)
+            for _, _, fpath, shard_path, f_budget in file_jobs
+        ]
+        if workers == 1 or len(worker_args) <= 1:
+            results = [_filter_file_to_shard(a) for a in worker_args]
+        else:
+            with ProcessPoolExecutor(
+                max_workers=min(workers, len(worker_args))
+            ) as pool:
+                results = list(pool.map(_filter_file_to_shard, worker_args))
+        for (_, src_name, _, _, _), (_, docs_scanned, _, _) in zip(
+            file_jobs, results, strict=True
+        ):
+            source_stats[src_name]["docs_scanned"] += docs_scanned
+
+        # Stream round-robin across sources into train & validation JSONL with bounded RAM.
+        train_path = output_dir / "lexical_zero_id.train.jsonl"
+        val_path = output_dir / "lexical_zero_id.validation.jsonl"
+        val_threshold = max(1, min(9_999, round(validation_fraction * 10_000)))
+        rng = random.Random(seed)
+
+        def _iter_source_shards(shards: list[Path]):
+            for sp in shards:
+                if not sp.is_file():
+                    continue
+                with sp.open("r", encoding="utf-8") as fh:
+                    for line in fh:
+                        if line.strip():
+                            yield line
+
+        active_iters: list[tuple[str, int, Any]] = [
+            (name, target, _iter_source_shards(shards))
+            for name, target, shards in source_shards
+        ]
+
+        train_hasher = hashlib.sha256()
+        val_hasher = hashlib.sha256()
+        train_chunks = 0
+        val_chunks = 0
+        train_bytes = 0
+        val_bytes = 0
+        total_rejected_lexicon = 0
+        # Buffer up to first 64 chunks to guarantee >=1 train and >=1 val on tiny inputs.
+        small_buffer: list[tuple[str, str, bytes]] = []
+
+        with (
+            train_path.open("wb") as train_fh,
+            val_path.open("wb") as val_fh,
+        ):
+
+            def _emit(target_split: str, line_bytes: bytes, text_len: int) -> None:
+                nonlocal train_chunks, val_chunks, train_bytes, val_bytes
+                if target_split == "val":
+                    val_fh.write(line_bytes)
+                    val_hasher.update(line_bytes)
+                    val_chunks += 1
+                    val_bytes += text_len
+                else:
+                    train_fh.write(line_bytes)
+                    train_hasher.update(line_bytes)
+                    train_chunks += 1
+                    train_bytes += text_len
+
+            def _route_chunk(text: str, line_bytes: bytes) -> None:
+                text_bytes = text.encode("utf-8")
+                in_val = _split_bucket(seed, text_bytes) < val_threshold
+                if (
+                    in_val
+                    and validation_max_bytes is not None
+                    and val_bytes >= validation_max_bytes
+                ):
+                    in_val = False
+                _emit("val" if in_val else "train", line_bytes, len(text_bytes))
+
+            def _flush_small_buffer() -> None:
+                if not small_buffer:
+                    return
+                rng.shuffle(small_buffer)
+                n_buf = len(small_buffer)
+                desired_val = max(1, round(n_buf * validation_fraction))
+                if desired_val >= n_buf:
+                    desired_val = 1
+                for i, (_, txt, lbytes) in enumerate(small_buffer):
+                    tlen = len(txt.encode("utf-8"))
+                    if i < desired_val and (
+                        validation_max_bytes is None or val_bytes < validation_max_bytes
+                    ):
+                        _emit("val", lbytes, tlen)
+                    else:
+                        _emit("train", lbytes, tlen)
+                small_buffer.clear()
+
+            flushed_initial = False
+            turn_bytes = 65_536
+            while active_iters:
+                order = list(range(len(active_iters)))
+                rng.shuffle(order)
+                exhausted: set[int] = set()
+                for idx_pos in order:
+                    src_name, src_target, it = active_iters[idx_pos]
+                    if source_stats[src_name]["utf8_bytes"] >= src_target:
+                        exhausted.add(idx_pos)
+                        continue
+                    taken_turn = 0
+                    while taken_turn < turn_bytes:
+                        try:
+                            raw_line = next(it)
+                        except StopIteration:
+                            exhausted.add(idx_pos)
+                            break
+                        text = json.loads(raw_line)["text"]
+                        text_bytes = text.encode("utf-8")
+                        h = _chunk_hash64(text_bytes)
+                        if h in seen_hashes:
+                            continue
+                        if "<|" in text or "|>" in text:
+                            total_rejected_lexicon += 1
+                            raise ValueError(
+                                "Zero-Identity Lexicon Filter violated in lexical corpus"
+                            )
+                        seen_hashes.add(h)
+                        line_bytes = raw_line.encode("utf-8")
+                        tlen = len(text_bytes)
+                        source_stats[src_name]["chunks_kept"] += 1
+                        source_stats[src_name]["utf8_bytes"] += tlen
+                        taken_turn += tlen
+                        if not flushed_initial:
+                            small_buffer.append((src_name, text, line_bytes))
+                            if len(small_buffer) >= 64:
+                                _flush_small_buffer()
+                                flushed_initial = True
+                        else:
+                            _route_chunk(text, line_bytes)
+                        if source_stats[src_name]["utf8_bytes"] >= src_target:
+                            exhausted.add(idx_pos)
+                            break
+                if exhausted:
+                    active_iters = [
+                        item
+                        for i, item in enumerate(active_iters)
+                        if i not in exhausted
+                    ]
+
+            if not flushed_initial:
+                if len(small_buffer) < 2:
+                    raise ValueError(
+                        "filter_zero_identity_lexical_corpus retained fewer than 2 clean chunks"
+                    )
+                _flush_small_buffer()
+
+        if train_chunks + val_chunks < 2:
+            raise ValueError(
+                "filter_zero_identity_lexical_corpus retained fewer than 2 clean chunks"
+            )
+    finally:
+        for _, _, shards in source_shards:
+            for sp in shards:
+                sp.unlink(missing_ok=True)
+        try:
+            shard_dir.rmdir()
+        except OSError:
+            pass
+
+    total_utf8_bytes = sum(s["utf8_bytes"] for s in source_stats.values())
+    for s in source_stats.values():
+        s["achieved_byte_share"] = round(s["utf8_bytes"] / max(1, total_utf8_bytes), 6)
+
     files = {
-        "lexical_zero_id.train.jsonl": _write_jsonl(
-            output_dir / "lexical_zero_id.train.jsonl", train_rows
-        ),
-        "lexical_zero_id.validation.jsonl": _write_jsonl(
-            output_dir / "lexical_zero_id.validation.jsonl", val_rows
-        ),
+        "lexical_zero_id.train.jsonl": train_hasher.hexdigest(),
+        "lexical_zero_id.validation.jsonl": val_hasher.hexdigest(),
     }
     manifest = {
         "format": "klab-zero-identity-lexical-v1",
         "seed": seed,
         "max_bytes": max_bytes,
-        "train_chunks": len(train_rows),
-        "validation_chunks": len(val_rows),
-        "total_utf8_bytes": sum(s["utf8_bytes"] for s in source_stats.values()),
+        "validation_fraction": validation_fraction,
+        "validation_max_bytes": validation_max_bytes,
+        "excluded_chunks": excluded_chunks,
+        "train_chunks": train_chunks,
+        "validation_chunks": val_chunks,
+        "train_utf8_bytes": train_bytes,
+        "validation_utf8_bytes": val_bytes,
+        "total_utf8_bytes": total_utf8_bytes,
         "lexicon_violations": total_rejected_lexicon,
         "sources": source_stats,
         "files": files,
