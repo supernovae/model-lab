@@ -168,12 +168,14 @@ def test_v4_corpus_compile_antishortcut_multitable_and_zero_leakage(
     assert manifest["bytelevel_alignment_warnings"] == 0
     from klab.corpus.logic_v4 import (
         V4_ADDITIVE_IDIOM_REGIME,
+        V4_ADDITIVE_WAYPATH_REGIME,
         V4_ADDITIVE_WAYPOINT_REGIME,
     )
 
     assert set(manifest["regime_counts"].keys()) == set(REGIMES_V4) | {
         V4_ADDITIVE_IDIOM_REGIME,
         V4_ADDITIVE_WAYPOINT_REGIME,
+        V4_ADDITIVE_WAYPATH_REGIME,
     }
 
     # Anti-shortcut controls: prompt_blind & candidate_blind stay near majority/chance
@@ -459,6 +461,7 @@ def test_v4_small_skeleton_counts_match_exact_total(tmp_path: Path) -> None:
     """compile_logic_corpus(v4) emits exact base + additive (+15% idiom, +4% waypoint) counts at floor counts (48, 60)."""
     from klab.corpus.logic_v4 import (
         V4_ADDITIVE_IDIOM_FRACTION,
+        V4_ADDITIVE_WAYPATH_FRACTION,
         V4_ADDITIVE_WAYPOINT_FRACTION,
     )
 
@@ -475,6 +478,7 @@ def test_v4_small_skeleton_counts_match_exact_total(tmp_path: Path) -> None:
             skel
             + max(1, round(skel * V4_ADDITIVE_IDIOM_FRACTION))
             + max(1, round(skel * V4_ADDITIVE_WAYPOINT_FRACTION))
+            + max(1, round(skel * V4_ADDITIVE_WAYPATH_FRACTION))
         )
         assert manifest["skeletons"] == skel
         assert sum(manifest["regime_counts"].values()) == expected_total
@@ -1035,16 +1039,24 @@ def test_rung14_v4f_additive_relational_curriculum_zero_leakage(
     assert manifest["lexicon_violations"] == 0
     assert manifest["bytelevel_alignment_warnings"] == 0
     from klab.corpus.logic_v4 import (
+        V4_ADDITIVE_WAYPATH_FRACTION,
+        V4_ADDITIVE_WAYPATH_REGIME,
         V4_ADDITIVE_WAYPOINT_FRACTION,
         V4_ADDITIVE_WAYPOINT_REGIME,
     )
 
     expected_add = round(base_sk * V4_ADDITIVE_IDIOM_FRACTION)
     expected_wp = round(base_sk * V4_ADDITIVE_WAYPOINT_FRACTION)
+    expected_wpath = round(base_sk * V4_ADDITIVE_WAYPATH_FRACTION)
     assert manifest["regime_counts"][V4_ADDITIVE_IDIOM_REGIME] == expected_add
     assert manifest["regime_counts"][V4_ADDITIVE_WAYPOINT_REGIME] == expected_wp
+    assert manifest["regime_counts"][V4_ADDITIVE_WAYPATH_REGIME] == expected_wpath
     assert manifest["train_skeletons"] == (
-        base_sk - manifest["validation_skeletons"] + expected_add + expected_wp
+        base_sk
+        - manifest["validation_skeletons"]
+        + expected_add
+        + expected_wp
+        + expected_wpath
     )
     # Verify explicit multi-table regimes were NOT carved out (each gets full weight share)
     assert manifest["regime_counts"]["v4_multitable_lookup"] == base_sk // 10
@@ -1301,6 +1313,178 @@ def test_rung20_v4h_twohop_waypoint_nav_and_zero_leakage(tmp_path) -> None:
     assert manifest["parse_errors"] == 0
     assert manifest["lexicon_violations"] == 0
     assert manifest["bytelevel_alignment_warnings"] == 0
+    wm_ctrl = manifest["waymark_controls"]
+    assert wm_ctrl["prompt_blind_ir_only"]["joint_accuracy"] < 0.65, wm_ctrl
+    assert wm_ctrl["candidate_blind_prompt_only"]["joint_accuracy"] < 0.65, wm_ctrl
+
+
+def test_rung23_v4i_waymark_bit4_waypath_and_link_headers(tmp_path: Path) -> None:
+    """Rung 23 Gate 1: verify Bit-4 O=(1,1,1,0) negatives, zero-overlap waypath slice, and 50/50 link headers."""
+    from klab.corpus.logic_compiler import _compile_one_skeleton
+    from klab.corpus.logic_v2 import v2_train_domains
+    from klab.corpus.logic_v4 import (
+        _V4_EVAL_COL_NAMES,
+        _V4_EVAL_TABLE_NAMES,
+        V4_ADDITIVE_WAYPATH_REGIME,
+        _v4_bit4_logic_corruptions,
+        waymark_negative_for_v4_skeleton,
+    )
+    from klab.ir import Calc, Call, Emit
+
+    waypath_pack_forbidden = {
+        "spec_thresholds",
+        "spec_code",
+        "component_family",
+        "max_power_w",
+        "assay_ceiling_nm",
+        "cryo_bus_k9",
+        "bandpass_f44",
+        "cryo_valve_v7",
+        "anode_cell_c8",
+        "hyperdrive_coil_z99",
+        "wp-therm-01",
+        "wp-optic-02",
+        "wp-valve-03",
+        "wp-cell-04",
+        "wp-doc-audit-01",
+        "wp-prim-01",
+    }
+
+    doms = v2_train_domains()
+    # 1. Verify v4_waypath_forensics coverage + 0% overlap with all packs & eval tables
+    seen_wp_branches: set[str] = set()
+    for b in range(80):
+        sk = _compile_one_skeleton(
+            skeleton_idx=b,
+            domain=doms[b % len(doms)],
+            regime=V4_ADDITIVE_WAYPATH_REGIME,  # type: ignore[arg-type]
+            branch_idx=b,
+            seed=23000 + b,
+            split="train",
+            minimal_lookup_fields=True,
+        )
+        seen_wp_branches.add(sk.branch_key.split(":", 1)[1])
+        combined = f"{sk.schema_header}\n{sk.prompt}\n{sk.ssa_text}".lower()
+        _assert_zero_pack_overlap(combined, sk.branch_key)
+        for bad in waypath_pack_forbidden:
+            assert bad not in combined, (
+                f"waypath-web overlap {bad!r} in {sk.branch_key}"
+            )
+        for t in sk.schema.tables:
+            assert t.name not in _V4_EVAL_TABLE_NAMES
+            for c in t.columns:
+                assert c.name not in _V4_EVAL_COL_NAMES
+
+    assert {"count_dedup", "search", "get_doc"}.issubset(seen_wp_branches), (
+        seen_wp_branches
+    )
+
+    # 2. Verify Bit-4 O=(1,1,1,0) logic corruptions cover wrong_op, swapped_operand & omitted_convert
+    bit4_rng = random.Random(2323)
+    saw_wrong_op = 0
+    saw_swapped_operand = 0
+    saw_omitted_convert = 0
+    for b in range(120):
+        reg_name = (
+            "v4_multitable_units_sci"
+            if b % 3 == 0
+            else ("v4_multitable_lookup" if b % 3 == 1 else "v4_idiom_unit_grounding")
+        )
+        sk = _compile_one_skeleton(
+            skeleton_idx=1000 + b,
+            domain=doms[b % len(doms)],
+            regime=reg_name,  # type: ignore[arg-type]
+            branch_idx=b,
+            seed=24000 + b,
+            split="train",
+            minimal_lookup_fields=True,
+        )
+        corrs = _v4_bit4_logic_corruptions(sk, bit4_rng)
+        gold_ops = sk.program.ops
+        gold_has_units = any(
+            isinstance(op, Call) and op.backend == "units" for op in gold_ops
+        )
+        for bad_prog, p_ok, s_ok, sc_ok, o_ok in corrs:
+            assert (p_ok, s_ok, sc_ok, o_ok) == (True, True, True, False)
+            if gold_has_units and not any(
+                isinstance(op, Call) and op.backend == "units" for op in bad_prog.ops
+            ):
+                assert isinstance(bad_prog.ops[-1], Emit)
+                saw_omitted_convert += 1
+            for g_op, b_op in zip(gold_ops, bad_prog.ops):
+                if isinstance(g_op, Calc) and isinstance(b_op, Calc):
+                    if g_op.func != b_op.func:
+                        saw_wrong_op += 1
+                    elif g_op.lhs == b_op.rhs and g_op.rhs == b_op.lhs:
+                        saw_swapped_operand += 1
+        # Also confirm waymark_negative_for_v4_skeleton stays valid
+        _ = waymark_negative_for_v4_skeleton(
+            sk, doms[b % len(doms)], bit4_rng, split="train", waymark_gate_bits=4
+        )
+
+    assert saw_wrong_op >= 15, saw_wrong_op
+    assert saw_swapped_operand >= 10, saw_swapped_operand
+    assert saw_omitted_convert >= 20, saw_omitted_convert
+
+    # 3. Smoke compile_logic_corpus and confirm 50/50 link headers on train, 0% on val,
+    #    presence of O=(1,1,1,0) negatives, waypath_forensics, 0 lint/lexicon errors, and unbiased controls.
+    out_dir = tmp_path / "v4i_smoke"
+    manifest = compile_logic_corpus(
+        out_dir,
+        skeletons=len(REGIMES_V4) * 24,
+        seed=42,
+        validation_fraction=0.10,
+        waymark_gate_bits=4,
+        corpus_version="v4",
+    )
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    assert manifest["bytelevel_alignment_warnings"] == 0
+    assert manifest["regime_counts"].get(V4_ADDITIVE_WAYPATH_REGIME, 0) >= 8
+
+    # Check 50/50 link header distribution on multi-table train prompts and 0% on val
+    train_multi_with_link = 0
+    train_multi_total = 0
+    for ln in (
+        (out_dir / "corpus_ssa.train.jsonl").read_text(encoding="utf-8").splitlines()
+    ):
+        rec = json.loads(ln)
+        p_txt = rec["prompt"]
+        if "<|schema|>" not in p_txt:
+            continue
+        hdr = p_txt.split("<|ingress|>", 1)[0]
+        if (
+            hdr.count("\ntable ") + (1 if hdr.startswith("<|schema|>\ntable ") else 0)
+            >= 2
+        ):
+            train_multi_total += 1
+            if "\nlink " in hdr:
+                train_multi_with_link += 1
+    assert train_multi_total >= 40
+    link_frac = train_multi_with_link / train_multi_total
+    assert 0.30 <= link_frac <= 0.70, (
+        f"expected ~50/50 link header mix, got {link_frac:.3f}"
+    )
+
+    val_links = sum(
+        1
+        for ln in (out_dir / "corpus_ssa.validation.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if "\nlink " in json.loads(ln)["prompt"]
+    )
+    assert val_links == 0, (
+        f"val split must stay untouched (0 link lines), got {val_links}"
+    )
+
+    # Verify O=(1,1,1,0) target volume and unbiased shallow Waymark controls
+    wm_targets = Counter(
+        json.loads(ln)["target"].strip()
+        for ln in (out_dir / "waymark_gate.train.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    assert wm_targets["O"] >= 50, wm_targets
     wm_ctrl = manifest["waymark_controls"]
     assert wm_ctrl["prompt_blind_ir_only"]["joint_accuracy"] < 0.65, wm_ctrl
     assert wm_ctrl["candidate_blind_prompt_only"]["joint_accuracy"] < 0.65, wm_ctrl

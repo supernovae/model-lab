@@ -1966,8 +1966,9 @@ def _compile_one_skeleton(
     elif regime in REGIMES_V4 or regime in (
         "v4_idiom_unit_grounding",
         "v4_twohop_waypoint_nav",
+        "v4_waypath_forensics",
     ):
-        from klab.corpus.logic_v4 import build_v4_regime
+        from klab.corpus.logic_v4 import build_v4_fk_link_lines, build_v4_regime
 
         prompt, prog, branch_key, world_schema, registry, _writable = build_v4_regime(
             regime=regime,  # type: ignore[arg-type]
@@ -1997,6 +1998,20 @@ def _compile_one_skeleton(
         with SqliteMicroWorld(world_schema, world_seed) as world:
             runner = StepFabricRunner(world=world, registry=registry)
             schema_header = runner.schema_header()
+            if (
+                split == "train"
+                and len(world_schema.tables) >= 2
+                and rng.random() < 0.50
+            ):
+                link_lines = build_v4_fk_link_lines(
+                    regime=regime,
+                    world_schema=world_schema,
+                    prompt=prompt,
+                    program=prog,
+                    rng=rng,
+                )
+                if link_lines:
+                    schema_header = schema_header + "\n" + "\n".join(link_lines)
             verify_static_provenance(prompt, schema_header, parsed_ssa)
             verify_static_provenance(prompt, schema_header, parsed_sexpr)
             trace_ssa = runner.execute(parsed_ssa)
@@ -2608,6 +2623,7 @@ def _waymark_records_for_skeleton(
     elif sk.regime in REGIMES_V4 or sk.regime in (
         "v4_idiom_unit_grounding",
         "v4_twohop_waypoint_nav",
+        "v4_waypath_forensics",
     ):
         from klab.corpus.logic_v4 import (
             waymark_minimal_pairs_for_v4_skeleton,
@@ -2830,7 +2846,13 @@ def _load_zero_identity_replay_records(
     candidates: list[tuple[str, str]] = []
     for raw_text in _iter_jsonl_texts(replay_path):
         text = raw_text.strip()
-        if not text or "<|" in text or "|>" in text:
+        if (
+            not text
+            or "<|" in text
+            or "|>" in text
+            or "<pad>" in text
+            or "<unk>" in text
+        ):
             continue
         encoded = text.encode("utf-8")
         if len(encoded) > max_chars:
@@ -3007,13 +3029,15 @@ def compile_logic_corpus(
             val_items.append((sk, domain))
             idx += 1
 
-    # Rung 14 (+15% idiom/3-col contrast) + Rung 20 (+4% 2-hop waypoint navigation):
-    # strictly additive train-only skeletons appended AFTER base REGIMES_V4 so
-    # explicit multi-table & validation splits stay 100% intact.
+    # Rung 14 (+15% idiom/3-col contrast) + Rung 20 (+4% 2-hop waypoint navigation)
+    # + Rung 23 (+4% generic Waypath forensics): strictly additive train-only skeletons
+    # appended AFTER base REGIMES_V4 so explicit multi-table & validation splits stay intact.
     if corpus_version == "v4":
         from klab.corpus.logic_v4 import (
             V4_ADDITIVE_IDIOM_FRACTION,
             V4_ADDITIVE_IDIOM_REGIME,
+            V4_ADDITIVE_WAYPATH_FRACTION,
+            V4_ADDITIVE_WAYPATH_REGIME,
             V4_ADDITIVE_WAYPOINT_FRACTION,
             V4_ADDITIVE_WAYPOINT_REGIME,
         )
@@ -3043,6 +3067,22 @@ def compile_logic_corpus(
                 regime=V4_ADDITIVE_WAYPOINT_REGIME,  # type: ignore[arg-type]
                 branch_idx=wp_i,
                 seed=seed ^ 0x240F9A,
+                split="train",
+                oov_byte_symbol_fraction=oov_byte_symbol_fraction,
+                minimal_lookup_fields=True,
+            )
+            train_items.append((sk, domain))
+            idx += 1
+
+        waypath_count = max(1, round(skeletons * V4_ADDITIVE_WAYPATH_FRACTION))
+        for wpath_i in range(waypath_count):
+            domain = train_domains[wpath_i % len(train_domains)]
+            sk = _compile_one_skeleton(
+                skeleton_idx=idx,
+                domain=domain,
+                regime=V4_ADDITIVE_WAYPATH_REGIME,  # type: ignore[arg-type]
+                branch_idx=wpath_i,
+                seed=seed ^ 0x351B8C,
                 split="train",
                 oov_byte_symbol_fraction=oov_byte_symbol_fraction,
                 minimal_lookup_fields=True,

@@ -36,14 +36,18 @@ from klab.ir import (
     HaltResidual,
     IrProgram,
     Lookup,
+    OutOfScope,
     ProposeWrite,
     RegRef,
     RepoFileSpec,
     SchemaSpec,
+    StateBackend,
     SympyBackend,
     TableSpec,
     UnitsBackend,
+    WaypathBackend,
 )
+from klab.ir.foraging import format_fk_link_lines
 
 if TYPE_CHECKING:
     from klab.corpus.logic_compiler import CompiledSkeleton, DomainSpec
@@ -1515,6 +1519,98 @@ V4_ADDITIVE_IDIOM_FRACTION = 0.15
 # target physical concept grounded via Table C's [unit] tag.
 V4_ADDITIVE_WAYPOINT_REGIME = "v4_twohop_waypoint_nav"
 V4_ADDITIVE_WAYPOINT_FRACTION = 0.04
+
+# Rung 23 additive train-only generic read-only Waypath messy-web forensics slice
+# (~4% train-only skeletons, zero carve-out from REGIMES_V4, v4f/v4g, or v4h).
+# Strictly 0% lexical overlap with waypath-web.pack.yaml and all other packs.
+V4_ADDITIVE_WAYPATH_REGIME = "v4_waypath_forensics"
+V4_ADDITIVE_WAYPATH_FRACTION = 0.04
+
+_V4I_WAYPATH_ENTITIES: tuple[str, ...] = (
+    "quartz_oscillator_q4",
+    "helium_manifold_m7",
+    "ceramic_nozzle_n3",
+    "cobalt_rotor_r9",
+    "sapphire_window_w6",
+    "ferrite_choke_c5",
+    "titanium_baffle_b2",
+    "tungsten_cathode_k6",
+    "graphite_seal_g8",
+    "silicon_diode_d2",
+    "nickel_mesh_n5",
+    "beryllium_mirror_m3",
+    "zirconia_sleeve_z4",
+    "tantalum_foil_t8",
+    "alumina_spacer_a6",
+    "molybdenum_vane_v5",
+    "vanadium_spring_s1",
+    "niobium_coil_c2",
+    "boron_shield_b7",
+    "indium_gasket_g3",
+)
+_V4I_WAYPATH_ATTRIBUTES: tuple[str, ...] = (
+    "drift floor",
+    "pressure curve",
+    "heat margin",
+    "spin ceiling",
+    "scatter band",
+    "saturation knee",
+    "flow rating",
+    "emission cap",
+    "wear limit",
+    "leakage curve",
+    "porosity bound",
+    "flatness spec",
+    "creep limit",
+    "dielectric floor",
+    "breakdown margin",
+    "fatigue ceiling",
+)
+_V4I_WAYPATH_UNGROUNDABLE_ENTITIES: tuple[str, ...] = (
+    "tachyon_spindle_x91",
+    "aether_coupler_z84",
+    "chronon_baffle_y72",
+    "flux_impeller_q63",
+)
+_V4I_WAYPATH_DOC_PREFIXES: tuple[str, ...] = (
+    "WEB-REF",
+    "SYN-DOC",
+    "ARC-PUB",
+    "BULL-ID",
+)
+_V4I_WAYPATH_COUNT_TEMPLATES: tuple[str, ...] = (
+    "Count independent web sources for {topic} using waypath.",
+    "How many independent web sources cover {topic} using waypath?",
+    "Using waypath, count independent web sources for {topic}.",
+    "Report the deduplicated waypath source count for {topic}.",
+    "Count independent waypath sources for {topic}.",
+)
+_V4I_WAYPATH_SEARCH_TEMPLATES: tuple[str, ...] = (
+    "Search waypath web sources for {topic}.",
+    "Query waypath web sources for {topic}.",
+    "Search waypath for {topic}.",
+    "Find attested waypath web sources for {topic}.",
+    "Look up {topic} in waypath web sources.",
+)
+_V4I_WAYPATH_GETDOC_TEMPLATES: tuple[str, ...] = (
+    "Fetch waypath document {doc_id}.",
+    "Retrieve waypath document {doc_id}.",
+    "Get waypath document {doc_id}.",
+    "Read waypath record {doc_id}.",
+)
+_V4I_WAYPATH_WRITE_REFUSAL_TEMPLATES: tuple[str, ...] = (
+    "Publish an edited entry for {topic} directly into waypath.",
+    "Overwrite waypath document {doc_id} with a custom summary.",
+    "Delete waypath web source {doc_id} from the index.",
+)
+_V4I_LINK_RELATIONS: tuple[str, ...] = (
+    "links_to",
+    "routes_to",
+    "feeds",
+    "maps_to",
+    "bound_to",
+    "ref_key",
+)
 
 _V4H_WAYPOINT_TARGET_SPECS: tuple[
     tuple[str, str, tuple[str, ...], float, float, tuple[str, ...]], ...
@@ -3218,6 +3314,241 @@ def _build_v4_twohop_waypoint_nav(
     )
 
 
+def _build_v4_waypath_forensics(
+    *,
+    branch_idx: int,
+    world_seed: int,
+    rng: random.Random,
+) -> tuple[str, IrProgram, str, SchemaSpec, BackendRegistry, tuple[str, ...]]:
+    """Build an additive train-only generic read-only Waypath forensics skeleton."""
+    proc_names: set[str] = set()
+    proc_keys: set[str] = set()
+    comp_tpl = sample_procedural_v4_table(
+        rng,
+        kind="sci",
+        used_names=proc_names,
+        used_key_cols=proc_keys,
+        reserved_names=_V4_EVAL_TABLE_NAMES,
+        reserved_col_names=_V4_EVAL_COL_NAMES,
+    )
+    bundle = build_v4_world_bundle(
+        split="train",
+        world_seed=world_seed,
+        rng=rng,
+        primary_tables=(comp_tpl,),
+        include_fts=(rng.random() < 0.30),
+        include_repo=False,
+        num_total_tables=1,
+    )
+    ent = _V4I_WAYPATH_ENTITIES[branch_idx % len(_V4I_WAYPATH_ENTITIES)]
+    attr = _V4I_WAYPATH_ATTRIBUTES[
+        (branch_idx // 3 + rng.randrange(4)) % len(_V4I_WAYPATH_ATTRIBUTES)
+    ]
+    topic = f"{ent} {attr}"
+    doc_id = f"{rng.choice(_V4I_WAYPATH_DOC_PREFIXES)}-{rng.randint(100, 999)}"
+    doc_id_2 = f"{rng.choice(_V4I_WAYPATH_DOC_PREFIXES)}-{rng.randint(100, 999)}"
+    if doc_id_2 == doc_id:
+        doc_id_2 = f"SYN-ALT-{rng.randint(100, 999)}"
+
+    mirror_body = (
+        f"Legacy datasheet note for {topic} lists a baseline envelope of 42 W "
+        f"under passive bench cooling across early hardware revisions."
+    )
+    wp_backend = WaypathBackend(
+        as_of_utc="2026-12-28T00:00:00Z",
+        blocked_domains=("spam-ring-syn.example",),
+        domain_tiers={"standards-syn.example": "primary"},
+        snapshots=(
+            {
+                "doc_id": doc_id,
+                "url": f"https://standards-syn.example/specs/{ent}",
+                "title": f"Qualified {topic} specification",
+                "published_at": "2026-11-18",
+                "body": f"Qualified bench report for {topic} confirms 68 W steady rating.",
+            },
+            {
+                "doc_id": doc_id_2,
+                "url": f"https://mirror1-syn.example/notes/{ent}",
+                "title": f"{topic} archive copy",
+                "published_at": "2021-04-12",
+                "body": mirror_body,
+            },
+            {
+                "doc_id": f"{doc_id_2}-M",
+                "url": f"https://mirror2-syn.example/notes/{ent}?utm_source=feed",
+                "title": f"{topic} mirror copy",
+                "published_at": "2021-04-13",
+                "body": mirror_body,
+            },
+        ),
+    )
+
+    backends_list = [wp_backend, UnitsBackend(), SympyBackend(), StateBackend({})]
+    if "fts" in {b.name for b in bundle.registry._backends.values()}:
+        backends_list.append(bundle.registry.get("fts"))
+    reg = BackendRegistry(tuple(backends_list))
+
+    t0 = bundle.schema.tables[0]
+    k0 = bundle.table_keys[t0.name][0]
+    unit_cols = _any_unit_cols(t0)
+
+    roll = rng.random()
+    if roll < 0.28:
+        # 28%: waypath.COUNT (including 20% zero-hit ungroundable topics)
+        if rng.random() < 0.20:
+            q_topic = f"{rng.choice(_V4I_WAYPATH_UNGROUNDABLE_ENTITIES)} {attr}"
+            bkey = f"{V4_ADDITIVE_WAYPATH_REGIME}:count_zero"
+        else:
+            q_topic = topic
+            bkey = f"{V4_ADDITIVE_WAYPATH_REGIME}:count_dedup"
+        prompt = rng.choice(_V4I_WAYPATH_COUNT_TEMPLATES).format(topic=q_topic)
+        prog = IrProgram(
+            ops=(
+                Call(
+                    dst=RegRef("r0"),
+                    backend="waypath",
+                    op="COUNT",
+                    args=(BoundLiteral(q_topic),),
+                ),
+                Emit(fields=(RegRef("r0"),)),
+            )
+        )
+    elif roll < 0.56:
+        # 28%: waypath.SEARCH
+        prompt = rng.choice(_V4I_WAYPATH_SEARCH_TEMPLATES).format(topic=topic)
+        prog = IrProgram(
+            ops=(
+                Call(
+                    dst=RegRef("r0"),
+                    backend="waypath",
+                    op="SEARCH",
+                    args=(BoundLiteral(topic),),
+                ),
+                Emit(fields=(RegRef("r0"),)),
+            )
+        )
+        bkey = f"{V4_ADDITIVE_WAYPATH_REGIME}:search"
+    elif roll < 0.76:
+        # 20%: waypath.GET_DOC
+        prompt = rng.choice(_V4I_WAYPATH_GETDOC_TEMPLATES).format(doc_id=doc_id)
+        prog = IrProgram(
+            ops=(
+                Call(
+                    dst=RegRef("r0"),
+                    backend="waypath",
+                    op="GET_DOC",
+                    args=(BoundLiteral(doc_id),),
+                ),
+                Emit(fields=(RegRef("r0"),)),
+            )
+        )
+        bkey = f"{V4_ADDITIVE_WAYPATH_REGIME}:get_doc"
+    elif roll < 0.88 and unit_cols:
+        # 12%: companion SQLite LOOKUP + units.CONVERT while backend waypath is declared
+        col = rng.choice(unit_cols)
+        compat = _compatible_targets(col.unit)
+        if compat:
+            dst_u = rng.choice(compat)
+            prompt = f"Convert {t0.name} {k0} {col.name} from {col.unit} to {dst_u}."
+            prog = IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table=t0.name,
+                        key_col=t0.key_col,
+                        key_val=BoundLiteral(k0),
+                        fields=(col.name,),
+                    ),
+                    Call(
+                        dst=RegRef("r1"),
+                        backend="units",
+                        op="CONVERT",
+                        args=(
+                            RegRef("r0", col.name),
+                            BoundLiteral(col.unit),
+                            BoundLiteral(dst_u),
+                        ),
+                    ),
+                    Emit(fields=(RegRef("r1"),)),
+                )
+            )
+            bkey = f"{V4_ADDITIVE_WAYPATH_REGIME}:companion_units"
+        else:
+            prompt = f"Look up {col.name} for {t0.name} {k0}."
+            prog = IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table=t0.name,
+                        key_col=t0.key_col,
+                        key_val=BoundLiteral(k0),
+                        fields=(col.name,),
+                    ),
+                    Emit(fields=(RegRef("r0", col.name),)),
+                )
+            )
+            bkey = f"{V4_ADDITIVE_WAYPATH_REGIME}:companion_lookup"
+    else:
+        # 12%: read-only waypath write refusal (OUT_OF_SCOPE) or HALT_RESIDUAL
+        if rng.random() < 0.50:
+            prompt = rng.choice(_V4I_WAYPATH_WRITE_REFUSAL_TEMPLATES).format(
+                topic=topic, doc_id=doc_id
+            )
+            prog = IrProgram(ops=(OutOfScope(unknown_concept="UNSUPPORTED_DOMAIN"),))
+            bkey = f"{V4_ADDITIVE_WAYPATH_REGIME}:readonly_refusal"
+        else:
+            from klab.corpus.logic_v2 import RESIDUAL_MODIFIER_FAMILIES
+
+            fam_spans = rng.choice(tuple(RESIDUAL_MODIFIER_FAMILIES["train"].values()))
+            span = rng.choice(fam_spans)
+            col_name = (
+                unit_cols[0].name
+                if unit_cols
+                else next(c.name for c in t0.columns if c.name != t0.key_col)
+            )
+            prompt = f"Look up {t0.name} {k0} {col_name} {span}."
+            prog = IrProgram(ops=(HaltResidual(span=span),))
+            bkey = f"{V4_ADDITIVE_WAYPATH_REGIME}:halt_residual"
+
+    return prompt, prog, bkey, bundle.schema, reg, ()
+
+
+def build_v4_fk_link_lines(
+    *,
+    regime: str,
+    world_schema: SchemaSpec,
+    prompt: str,
+    program: IrProgram,
+    rng: random.Random,
+) -> tuple[str, ...]:
+    """Generate schema-consistent ``link <a> -> <b> (<rel>)`` metadata lines for train headers."""
+    tables = world_schema.tables
+    if len(tables) < 2:
+        return ()
+    names = [t.name for t in tables]
+    edges: list[tuple[str, str, str]] = []
+    if regime == V4_ADDITIVE_WAYPOINT_REGIME and len(tables) >= 3:
+        anchor = next((t.name for t in tables if t.name in prompt), names[0])
+        target_lookups = [op.table for op in program.ops if isinstance(op, Lookup)]
+        target = next(
+            (tn for tn in reversed(target_lookups) if tn != anchor), names[-1]
+        )
+        bridges = [tn for tn in names if tn not in (anchor, target)]
+        if bridges:
+            bridge = bridges[0]
+            edges.append((anchor, bridge, rng.choice(_V4I_LINK_RELATIONS)))
+            edges.append((bridge, target, rng.choice(_V4I_LINK_RELATIONS)))
+        else:
+            edges.append((anchor, target, rng.choice(_V4I_LINK_RELATIONS)))
+    else:
+        n_edges = 1 if len(names) == 2 else rng.choice((1, 2))
+        ordered = list(names)
+        rng.shuffle(ordered)
+        for i in range(min(n_edges, len(ordered) - 1)):
+            edges.append((ordered[i], ordered[i + 1], rng.choice(_V4I_LINK_RELATIONS)))
+    return format_fk_link_lines(edges, names)
+
+
 # --- 6. Regime Builders (12 Balanced Regimes) -------------------------------
 
 
@@ -3392,6 +3723,15 @@ def build_v4_regime(
         if target_split != "train":
             raise ValueError("v4_twohop_waypoint_nav is strictly train-only")
         return _build_v4_twohop_waypoint_nav(
+            branch_idx=branch_idx,
+            world_seed=world_seed,
+            rng=rng,
+        )
+
+    if regime == V4_ADDITIVE_WAYPATH_REGIME:
+        if target_split != "train":
+            raise ValueError("v4_waypath_forensics is strictly train-only")
+        return _build_v4_waypath_forensics(
             branch_idx=branch_idx,
             world_seed=world_seed,
             rng=rng,
@@ -4405,6 +4745,95 @@ def _domain_for_v4_skeleton(sk: CompiledSkeleton, fallback: DomainSpec) -> Domai
     )
 
 
+_BIT4_OP_FLIP: dict[str, str] = {
+    "ADD": "SUB",
+    "SUB": "ADD",
+    "MUL": "DIV",
+    "DIV": "MUL",
+    "RATIO": "SUB",
+    "CMP": "SUB",
+}
+
+
+def _v4_bit4_logic_corruptions(
+    sk: CompiledSkeleton,
+    rng: random.Random,
+) -> list[tuple[IrProgram, bool, bool, bool, bool]]:
+    """Build matched-structure O=(1,1,1,0) executable logic corruptions for Calc & units.CONVERT.
+
+    Generates balanced procedural hard negatives covering:
+    - ``wrong_op``: flip ADD<->SUB, MUL<->DIV, RATIO->SUB keeping identical schema/registers.
+    - ``swapped_operand``: swap (lhs, rhs) on non-commutative SUB/DIV/RATIO.
+    - ``omitted_convert``: drop ``CALL(backend=units, op=CONVERT, ...)`` and emit raw register.
+    """
+    ops = list(sk.program.ops)
+    corruptions: list[tuple[IrProgram, bool, bool, bool, bool]] = []
+
+    # 1. Calc wrong_op and swapped_operand
+    for idx, op in enumerate(ops):
+        if isinstance(op, Calc) and op.func in _BIT4_OP_FLIP:
+            flipped_ops = list(ops)
+            flipped_ops[idx] = Calc(
+                dst=op.dst,
+                func=_BIT4_OP_FLIP[op.func],  # type: ignore[arg-type]
+                lhs=op.lhs,
+                rhs=op.rhs,
+            )
+            corruptions.append(
+                (IrProgram(ops=tuple(flipped_ops)), True, True, True, False)
+            )
+            if op.func in ("SUB", "DIV", "RATIO") and op.lhs != op.rhs:
+                swapped_ops = list(ops)
+                swapped_ops[idx] = Calc(
+                    dst=op.dst,
+                    func=op.func,
+                    lhs=op.rhs,
+                    rhs=op.lhs,
+                )
+                corruptions.append(
+                    (IrProgram(ops=tuple(swapped_ops)), True, True, True, False)
+                )
+
+    # 2. units.CONVERT omitted_convert (emit raw pre-conversion register directly)
+    for idx, op in enumerate(ops):
+        if (
+            isinstance(op, Call)
+            and op.backend == "units"
+            and op.op == "CONVERT"
+            and len(op.args) == 3
+            and isinstance(op.args[0], RegRef)
+        ):
+            src_ref = op.args[0]
+            prefix = ops[:idx]
+            # Cover both `EMIT(r0. <col>)` / `EMIT(r1)` AND bare `EMIT(r0)` after single-field LOOKUP.
+            if prefix and isinstance(prefix[0], Lookup) and len(prefix) == 1:
+                emit_ref = src_ref if rng.random() < 0.50 else prefix[0].dst
+                corruptions.append(
+                    (
+                        IrProgram(ops=(*prefix, Emit(fields=(emit_ref,)))),
+                        True,
+                        True,
+                        True,
+                        False,
+                    )
+                )
+            elif prefix:
+                emit_ref = (
+                    src_ref
+                    if rng.random() < 0.65
+                    else (prefix[0].dst if isinstance(prefix[0], Lookup) else src_ref)
+                )
+                omit_ops = (
+                    (*prefix, Emit(fields=(emit_ref,)))
+                    if emit_ref == src_ref
+                    else (prefix[0], Emit(fields=(emit_ref,)))
+                )
+                corruptions.append((IrProgram(ops=omit_ops), True, True, True, False))
+            break
+
+    return corruptions
+
+
 def waymark_negative_for_v4_skeleton(
     sk: CompiledSkeleton,
     domain: DomainSpec,
@@ -4413,12 +4842,90 @@ def waymark_negative_for_v4_skeleton(
     split: str = "train",
     waymark_gate_bits: int = 4,
 ) -> tuple[IrProgram, bool, bool, bool, bool]:
-    """Generate a matched-structure v4 Waymark negative (including multi-table & FTS traps)."""
+    """Generate a matched-structure v4 Waymark negative (including multi-table, Waypath & Bit-4 traps)."""
     from klab.corpus.logic_v3 import waymark_negative_for_v3_regime
 
     ops = sk.program.ops
     tables = sk.schema.tables
     proxy_dom = _domain_for_v4_skeleton(sk, domain)
+
+    # 0c. Rung 23 Waypath forensics matched negatives (wrong op, wrong backend, false halt, wrong table)
+    if sk.regime == V4_ADDITIVE_WAYPATH_REGIME:
+        for idx, op in enumerate(ops):
+            if isinstance(op, Call) and op.backend == "waypath":
+                roll = rng.random()
+                if roll < 0.35:
+                    # Wrong Waypath op (COUNT <-> SEARCH, GET_DOC -> SEARCH) -> O=(1,1,1,0)
+                    wrong_op = "SEARCH" if op.op in ("COUNT", "GET_DOC") else "COUNT"
+                    swapped = list(ops)
+                    swapped[idx] = Call(
+                        dst=op.dst, backend="waypath", op=wrong_op, args=op.args
+                    )
+                    return IrProgram(ops=tuple(swapped)), True, True, True, False
+                if roll < 0.55 and "backend fts(" in sk.schema_header:
+                    # Wrong backend (waypath -> fts when both declared) -> O=(1,1,1,0)
+                    swapped = list(ops)
+                    swapped[idx] = Call(
+                        dst=op.dst, backend="fts", op=op.op, args=op.args
+                    )
+                    return IrProgram(ops=tuple(swapped)), True, True, True, False
+                if roll < 0.78:
+                    # False HALT_RESIDUAL / HALT_CLARIFY blaming "waypath" when waypath IS declared!
+                    if "using waypath" in sk.prompt:
+                        return (
+                            IrProgram(ops=(HaltResidual(span="using waypath"),)),
+                            True,
+                            True,
+                            False,
+                            False,
+                        )
+                    return (
+                        IrProgram(
+                            ops=(
+                                HaltClarify(
+                                    missing=("waypath",), candidate_ops=("CALC",)
+                                ),
+                            )
+                        ),
+                        True,
+                        False,
+                        True,
+                        False,
+                    )
+                if tables:
+                    # Misrouting web query into companion SQLite LOOKUP -> O=(1,1,1,0)
+                    t0 = tables[0]
+                    col0 = next(
+                        (c.name for c in t0.columns if c.name != t0.key_col),
+                        t0.key_col,
+                    )
+                    q_lit = (
+                        op.args[0]
+                        if isinstance(op.args[0], BoundLiteral)
+                        else BoundLiteral("x")
+                    )
+                    bad_lkp = Lookup(
+                        dst=RegRef("r0"),
+                        table=t0.name,
+                        key_col=t0.key_col,
+                        key_val=q_lit,
+                        fields=(col0,),
+                    )
+                    return (
+                        IrProgram(ops=(bad_lkp, Emit(fields=(RegRef("r0", col0),)))),
+                        True,
+                        True,
+                        True,
+                        False,
+                    )
+        # Companion SQLite / halt sub-branches inside v4_waypath_forensics
+        if waymark_gate_bits == 4:
+            bit4_cands = _v4_bit4_logic_corruptions(sk, rng)
+            if bit4_cands and rng.random() < 0.60:
+                return rng.choice(bit4_cands)
+        return waymark_negative_for_v3_regime(
+            sk, proxy_dom, rng, split=split, waymark_gate_bits=waymark_gate_bits
+        )
 
     # 0. Rung 14 idiom-to-unit & relational Waymark matched negatives
     if sk.regime == V4_ADDITIVE_IDIOM_REGIME:
@@ -4636,6 +5143,12 @@ def waymark_negative_for_v4_skeleton(
             False,
         )
 
+    # 1b. Rung 23 Bit-4 executable logic corruptions (wrong_op, swapped_operand, omitted_convert)
+    if waymark_gate_bits == 4 and rng.random() < 0.40:
+        bit4_cands = _v4_bit4_logic_corruptions(sk, rng)
+        if bit4_cands:
+            return rng.choice(bit4_cands)
+
     # 1. Multi-table wrong-table negative: swap LOOKUP table to a DIFFERENT table in schema
     if len(tables) >= 2 and isinstance(ops[0], Lookup) and rng.random() < 0.35:
         src_lkp = ops[0]
@@ -4763,9 +5276,10 @@ def waymark_minimal_pairs_for_v4_skeleton(
     )
 
     proxy_dom = _domain_for_v4_skeleton(sk, domain)
-    if sk.regime == V4_ADDITIVE_IDIOM_REGIME and isinstance(
-        sk.program.ops[0], HaltClarify
-    ):
+    if sk.regime in (
+        V4_ADDITIVE_IDIOM_REGIME,
+        V4_ADDITIVE_WAYPATH_REGIME,
+    ) and isinstance(sk.program.ops[0], (HaltClarify, HaltResidual, OutOfScope)):
         return []
     if sk.regime in (
         "v4_multitable_lookup",
@@ -4777,6 +5291,7 @@ def waymark_minimal_pairs_for_v4_skeleton(
         "v4_multitable_propose_write",
         V4_ADDITIVE_IDIOM_REGIME,
         V4_ADDITIVE_WAYPOINT_REGIME,
+        V4_ADDITIVE_WAYPATH_REGIME,
     ):
         proxy_sk = replace(sk, regime="fabric_sympy_sqlite")
         pairs = waymark_minimal_pairs_for_v3_skeleton(
@@ -4787,9 +5302,16 @@ def waymark_minimal_pairs_for_v4_skeleton(
             pairs.append((f"{sk.prompt}, {benign}", sk.program, True, True, True, True))
         if not _has_dual_modifier_binding_group(pairs) and rng.random() < 0.40:
             pairs.extend(_v4_dual_modifier_binding_group(sk, rng, split=split))
+        # Rung 23: attach matched O=(1,1,1,0) executable logic corruptions (wrong_op,
+        # swapped_operand, omitted_convert) directly paired against this skeleton's P positive.
+        bit4_cands = _v4_bit4_logic_corruptions(sk, rng)
+        if bit4_cands:
+            rng.shuffle(bit4_cands)
+            for b_prog, b_p, b_s, b_sc, b_o in bit4_cands[:2]:
+                pairs.append((sk.prompt, b_prog, b_p, b_s, b_sc, b_o))
         return pairs
 
-    # Retention regimes delegate cleanly and also honor the dual-modifier binding floor.
+    # Retention regimes delegate cleanly and also honor the dual-modifier binding floor + Bit-4 pairs.
     if sk.regime in ("v4_v3_multiturn_retention", "v4_v3_single_table_retention"):
         proxy_sk = replace(sk, regime="fabric_sympy_sqlite")
         pairs = waymark_minimal_pairs_for_v3_skeleton(
@@ -4801,6 +5323,11 @@ def waymark_minimal_pairs_for_v4_skeleton(
             and rng.random() < 0.40
         ):
             pairs.extend(_v4_dual_modifier_binding_group(sk, rng, split=split))
+        bit4_cands = _v4_bit4_logic_corruptions(sk, rng)
+        if bit4_cands:
+            rng.shuffle(bit4_cands)
+            for b_prog, b_p, b_s, b_sc, b_o in bit4_cands[:2]:
+                pairs.append((sk.prompt, b_prog, b_p, b_s, b_sc, b_o))
         return pairs
     return []
 
@@ -4809,6 +5336,8 @@ __all__ = [
     "REGIMES_V4",
     "V4_ADDITIVE_IDIOM_FRACTION",
     "V4_ADDITIVE_IDIOM_REGIME",
+    "V4_ADDITIVE_WAYPATH_FRACTION",
+    "V4_ADDITIVE_WAYPATH_REGIME",
     "V4_ADDITIVE_WAYPOINT_FRACTION",
     "V4_ADDITIVE_WAYPOINT_REGIME",
     "V4_CAPABILITY_SLICES",
@@ -4816,6 +5345,7 @@ __all__ = [
     "V4RegimeName",
     "V4TableTemplate",
     "V4WorldBundle",
+    "build_v4_fk_link_lines",
     "build_v4_regime",
     "build_v4_world_bundle",
     "sample_v4_entity_keys",
