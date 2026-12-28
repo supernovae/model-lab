@@ -433,3 +433,119 @@ def test_foraging_bounded_2hop_recovers_chain_missed_by_1hop() -> None:
     assert "temperature" in tr_2hop.grounded_dims
     assert tr_2hop.ungrounded_dims == ()
     assert len(tr_2hop.inspected_edges) == 2
+
+
+def test_foraging_budget_rejects_non_int_and_bool_values() -> None:
+    for bad in (True, False, 1.5, float("inf"), float("nan"), "3", 0, -1):
+        with pytest.raises(ValueError, match="max_inspected_tables"):
+            ForagingBudget(max_inspected_tables=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_tables"):
+        ForagingBudget(max_tables=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_inspect_hops"):
+        ForagingBudget(max_inspect_hops=1.5)  # type: ignore[arg-type]
+
+
+def test_foraging_branching_seed_does_not_starve_hop2_and_backfills_stars() -> None:
+    from klab.probes.epistemic_assay import (
+        build_200_distractor_pool,
+        build_s6_twohop_assay_items,
+    )
+
+    pool = build_200_distractor_pool()
+    side_aux = TableSpec(
+        name="side_note_aux",
+        key_col="sn_id",
+        columns=(
+            ColumnSpec("sn_id", "TEXT"),
+            ColumnSpec("aux_pct", "REAL", unit="pct"),
+        ),
+        row_keys=("SN-1",),
+        writable=False,
+    )
+
+    # Branching 2-hop: adding a side FK edge from seed A must NOT starve hop 2 (C)
+    for item in build_s6_twohop_assay_items():
+        seed_a = item.target_tables[0]
+        catalog = list(pool) + list(item.target_tables) + [side_aux]
+        fk_edges = list(item.fk_edges) + [(seed_a.name, side_aux.name, "fk_side_aux")]
+        runner = ForagingRunner(catalog, fk_edges=fk_edges)
+        dim_map = {
+            "degK": "temperature",
+            "lpm": "flow_rate",
+            "uM": "molarity",
+        }
+        target_unit = next(c.unit for c in item.target_tables[2].columns if c.unit)
+        q = ProbeQuery(
+            terms=(seed_a.name,),
+            dims=(dim_map[target_unit],),
+            max_k=3,
+        )
+        tr = runner.run(
+            [q],
+            budget=ForagingBudget(
+                max_probe_steps=1,
+                max_inspect_hops=2,
+                max_tables=3,
+                max_inspected_tables=3,
+            ),
+            item_id=f"{item.item_id}_branching",
+        )
+        assert tr.status == "GROUNDED"
+        assert {t.name for t in tr.selected_tables} == {
+            t.name for t in item.target_tables
+        }
+
+    # 1-hop star graph with no hop-2 edges still backfills reserved slots
+    star_root = TableSpec(
+        name="star_root_tbl",
+        key_col="sr_id",
+        columns=(
+            ColumnSpec("sr_id", "TEXT"),
+            ColumnSpec("val_a", "REAL", unit="A"),
+        ),
+        row_keys=("SR-1",),
+        writable=False,
+    )
+    star_b1 = TableSpec(
+        name="star_branch_one",
+        key_col="sb1_id",
+        columns=(
+            ColumnSpec("sb1_id", "TEXT"),
+            ColumnSpec("val_v", "REAL", unit="V"),
+        ),
+        row_keys=("SB1-1",),
+        writable=False,
+    )
+    star_b2 = TableSpec(
+        name="star_branch_two",
+        key_col="sb2_id",
+        columns=(
+            ColumnSpec("sb2_id", "TEXT"),
+            ColumnSpec("val_s", "REAL", unit="s"),
+        ),
+        row_keys=("SB2-1",),
+        writable=False,
+    )
+    star_runner = ForagingRunner(
+        [star_root, star_b1, star_b2],
+        fk_edges=[
+            ("star_root_tbl", "star_branch_one", "fk_1"),
+            ("star_root_tbl", "star_branch_two", "fk_2"),
+        ],
+    )
+    star_tr = star_runner.run(
+        [ProbeQuery(terms=("star_root_tbl",), dims=("energy",), max_k=3)],
+        budget=ForagingBudget(
+            max_probe_steps=1,
+            max_inspect_hops=2,
+            max_tables=3,
+            max_inspected_tables=3,
+        ),
+        item_id="star_backfill",
+    )
+    assert star_tr.status == "GROUNDED"
+    assert {t.name for t in star_tr.selected_tables} == {
+        "star_root_tbl",
+        "star_branch_one",
+        "star_branch_two",
+    }

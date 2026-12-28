@@ -232,16 +232,21 @@ class ForagingBudget:
     max_inspected_tables: int | None = None
 
     def __post_init__(self) -> None:
-        if self.max_probe_steps < 1:
-            raise ValueError("max_probe_steps must be >= 1")
-        if self.max_inspect_hops < 0:
-            raise ValueError("max_inspect_hops must be >= 0")
-        if self.max_tables < 1:
-            raise ValueError("max_tables must be >= 1")
-        if self.max_rounds < 1:
-            raise ValueError("max_rounds must be >= 1")
-        if self.max_inspected_tables is not None and self.max_inspected_tables < 1:
-            raise ValueError("max_inspected_tables must be >= 1")
+        for field_name, min_val in (
+            ("max_probe_steps", 1),
+            ("max_inspect_hops", 0),
+            ("max_tables", 1),
+            ("max_rounds", 1),
+        ):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+                raise ValueError(f"{field_name} must be an integer >= {min_val}")
+        if self.max_inspected_tables is not None and (
+            isinstance(self.max_inspected_tables, bool)
+            or not isinstance(self.max_inspected_tables, int)
+            or self.max_inspected_tables < 1
+        ):
+            raise ValueError("max_inspected_tables must be an integer >= 1")
 
     @property
     def effective_max_tables(self) -> int:
@@ -535,6 +540,15 @@ class ForagingRunner:
             it.table.name: it for it in self._indexed
         }
         self._fk_edges: tuple[tuple[str, str, str], ...] = tuple(fk_edges)
+        fk_adj: dict[str, list[tuple[str, tuple[str, str, str]]]] = {}
+        for edge in self._fk_edges:
+            src, dst, _rel = edge
+            if src in self._by_name and dst in self._by_name:
+                fk_adj.setdefault(src, []).append((dst, edge))
+                fk_adj.setdefault(dst, []).append((src, edge))
+        self._fk_adj: dict[str, tuple[tuple[str, tuple[str, str, str]], ...]] = {
+            name: tuple(neighbors) for name, neighbors in fk_adj.items()
+        }
         self._active_backends: frozenset[str] = frozenset(
             b.lower() for b in active_backends
         )
@@ -669,28 +683,32 @@ class ForagingRunner:
         for d in req_dims:
             for combo in _DIM_UNIFICATIONS.get(d, ()):
                 comp_dims_needed.update(combo)
-        fk_adj: dict[str, list[tuple[str, tuple[str, str, str]]]] = {}
-        for edge in self._fk_edges:
-            src, dst, _rel = edge
-            if src in self._by_name and dst in self._by_name:
-                fk_adj.setdefault(src, []).append((dst, edge))
-                fk_adj.setdefault(dst, []).append((src, edge))
-
+        fk_adj = self._fk_adj
         frontier = list(picked)
+        deferred_neighbors: list[
+            tuple[int, str, _IndexedTable, tuple[str, str, str]]
+        ] = []
         for hop_idx in range(max_hops):
             if len(picked) >= max_tables or not frontier:
                 break
-            next_frontier: list[_IndexedTable] = []
+            remaining_hops = max_hops - 1 - hop_idx
+            # Reserve at least ``remaining_hops`` slots while deeper hops remain
+            # (while always permitting at least 1 expansion step) so a branching
+            # seed table cannot fill every slot with 1-hop siblings and starve
+            # hop-2 chain recovery. Unused reserved slots are backfilled below.
+            hop_table_limit = (
+                min(max_tables, max(len(picked) + 1, max_tables - remaining_hops))
+                if remaining_hops > 0
+                else max_tables
+            )
+            cur_dims = {d for it in picked for d in it.dims}
+            missing_dims = req_dims - cur_dims
+            # Gather 1-hop neighbors across the current frontier and prioritize
+            # those completing a typed-hole unification or bridging to missing dims.
+            best_by_nb: dict[
+                str, tuple[int, str, _IndexedTable, tuple[str, str, str]]
+            ] = {}
             for cur in frontier:
-                if len(picked) >= max_tables:
-                    break
-                cur_dims = {d for it in picked for d in it.dims}
-                missing_dims = req_dims - cur_dims
-                # Gather 1-hop neighbors and prioritize those completing a typed-hole unification
-                # or bridging in <= (max_hops - hop_idx - 1) hops to a missing dimension.
-                cand_neighbors: list[
-                    tuple[int, str, _IndexedTable, tuple[str, str, str]]
-                ] = []
                 for nb_name, edge in fk_adj.get(cur.table.name, ()):
                     if nb_name in seen:
                         continue
@@ -723,17 +741,38 @@ class ForagingRunner:
                             prio += 12
                         elif hop2_nbs:
                             prio += 3
-                    cand_neighbors.append((prio, nb_name, nb, edge))
-                cand_neighbors.sort(key=lambda row: (-row[0], row[1]))
-                for _prio, nb_name, nb, edge in cand_neighbors:
-                    if len(picked) >= max_tables:
-                        break
-                    if nb_name not in seen:
-                        picked.append(nb)
-                        seen.add(nb_name)
-                        used_edges.append(edge)
-                        next_frontier.append(nb)
+                    prev = best_by_nb.get(nb_name)
+                    cand_row = (prio, nb_name, nb, edge)
+                    if prev is None or (prio > prev[0]):
+                        best_by_nb[nb_name] = cand_row
+            cand_neighbors = sorted(
+                best_by_nb.values(), key=lambda row: (-row[0], row[1])
+            )
+            next_frontier: list[_IndexedTable] = []
+            for row in cand_neighbors:
+                _prio, nb_name, nb, edge = row
+                if nb_name in seen:
+                    continue
+                if len(picked) < hop_table_limit:
+                    picked.append(nb)
+                    seen.add(nb_name)
+                    used_edges.append(edge)
+                    next_frontier.append(nb)
+                else:
+                    deferred_neighbors.append(row)
             frontier = next_frontier
+
+        # Backfill any unused reserved slots from earlier-hop deferred siblings
+        # (e.g. 1-hop star graphs with no deeper FK edges).
+        if len(picked) < max_tables and deferred_neighbors:
+            deferred_neighbors.sort(key=lambda row: (-row[0], row[1]))
+            for _prio, nb_name, nb, edge in deferred_neighbors:
+                if len(picked) >= max_tables:
+                    break
+                if nb_name not in seen:
+                    picked.append(nb)
+                    seen.add(nb_name)
+                    used_edges.append(edge)
 
         # Record any additional FK edges now linking the final picked tables
         used_edge_set = set(used_edges)

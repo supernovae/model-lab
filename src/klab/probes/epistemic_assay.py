@@ -1148,12 +1148,12 @@ def build_s6_twohop_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
     - ``A`` is named in the prompt (seed table).
     - ``B`` is an unnamed 1-hop FK bridge table (``[pct]``).
     - ``C`` shares 0% lexical overlap with the prompt AND uses a unit
-      (``degK``, ``lpm``, ``uM``) shared by 25 distractor tables in the pool.
+      (``degK``, ``lpm``, ``uM``) shared by 50 distractor tables in the pool.
 
     Consequently:
     - 0-hop lexical retrieval (Condition D) finds ``A`` and misses ``B``/``C``.
     - 1-hop FK expansion (Condition E / ``max_inspect_hops=1``) reaches ``B``
-      but misses ``C`` (cannot disambiguate ``C`` from 25 same-unit distractors).
+      but misses ``C`` (cannot disambiguate ``C`` from 50 same-unit distractors).
     - Bounded 2-hop foraging (Condition F with ``max_inspect_hops=2``) recovers
       the full chain ``A -> B -> C`` within ``max_inspected_tables=3``.
     """
