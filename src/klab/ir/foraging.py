@@ -60,11 +60,14 @@ _CANONICAL_DIMENSIONS: frozenset[str] = frozenset(
     }
 )
 
-# Physical-dimension compositional unifications supported across 1-hop FK edges:
+# Physical-dimension compositional unifications supported across bounded FK edges:
 # target_dim -> tuple of dimension sets whose union grounds target_dim.
 _DIM_UNIFICATIONS: dict[str, tuple[frozenset[str], ...]] = {
     "power": (frozenset({"current", "voltage"}),),
-    "energy": (frozenset({"power", "time"}),),
+    "energy": (
+        frozenset({"power", "time"}),
+        frozenset({"current", "voltage", "time"}),
+    ),
 }
 
 # Unit aliases (canonical + lowercase) -> physical dimension name.
@@ -226,6 +229,7 @@ class ForagingBudget:
     max_inspect_hops: int = 1
     max_tables: int = 3
     max_rounds: int = 2
+    max_inspected_tables: int | None = None
 
     def __post_init__(self) -> None:
         if self.max_probe_steps < 1:
@@ -236,6 +240,14 @@ class ForagingBudget:
             raise ValueError("max_tables must be >= 1")
         if self.max_rounds < 1:
             raise ValueError("max_rounds must be >= 1")
+        if self.max_inspected_tables is not None and self.max_inspected_tables < 1:
+            raise ValueError("max_inspected_tables must be >= 1")
+
+    @property
+    def effective_max_tables(self) -> int:
+        if self.max_inspected_tables is None:
+            return self.max_tables
+        return min(self.max_tables, self.max_inspected_tables)
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,7 +454,7 @@ def _dims_grounded_by_tables(
     tables: Sequence[_IndexedTable],
     inspected_edges: Sequence[tuple[str, str, str]],
 ) -> tuple[frozenset[str], frozenset[str]]:
-    """Determine which required physical dimensions are grounded directly or via 1-hop unification."""
+    """Determine which required physical dimensions are grounded directly or via bounded FK unifications."""
     if not required_dims:
         return frozenset(), frozenset()
     available_dims: set[str] = set()
@@ -450,24 +462,39 @@ def _dims_grounded_by_tables(
     for it in tables:
         available_dims.update(it.dims)
 
-    # Check 1-hop dimensional unifications across linked tables (e.g., [A] + [V] -> [W])
+    # Build connected components across inspected FK edges so both 1-hop
+    # ([A] + [V] -> [W]) and 2-hop ([A] -> [V] -> [s] -> [J]) unifications resolve cleanly.
+    adj: dict[str, set[str]] = {name: set() for name in by_name}
+    for src, dst, _rel in inspected_edges:
+        if src in adj and dst in adj:
+            adj[src].add(dst)
+            adj[dst].add(src)
+    component_dims_list: list[set[str]] = []
+    visited: set[str] = set()
+    for name in by_name:
+        if name in visited:
+            continue
+        stack = [name]
+        comp_dims: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            comp_dims.update(by_name[cur].dims)
+            stack.extend(nb for nb in adj[cur] if nb not in visited)
+        component_dims_list.append(comp_dims)
+
     unified_dims: set[str] = set()
     for target_dim, combos in _DIM_UNIFICATIONS.items():
         if target_dim in available_dims:
             continue
         for combo in combos:
-            if combo.issubset(available_dims):
-                # Require an actual FK link between tables supplying the component dims
-                # (or a single table supplying all component dims).
-                if any(combo.issubset(it.dims) for it in tables):
-                    unified_dims.add(target_dim)
-                    break
-                for src, dst, _rel in inspected_edges:
-                    if src in by_name and dst in by_name:
-                        pair_dims = by_name[src].dims | by_name[dst].dims
-                        if combo.issubset(pair_dims):
-                            unified_dims.add(target_dim)
-                            break
+            if combo.issubset(available_dims) and any(
+                combo.issubset(cd) for cd in component_dims_list
+            ):
+                unified_dims.add(target_dim)
+                break
 
     all_grounded = available_dims | unified_dims
     grounded = frozenset(d for d in required_dims if d in all_grounded)
@@ -638,8 +665,19 @@ class ForagingRunner:
             return tuple(it.table for it in picked), tuple(used_edges)
 
         req_dims = sketch.normalized_dims() if sketch is not None else frozenset()
+        comp_dims_needed: set[str] = set()
+        for d in req_dims:
+            for combo in _DIM_UNIFICATIONS.get(d, ()):
+                comp_dims_needed.update(combo)
+        fk_adj: dict[str, list[tuple[str, tuple[str, str, str]]]] = {}
+        for edge in self._fk_edges:
+            src, dst, _rel = edge
+            if src in self._by_name and dst in self._by_name:
+                fk_adj.setdefault(src, []).append((dst, edge))
+                fk_adj.setdefault(dst, []).append((src, edge))
+
         frontier = list(picked)
-        for _hop in range(max_hops):
+        for hop_idx in range(max_hops):
             if len(picked) >= max_tables or not frontier:
                 break
             next_frontier: list[_IndexedTable] = []
@@ -647,22 +685,14 @@ class ForagingRunner:
                 if len(picked) >= max_tables:
                     break
                 cur_dims = {d for it in picked for d in it.dims}
+                missing_dims = req_dims - cur_dims
                 # Gather 1-hop neighbors and prioritize those completing a typed-hole unification
+                # or bridging in <= (max_hops - hop_idx - 1) hops to a missing dimension.
                 cand_neighbors: list[
                     tuple[int, str, _IndexedTable, tuple[str, str, str]]
                 ] = []
-                for edge in self._fk_edges:
-                    src, dst, _rel = edge
-                    nb_name = (
-                        dst
-                        if src == cur.table.name
-                        else (src if dst == cur.table.name else None)
-                    )
-                    if (
-                        nb_name is None
-                        or nb_name in seen
-                        or nb_name not in self._by_name
-                    ):
+                for nb_name, edge in fk_adj.get(cur.table.name, ()):
+                    if nb_name in seen:
                         continue
                     nb = self._by_name[nb_name]
                     if sketch is not None and sketch.access == "rw" and not nb.writable:
@@ -670,14 +700,29 @@ class ForagingRunner:
                         prio = 0
                     else:
                         prio = 1
-                    # Boost if neighbor directly supplies a missing required dim or completes a unification
-                    missing_dims = req_dims - cur_dims
                     if nb.dims & missing_dims:
                         prio += 10
+                    if nb.dims & (comp_dims_needed - cur_dims):
+                        prio += 8
                     for md in missing_dims:
                         for combo in _DIM_UNIFICATIONS.get(md, ()):
                             if combo.issubset(cur_dims | nb.dims) and (nb.dims & combo):
                                 prio += 15
+                    if hop_idx + 1 < max_hops:
+                        # Bounded 1-step lookahead along FK edges to favor bridges to missing dims
+                        hop2_nbs = [
+                            self._by_name[n2]
+                            for n2, _e2 in fk_adj.get(nb_name, ())
+                            if n2 not in seen and n2 != cur.table.name
+                        ]
+                        if any(
+                            bool(n2.dims & missing_dims)
+                            or bool(n2.dims & (comp_dims_needed - cur_dims))
+                            for n2 in hop2_nbs
+                        ):
+                            prio += 12
+                        elif hop2_nbs:
+                            prio += 3
                     cand_neighbors.append((prio, nb_name, nb, edge))
                 cand_neighbors.sort(key=lambda row: (-row[0], row[1]))
                 for _prio, nb_name, nb, edge in cand_neighbors:
@@ -689,6 +734,13 @@ class ForagingRunner:
                         used_edges.append(edge)
                         next_frontier.append(nb)
             frontier = next_frontier
+
+        # Record any additional FK edges now linking the final picked tables
+        used_edge_set = set(used_edges)
+        for edge in self._fk_edges:
+            if edge[0] in seen and edge[1] in seen and edge not in used_edge_set:
+                used_edges.append(edge)
+                used_edge_set.add(edge)
 
         return tuple(it.table for it in picked[:max_tables]), tuple(used_edges)
 
@@ -951,13 +1003,14 @@ class ForagingRunner:
                     rounds_used=round_idx,
                 )
 
+            cap_tables = b.effective_max_tables
             ranked_seeds = sorted(
                 accumulated.values(), key=lambda row: (-row[0], row[1])
             )
             seed_limit = (
-                max(1, b.max_tables - 1)
-                if (b.max_inspect_hops > 0 and self._fk_edges and b.max_tables >= 2)
-                else b.max_tables
+                max(1, cap_tables - b.max_inspect_hops)
+                if (b.max_inspect_hops > 0 and self._fk_edges and cap_tables >= 2)
+                else cap_tables
             )
             seed_tables = [row[2].table for row in ranked_seeds[:seed_limit]]
             effective_sketch = sketch or TypedHoleSketch(
@@ -969,12 +1022,12 @@ class ForagingRunner:
                 seed_tables,
                 max_hops=b.max_inspect_hops,
                 sketch=effective_sketch,
-                max_tables=b.max_tables,
+                max_tables=cap_tables,
             )
             picked_list = list(inspected_tables)
             picked_names = {t.name for t in picked_list}
             for _sc, _th, it in ranked_seeds:
-                if len(picked_list) >= b.max_tables:
+                if len(picked_list) >= cap_tables:
                     break
                 if it.table.name not in picked_names:
                     picked_list.append(it.table)

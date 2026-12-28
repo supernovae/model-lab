@@ -495,6 +495,73 @@ def test_existing_run_recovery_report_is_read_only(tmp_path: Path) -> None:
     assert report.record is not None
     assert report.record.relative_path == record.relative_path
     assert json.loads(pointer.read_text())["relative_path"] == "missing"
+    # RecoveryResult.as_dict() must be cleanly JSON-serializable for trainer collision reports
+    serialized = json.dumps(report.as_dict(), sort_keys=True)
+    parsed = json.loads(serialized)
+    assert parsed["record"]["relative_path"] == record.relative_path
+    assert parsed["record"]["step"] == 1
+    assert parsed["rejected"] == []
+
+
+def test_trainer_existing_run_collision_serializes_recovery_report_json(
+    tmp_path: Path,
+) -> None:
+    """Rung 19 Gate 1: colliding run_id raises FileExistsError with valid JSON recovery report."""
+    from klab.config import RunConfig
+    from klab.training.trainer import train
+
+    runs_root = tmp_path / "runs"
+    existing_run = runs_root / "collide-run"
+    manager = CheckpointManager(existing_run)
+    record = manager.save(_snapshot(1, 0.5), 0.5)
+
+    cfg = RunConfig.model_validate(
+        {
+            "schema_version": 2,
+            "name": "collide-test",
+            "seed": 42,
+            "model": {
+                "vocab_size": 260,
+                "hidden_dim": 32,
+                "num_layers": 1,
+                "num_heads": 2,
+                "ffn_dim": 64,
+                "max_seq_len": 32,
+            },
+            "tokenizer": {"path": str(tmp_path / "tokenizer.json")},
+            "dataset": {
+                "source": "local_text",
+                "train_path": str(tmp_path / "train.jsonl"),
+                "validation_path": str(tmp_path / "val.jsonl"),
+                "cache_dir": str(tmp_path / "cache"),
+                "train_max_documents": 10,
+                "validation_max_documents": 5,
+                "train_max_tokens": 512,
+                "validation_max_tokens": 256,
+                "license": "Apache-2.0",
+            },
+            "training": {
+                "seq_len": 32,
+                "micro_batch_size": 1,
+                "gradient_accumulation": 1,
+                "max_steps": 1,
+                "max_tokens": 32,
+            },
+            "optimizer": {"name": "adamw", "warmup_steps": 0},
+            "logging": {"root_dir": str(runs_root)},
+            "runtime": {"engine": "pytorch", "backend": "cpu", "precision": "fp32"},
+        }
+    )
+    with pytest.raises(FileExistsError) as exc_info:
+        train(cfg, run_id="collide-run")
+
+    msg = str(exc_info.value)
+    marker = "read-only recovery report: "
+    assert marker in msg
+    payload = json.loads(msg.split(marker, 1)[1])
+    assert payload["record"]["relative_path"] == record.relative_path
+    assert payload["record"]["step"] == 1
+    assert isinstance(payload["rejected"], list)
 
 
 def test_native_identity_hashes_the_raw_saved_config(tmp_path: Path) -> None:

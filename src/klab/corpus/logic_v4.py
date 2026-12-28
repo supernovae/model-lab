@@ -1023,6 +1023,16 @@ _V4_ASSAY_RESERVED_TABLES: frozenset[str] = frozenset(
         "diag_cryo_bays",
         "diag_oven_zones",
         "diag_aux_noise",
+        # Rung 19 S6 2-hop foraging assay tables
+        "gauge_probe_raw",
+        "calib_bridge_ref",
+        "thermal_trip_vault",
+        "chiller_valve_cfg",
+        "manifold_route_map",
+        "loop_flow_vault",
+        "plate_well_index",
+        "sample_aliquot_map",
+        "ligand_titer_vault",
     }
 )
 _V4_EVAL_TABLE_NAMES: frozenset[str] = (
@@ -1108,6 +1118,25 @@ _V4_ASSAY_RESERVED_COLS: frozenset[str] = frozenset(
         "bay_id",
         "zone_id",
         "aux_id",
+        # Rung 19 S6 2-hop foraging assay columns
+        "gp_id",
+        "br_tag",
+        "lim_ref",
+        "raw_v",
+        "gain_pct",
+        "max_kelvin",
+        "cv_id",
+        "mr_tag",
+        "fl_ref",
+        "set_bar",
+        "split_pct",
+        "rate_lpm",
+        "pw_id",
+        "sa_tag",
+        "tn_ref",
+        "load_mg_kg",
+        "dilute_pct",
+        "bind_um",
     }
 )
 _V4_EVAL_COL_NAMES: frozenset[str] = (
@@ -1735,6 +1764,248 @@ _V4E_HEADROOM_SPECS: tuple[
     ),
 )
 
+# Rung 19 (v4g): Procedural 3-column same-unit semantic-role stem pools
+# (0% overlap with Gate 0 headroom_crossed columns, _V4_EVAL_COL_NAMES, S1..S6,
+# and all 4 declarative packs). Combining 12 x 12 x 12 x 7 = 12,096 distinct
+# 3-column same-unit triples forces role binding by semantic stem rather than
+# memorizing 5 fixed column names or column positions.
+_V4G_HEADROOM_UNIT_SPECS: tuple[
+    tuple[
+        str,
+        str,
+        float,
+        float,
+        float,
+        float,
+        tuple[str, ...],
+        tuple[str, ...],
+    ],
+    ...,
+] = (
+    (
+        "W",
+        "w",
+        50.0,
+        400.0,
+        440.0,
+        900.0,
+        (
+            "How much spare wattage clearance remains before cutoff on relay {key}?",
+            "Calculate unused power margin below ceiling for bank {key}.",
+            "Determine remaining load slack before trip on panel {key}.",
+            "Check power reserve left before overload on module {key}.",
+            "Find available electrical margin below rated limit on rack {key}.",
+            "Measure remaining wattage room before tripping unit {key}.",
+            "Report available load clearance below safe limit on bay {key}.",
+        ),
+        (
+            "How far above rated ceiling is current load on bank {key}?",
+            "Compute wattage overshoot past cutoff on relay {key}.",
+            "Determine excess power draw beyond trip limit on panel {key}.",
+            "How much does running wattage exceed rated capacity on bay {key}?",
+        ),
+    ),
+    (
+        "bar",
+        "bar",
+        5.0,
+        24.0,
+        28.0,
+        64.0,
+        (
+            "Check remaining pressure margin before relief cutoff on pipe {key}.",
+            "How much hydraulic headroom stays below safe ceiling on valve {key}?",
+            "Calculate unused bar clearance before overpressure on tank {key}.",
+        ),
+        (
+            "Compute hydraulic pressure overshoot above safe ceiling on pipe {key}.",
+            "How far past relief pressure is vessel {key}?",
+            "How much does operating pressure exceed safe limit on duct {key}?",
+        ),
+    ),
+    (
+        "degC",
+        "c",
+        20.0,
+        65.0,
+        75.0,
+        130.0,
+        (
+            "Determine remaining thermal margin before shutdown on module {key}.",
+            "How much temperature clearance remains below thermal trip on bay {key}?",
+            "Check heat headroom below safe ceiling on stage {key}.",
+        ),
+        (
+            "Compute thermal overshoot past shutdown ceiling on module {key}.",
+            "How far above safe temperature limit is stage {key}?",
+        ),
+    ),
+    (
+        "lpm",
+        "lpm",
+        10.0,
+        80.0,
+        92.0,
+        185.0,
+        (
+            "Find unused coolant flow headroom below pump ceiling on loop {key}.",
+            "How much volumetric flow reserve stays below max capacity on duct {key}?",
+        ),
+        (
+            "Calculate coolant flow excess above rated pump ceiling on loop {key}.",
+            "How far past pump capacity is circulation flow on duct {key}?",
+        ),
+    ),
+    (
+        "kPa",
+        "kpa",
+        40.0,
+        180.0,
+        210.0,
+        460.0,
+        (
+            "Calculate remaining pneumatic headroom below ceiling on vessel {key}.",
+            "How much kPa clearance remains before cutoff on chamber {key}?",
+        ),
+        (
+            "Compute pneumatic overshoot past safety limit on chamber {key}.",
+            "How far above max rating is pressure on vessel {key}?",
+        ),
+    ),
+    (
+        "A",
+        "a",
+        4.0,
+        28.0,
+        34.0,
+        80.0,
+        (
+            "Check remaining amperage headroom below breaker limit on feed {key}.",
+            "How much current margin stays below cutoff rating on line {key}?",
+        ),
+        (
+            "Compute amperage overshoot above breaker limit on feed {key}.",
+            "How far past rated current ceiling is line {key}?",
+        ),
+    ),
+    (
+        "V",
+        "v",
+        12.0,
+        110.0,
+        135.0,
+        280.0,
+        (
+            "Determine remaining voltage clearance below safe ceiling on bus {key}.",
+            "How much potential margin remains below max limit on rail {key}?",
+        ),
+        (
+            "Compute voltage overshoot above rated ceiling on rail {key}.",
+            "How far past safe voltage limit is bus {key}?",
+        ),
+    ),
+)
+
+_V4G_CUR_ROLE_STEMS: tuple[str, ...] = (
+    "active_draw",
+    "live_usage",
+    "burn",
+    "curr_load",
+    "measured",
+    "running",
+    "actual_draw",
+    "demand",
+    "operating",
+    "present",
+    "working",
+    "drawn",
+)
+_V4G_CAP_ROLE_STEMS: tuple[str, ...] = (
+    "max_limit",
+    "ceiling",
+    "quota",
+    "safe_cap",
+    "trip_max",
+    "burst_cap",
+    "cutoff_cap",
+    "upper_cap",
+    "peak_limit",
+    "hard_limit",
+    "allow_max",
+    "nominal_cap",
+)
+_V4G_DIST_ROLE_STEMS: tuple[str, ...] = (
+    "idle_floor",
+    "ambient",
+    "baseline",
+    "reserve_buf",
+    "min_tare",
+    "quiet",
+    "park_draw",
+    "quiescent",
+    "no_load",
+    "sleep_base",
+    "resting",
+    "floor_base",
+)
+_V4G_FORBIDDEN_HEADROOM_COLS: frozenset[str] = frozenset(
+    {
+        "live_draw_w",
+        "trip_ceil_w",
+        "standby_w",
+        "gauge_bar",
+        "rupture_bar",
+        "idle_bar",
+        "draw_w",
+        "rated_cap_w",
+    }
+)
+
+
+def _sample_v4g_headroom_spec(
+    rng: random.Random,
+) -> tuple[
+    str,
+    str,
+    str,
+    str,
+    float,
+    float,
+    float,
+    float,
+    tuple[str, ...],
+    tuple[str, ...],
+]:
+    """Procedurally sample a 3-column same-unit (current, capacity, distractor) role triple."""
+    unit, sfx, lo_a, hi_a, lo_b, hi_b, headroom_tpls, overshoot_tpls = rng.choice(
+        _V4G_HEADROOM_UNIT_SPECS
+    )
+    blocked = _V4_EVAL_COL_NAMES | _V4G_FORBIDDEN_HEADROOM_COLS
+    for _ in range(100):
+        cur_col = f"{rng.choice(_V4G_CUR_ROLE_STEMS)}_{sfx}"
+        cap_col = f"{rng.choice(_V4G_CAP_ROLE_STEMS)}_{sfx}"
+        dist_col = f"{rng.choice(_V4G_DIST_ROLE_STEMS)}_{sfx}"
+        if (
+            len({cur_col, cap_col, dist_col}) == 3
+            and cur_col not in blocked
+            and cap_col not in blocked
+            and dist_col not in blocked
+        ):
+            return (
+                unit,
+                cur_col,
+                cap_col,
+                dist_col,
+                lo_a,
+                hi_a,
+                lo_b,
+                hi_b,
+                headroom_tpls,
+                overshoot_tpls,
+            )
+    raise AssertionError("failed to sample disjoint v4g 3-column headroom triple")
+
+
 _V4E_RATE_CAPACITY_SPECS: tuple[
     tuple[
         str,
@@ -1992,8 +2263,10 @@ def _build_v4_idiom_unit_grounding(
             bundle.writable_tables,
         )
 
-    # Sub-regime B (26%): crossed </==/> headroom vs overshoot WITH same-unit distractor
-    if sub_roll < 0.48:
+    # Sub-regime B (28%): v4g crossed </==/> 3-column same-unit semantic-role contrast
+    # Procedurally composes diverse (active, capacity, non-target distractor) same-unit
+    # triples across all 3! = 6 column permutations so the model binds roles by stem.
+    if sub_roll < 0.50:
         (
             unit,
             cur_col,
@@ -2005,7 +2278,7 @@ def _build_v4_idiom_unit_grounding(
             hi_b,
             headroom_tpls,
             overshoot_tpls,
-        ) = rng.choice(_V4E_HEADROOM_SPECS)
+        ) = _sample_v4g_headroom_spec(rng)
         t_name = _fresh_table_name()
         k_col = _fresh_key_col()
         rel_regime = ("below", "equal", "above")[branch_idx % 3]
@@ -2081,24 +2354,29 @@ def _build_v4_idiom_unit_grounding(
         tbl = bundle.schema.table_map()[t_name]
         key = bundle.table_keys[t_name][0]
         is_headroom = rng.random() < 0.55
-        is_literal = rng.random() < 0.25
-        if is_headroom:
+        is_literal = rng.random() < 0.35
+        if is_literal:
+            # Literal "Compute X minus Y" explicitly obeys named column order (including
+            # occasional pairs involving the same-unit distractor).
+            if rng.random() < 0.20:
+                lhs_col, rhs_col = (
+                    (cap_col, dist_col) if is_headroom else (cur_col, dist_col)
+                )
+            elif is_headroom:
+                lhs_col, rhs_col = cap_col, cur_col
+            else:
+                lhs_col, rhs_col = cur_col, cap_col
+            sub_tag = f"headroom_lit_sub_{rel_regime}"
+            prompt = f"Compute {lhs_col} minus {rhs_col} for {tbl.name} {key}."
+        elif is_headroom:
             lhs_col, rhs_col = cap_col, cur_col
             sub_tag = f"headroom_sub_{rel_regime}"
-            prompt = (
-                f"Compute {cap_col} minus {cur_col} for {tbl.name} {key}."
-                if is_literal
-                else rng.choice(headroom_tpls).format(key=key)
-            )
+            prompt = rng.choice(headroom_tpls).format(key=key)
         else:
             lhs_col, rhs_col = cur_col, cap_col
             sub_tag = f"overshoot_sub_{rel_regime}"
-            prompt = (
-                f"Compute {cur_col} minus {cap_col} for {tbl.name} {key}."
-                if is_literal
-                else rng.choice(overshoot_tpls).format(key=key)
-            )
-        fields_order = tuple(c.name for c in cols_trio if c.name in (cur_col, cap_col))
+            prompt = rng.choice(overshoot_tpls).format(key=key)
+        fields_order = tuple(c.name for c in cols_trio if c.name in (lhs_col, rhs_col))
         prog = IrProgram(
             ops=(
                 Lookup(
@@ -2126,7 +2404,7 @@ def _build_v4_idiom_unit_grounding(
             bundle.writable_tables,
         )
 
-    # Sub-regime C (20%): rate-vs-capacity contrast ("remaining" != blindly SUB)
+    # Sub-regime C (18%): rate-vs-capacity contrast ("remaining" != blindly SUB)
     if sub_roll < 0.68:
         (
             cap_u,
@@ -2258,8 +2536,123 @@ def _build_v4_idiom_unit_grounding(
             bundle.writable_tables,
         )
 
-    # Sub-regime D (20%): 1-hop cross-table physical composition ([A]*[V]->[W], [W]*[s]->[J])
+    # Sub-regime D (20%): 1-hop & 2-hop cross-table physical composition ([A]*[V]->[W], [W]*[s]->[J], [A]*[V]*[s]->[J])
     if sub_roll < 0.88:
+        # 25% of Sub-regime D trains 3-table 2-hop [A] * [V] * [s] -> energy [J] chains
+        if rng.random() < 0.25:
+            ta_name = _fresh_table_name()
+            tb_name = _fresh_table_name()
+            tc_name = _fresh_table_name()
+            ka_col = _fresh_key_col()
+            kb_col = _fresh_key_col()
+            kc_col = _fresh_key_col()
+            ca_name = rng.choice(("branch_amp", "feed_curr", "line_amps", "coil_amp"))
+            cb_name = rng.choice(("rail_volt", "supply_v", "node_pot", "line_volt"))
+            cc_name = rng.choice(("pulse_sec", "window_s", "hold_sec", "span_sec"))
+            ta_tpl = V4TableTemplate(
+                name=ta_name,
+                key_col=ka_col,
+                columns=(
+                    ColumnSpec(ka_col, "TEXT"),
+                    ColumnSpec(
+                        ca_name, "REAL", low=2.0, high=35.0, precision=2, unit="A"
+                    ),
+                ),
+                writable=False,
+                key_style=rng.choice((0, 1, 2)),
+            )
+            tb_tpl = V4TableTemplate(
+                name=tb_name,
+                key_col=kb_col,
+                columns=(
+                    ColumnSpec(kb_col, "TEXT"),
+                    ColumnSpec(
+                        cb_name, "REAL", low=12.0, high=240.0, precision=2, unit="V"
+                    ),
+                ),
+                writable=False,
+                key_style=rng.choice((0, 1, 2)),
+            )
+            tc_tpl = V4TableTemplate(
+                name=tc_name,
+                key_col=kc_col,
+                columns=(
+                    ColumnSpec(kc_col, "TEXT"),
+                    ColumnSpec(
+                        cc_name, "REAL", low=2.0, high=90.0, precision=2, unit="s"
+                    ),
+                ),
+                writable=False,
+                key_style=rng.choice((0, 1, 2)),
+            )
+            bundle = build_v4_world_bundle(
+                split="train",
+                world_seed=world_seed,
+                rng=rng,
+                primary_tables=(ta_tpl, tb_tpl, tc_tpl),
+                include_fts=False,
+                include_repo=False,
+                num_total_tables=3,
+            )
+            tmap = bundle.schema.table_map()
+            ta_spec, tb_spec, tc_spec = tmap[ta_name], tmap[tb_name], tmap[tc_name]
+            ka = bundle.table_keys[ta_name][0]
+            kb = bundle.table_keys[tb_name][0]
+            kc = bundle.table_keys[tc_name][0]
+            tpl3 = rng.choice(
+                (
+                    f"Compute total electrical energy in J across {ta_spec.name} {ka}, {kb}, and linked entry {kc}.",
+                    f"Calculate delivered energy combining feed {ka}, rail {kb}, and duration {kc}.",
+                    f"Determine cumulative joule output for {ta_spec.name} {ka} paired with {kb} over {kc}.",
+                )
+            )
+            prog3 = IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table=ta_spec.name,
+                        key_col=ta_spec.key_col,
+                        key_val=BoundLiteral(ka),
+                        fields=(ca_name,),
+                    ),
+                    Lookup(
+                        dst=RegRef("r1"),
+                        table=tb_spec.name,
+                        key_col=tb_spec.key_col,
+                        key_val=BoundLiteral(kb),
+                        fields=(cb_name,),
+                    ),
+                    Lookup(
+                        dst=RegRef("r2"),
+                        table=tc_spec.name,
+                        key_col=tc_spec.key_col,
+                        key_val=BoundLiteral(kc),
+                        fields=(cc_name,),
+                    ),
+                    Calc(
+                        dst=RegRef("r3"),
+                        func="MUL",
+                        lhs=RegRef("r0", ca_name),
+                        rhs=RegRef("r1", cb_name),
+                    ),
+                    Calc(
+                        dst=RegRef("r4"),
+                        func="MUL",
+                        lhs=RegRef("r3"),
+                        rhs=RegRef("r2", cc_name),
+                    ),
+                    Emit(fields=(RegRef("r4"),)),
+                )
+            )
+            return (
+                tpl3,
+                prog3,
+                "v4_idiom_unit_grounding:twohop_energy_avs",
+                bundle.schema,
+                bundle.registry,
+                bundle.writable_tables,
+            )
+
         (
             fam_name,
             u_a,

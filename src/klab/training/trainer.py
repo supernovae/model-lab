@@ -1013,7 +1013,7 @@ def _train_impl(
             report = existing_run_recovery_report(run)
             raise FileExistsError(
                 f"run exists: {run_id}; explicit recovery creates a child; "
-                f"read-only recovery report: {json.dumps(report, sort_keys=True)}"
+                f"read-only recovery report: {json.dumps(report.as_dict(), sort_keys=True)}"
             )
         spot_decision = (
             check_spot_capacity(spot_policy, run) if spot_policy is not None else None

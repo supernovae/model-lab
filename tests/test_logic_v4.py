@@ -1035,3 +1035,98 @@ def test_rung14_v4f_additive_relational_curriculum_zero_leakage(
     wm_ctrl = manifest["waymark_controls"]
     assert wm_ctrl["prompt_blind_ir_only"]["joint_accuracy"] < 0.65, wm_ctrl
     assert wm_ctrl["candidate_blind_prompt_only"]["joint_accuracy"] < 0.65, wm_ctrl
+
+
+def test_rung19_v4g_3col_procedural_role_diversity_and_s6_zero_leakage() -> None:
+    """Rung 19 Gate 1: v4g generates diverse 3-col same-unit role triples across all 6 perms with 0% overlap."""
+    from klab.corpus.logic_compiler import default_domains
+    from klab.corpus.logic_v4 import (
+        _V4_EVAL_COL_NAMES,
+        _V4_EVAL_TABLE_NAMES,
+        _V4G_CAP_ROLE_STEMS,
+        _V4G_CUR_ROLE_STEMS,
+        _V4G_DIST_ROLE_STEMS,
+        _V4G_HEADROOM_UNIT_SPECS,
+        V4_ADDITIVE_IDIOM_REGIME,
+        build_v4_regime,
+    )
+    from klab.probes.epistemic_assay import build_s6_twohop_assay_items
+    from klab.probes.language_transfer import build_paired_literal_idiom_probe
+
+    # 1. Every procedural v4g role column must be 100% disjoint from Gate 0, S6, _V4_EVAL_COL_NAMES, and packs
+    gate0_cols = {
+        c.name.lower()
+        for it in build_paired_literal_idiom_probe(seed=14001)
+        for t in it.tables
+        for c in t.columns
+    }
+    s6_items = build_s6_twohop_assay_items(seed=10101)
+    s6_tables = {t.name.lower() for it in s6_items for t in it.target_tables}
+    s6_cols = {
+        c.name.lower() for it in s6_items for t in it.target_tables for c in t.columns
+    }
+    assert s6_tables.issubset({t.lower() for t in _V4_EVAL_TABLE_NAMES})
+    assert s6_cols.issubset({c.lower() for c in _V4_EVAL_COL_NAMES})
+
+    all_v4g_cols = {
+        f"{stem}_{sfx}"
+        for _u, sfx, *_ in _V4G_HEADROOM_UNIT_SPECS
+        for stem in (*_V4G_CUR_ROLE_STEMS, *_V4G_CAP_ROLE_STEMS, *_V4G_DIST_ROLE_STEMS)
+    }
+    assert all_v4g_cols.isdisjoint(gate0_cols), all_v4g_cols & gate0_cols
+    assert all_v4g_cols.isdisjoint(s6_cols), all_v4g_cols & s6_cols
+    assert all_v4g_cols.isdisjoint(_V4_EVAL_COL_NAMES), (
+        all_v4g_cols & _V4_EVAL_COL_NAMES
+    )
+    for col in all_v4g_cols:
+        _assert_zero_pack_overlap(col, "v4g_headroom_role_col")
+
+    # 2. Sample 450 v4g skeletons: confirm high 3-col triple diversity, all 6 column role permutations,
+    #    both headroom/overshoot & literal-minus coverage, and 2-hop energy A*V*s chain coverage.
+    rng = random.Random(202619)
+    doms = default_domains()
+    seen_triples: set[frozenset[str]] = set()
+    seen_perms: set[tuple[str, str, str]] = set()
+    seen_twohop = 0
+    seen_lit_minus = 0
+    for b in range(450):
+        _prompt, prog, bkey, schema, _reg, _wr = build_v4_regime(
+            regime=V4_ADDITIVE_IDIOM_REGIME,  # type: ignore[arg-type]
+            domain=doms[b % len(doms)],
+            branch_idx=b,
+            world_seed=5000 + b,
+            rng=rng,
+            split="train",
+        )
+        sub = bkey.split(":", 1)[1]
+        if sub == "twohop_energy_avs":
+            seen_twohop += 1
+        if sub.startswith(("headroom_sub_", "overshoot_sub_", "headroom_lit_sub_")):
+            if sub.startswith("headroom_lit_sub_"):
+                seen_lit_minus += 1
+            assert isinstance(prog.ops[0], Lookup)
+            primary_t = schema.table_map()[prog.ops[0].table]
+            num_cols = [c for c in primary_t.columns if c.name != primary_t.key_col]
+            assert len(num_cols) == 3
+            assert len({c.unit for c in num_cols}) == 1
+            seen_triples.add(frozenset(c.name for c in num_cols))
+            roles = []
+            for c in num_cols:
+                stem = c.name.rsplit("_", 1)[0]
+                if stem in _V4G_CUR_ROLE_STEMS:
+                    roles.append("cur")
+                elif stem in _V4G_CAP_ROLE_STEMS:
+                    roles.append("cap")
+                else:
+                    assert stem in _V4G_DIST_ROLE_STEMS, c.name
+                    roles.append("dist")
+            seen_perms.add(tuple(roles))  # type: ignore[arg-type]
+        for tbl in schema.tables:
+            assert tbl.name.lower() not in s6_tables
+            for c in tbl.columns:
+                assert c.name.lower() not in s6_cols
+                assert c.name.lower() not in gate0_cols
+    assert len(seen_triples) >= 60, len(seen_triples)
+    assert len(seen_perms) == 6, seen_perms
+    assert seen_lit_minus >= 15, seen_lit_minus
+    assert seen_twohop >= 10, seen_twohop

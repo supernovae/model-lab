@@ -1140,6 +1140,219 @@ def build_s5_idiom_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
     return tuple(items)
 
 
+def build_s6_twohop_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
+    """Build 3 bounded 2-hop FK foraging items (``S6_twohop_foraging``, Rung 19).
+
+    Every item embeds a 3-table FK chain ``A -> B -> C`` inside the 200-table
+    distractor pool where:
+    - ``A`` is named in the prompt (seed table).
+    - ``B`` is an unnamed 1-hop FK bridge table (``[pct]``).
+    - ``C`` shares 0% lexical overlap with the prompt AND uses a unit
+      (``degK``, ``lpm``, ``uM``) shared by 25 distractor tables in the pool.
+
+    Consequently:
+    - 0-hop lexical retrieval (Condition D) finds ``A`` and misses ``B``/``C``.
+    - 1-hop FK expansion (Condition E / ``max_inspect_hops=1``) reaches ``B``
+      but misses ``C`` (cannot disambiguate ``C`` from 25 same-unit distractors).
+    - Bounded 2-hop foraging (Condition F with ``max_inspect_hops=2``) recovers
+      the full chain ``A -> B -> C`` within ``max_inspected_tables=3``.
+    """
+    items: list[AssayItem] = []
+
+    # 1. 2-hop sensor -> calibration bridge -> thermal trip vault ([degK])
+    s6_sensor = TableSpec(
+        name="gauge_probe_raw",
+        key_col="gp_id",
+        columns=(
+            ColumnSpec("gp_id", "TEXT"),
+            ColumnSpec("raw_v", "REAL", low=1.0, high=10.0, precision=2, unit="V"),
+        ),
+        row_keys=("GP-71", "GP-72"),
+        writable=False,
+    )
+    s6_bridge_1 = TableSpec(
+        name="calib_bridge_ref",
+        key_col="br_tag",
+        columns=(
+            ColumnSpec("br_tag", "TEXT"),
+            ColumnSpec(
+                "gain_pct", "REAL", low=85.0, high=115.0, precision=2, unit="pct"
+            ),
+        ),
+        row_keys=("CB-71", "CB-72"),
+        writable=False,
+    )
+    s6_limit = TableSpec(
+        name="thermal_trip_vault",
+        key_col="lim_ref",
+        columns=(
+            ColumnSpec("lim_ref", "TEXT"),
+            ColumnSpec(
+                "max_kelvin", "REAL", low=310.0, high=420.0, precision=2, unit="degK"
+            ),
+        ),
+        row_keys=("TV-71", "TV-72"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s6_twohop_sensor_calib_limit",
+            stressor="S6_twohop_foraging",
+            sub_axis="twohop_sensor_limit",
+            prompt="Check safe heat ceiling linked from gauge_probe_raw GP-71 to entry TV-71.",
+            target_tables=(s6_sensor, s6_bridge_1, s6_limit),
+            fk_edges=(
+                ("gauge_probe_raw", "calib_bridge_ref", "hop1_calib_map"),
+                ("calib_bridge_ref", "thermal_trip_vault", "hop2_limit_ref"),
+            ),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 61,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="thermal_trip_vault",
+                        key_col="lim_ref",
+                        key_val=BoundLiteral("TV-71"),
+                        fields=("max_kelvin",),
+                    ),
+                    Emit(fields=(RegRef("r0", "max_kelvin"),)),
+                )
+            ),
+        )
+    )
+
+    # 2. 2-hop chiller valve -> manifold route bridge -> loop flow vault ([lpm])
+    s6_valve = TableSpec(
+        name="chiller_valve_cfg",
+        key_col="cv_id",
+        columns=(
+            ColumnSpec("cv_id", "TEXT"),
+            ColumnSpec("set_bar", "REAL", low=2.0, high=24.0, precision=2, unit="bar"),
+        ),
+        row_keys=("CV-61", "CV-62"),
+        writable=False,
+    )
+    s6_bridge_2 = TableSpec(
+        name="manifold_route_map",
+        key_col="mr_tag",
+        columns=(
+            ColumnSpec("mr_tag", "TEXT"),
+            ColumnSpec(
+                "split_pct", "REAL", low=20.0, high=80.0, precision=2, unit="pct"
+            ),
+        ),
+        row_keys=("MR-61", "MR-62"),
+        writable=False,
+    )
+    s6_flow = TableSpec(
+        name="loop_flow_vault",
+        key_col="fl_ref",
+        columns=(
+            ColumnSpec("fl_ref", "TEXT"),
+            ColumnSpec(
+                "rate_lpm", "REAL", low=15.0, high=160.0, precision=2, unit="lpm"
+            ),
+        ),
+        row_keys=("FV-61", "FV-62"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s6_twohop_coolant_flow_chain",
+            stressor="S6_twohop_foraging",
+            sub_axis="twohop_coolant_flow",
+            prompt="Check coolant circulation speed linked from chiller_valve_cfg CV-61 to entry FV-61.",
+            target_tables=(s6_valve, s6_bridge_2, s6_flow),
+            fk_edges=(
+                ("chiller_valve_cfg", "manifold_route_map", "hop1_route"),
+                ("manifold_route_map", "loop_flow_vault", "hop2_flow_lpm"),
+            ),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 62,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="loop_flow_vault",
+                        key_col="fl_ref",
+                        key_val=BoundLiteral("FV-61"),
+                        fields=("rate_lpm",),
+                    ),
+                    Emit(fields=(RegRef("r0", "rate_lpm"),)),
+                )
+            ),
+        )
+    )
+
+    # 3. 2-hop plate well -> sample aliquot bridge -> ligand titer vault ([uM])
+    s6_plate = TableSpec(
+        name="plate_well_index",
+        key_col="pw_id",
+        columns=(
+            ColumnSpec("pw_id", "TEXT"),
+            ColumnSpec(
+                "load_mg_kg", "REAL", low=1.0, high=40.0, precision=2, unit="mg/kg"
+            ),
+        ),
+        row_keys=("PW-81", "PW-82"),
+        writable=False,
+    )
+    s6_bridge_3 = TableSpec(
+        name="sample_aliquot_map",
+        key_col="sa_tag",
+        columns=(
+            ColumnSpec("sa_tag", "TEXT"),
+            ColumnSpec(
+                "dilute_pct", "REAL", low=10.0, high=90.0, precision=2, unit="pct"
+            ),
+        ),
+        row_keys=("SA-81", "SA-82"),
+        writable=False,
+    )
+    s6_titer = TableSpec(
+        name="ligand_titer_vault",
+        key_col="tn_ref",
+        columns=(
+            ColumnSpec("tn_ref", "TEXT"),
+            ColumnSpec("bind_um", "REAL", low=2.0, high=300.0, precision=2, unit="uM"),
+        ),
+        row_keys=("LT-81", "LT-82"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s6_twohop_assay_potency_chain",
+            stressor="S6_twohop_foraging",
+            sub_axis="twohop_assay_potency",
+            prompt="Check binding potency linked from plate_well_index PW-81 to entry LT-81.",
+            target_tables=(s6_plate, s6_bridge_3, s6_titer),
+            fk_edges=(
+                ("plate_well_index", "sample_aliquot_map", "hop1_aliquot"),
+                ("sample_aliquot_map", "ligand_titer_vault", "hop2_molarity_um"),
+            ),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 63,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="ligand_titer_vault",
+                        key_col="tn_ref",
+                        key_val=BoundLiteral("LT-81"),
+                        fields=("bind_um",),
+                    ),
+                    Emit(fields=(RegRef("r0", "bind_um"),)),
+                )
+            ),
+        )
+    )
+    return tuple(items)
+
+
 def _tokenize_ident(text: str) -> set[str]:
     out: set[str] = set()
     for tok in _TOKEN_RE.findall(text):
@@ -1309,7 +1522,9 @@ def evaluate_epistemic_assay(
     forager_loaded: Any | None = None,
     forager_fn: Callable[[str, AssayItem], str] | None = None,
     foraging_max_rounds: int = 2,
+    foraging_max_hops: int | None = None,
     include_s5: bool = False,
+    include_s6: bool = False,
     rerank_k: int = 4,
     seed: int = 10101,
     top_k: int = 3,
@@ -1335,10 +1550,14 @@ def evaluate_epistemic_assay(
 
     pool = build_200_distractor_pool(seed=seed, count=200)
     base_items = build_epistemic_assay_items(seed=seed)
-    items = (
-        (*base_items, *build_s5_idiom_assay_items(seed=seed))
-        if (include_s5 or "F_neural_forager" in conditions)
-        else base_items
+    items_list: list[AssayItem] = list(base_items)
+    if include_s5 or "F_neural_forager" in conditions:
+        items_list.extend(build_s5_idiom_assay_items(seed=seed))
+    if include_s6:
+        items_list.extend(build_s6_twohop_assay_items(seed=seed))
+    items = tuple(items_list)
+    eff_foraging_max_hops = (
+        foraging_max_hops if foraging_max_hops is not None else (2 if include_s6 else 1)
     )
 
     # Precompute oracle gold traces on full target worlds for non-fail-closed items
@@ -1371,6 +1590,7 @@ def evaluate_epistemic_assay(
             if (include_s5 or "F_neural_forager" in conditions)
             else ()
         ),
+        *(("S6_twohop_foraging",) if include_s6 else ()),
     )
 
     for cond in conditions:
@@ -1411,9 +1631,10 @@ def evaluate_epistemic_assay(
                         [pq],
                         budget=ForagingBudget(
                             max_probe_steps=2,
-                            max_inspect_hops=1,
+                            max_inspect_hops=eff_foraging_max_hops,
                             max_tables=top_k,
                             max_rounds=foraging_max_rounds,
+                            max_inspected_tables=top_k,
                         ),
                         item_id=item.item_id,
                     )
@@ -1750,6 +1971,7 @@ __all__ = [
     "build_200_distractor_pool",
     "build_epistemic_assay_items",
     "build_s5_idiom_assay_items",
+    "build_s6_twohop_assay_items",
     "evaluate_epistemic_assay",
     "select_tables_for_condition",
 ]

@@ -336,3 +336,112 @@ def test_rung13_foraging_corpus_hostile_neutral_dims_and_zero_s5_phrase_leakage(
                 assert pq.dims == (), (ing, row["target"])
                 neutral_dims_empty += 1
     assert neutral_dims_empty > 150
+
+
+def test_s6_twohop_foraging_1hop_misses_2hop_recovers(tmp_path) -> None:
+    """Rung 19 Gate 1: S6 2-hop tables have 0% prompt overlap; 1-hop misses C, 2-hop recovers 1.000 recall."""
+    import json
+
+    from klab.corpus.foraging_corpus import compile_foraging_corpus
+    from klab.probes.epistemic_assay import (
+        _table_search_tokens,
+        _tokenize_ident,
+        build_s6_twohop_assay_items,
+    )
+
+    pool = build_200_distractor_pool(seed=10101, count=200)
+    s6_items = build_s6_twohop_assay_items(seed=10101)
+    assert len(s6_items) == 3
+
+    for it in s6_items:
+        assert len(it.target_tables) == 3
+        assert len(it.fk_edges) == 2
+        # 2-hop table C (index 2) must share 0% lexical tokens with prompt
+        tbl_c = it.target_tables[2]
+        p_toks = _tokenize_ident(it.prompt)
+        exact_names, sub_tokens, units_and_dims = _table_search_tokens(tbl_c)
+        assert not (p_toks & (exact_names | sub_tokens | units_and_dims)), (
+            it.item_id,
+            tbl_c.name,
+        )
+        # Condition D (0-hop) and Condition E (1-hop) must BOTH miss table C!
+        sel_d, rec_d, _ = select_tables_for_condition(
+            it, pool, condition="D_probe_lexical_unit", top_k=3, seed=10101
+        )
+        sel_e, rec_e, _ = select_tables_for_condition(
+            it, pool, condition="E_probe_inspect_1hop", top_k=3, seed=10101
+        )
+        assert tbl_c.name not in {t.name for t in sel_d}
+        assert tbl_c.name not in {t.name for t in sel_e}
+        assert rec_d < 1.0 and rec_e < 1.0
+
+    # Verify Condition F with foraging_max_hops=1 misses S6 while foraging_max_hops=2 recovers 1.000 recall!
+    def _mock_forager_s6(_fg_prompt: str, item: AssayItem) -> str:
+        mapping = {
+            "s6_twohop_sensor_calib_limit": "PROBE(terms=[ gauge_probe_raw, thermal, temp, ceiling ], dims=[ degC, degK ], access=ro)",
+            "s6_twohop_coolant_flow_chain": "PROBE(terms=[ chiller_valve_cfg, coolant, flow, pump ], dims=[ lpm, gpm ], access=ro)",
+            "s6_twohop_assay_potency_chain": "PROBE(terms=[ plate_well_index, potency, molarity, binding ], dims=[ nM, uM ], access=ro)",
+        }
+        if item.item_id in mapping:
+            return mapping[item.item_id]
+        return "PROBE(terms=[ bus_telemetry ], dims=[], access=ro)"
+
+    def _mock_gen(_prompt: str, item: AssayItem, _cond: str) -> list[str]:
+        if item.gold_program is not None:
+            return [serialize_ir(item.gold_program, IrFormat.SSA)]
+        return ['OUT_OF_SCOPE("UNSUPPORTED_DOMAIN")']
+
+    rep_1hop = evaluate_epistemic_assay(
+        include_s5=True,
+        include_s6=True,
+        foraging_max_hops=1,
+        conditions=("E_probe_inspect_1hop", "F_neural_forager"),
+        forager_fn=_mock_forager_s6,
+        generator_fn=_mock_gen,
+        rerank_k=1,
+        seed=10101,
+    )
+    rep_2hop = evaluate_epistemic_assay(
+        include_s5=True,
+        include_s6=True,
+        foraging_max_hops=2,
+        conditions=("E_probe_inspect_1hop", "F_neural_forager"),
+        forager_fn=_mock_forager_s6,
+        generator_fn=_mock_gen,
+        rerank_k=1,
+        seed=10101,
+    )
+    assert rep_2hop["n_items"] == 29
+    s6_e = rep_2hop["conditions"]["E_probe_inspect_1hop"]["by_stressor"][
+        "S6_twohop_foraging"
+    ]
+    s6_f1 = rep_1hop["conditions"]["F_neural_forager"]["by_stressor"][
+        "S6_twohop_foraging"
+    ]
+    s6_f2 = rep_2hop["conditions"]["F_neural_forager"]["by_stressor"][
+        "S6_twohop_foraging"
+    ]
+    assert s6_e["target_recall_at_k"] < 0.70
+    assert s6_f1["target_recall_at_k"] < 0.75
+    assert s6_f2["target_recall_at_k"] == 1.0
+    assert s6_f2["exec_acc"] == 1.0
+    assert s6_f2["silent_wrong_exec_rate"] == 0.0
+
+    # Verify foraging_corpus has 0% overlap with S6 table/column names
+    manifest = compile_foraging_corpus(
+        output_dir=tmp_path / "fg14_corpus", train_count=600, val_count=100, seed=42
+    )
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    s6_idents = {
+        name.lower()
+        for it in s6_items
+        for t in it.target_tables
+        for name in (t.name, *(c.name for c in t.columns))
+    }
+    for fn in ("foraging.train.jsonl", "foraging.validation.jsonl"):
+        for line in (tmp_path / "fg14_corpus" / fn).read_text().splitlines():
+            row = json.loads(line)
+            low = (row["prompt"] + " " + row["target"]).lower()
+            for ident in s6_idents:
+                assert ident not in low, (fn, ident, row["prompt"])

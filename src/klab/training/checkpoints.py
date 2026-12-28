@@ -135,6 +135,22 @@ class CheckpointRecord:
     verification_status: str = "verified"
     resume_level: str = "full"
 
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "generation_id": self.generation_id,
+            "relative_path": self.relative_path,
+            "manifest_sha256": self.manifest_sha256,
+            "step": self.step,
+            "tokens_seen": self.tokens_seen,
+            "created_at": self.created_at,
+            "bytes": self.bytes,
+            "validation_loss": self.validation_loss,
+            "engine": self.engine,
+            "backend": self.backend,
+            "verification_status": self.verification_status,
+            "resume_level": self.resume_level,
+        }
+
 
 @dataclass(frozen=True)
 class LineageBest:
@@ -202,11 +218,27 @@ class VerificationReport:
     # verifying the same generation a second time.
     checkpoint_sha256: str | None = None
 
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "valid": self.valid,
+            "errors": [dict(err) for err in self.errors],
+            "verified_files": [dict(item) for item in self.verified_files],
+            "resume_level": self.resume_level,
+            "unhashed_files": list(self.unhashed_files),
+            "checkpoint_sha256": self.checkpoint_sha256,
+        }
+
 
 @dataclass(frozen=True)
 class RecoveryResult:
     record: CheckpointRecord | None
     rejected: tuple[VerificationReport, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "record": self.record.as_dict() if self.record is not None else None,
+            "rejected": [item.as_dict() for item in self.rejected],
+        }
 
 
 @dataclass

@@ -346,3 +346,90 @@ def test_closed_loop_foraging_resolves_dim_conflict_blocks_ro_access_and_preserv
     assert tr_acoustic.status == "HALT_BUDGET_EXHAUSTED"
     assert tr_acoustic.rounds_used == 1
     assert tr_acoustic.conflicts == ()
+
+
+def test_foraging_bounded_2hop_recovers_chain_missed_by_1hop() -> None:
+    """Rung 19 Gate 1: max_inspect_hops=1 misses 2-hop C (buried in 25 same-unit distractors) while max_inspect_hops=2 grounds A->B->C."""
+    pool = build_200_distractor_pool(seed=10101, count=200)
+    tbl_a = TableSpec(
+        name="gauge_probe_raw",
+        key_col="gp_id",
+        columns=(
+            ColumnSpec("gp_id", "TEXT"),
+            ColumnSpec("raw_v", "REAL", low=1.0, high=10.0, precision=2, unit="V"),
+        ),
+        row_keys=("GP-71",),
+        writable=False,
+    )
+    tbl_b = TableSpec(
+        name="calib_bridge_ref",
+        key_col="br_tag",
+        columns=(
+            ColumnSpec("br_tag", "TEXT"),
+            ColumnSpec(
+                "gain_pct", "REAL", low=85.0, high=115.0, precision=2, unit="pct"
+            ),
+        ),
+        row_keys=("CB-71",),
+        writable=False,
+    )
+    tbl_c = TableSpec(
+        name="thermal_trip_vault",
+        key_col="lim_ref",
+        columns=(
+            ColumnSpec("lim_ref", "TEXT"),
+            ColumnSpec(
+                "max_kelvin", "REAL", low=310.0, high=420.0, precision=2, unit="degK"
+            ),
+        ),
+        row_keys=("TV-71",),
+        writable=False,
+    )
+    runner = ForagingRunner(
+        [*pool, tbl_a, tbl_b, tbl_c],
+        fk_edges=(
+            ("gauge_probe_raw", "calib_bridge_ref", "hop1_calib_map"),
+            ("calib_bridge_ref", "thermal_trip_vault", "hop2_limit_ref"),
+        ),
+        active_backends=("units", "sympy"),
+        seed=10101,
+    )
+    q = ProbeQuery(terms=("gauge_probe_raw",), dims=("degK",), access="ro")
+    sketch = TypedHoleSketch(required_dims=("degK",), access="ro")
+
+    # 1-hop budget: reaches A -> B, misses 2-hop C (buried among 25 degK distractors)!
+    tr_1hop = runner.run(
+        [q],
+        sketch=sketch,
+        budget=ForagingBudget(
+            max_probe_steps=2,
+            max_inspect_hops=1,
+            max_tables=3,
+            max_inspected_tables=3,
+        ),
+        item_id="twohop_1hop_budget",
+    )
+    assert "thermal_trip_vault" not in {t.name for t in tr_1hop.selected_tables}
+
+    # 2-hop budget: strictly bounded to max_inspected_tables=3, traverses A -> B -> C and recovers C!
+    tr_2hop = runner.run(
+        [q],
+        sketch=sketch,
+        budget=ForagingBudget(
+            max_probe_steps=2,
+            max_inspect_hops=2,
+            max_tables=3,
+            max_inspected_tables=3,
+        ),
+        item_id="twohop_2hop_budget",
+    )
+    assert tr_2hop.status == "GROUNDED"
+    assert len(tr_2hop.selected_tables) == 3
+    assert {t.name for t in tr_2hop.selected_tables} == {
+        "gauge_probe_raw",
+        "calib_bridge_ref",
+        "thermal_trip_vault",
+    }
+    assert "temperature" in tr_2hop.grounded_dims
+    assert tr_2hop.ungrounded_dims == ()
+    assert len(tr_2hop.inspected_edges) == 2

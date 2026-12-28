@@ -149,10 +149,10 @@ _IDIOM_FAMILIES: tuple[_IdiomFamily, ...] = (
             "Report live thermal reading inside cooled tank {key}.",
         ),
     ),
-    # 5. Mass concentration / solution thickness / plasma richness (mg/mL, g/L)
+    # 5. Mass concentration / solution thickness / biofluid richness (mg/mL, ug/mL, g/L)
     _IdiomFamily(
         family="mass_concentration_idiom",
-        dims=("mg/mL", "g/L"),
+        dims=("mg/mL", "ug/mL", "g/L"),
         terms=("concentration", "solute", "solution", "titer", "density"),
         access="ro",
         backends=(),
@@ -173,11 +173,18 @@ _IDIOM_FAMILIES: tuple[_IdiomFamily, ...] = (
             "Determine suspension mass density inside vial {key}.",
             "Evaluate biofluid richness for aliquot {key}.",
             "Report gram-per-liter thickness of liquid batch {key}.",
+            "Measure circulatory fluid richness for aliquot {key}.",
+            "Check vascular extract richness for liquid aliquot {key}.",
+            "Determine dissolved biofluid mass strength in draw {key}.",
+            "Report aqueous suspension richness for clinical aliquot {key}.",
+            "Measure liquid biologic richness in tube {key}.",
+            "Check microgram-per-milliliter solute richness for vial {key}.",
         ),
         val_templates=(
             "Measure dissolved richness inside liquid aliquot {key}.",
             "Check suspension concentration for vial {key}.",
             "Evaluate plasma thickness for liquid draw {key}.",
+            "Check circulatory biofluid richness for aliquot {key}.",
         ),
     ),
     # 6. Molecular mass / macromolecule heft / weight idioms (kDa, Da)
@@ -268,7 +275,27 @@ _IDIOM_FAMILIES: tuple[_IdiomFamily, ...] = (
             "Report pumping throughput on bypass loop {key}.",
         ),
     ),
-    # 10. Ungroundable exotic dimensions (acoustic / vibration / frequency -> Hz, dB)
+    # 10. Multi-hop electrical energy delivery chains (J, W, A, V, s)
+    _IdiomFamily(
+        family="energy_chain_idiom",
+        dims=("J", "W", "A", "V", "s"),
+        terms=("energy", "power", "current", "voltage", "time"),
+        access="ro",
+        backends=(),
+        train_templates=(
+            "Compute total electrical energy delivered across feed {key} and linked node {key2}.",
+            "Calculate cumulative joule output combining branch {key} and cycle {key2}.",
+            "Measure total delivered energy across line {key} and linked window {key2}.",
+            "Determine total work in joules across harness {key} linked to {key2}.",
+            "Evaluate cumulative electrical energy for feed {key} paired with {key2}.",
+            "Find total energy output across supply {key} and linked pulse {key2}.",
+        ),
+        val_templates=(
+            "Compute cumulative electrical energy across line {key} and linked span {key2}.",
+            "Measure total delivered joule output for feed {key} and cycle {key2}.",
+        ),
+    ),
+    # 11. Ungroundable exotic dimensions (acoustic / vibration / frequency -> Hz, dB)
     _IdiomFamily(
         family="exotic_acoustic_idiom",
         dims=("Hz", "dB"),
@@ -418,13 +445,14 @@ def _sample_record(rng: random.Random, *, split: str) -> tuple[str, ProbeQuery, 
         fam_weights = (
             1.0,  # electrical_power_idiom
             1.0,  # power_headroom_idiom
-            1.1,  # molarity_potency_idiom
+            1.0,  # molarity_potency_idiom
             1.0,  # temperature_thermal_idiom
-            1.5,  # mass_concentration_idiom
-            1.5,  # molecular_mass_idiom
-            0.8,  # macro_mass_idiom
-            0.7,  # pressure_idiom
-            0.7,  # flow_idiom
+            1.8,  # mass_concentration_idiom (extra weight for biofluid mass-conc vs molarity)
+            1.4,  # molecular_mass_idiom
+            0.7,  # macro_mass_idiom
+            0.6,  # pressure_idiom
+            0.6,  # flow_idiom
+            1.1,  # energy_chain_idiom (2-hop J/W/A/V/s foraging)
             1.0,  # exotic_acoustic_idiom
         )
         fam = rng.choices(_IDIOM_FAMILIES, weights=fam_weights, k=1)[0]
@@ -463,26 +491,55 @@ def _sample_record(rng: random.Random, *, split: str) -> tuple[str, ProbeQuery, 
             prompt = f"Report {tbl} {k1} {col}."
             q = ProbeQuery(terms=(tbl, col), dims=(), access="ro")
             return prompt, q, "exact_lookup"
-        if sub < 0.85:
+        if sub < 0.78:
             tbl2 = f"{rng.choice(_SYNTH_TBL_A)}_{rng.choice(_SYNTH_TBL_B)}"
             col2, _u_b, _ = rng.choice(_SYNTH_UNIT_COLS)
             k2 = _rand_key(rng, split=split)
             prompt = f"Compute the ratio of {tbl} {k1} {col} to {tbl2} {k2} {col2}."
             q = ProbeQuery(terms=(tbl, col, tbl2, col2), dims=(), access="ro")
             return prompt, q, "exact_multitable_join"
-        # 1-hop dimensional power join mentioning only first table + W
-        tbl_a = f"{rng.choice(_SYNTH_TBL_A)}_currents"
-        col_a = rng.choice(("phase_amp", "line_amp", "branch_a"))
+        if sub < 0.88:
+            # 1-hop dimensional power join mentioning only first table + W
+            tbl_a = f"{rng.choice(_SYNTH_TBL_A)}_currents"
+            col_a = rng.choice(("phase_amp", "line_amp", "branch_a"))
+            k2 = _rand_key(rng, split=split)
+            prompt = (
+                f"Compute W power for {tbl_a} {k1} using {col_a} and linked entry {k2}."
+            )
+            q = ProbeQuery(
+                terms=(tbl_a, col_a, "voltage", "potential"),
+                dims=("W", "A", "V"),
+                access="ro",
+            )
+            return prompt, q, "exact_onehop_dim_join"
+        # 2-hop linked table traversal (explicit seed table + target dim for 2-hop chain)
         k2 = _rand_key(rng, split=split)
-        prompt = (
-            f"Compute W power for {tbl_a} {k1} using {col_a} and linked entry {k2}."
-        )
+        twohop_roll = rng.random()
+        if twohop_roll < 0.34:
+            prompt = f"Check safe heat ceiling linked from {tbl} {k1} to entry {k2}."
+            q = ProbeQuery(
+                terms=(tbl, "thermal", "temp", "ceiling"),
+                dims=("degC", "degK"),
+                access="ro",
+            )
+            return prompt, q, "exact_twohop_thermal_chain"
+        if twohop_roll < 0.67:
+            prompt = (
+                f"Check coolant circulation speed linked from {tbl} {k1} to entry {k2}."
+            )
+            q = ProbeQuery(
+                terms=(tbl, "coolant", "flow", "pump"),
+                dims=("lpm", "gpm"),
+                access="ro",
+            )
+            return prompt, q, "exact_twohop_flow_chain"
+        prompt = f"Check binding potency linked from {tbl} {k1} to entry {k2}."
         q = ProbeQuery(
-            terms=(tbl_a, col_a, "voltage", "potential"),
-            dims=("W", "A", "V"),
+            terms=(tbl, "potency", "molarity", "binding"),
+            dims=("nM", "uM"),
             access="ro",
         )
-        return prompt, q, "exact_onehop_dim_join"
+        return prompt, q, "exact_twohop_molarity_chain"
 
     # 3. Write / staging plan queries (10% -> access=rw, dims=() for identifier neutrality)
     if roll < 0.76:
