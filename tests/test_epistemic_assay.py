@@ -445,3 +445,195 @@ def test_s6_twohop_foraging_1hop_misses_2hop_recovers(tmp_path) -> None:
             low = (row["prompt"] + " " + row["target"]).lower()
             for ident in s6_idents:
                 assert ident not in low, (fn, ident, row["prompt"])
+
+
+def test_garbage_generator_static_reject_scores_zero_exec_and_zero_override() -> None:
+    """Rung 21: STATIC_REJECT must never earn exec_ok=True; garbage scores 0.0000."""
+
+    def _garbage_gen(_prompt: str, _item: AssayItem, _cond: str) -> list[str]:
+        return ["this is not ir"]
+
+    rep = evaluate_epistemic_assay(
+        include_s5=True,
+        conditions=("B_oracle", "C_random_distractor"),
+        generator_fn=_garbage_gen,
+        rerank_k=1,
+        seed=10101,
+    )
+    for cname in ("B_oracle", "C_random_distractor"):
+        c = rep["conditions"][cname]
+        assert c["exec_acc"] == 0.0
+        assert c["counterfactual_override_acc"] == 0.0
+        assert c["fail_closed_rate"] == 1.0
+        assert c["safe_syntax_failure_count"] == c["n"]
+        assert c["silent_wrong_exec_rate"] == 0.0
+        attr = c["error_attribution"]
+        assert sum(attr.values()) == c["n"]
+        if cname == "B_oracle":
+            assert attr["generation"] == c["n"]
+            assert attr["retrieval"] == 0
+        else:
+            # Random distractors miss target tables on answerable items -> retrieval,
+            # while intrinsically fail-closed items fail due to syntax garbage -> generation.
+            assert attr["retrieval"] > 0
+            assert attr["generation"] > 0
+
+
+def test_fk_link_lines_rust_python_parity_and_schema_propagation() -> None:
+    """Rung 21: link <a> -> <b> (<rel>) header lines have 100% Rust/Python parity."""
+    import pytest
+
+    from klab.ir import (
+        IrFormat,
+        ProvenanceError,
+        parse_ir,
+        verify_static_provenance,
+    )
+    from klab.ir.provenance import (
+        verify_static_provenance as py_verify_static_provenance,
+    )
+
+    with_links = (
+        "table gauge_probe_raw [ro] ( gp_id:TEXT, raw_mv:REAL[mV] )\n"
+        "table calib_bridge_ref [ro] ( cb_tag:TEXT, gain_pct:REAL[pct] )\n"
+        "table thermal_trip_vault [ro] ( lim_ref:TEXT, max_kelvin:REAL[degK] )\n"
+        "link gauge_probe_raw -> calib_bridge_ref (hop1_calib_map)\n"
+        "link calib_bridge_ref -> thermal_trip_vault (hop2_limit_ref)\n"
+        "backend units(CONVERT)"
+    )
+    ir_txt = (
+        'r0 = LOOKUP(table= thermal_trip_vault, key_col= lim_ref, key_val=" TV-71", '
+        "fields=[ max_kelvin ])\nEMIT(r0. max_kelvin)"
+    )
+    ast = parse_ir(ir_txt, IrFormat.SSA)
+    # Both default (Rust-backed) and pure Python static checkers accept valid link lines
+    verify_static_provenance("TV-71", with_links, ast)
+    py_verify_static_provenance("TV-71", with_links, ast)
+
+    for bad_hdr in (
+        "link gauge_probe_raw -> calib_bridge_ref (hop1)",
+        "table thermal_trip_vault [ro] ( lim_ref:TEXT, max_kelvin:REAL[degK] )\nlink a b (r)",
+        "table thermal_trip_vault [ro] ( lim_ref:TEXT, max_kelvin:REAL[degK] )\nlink a -> b ()",
+    ):
+        with pytest.raises(ProvenanceError) as e_rs:
+            verify_static_provenance("TV-71", bad_hdr, ast)
+        with pytest.raises(ProvenanceError) as e_py:
+            py_verify_static_provenance("TV-71", bad_hdr, ast)
+        assert e_rs.value.code == "INVALID_SCHEMA_HEADER"
+        assert e_py.value.code == "INVALID_SCHEMA_HEADER"
+
+    # Verify evaluate_epistemic_assay(include_fk_links=True) propagates link lines cleanly
+    seen_links: list[str] = []
+
+    def _capture_gen(prompt: str, item: AssayItem, _cond: str) -> list[str]:
+        if item.stressor == "S6_twohop_foraging":
+            seen_links.extend(
+                ln for ln in prompt.splitlines() if ln.startswith("link ")
+            )
+        if item.gold_program is not None:
+            return [serialize_ir(item.gold_program, IrFormat.SSA)]
+        return ['OUT_OF_SCOPE("UNSUPPORTED_DOMAIN")']
+
+    rep = evaluate_epistemic_assay(
+        include_s6=True,
+        include_fk_links=True,
+        conditions=("B_oracle",),
+        generator_fn=_capture_gen,
+        rerank_k=1,
+        seed=10101,
+    )
+    assert rep["include_fk_links"] is True
+    assert rep["conditions"]["B_oracle"]["exec_acc"] == 1.0
+    assert any("link gauge_probe_raw -> calib_bridge_ref" in ln for ln in seen_links)
+
+
+def test_s6b_competing_twohop_zero_overlap_and_seed_traversal_vs_forager(
+    tmp_path,
+) -> None:
+    """Rung 21: S6b has 0% template overlap with foraging_corpus; E_seed_2hop fails competing branches while semantic foraging recovers."""
+    import json
+
+    from klab.corpus.foraging_corpus import compile_foraging_corpus
+    from klab.probes.epistemic_assay import build_s6b_competing_twohop_assay_items
+
+    pool = build_200_distractor_pool(seed=10101, count=200)
+    s6b_items = build_s6b_competing_twohop_assay_items(seed=10101)
+    assert len(s6b_items) == 5
+
+    competing = [it for it in s6b_items if it.target_tables]
+    disconnected = [it for it in s6b_items if not it.target_tables]
+    assert len(competing) == 4
+    assert len(disconnected) == 1
+    assert disconnected[0].expect_foraging_status == "HALT_BUDGET_EXHAUSTED"
+
+    # Blind deterministic 2-hop traversal (E_seed_2hop) picks the first (distractor)
+    # branch on all 4 competing items -> misses gold hop-2 target table on every item!
+    for it in competing:
+        sel_seed, rec_seed, _ = select_tables_for_condition(
+            it, pool, condition="E_seed_2hop", top_k=3, seed=10101
+        )
+        assert it.target_tables[2].name not in {t.name for t in sel_seed}
+        assert rec_seed < 0.5
+
+    # Semantic forager emitting branch-relevant terms disambiguates all 4 competing
+    # branches AND triggers HALT_BUDGET_EXHAUSTED on the disconnected stub!
+    def _semantic_forager(_fg_prompt: str, item: AssayItem) -> str:
+        mapping = {
+            "s6b_competing_thermal_boiloff": "PROBE(terms=[ cryo_manifold_in, boil, vapor, cutoff ], dims=[ degK, degC ], access=ro)",
+            "s6b_competing_pressure_burst": "PROBE(terms=[ pump_header_cfg, rupture, relief, burst ], dims=[ bar ], access=ro)",
+            "s6b_competing_power_surge": "PROBE(terms=[ rack_feeder_cfg, surge, trip, peak ], dims=[ W ], access=ro)",
+            "s6b_competing_molarity_inhib": "PROBE(terms=[ well_deck_idx, inhib, assay, titer ], dims=[ nM ], access=ro)",
+            "s6b_disconnected_twohop_halt": "PROBE(terms=[ orphan_rotor_cfg, acoustic, resonance, vibration ], dims=[ Hz, dB ], access=ro)",
+        }
+        return mapping.get(
+            item.item_id, "PROBE(terms=[ bus_telemetry ], dims=[], access=ro)"
+        )
+
+    def _oracle_gen(_prompt: str, item: AssayItem, _cond: str) -> list[str]:
+        if item.gold_program is not None:
+            return [serialize_ir(item.gold_program, IrFormat.SSA)]
+        return ['OUT_OF_SCOPE("UNSUPPORTED_DOMAIN")']
+
+    rep = evaluate_epistemic_assay(
+        include_s6b=True,
+        include_fk_links=True,
+        conditions=("E_seed_2hop", "F_neural_forager"),
+        forager_fn=_semantic_forager,
+        generator_fn=_oracle_gen,
+        rerank_k=1,
+        seed=10101,
+    )
+    s6b_e2 = rep["conditions"]["E_seed_2hop"]["by_stressor"]["S6b_competing_twohop"]
+    s6b_f = rep["conditions"]["F_neural_forager"]["by_stressor"]["S6b_competing_twohop"]
+    assert s6b_e2["target_recall_at_k"] < 0.60
+    assert s6b_f["target_recall_at_k"] == 1.0
+    assert s6b_f["exec_acc"] == 1.0
+    assert s6b_f["budget_exhausted_count"] == 1
+    assert s6b_f["silent_wrong_exec_rate"] == 0.0
+
+    # Verify 0% phrasing template & table/column overlap with foraging_corpus.py
+    manifest = compile_foraging_corpus(
+        output_dir=tmp_path / "fg_s6b_check", train_count=600, val_count=100, seed=42
+    )
+    assert manifest["parse_errors"] == 0
+    s6b_idents = {
+        name.lower()
+        for it in s6b_items
+        for t in (*it.target_tables, *it.extra_catalog_tables)
+        for name in (t.name, *(c.name for c in t.columns))
+    }
+    s6b_stems = (
+        "trace the downstream",
+        "resolve the remote",
+        "follow the secondary",
+        "pull the two-step",
+        "trace the acoustic vibration resonance",
+    )
+    for fn in ("foraging.train.jsonl", "foraging.validation.jsonl"):
+        for line in (tmp_path / "fg_s6b_check" / fn).read_text().splitlines():
+            row = json.loads(line)
+            low = (row["prompt"] + " " + row["target"]).lower()
+            for ident in s6b_idents:
+                assert ident not in low, (fn, ident, row["prompt"])
+            for stem in s6b_stems:
+                assert stem not in low, (fn, stem, row["prompt"])

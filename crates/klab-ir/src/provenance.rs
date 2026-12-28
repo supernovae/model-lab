@@ -35,6 +35,35 @@ fn parse_schema_capabilities(schema_header: &str) -> Result<ParsedHeader, Proven
                 format!("malformed schema header line: {line}"),
             ));
         }
+        if let Some(rest) = head.strip_prefix("link") {
+            if rest.starts_with(char::is_whitespace) {
+                let arrow_parts: Vec<&str> = rest.split("->").collect();
+                if arrow_parts.len() != 2 {
+                    return Err(ProvenanceError::new(
+                        "INVALID_SCHEMA_HEADER",
+                        format!("malformed link header line: {line}"),
+                    ));
+                }
+                let src = arrow_parts[0].trim();
+                let dst = arrow_parts[1].trim();
+                let is_ident = |s: &str| {
+                    !s.is_empty()
+                        && s.as_bytes()
+                            .first()
+                            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                        && s.as_bytes()
+                            .iter()
+                            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                };
+                if !is_ident(src) || !is_ident(dst) || inner.trim().is_empty() {
+                    return Err(ProvenanceError::new(
+                        "INVALID_SCHEMA_HEADER",
+                        format!("malformed link header line: {line}"),
+                    ));
+                }
+                continue;
+            }
+        }
         if let Some(rest) = head.strip_prefix("backend") {
             if rest.starts_with(char::is_whitespace) {
                 let backend_name = rest.trim();

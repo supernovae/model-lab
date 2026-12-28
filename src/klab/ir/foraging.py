@@ -110,6 +110,7 @@ _EXTRA_UNIT_DIMS: dict[str, str] = {
     "lb": "mass",
     "lpm": "flow",
     "gpm": "flow",
+    "flow_rate": "flow",
     "bar": "pressure",
     "psi": "pressure",
     "kpa": "pressure",
@@ -255,6 +256,23 @@ class ForagingBudget:
         return min(self.max_tables, self.max_inspected_tables)
 
 
+def format_fk_link_lines(
+    edges: Sequence[tuple[str, str, str]],
+    allowed_tables: Sequence[str] | frozenset[str] | set[str],
+) -> tuple[str, ...]:
+    """Format discovered FK edges between ``allowed_tables`` as ``link a -> b (rel)`` lines."""
+    allowed = set(allowed_tables)
+    lines: list[str] = []
+    seen: set[tuple[str, str, str]] = set()
+    for src, dst, rel in edges:
+        if src in allowed and dst in allowed:
+            key = (src, dst, rel)
+            if key not in seen:
+                seen.add(key)
+                lines.append(f"link {src} -> {dst} ({rel})")
+    return tuple(lines)
+
+
 @dataclass(frozen=True, slots=True)
 class ForagingTrace:
     """Immutable receipt of bounded read-only upstream foraging."""
@@ -271,6 +289,12 @@ class ForagingTrace:
     note: str = ""
     conflicts: tuple[ForagingConflictObservation, ...] = ()
     rounds_used: int = 1
+
+    def link_lines(self) -> tuple[str, ...]:
+        """Return deduplicated ``link <src> -> <dst> (<rel>)`` metadata lines for selected tables."""
+        return format_fk_link_lines(
+            self.inspected_edges, {t.name for t in self.selected_tables}
+        )
 
 
 def serialize_probe_query(query: ProbeQuery) -> str:
@@ -657,6 +681,7 @@ class ForagingRunner:
         max_hops: int = 1,
         sketch: TypedHoleSketch | None = None,
         max_tables: int = 3,
+        query_terms: Sequence[str] = (),
     ) -> tuple[tuple[TableSpec, ...], tuple[tuple[str, str, str], ...]]:
         """Lazily expand up to ``max_hops`` FK neighbors, prioritizing dimensional unification."""
         picked: list[_IndexedTable] = []
@@ -678,6 +703,7 @@ class ForagingRunner:
         if max_hops <= 0 or not self._fk_edges or len(picked) >= max_tables:
             return tuple(it.table for it in picked), tuple(used_edges)
 
+        q_sub = _tokenize_ident(" ".join(query_terms)) if query_terms else set()
         req_dims = sketch.normalized_dims() if sketch is not None else frozenset()
         comp_dims_needed: set[str] = set()
         for d in req_dims:
@@ -722,25 +748,34 @@ class ForagingRunner:
                         prio += 10
                     if nb.dims & (comp_dims_needed - cur_dims):
                         prio += 8
+                    if q_sub:
+                        rel_toks = _tokenize_ident(edge[2])
+                        prio += 3 * len((nb.sub_tokens | rel_toks) & q_sub)
                     for md in missing_dims:
                         for combo in _DIM_UNIFICATIONS.get(md, ()):
                             if combo.issubset(cur_dims | nb.dims) and (nb.dims & combo):
                                 prio += 15
                     if hop_idx + 1 < max_hops:
                         # Bounded 1-step lookahead along FK edges to favor bridges to missing dims
-                        hop2_nbs = [
-                            self._by_name[n2]
-                            for n2, _e2 in fk_adj.get(nb_name, ())
+                        hop2_entries = [
+                            (self._by_name[n2], e2)
+                            for n2, e2 in fk_adj.get(nb_name, ())
                             if n2 not in seen and n2 != cur.table.name
                         ]
                         if any(
                             bool(n2.dims & missing_dims)
                             or bool(n2.dims & (comp_dims_needed - cur_dims))
-                            for n2 in hop2_nbs
+                            for n2, _e2 in hop2_entries
                         ):
                             prio += 12
-                        elif hop2_nbs:
+                        elif hop2_entries:
                             prio += 3
+                        if q_sub and hop2_entries:
+                            best_hop2_lex = max(
+                                len((n2.sub_tokens | _tokenize_ident(e2[2])) & q_sub)
+                                for n2, e2 in hop2_entries
+                            )
+                            prio += 4 * best_hop2_lex
                     prev = best_by_nb.get(nb_name)
                     cand_row = (prio, nb_name, nb, edge)
                     if prev is None or (prio > prev[0]):
@@ -848,11 +883,17 @@ class ForagingRunner:
             exact_hits = it.exact_names & q_exact
             if not exact_hits:
                 continue
-            # Prefer exact-matched columns carrying a live unit; otherwise any unit-bearing column on an exact-matched table
+            # Prefer exact-matched columns carrying a live unit; otherwise fall back to
+            # unit-bearing columns on an exact-matched standalone table (never overriding
+            # a downstream FK target dimension with a seed table's own local column unit).
             matched_unit_cols = [
                 c for c in it.table.columns if c.name.lower() in q_exact and c.unit
             ]
-            if not matched_unit_cols and it.table.name.lower() in q_exact:
+            if (
+                not matched_unit_cols
+                and it.table.name.lower() in q_exact
+                and it.table.name not in self._fk_adj
+            ):
                 matched_unit_cols = [c for c in it.table.columns if c.unit]
             for col in matched_unit_cols:
                 live_dim = normalize_dimension_token(col.unit)
@@ -1057,11 +1098,15 @@ class ForagingRunner:
                 access=eff_access,
                 required_backends=tuple(sorted(req_backends)),
             )
+            round_terms = tuple(
+                dict.fromkeys(t for q in round_queries for t in q.terms)
+            )
             inspected_tables, used_edges = self.inspect(
                 seed_tables,
                 max_hops=b.max_inspect_hops,
                 sketch=effective_sketch,
                 max_tables=cap_tables,
+                query_terms=round_terms,
             )
             picked_list = list(inspected_tables)
             picked_names = {t.name for t in picked_list}
@@ -1152,6 +1197,7 @@ __all__ = [
     "ForagingTrace",
     "ProbeQuery",
     "TypedHoleSketch",
+    "format_fk_link_lines",
     "index_table_catalog",
     "normalize_dimension_token",
     "parse_probe_query",

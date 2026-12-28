@@ -829,7 +829,15 @@ def _run(args: argparse.Namespace) -> None:
     if command == "tokenizer-bakeoff":
         from klab.corpus.tokenizer_bakeoff import bakeoff
 
-        print(bakeoff(Path(args.declaration), Path(args.output), work_root=root))
+        print(
+            bakeoff(
+                Path(args.declaration),
+                Path(args.output),
+                work_root=root,
+                hidden_dim=args.hidden_dim,
+                model_config=Path(args.model_config) if args.model_config else None,
+            )
+        )
         return
     if command == "budget-init":
         from klab.corpus.transport_budget import TransportBudget
@@ -2010,6 +2018,17 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     command = sub.add_parser("tokenizer-bakeoff")
     command.add_argument("declaration")
     command.add_argument("--output", required=True)
+    command.add_argument(
+        "--hidden-dim",
+        type=int,
+        default=None,
+        help="Target model hidden dimension for tied-embedding parameter forecasting (default: 768)",
+    )
+    command.add_argument(
+        "--model-config",
+        default=None,
+        help="Optional RunConfig YAML to derive hidden_dim and active trunk parameters for compute-per-byte forecasting",
+    )
     command.set_defaults(handler=_handle)
     for name in ("materialize-mixture", "verify-mixture"):
         command = sub.add_parser(

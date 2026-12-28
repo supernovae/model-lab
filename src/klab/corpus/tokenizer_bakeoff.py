@@ -50,6 +50,9 @@ _EXTENSIONS = {
 }
 
 
+DEFAULT_HIDDEN_DIM = 768
+
+
 class Declaration(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -63,6 +66,8 @@ class Declaration(BaseModel):
     # Which train documents the reported token counts cover: only those in the
     # measured groups, or every normalized train source in the selected view.
     train_token_scope: Literal["grouped_documents", "all_selected_sources"]
+    hidden_dim: int | None = Field(default=None, gt=0)
+    trunk_active_parameters: int | None = Field(default=None, gt=0)
 
 
 def load_declaration(path: Path) -> Declaration:
@@ -81,6 +86,10 @@ def load_declaration(path: Path) -> Declaration:
                 "near_best_ratio": float,
                 "train_token_scope": str,
             }.items()
+        )
+        or any(
+            key in raw and raw[key] is not None and type(raw[key]) is not int
+            for key in ("hidden_dim", "trunk_active_parameters")
         )
         or any(type(v) is not int for v in raw["vocab_sizes"])
         or any(type(v) is not str for v in raw["groups"])
@@ -421,10 +430,15 @@ def _verify_existing(
         score = sum(weights.values()) / sum(
             weights[g] * measured[g]["tokens"] / measured[g]["bytes"] for g in groups
         )
+        expected_hidden_dim = int(
+            identity.get("architecture_forecast", {}).get("hidden_dim")
+            or identity["declaration"].get("hidden_dim")
+            or DEFAULT_HIDDEN_DIM
+        )
         if (
             candidate["per_kind"] != measured
             or candidate["weighted_bytes_per_token"] != score
-            or candidate["tied_embedding_parameters"] != vocab * 768
+            or candidate["tied_embedding_parameters"] != vocab * expected_hidden_dim
             or candidate["tokenizer_path"] != str(token_path)
             or candidate["tokenizer_sha256"] != sha256_file(token_path)
             or candidate["manifest_path"]
@@ -458,11 +472,109 @@ def _same_sample(
         )
 
 
-def bakeoff(declaration: Path, output: Path, *, work_root: Path | None = None) -> Path:
+def resolve_architecture_forecast(
+    spec: Declaration,
+    *,
+    hidden_dim: int | None = None,
+    model_config: Path | None = None,
+) -> dict[str, Any]:
+    """Resolve ``hidden_dim`` and non-embedding active trunk params from CLI/config/declaration."""
+    resolved_hidden = spec.hidden_dim
+    resolved_trunk = spec.trunk_active_parameters
+    config_ref: str | None = None
+    if model_config is not None:
+        from klab.config import load_config
+        from klab.model.inspection import parameter_inventory
+
+        cfg_path = Path(model_config).resolve()
+        cfg = load_config(cfg_path)
+        inv = parameter_inventory(cfg)
+        cfg_hidden = int(cfg.model.hidden_dim)
+        cfg_active = int(inv.active_per_token)
+        tied_embed = int(cfg.model.vocab_size) * cfg_hidden
+        cfg_trunk = max(0, cfg_active - tied_embed)
+        if hidden_dim is not None and hidden_dim != cfg_hidden:
+            raise ValueError(
+                f"--hidden-dim ({hidden_dim}) disagrees with --model-config hidden_dim ({cfg_hidden})"
+            )
+        if resolved_hidden is not None and resolved_hidden != cfg_hidden:
+            raise ValueError(
+                f"declaration hidden_dim ({resolved_hidden}) disagrees with --model-config hidden_dim ({cfg_hidden})"
+            )
+        resolved_hidden = cfg_hidden
+        resolved_trunk = cfg_trunk
+        config_ref = str(cfg_path)
+    if hidden_dim is not None:
+        if hidden_dim <= 0:
+            raise ValueError("hidden_dim must be positive")
+        resolved_hidden = int(hidden_dim)
+    if resolved_hidden is None:
+        resolved_hidden = DEFAULT_HIDDEN_DIM
+    return {
+        "hidden_dim": int(resolved_hidden),
+        "trunk_active_parameters": (
+            int(resolved_trunk) if resolved_trunk is not None else None
+        ),
+        "model_config": config_ref,
+    }
+
+
+def forecast_candidate_economics(
+    candidates: list[dict[str, Any]],
+    *,
+    hidden_dim: int = DEFAULT_HIDDEN_DIM,
+    trunk_active_parameters: int | None = None,
+) -> list[dict[str, Any]]:
+    """Compute tied-embedding params, active params, and relative compute-per-byte across vocabs."""
+    if hidden_dim <= 0:
+        raise ValueError("hidden_dim must be positive")
+    if trunk_active_parameters is not None and trunk_active_parameters < 0:
+        raise ValueError("trunk_active_parameters must be non-negative")
+    ordered = sorted(candidates, key=lambda item: int(item["vocab_size"]))
+    baseline_cost: float | None = None
+    out: list[dict[str, Any]] = []
+    for item in ordered:
+        vocab = int(item["vocab_size"])
+        bpt = float(item["weighted_bytes_per_token"])
+        if bpt <= 0.0:
+            raise ValueError(f"weighted_bytes_per_token must be positive for {vocab}")
+        tied = vocab * hidden_dim
+        active = (
+            int(trunk_active_parameters + tied)
+            if trunk_active_parameters is not None
+            else None
+        )
+        # Active FLOPs per token scales as ~2*active (forward) / ~6*active (train),
+        # so active_parameters / bytes_per_token is directly proportional to compute per byte.
+        # When trunk_active_parameters is omitted, report token-count-per-byte (1 / bpt).
+        raw_cost = (active / bpt) if active is not None else (1.0 / bpt)
+        if baseline_cost is None:
+            baseline_cost = raw_cost
+        rel_cost = raw_cost / baseline_cost
+        enriched = dict(item)
+        enriched["hidden_dim"] = int(hidden_dim)
+        enriched["tied_embedding_parameters"] = tied
+        enriched["active_parameters"] = active
+        enriched["relative_compute_per_byte"] = round(rel_cost, 6)
+        out.append(enriched)
+    return out
+
+
+def bakeoff(
+    declaration: Path,
+    output: Path,
+    *,
+    work_root: Path | None = None,
+    hidden_dim: int | None = None,
+    model_config: Path | None = None,
+) -> Path:
     """Fit candidates to identical bounded train documents, score disjoint validation."""
     declaration = Path(declaration).resolve()
     output = Path(output).resolve()
     spec = load_declaration(declaration)
+    arch_forecast = resolve_architecture_forecast(
+        spec, hidden_dim=hidden_dim, model_config=model_config
+    )
     if "@" in spec.release_path and not Path(spec.release_path).exists():
         from klab.workdir import resolve_work_dir
 
@@ -474,7 +586,9 @@ def bakeoff(declaration: Path, output: Path, *, work_root: Path | None = None) -
         if not release.is_absolute():
             release = (declaration.parent / release).resolve()
     with open_release(release) as reader:
-        return _run_bakeoff(declaration, output, spec, reader, str(release))
+        return _run_bakeoff(
+            declaration, output, spec, reader, str(release), arch_forecast
+        )
 
 
 def _run_bakeoff(
@@ -483,7 +597,11 @@ def _run_bakeoff(
     spec: Declaration,
     release: ReleaseReader,
     release_path: str,
+    arch_forecast: dict[str, Any] | None = None,
 ) -> Path:
+    forecast = arch_forecast or resolve_architecture_forecast(spec)
+    hidden_dim = int(forecast["hidden_dim"])
+    trunk_active = forecast["trunk_active_parameters"]
     selected, heldout, train = _selection(release, spec)
     receipt = _receipt(selected, heldout, train, spec)
     identity = {
@@ -491,6 +609,7 @@ def _run_bakeoff(
         "release_id": release.manifest["release_id"],
         "declaration_sha256": sha256_file(declaration),
         "declaration": spec.model_dump(mode="json"),
+        "architecture_forecast": forecast,
     }
     if output.exists():
         return _verify_existing(output, identity, receipt, selected, heldout, release)
@@ -548,9 +667,15 @@ def _run_bakeoff(
                 "manifest": artifact,
                 "per_kind": measured,
                 "weighted_bytes_per_token": weighted_bytes_per_token,
-                "tied_embedding_parameters": vocab * 768,
+                "hidden_dim": hidden_dim,
+                "tied_embedding_parameters": vocab * hidden_dim,
             }
         )
+    candidates = forecast_candidate_economics(
+        candidates,
+        hidden_dim=hidden_dim,
+        trunk_active_parameters=trunk_active,
+    )
     chosen = choose_candidate(candidates, spec.near_best_ratio)
     selected_path = output / "candidates" / str(chosen) / "tokenizer.json"
     model = load_tokenizer(selected_path)

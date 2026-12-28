@@ -34,6 +34,9 @@ _SCHEMA_LINE_RE = re.compile(
 _BACKEND_LINE_RE = re.compile(
     r"^\s*backend\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)\s*$"
 )
+_LINK_LINE_RE = re.compile(
+    r"^\s*link\s+([A-Za-z_][A-Za-z0-9_]*)\s*->\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)\s*$"
+)
 _NUMERIC_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])([+-]?(?:[0-9]+\.[0-9]+|[0-9]+))(?![A-Za-z0-9_])"
 )
@@ -48,6 +51,14 @@ def parse_schema_capabilities(
     for raw_line in schema_header.replace(";", "\n").splitlines():
         line = raw_line.strip()
         if not line:
+            continue
+        link_match = _LINK_LINE_RE.match(line)
+        if link_match is not None:
+            if not link_match.group(3).strip():
+                raise ProvenanceError(
+                    f"malformed link header line: {line!r}",
+                    code="INVALID_SCHEMA_HEADER",
+                )
             continue
         backend_match = _BACKEND_LINE_RE.match(line)
         if backend_match is not None:

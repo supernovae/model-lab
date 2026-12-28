@@ -430,4 +430,40 @@ mod tests {
         .expect_err("inner parentheses inside unit brackets must fail identically to Python");
         assert_eq!(err_paren.code, "INVALID_SCHEMA_HEADER");
     }
+
+    #[test]
+    fn schema_link_metadata_lines_and_rejection() {
+        let with_links = concat!(
+            "table sensor_a [ro] ( sid:TEXT, temp_c:REAL[degC] )\n",
+            "table bridge_b [ro] ( bid:TEXT, pct_scale:REAL[pct] )\n",
+            "table vault_c [ro] ( vid:TEXT, max_k:REAL[degK] )\n",
+            "link sensor_a -> bridge_b (hop1_map)\n",
+            "link bridge_b -> vault_c (hop2_limit)\n",
+            "backend units(CONVERT)"
+        );
+        let prog = parse_ir(
+            "r0 = LOOKUP(table= vault_c, key_col= vid, key_val=\" V1\", fields=[ max_k ])\nEMIT(r0. max_k)",
+            IrFormat::Ssa,
+        )
+        .expect("valid syntax");
+        verify_static_provenance("V1", with_links, &prog)
+            .expect("valid link metadata lines must pass static provenance");
+
+        // Link-only header with no tables or backends must fail as empty schema header.
+        let link_only = "link sensor_a -> bridge_b (hop1_map)";
+        let err_empty = verify_static_provenance("V1", link_only, &prog)
+            .expect_err("link-only header has no tables or backends");
+        assert_eq!(err_empty.code, "INVALID_SCHEMA_HEADER");
+
+        // Malformed link lines (missing arrow, invalid ident, empty relation) must reject.
+        for bad in [
+            "table vault_c [ro] ( vid:TEXT, max_k:REAL[degK] )\nlink sensor_a bridge_b (hop1)",
+            "table vault_c [ro] ( vid:TEXT, max_k:REAL[degK] )\nlink sensor_a -> bridge_b ()",
+            "table vault_c [ro] ( vid:TEXT, max_k:REAL[degK] )\nlink 9bad -> bridge_b (hop1)",
+        ] {
+            let err = verify_static_provenance("V1", bad, &prog)
+                .expect_err("malformed link line must reject");
+            assert_eq!(err.code, "INVALID_SCHEMA_HEADER");
+        }
+    }
 }

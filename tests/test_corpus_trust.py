@@ -409,6 +409,54 @@ def test_bakeoff_declaration_refuses_a_version_or_unnamed_option(
         load_declaration(_declaration(tmp_path, **changes))
 
 
+def test_bakeoff_architecture_aware_hidden_dim_and_model_config_forecast(
+    tmp_path: Path,
+) -> None:
+    """Rung 21: tokenizer-bakeoff forecasts distinct d=512 vs d=768 economics and derives from --model-config."""
+    from klab.corpus.tokenizer_bakeoff import (
+        forecast_candidate_economics,
+        resolve_architecture_forecast,
+    )
+
+    spec = load_declaration(_declaration(tmp_path))
+    raw_cands = [
+        {"vocab_size": 4096, "weighted_bytes_per_token": 2.61},
+        {"vocab_size": 16384, "weighted_bytes_per_token": 3.35},
+        {"vocab_size": 32768, "weighted_bytes_per_token": 3.58},
+    ]
+    f512 = forecast_candidate_economics(
+        raw_cands, hidden_dim=512, trunk_active_parameters=32_915_712
+    )
+    f768 = forecast_candidate_economics(
+        raw_cands, hidden_dim=768, trunk_active_parameters=105_432_113
+    )
+    assert f512[0]["tied_embedding_parameters"] == 4096 * 512
+    assert f768[0]["tied_embedding_parameters"] == 4096 * 768
+    assert f512[2]["tied_embedding_parameters"] == 32768 * 512
+    assert f768[2]["tied_embedding_parameters"] == 32768 * 768
+    assert f512[2]["active_parameters"] == 32_915_712 + 32768 * 512
+    assert f768[2]["active_parameters"] == 105_432_113 + 32768 * 768
+    assert f512[0]["relative_compute_per_byte"] == 1.0
+    assert f768[0]["relative_compute_per_byte"] == 1.0
+    # At smaller trunk width (d=512), 32k tied embeddings add a larger relative active-param share
+    # than at wider trunk width (d=768), so relative compute-per-byte differs cleanly.
+    assert f512[2]["relative_compute_per_byte"] > f768[2]["relative_compute_per_byte"]
+
+    # Derive hidden_dim and non-embedding active trunk params from a real smoke RunConfig
+    cfg_path = write_smoke_inputs(tmp_path)
+    cfg = load_config(cfg_path)
+    resolved = resolve_architecture_forecast(spec, model_config=cfg_path)
+    assert resolved["hidden_dim"] == cfg.model.hidden_dim
+    assert resolved["trunk_active_parameters"] is not None
+    assert resolved["trunk_active_parameters"] > 0
+
+    # Conflicting --hidden-dim vs --model-config fails loudly
+    with pytest.raises(ValueError, match="disagrees"):
+        resolve_architecture_forecast(
+            spec, hidden_dim=cfg.model.hidden_dim + 64, model_config=cfg_path
+        )
+
+
 # Data coverage and budget: only verified prepared data yields a budget.
 
 

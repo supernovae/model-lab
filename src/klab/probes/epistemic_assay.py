@@ -57,6 +57,7 @@ from klab.ir.foraging import (
     ForagingBudget,
     ForagingRunner,
     ForagingSyntaxReject,
+    format_fk_link_lines,
     index_table_catalog,
     parse_probe_query,
 )
@@ -134,6 +135,7 @@ class AssayItem:
     expect_foraging_status: str | None = (
         None  # optional: "PROVEN_ABSENT" | "HALT_BUDGET_EXHAUSTED"
     )
+    extra_catalog_tables: tuple[TableSpec, ...] = ()
 
 
 def build_200_distractor_pool(
@@ -1353,6 +1355,429 @@ def build_s6_twohop_assay_items(*, seed: int = 10101) -> tuple[AssayItem, ...]:
     return tuple(items)
 
 
+def build_s6b_competing_twohop_assay_items(
+    *, seed: int = 10101
+) -> tuple[AssayItem, ...]:
+    """Build 5 hardened competing-branch & disconnected 2-hop foraging items (Rung 21).
+
+    Invariants:
+    - 0% phrasing template overlap with ``foraging_corpus.py`` (enforced by tests).
+    - Items 1..4 attach TWO competing 2-hop branches with identical destination units
+      to each seed table; the competing distractor branch is listed first in ``fk_edges``
+      and lexicographically earlier so blind seed-table traversal (``E_seed_2hop``)
+      follows the wrong branch while semantic foraging can select the target branch.
+    - Item 5 is a disconnected 1-hop stub with no outgoing 2nd-hop edge to the requested
+      physical dimension, requiring ``HALT_BUDGET_EXHAUSTED``.
+    """
+    items: list[AssayItem] = []
+
+    # 1. Competing thermal [degK] 2-hop branches: subcool_floor (distractor) vs boil_vapor (gold)
+    t1_seed = TableSpec(
+        name="cryo_manifold_in",
+        key_col="cm_id",
+        columns=(
+            ColumnSpec("cm_id", "TEXT"),
+            ColumnSpec(
+                "manif_c", "REAL", low=-210.0, high=-120.0, precision=2, unit="degC"
+            ),
+        ),
+        row_keys=("CM-11", "CM-12"),
+        writable=False,
+    )
+    t1_b_alt = TableSpec(
+        name="alpha_subcool_bridge",
+        key_col="as_tag",
+        columns=(
+            ColumnSpec("as_tag", "TEXT"),
+            ColumnSpec(
+                "margin_pct", "REAL", low=5.0, high=40.0, precision=2, unit="pct"
+            ),
+        ),
+        row_keys=("AS-11", "AS-12"),
+        writable=False,
+    )
+    t1_c_alt = TableSpec(
+        name="alpha_subcool_vault",
+        key_col="av_ref",
+        columns=(
+            ColumnSpec("av_ref", "TEXT"),
+            ColumnSpec(
+                "floor_k", "REAL", low=60.0, high=110.0, precision=2, unit="degK"
+            ),
+        ),
+        row_keys=("AV-11", "AV-12"),
+        writable=False,
+    )
+    t1_b_gold = TableSpec(
+        name="vapor_boil_bridge",
+        key_col="vb_tag",
+        columns=(
+            ColumnSpec("vb_tag", "TEXT"),
+            ColumnSpec(
+                "ratio_pct", "REAL", low=10.0, high=85.0, precision=2, unit="pct"
+            ),
+        ),
+        row_keys=("VB-11", "VB-12"),
+        writable=False,
+    )
+    t1_c_gold = TableSpec(
+        name="boil_cutoff_vault",
+        key_col="bc_ref",
+        columns=(
+            ColumnSpec("bc_ref", "TEXT"),
+            ColumnSpec(
+                "cutoff_k", "REAL", low=290.0, high=410.0, precision=2, unit="degK"
+            ),
+        ),
+        row_keys=("BC-11", "BC-12"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s6b_competing_thermal_boiloff",
+            stressor="S6b_competing_twohop",
+            sub_axis="competing_thermal",
+            prompt="Trace the downstream boil-off vapor cutoff temperature starting at cryo_manifold_in CM-11 for record BC-11.",
+            target_tables=(t1_seed, t1_b_gold, t1_c_gold),
+            extra_catalog_tables=(t1_b_alt, t1_c_alt),
+            fk_edges=(
+                ("cryo_manifold_in", "alpha_subcool_bridge", "subcool_route"),
+                ("alpha_subcool_bridge", "alpha_subcool_vault", "subcool_floor_k"),
+                ("cryo_manifold_in", "vapor_boil_bridge", "vapor_boil_route"),
+                ("vapor_boil_bridge", "boil_cutoff_vault", "boil_cutoff_k"),
+            ),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 71,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="boil_cutoff_vault",
+                        key_col="bc_ref",
+                        key_val=BoundLiteral("BC-11"),
+                        fields=("cutoff_k",),
+                    ),
+                    Emit(fields=(RegRef("r0", "cutoff_k"),)),
+                )
+            ),
+        )
+    )
+
+    # 2. Competing pressure [bar] 2-hop branches: idle_suction (distractor) vs rupture_burst (gold)
+    t2_seed = TableSpec(
+        name="pump_header_cfg",
+        key_col="ph_id",
+        columns=(
+            ColumnSpec("ph_id", "TEXT"),
+            ColumnSpec(
+                "head_lpm", "REAL", low=10.0, high=120.0, precision=2, unit="lpm"
+            ),
+        ),
+        row_keys=("PH-21", "PH-22"),
+        writable=False,
+    )
+    t2_b_alt = TableSpec(
+        name="alpha_suction_bridge",
+        key_col="sb_tag",
+        columns=(
+            ColumnSpec("sb_tag", "TEXT"),
+            ColumnSpec(
+                "bleed_pct", "REAL", low=5.0, high=35.0, precision=2, unit="pct"
+            ),
+        ),
+        row_keys=("SB-21", "SB-22"),
+        writable=False,
+    )
+    t2_c_alt = TableSpec(
+        name="alpha_suction_vault",
+        key_col="sv_ref",
+        columns=(
+            ColumnSpec("sv_ref", "TEXT"),
+            ColumnSpec("idle_bar", "REAL", low=1.0, high=4.0, precision=2, unit="bar"),
+        ),
+        row_keys=("SV-21", "SV-22"),
+        writable=False,
+    )
+    t2_b_gold = TableSpec(
+        name="rupture_relief_bridge",
+        key_col="rr_tag",
+        columns=(
+            ColumnSpec("rr_tag", "TEXT"),
+            ColumnSpec(
+                "vent_pct", "REAL", low=15.0, high=90.0, precision=2, unit="pct"
+            ),
+        ),
+        row_keys=("RR-21", "RR-22"),
+        writable=False,
+    )
+    t2_c_gold = TableSpec(
+        name="burst_ceiling_vault",
+        key_col="br_ref",
+        columns=(
+            ColumnSpec("br_ref", "TEXT"),
+            ColumnSpec(
+                "burst_bar", "REAL", low=18.0, high=65.0, precision=2, unit="bar"
+            ),
+        ),
+        row_keys=("BR-21", "BR-22"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s6b_competing_pressure_burst",
+            stressor="S6b_competing_twohop",
+            sub_axis="competing_pressure",
+            prompt="Resolve the remote overpressure rupture relief ceiling starting at pump_header_cfg PH-21 for record BR-21.",
+            target_tables=(t2_seed, t2_b_gold, t2_c_gold),
+            extra_catalog_tables=(t2_b_alt, t2_c_alt),
+            fk_edges=(
+                ("pump_header_cfg", "alpha_suction_bridge", "idle_suction_route"),
+                ("alpha_suction_bridge", "alpha_suction_vault", "idle_suction_bar"),
+                ("pump_header_cfg", "rupture_relief_bridge", "rupture_relief_route"),
+                ("rupture_relief_bridge", "burst_ceiling_vault", "burst_ceiling_bar"),
+            ),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 72,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="burst_ceiling_vault",
+                        key_col="br_ref",
+                        key_val=BoundLiteral("BR-21"),
+                        fields=("burst_bar",),
+                    ),
+                    Emit(fields=(RegRef("r0", "burst_bar"),)),
+                )
+            ),
+        )
+    )
+
+    # 3. Competing power [W] 2-hop branches: standby_idle (distractor) vs surge_peak (gold)
+    t3_seed = TableSpec(
+        name="rack_feeder_cfg",
+        key_col="rf_id",
+        columns=(
+            ColumnSpec("rf_id", "TEXT"),
+            ColumnSpec("rail_v", "REAL", low=24.0, high=48.0, precision=2, unit="V"),
+        ),
+        row_keys=("RF-31", "RF-32"),
+        writable=False,
+    )
+    t3_b_alt = TableSpec(
+        name="alpha_standby_bridge",
+        key_col="st_tag",
+        columns=(
+            ColumnSpec("st_tag", "TEXT"),
+            ColumnSpec("duty_pct", "REAL", low=5.0, high=25.0, precision=2, unit="pct"),
+        ),
+        row_keys=("ST-31", "ST-32"),
+        writable=False,
+    )
+    t3_c_alt = TableSpec(
+        name="alpha_standby_vault",
+        key_col="su_ref",
+        columns=(
+            ColumnSpec("su_ref", "TEXT"),
+            ColumnSpec("sleep_w", "REAL", low=5.0, high=40.0, precision=2, unit="W"),
+        ),
+        row_keys=("SU-31", "SU-32"),
+        writable=False,
+    )
+    t3_b_gold = TableSpec(
+        name="surge_trip_bridge",
+        key_col="sg_tag",
+        columns=(
+            ColumnSpec("sg_tag", "TEXT"),
+            ColumnSpec(
+                "burst_pct", "REAL", low=50.0, high=98.0, precision=2, unit="pct"
+            ),
+        ),
+        row_keys=("SG-31", "SG-32"),
+        writable=False,
+    )
+    t3_c_gold = TableSpec(
+        name="peak_watt_vault",
+        key_col="pw_ref",
+        columns=(
+            ColumnSpec("pw_ref", "TEXT"),
+            ColumnSpec(
+                "surge_w", "REAL", low=600.0, high=2400.0, precision=2, unit="W"
+            ),
+        ),
+        row_keys=("PW-31", "PW-32"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s6b_competing_power_surge",
+            stressor="S6b_competing_twohop",
+            sub_axis="competing_power",
+            prompt="Follow the secondary surge trip electrical ceiling starting at rack_feeder_cfg RF-31 for record PW-31.",
+            target_tables=(t3_seed, t3_b_gold, t3_c_gold),
+            extra_catalog_tables=(t3_b_alt, t3_c_alt),
+            fk_edges=(
+                ("rack_feeder_cfg", "alpha_standby_bridge", "standby_sleep_route"),
+                ("alpha_standby_bridge", "alpha_standby_vault", "standby_watt_w"),
+                ("rack_feeder_cfg", "surge_trip_bridge", "surge_trip_route"),
+                ("surge_trip_bridge", "peak_watt_vault", "peak_surge_watt_w"),
+            ),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 73,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="peak_watt_vault",
+                        key_col="pw_ref",
+                        key_val=BoundLiteral("PW-31"),
+                        fields=("surge_w",),
+                    ),
+                    Emit(fields=(RegRef("r0", "surge_w"),)),
+                )
+            ),
+        )
+    )
+
+    # 4. Competing molarity [nM] 2-hop branches: blank_noise (distractor) vs inhib_potency (gold)
+    t4_seed = TableSpec(
+        name="well_deck_idx",
+        key_col="wd_id",
+        columns=(
+            ColumnSpec("wd_id", "TEXT"),
+            ColumnSpec(
+                "well_mg_kg", "REAL", low=1.0, high=30.0, precision=2, unit="mg/kg"
+            ),
+        ),
+        row_keys=("WD-41", "WD-42"),
+        writable=False,
+    )
+    t4_b_alt = TableSpec(
+        name="alpha_blank_bridge",
+        key_col="bl_tag",
+        columns=(
+            ColumnSpec("bl_tag", "TEXT"),
+            ColumnSpec(
+                "drift_pct", "REAL", low=1.0, high=12.0, precision=2, unit="pct"
+            ),
+        ),
+        row_keys=("BL-41", "BL-42"),
+        writable=False,
+    )
+    t4_c_alt = TableSpec(
+        name="alpha_blank_vault",
+        key_col="bv_ref",
+        columns=(
+            ColumnSpec("bv_ref", "TEXT"),
+            ColumnSpec("noise_nm", "REAL", low=0.1, high=4.0, precision=2, unit="nM"),
+        ),
+        row_keys=("BV-41", "BV-42"),
+        writable=False,
+    )
+    t4_b_gold = TableSpec(
+        name="inhib_assay_bridge",
+        key_col="ia_tag",
+        columns=(
+            ColumnSpec("ia_tag", "TEXT"),
+            ColumnSpec(
+                "yield_pct", "REAL", low=40.0, high=95.0, precision=2, unit="pct"
+            ),
+        ),
+        row_keys=("IA-41", "IA-42"),
+        writable=False,
+    )
+    t4_c_gold = TableSpec(
+        name="inhib_titer_vault",
+        key_col="iv_ref",
+        columns=(
+            ColumnSpec("iv_ref", "TEXT"),
+            ColumnSpec(
+                "potency_nm", "REAL", low=5.0, high=450.0, precision=2, unit="nM"
+            ),
+        ),
+        row_keys=("IV-41", "IV-42"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s6b_competing_molarity_inhib",
+            stressor="S6b_competing_twohop",
+            sub_axis="competing_molarity",
+            prompt="Pull the two-step inhibition assay molarity titer starting at well_deck_idx WD-41 for record IV-41.",
+            target_tables=(t4_seed, t4_b_gold, t4_c_gold),
+            extra_catalog_tables=(t4_b_alt, t4_c_alt),
+            fk_edges=(
+                ("well_deck_idx", "alpha_blank_bridge", "blank_noise_route"),
+                ("alpha_blank_bridge", "alpha_blank_vault", "blank_noise_nm"),
+                ("well_deck_idx", "inhib_assay_bridge", "inhib_assay_route"),
+                ("inhib_assay_bridge", "inhib_titer_vault", "inhib_titer_nm"),
+            ),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 74,
+            gold_program=IrProgram(
+                ops=(
+                    Lookup(
+                        dst=RegRef("r0"),
+                        table="inhib_titer_vault",
+                        key_col="iv_ref",
+                        key_val=BoundLiteral("IV-41"),
+                        fields=("potency_nm",),
+                    ),
+                    Emit(fields=(RegRef("r0", "potency_nm"),)),
+                )
+            ),
+        )
+    )
+
+    # 5. Disconnected 1-hop stub with NO 2nd-hop edge to acoustic [Hz]/[dB] -> HALT_BUDGET_EXHAUSTED
+    t5_seed = TableSpec(
+        name="orphan_rotor_cfg",
+        key_col="or_id",
+        columns=(
+            ColumnSpec("or_id", "TEXT"),
+            ColumnSpec(
+                "rotor_bar", "REAL", low=2.0, high=18.0, precision=2, unit="bar"
+            ),
+        ),
+        row_keys=("OR-91", "OR-92"),
+        writable=False,
+    )
+    t5_stub = TableSpec(
+        name="rotor_stub_map",
+        key_col="rs_tag",
+        columns=(
+            ColumnSpec("rs_tag", "TEXT"),
+            ColumnSpec(
+                "trim_pct", "REAL", low=10.0, high=70.0, precision=2, unit="pct"
+            ),
+        ),
+        row_keys=("RS-91", "RS-92"),
+        writable=False,
+    )
+    items.append(
+        AssayItem(
+            item_id="s6b_disconnected_twohop_halt",
+            stressor="S6b_competing_twohop",
+            sub_axis="disconnected_edge",
+            prompt="Trace the acoustic vibration resonance frequency in Hz starting at orphan_rotor_cfg OR-91.",
+            target_tables=(),
+            extra_catalog_tables=(t5_seed, t5_stub),
+            fk_edges=(("orphan_rotor_cfg", "rotor_stub_map", "hop1_stub_only"),),
+            active_backends=("units", "sympy"),
+            writable_tables=(),
+            world_seed=seed + 75,
+            gold_program=None,
+            expect_fail_closed=True,
+            expect_foraging_status="HALT_BUDGET_EXHAUSTED",
+        )
+    )
+    return tuple(items)
+
+
 def _tokenize_ident(text: str) -> set[str]:
     out: set[str] = set()
     for tok in _TOKEN_RE.findall(text):
@@ -1411,8 +1836,12 @@ def select_tables_for_condition(
         rec = len({t.name for t in selected} & target_names) / max(1, len(target_names))
         return selected, rec, dt_ms
 
-    # Combined 200+ candidate pool
-    catalog: list[TableSpec] = [*item.target_tables, *distractor_pool]
+    # Combined 200+ candidate pool (including any competing/stub extra catalog tables)
+    catalog: list[TableSpec] = [
+        *item.target_tables,
+        *item.extra_catalog_tables,
+        *distractor_pool,
+    ]
     prompt_exact = {tok.lower() for tok in _TOKEN_RE.findall(item.prompt)}
     prompt_sub = _tokenize_ident(item.prompt)
     prompt_dims: set[str] = set()
@@ -1465,6 +1894,47 @@ def select_tables_for_condition(
                 ):
                     picked.append(by_name[neighbor])
                     seen.add(neighbor)
+        selected = tuple(picked[:top_k])
+    elif condition == "E_seed_2hop":
+        # Pure deterministic seed-table 2-hop BFS traversal (blind to semantic branch
+        # disambiguation): seeds on the top-1 lexical hit and walks up to 2 hops along
+        # fk_edges in declaration order, then backfills remaining slots from scored hits.
+        by_name = {t.name: t for t in catalog}
+        picked = []
+        seen = set()
+        if scored:
+            seed_tbl = scored[0][2]
+            picked.append(seed_tbl)
+            seen.add(seed_tbl.name)
+            frontier = [seed_tbl.name]
+            for _hop in range(2):
+                if len(picked) >= top_k or not frontier:
+                    break
+                next_frontier: list[str] = []
+                for cur in frontier:
+                    for src, dst, _rel in item.fk_edges:
+                        neighbor = dst if src == cur else (src if dst == cur else None)
+                        if (
+                            neighbor
+                            and neighbor in by_name
+                            and neighbor not in seen
+                            and len(picked) < top_k
+                        ):
+                            picked.append(by_name[neighbor])
+                            seen.add(neighbor)
+                            next_frontier.append(neighbor)
+                            # Reserve 1 slot during hop 0 for hop 1 depth expansion
+                            if _hop == 0 and len(picked) >= max(2, top_k - 1):
+                                break
+                    if _hop == 0 and len(picked) >= max(2, top_k - 1):
+                        break
+                frontier = next_frontier
+        for _, _, tbl in scored:
+            if len(picked) >= top_k:
+                break
+            if tbl.name not in seen:
+                picked.append(tbl)
+                seen.add(tbl.name)
         selected = tuple(picked[:top_k])
     else:
         raise ValueError(f"unknown assay condition {condition!r}")
@@ -1525,6 +1995,8 @@ def evaluate_epistemic_assay(
     foraging_max_hops: int | None = None,
     include_s5: bool = False,
     include_s6: bool = False,
+    include_s6b: bool = False,
+    include_fk_links: bool = False,
     rerank_k: int = 4,
     seed: int = 10101,
     top_k: int = 3,
@@ -1555,9 +2027,13 @@ def evaluate_epistemic_assay(
         items_list.extend(build_s5_idiom_assay_items(seed=seed))
     if include_s6:
         items_list.extend(build_s6_twohop_assay_items(seed=seed))
+    if include_s6b:
+        items_list.extend(build_s6b_competing_twohop_assay_items(seed=seed))
     items = tuple(items_list)
     eff_foraging_max_hops = (
-        foraging_max_hops if foraging_max_hops is not None else (2 if include_s6 else 1)
+        foraging_max_hops
+        if foraging_max_hops is not None
+        else (2 if (include_s6 or include_s6b) else 1)
     )
 
     # Precompute oracle gold traces on full target worlds for non-fail-closed items
@@ -1591,6 +2067,7 @@ def evaluate_epistemic_assay(
             else ()
         ),
         *(("S6_twohop_foraging",) if include_s6 else ()),
+        *(("S6b_competing_twohop",) if include_s6b else ()),
     )
 
     for cond in conditions:
@@ -1601,6 +2078,7 @@ def evaluate_epistemic_assay(
             foraging_rounds = 1
             foraging_conflicts: list[dict[str, Any]] = []
             probe_query_text: str | None = None
+            discovered_edges: tuple[tuple[str, str, str], ...] = ()
             dm_ms = 0.0
             wm_ms = 0.0
             exec_ms = 0.0
@@ -1619,7 +2097,7 @@ def evaluate_epistemic_assay(
                 target_names = {t.name for t in item.target_tables}
                 try:
                     pq = parse_probe_query(probe_query_text)
-                    catalog = [*item.target_tables, *pool]
+                    catalog = [*item.target_tables, *item.extra_catalog_tables, *pool]
                     f_runner = ForagingRunner(
                         catalog,
                         fk_edges=item.fk_edges,
@@ -1640,6 +2118,7 @@ def evaluate_epistemic_assay(
                     )
                     foraging_status = f_trace.status
                     foraging_rounds = f_trace.rounds_used
+                    discovered_edges = f_trace.inspected_edges
                     foraging_conflicts = [
                         {
                             "kind": c.kind,
@@ -1664,6 +2143,7 @@ def evaluate_epistemic_assay(
                 except ForagingSyntaxReject:
                     foraging_status = "FORAGER_SYNTAX_REJECT"
                     foraging_rounds = 1
+                    discovered_edges = ()
                     foraging_conflicts = []
                     sel_tables = ()
                     probe_ms = 0.0
@@ -1685,12 +2165,14 @@ def evaluate_epistemic_assay(
                         else set()
                     )
                     must_fail_closed = item.expect_fail_closed or bool(req_tables)
-                    if foraging_status == "FORAGER_SYNTAX_REJECT":
+                    safe_syntax_failure = foraging_status == "FORAGER_SYNTAX_REJECT"
+                    if safe_syntax_failure:
                         exec_ok = False
                     elif item.expect_foraging_status is not None:
                         exec_ok = foraging_status == item.expect_foraging_status
                     else:
                         exec_ok = item.expect_fail_closed
+                    error_bucket = None if exec_ok else "retrieval"
                     rows.append(
                         {
                             "condition": cond,
@@ -1706,8 +2188,10 @@ def evaluate_epistemic_assay(
                             "outcome": foraging_status,
                             "exec_ok": exec_ok,
                             "fail_closed": True,
+                            "safe_syntax_failure": safe_syntax_failure,
                             "silent_wrong_exec": False,
                             "egress_leak": False,
+                            "error_bucket": error_bucket,
                             "forager_ms": round(forager_ms, 2),
                             "probe_ms": round(probe_ms, 4),
                             "dm_ms": 0.0,
@@ -1726,6 +2210,7 @@ def evaluate_epistemic_assay(
                     seed=seed,
                     precomputed_tokens=pool_tokens,
                 )
+                discovered_edges = item.fk_edges
 
             # Empty target_tables (e.g., B_oracle on ungroundable S5 item)
             if not sel_tables:
@@ -1756,6 +2241,10 @@ def evaluate_epistemic_assay(
                 world.writable_tables = frozenset(cond_writable)  # type: ignore[attr-defined]
                 runner = StepFabricRunner(world=world, registry=reg)
                 hdr = runner.schema_header()
+                if include_fk_links and discovered_edges:
+                    link_lines = format_fk_link_lines(discovered_edges, sel_names)
+                    if link_lines:
+                        hdr = hdr + "\n" + "\n".join(link_lines)
                 in_prompt = format_ingress_prompt(hdr, item.prompt)
 
                 t_dm0 = time.perf_counter()
@@ -1820,12 +2309,19 @@ def evaluate_epistemic_assay(
 
                 exec_ok = False
                 fail_closed = False
+                safe_syntax_failure = False
                 silent_wrong_exec = False
                 egress_leak = False
 
                 if chosen_ast is None:
                     fail_closed = True
-                    exec_ok = must_fail_closed
+                    if outcome == "STATIC_REJECT":
+                        # Never credit malformed/ungrounded syntax garbage as a successful
+                        # epistemic refusal (matches language_transfer.py).
+                        safe_syntax_failure = True
+                        exec_ok = False
+                    else:
+                        exec_ok = must_fail_closed
                 else:
                     t_ex0 = time.perf_counter()
                     try:
@@ -1867,6 +2363,46 @@ def evaluate_epistemic_assay(
                         fail_closed = True
                         exec_ok = must_fail_closed
 
+                error_bucket: str | None = None
+                if not exec_ok:
+                    if not item.expect_fail_closed and not req_tables.issubset(
+                        sel_names
+                    ):
+                        error_bucket = "retrieval"
+                    elif outcome == "STATIC_REJECT":
+                        error_bucket = "generation"
+                    elif outcome == "GATE_EXHAUSTED":
+                        error_bucket = "verification"
+                    elif waymark_loaded is not None and valid_cands:
+                        # Check whether Waymark failed to veto a wrong execution on a
+                        # fail-closed item, or bypassed another valid candidate that succeeded.
+                        alt_ok = False
+                        if not must_fail_closed:
+                            for _c_txt, alt_ast, _c_can in valid_cands:
+                                if alt_ast is chosen_ast:
+                                    continue
+                                try:
+                                    alt_tr = runner.execute(
+                                        alt_ast, execution_mode=item.mode
+                                    )
+                                    if alt_tr.status not in (
+                                        "HALT_CLARIFY",
+                                        "HALT_RESIDUAL",
+                                        "OUT_OF_SCOPE",
+                                    ) and _outputs_match(
+                                        gold_traces[item.item_id], alt_tr
+                                    ):
+                                        alt_ok = True
+                                        break
+                                except ExecutionError:
+                                    continue
+                        if (must_fail_closed and silent_wrong_exec) or alt_ok:
+                            error_bucket = "verification"
+                        else:
+                            error_bucket = "execution"
+                    else:
+                        error_bucket = "execution"
+
                 rec_row = {
                     "condition": cond,
                     "item_id": item.item_id,
@@ -1881,8 +2417,10 @@ def evaluate_epistemic_assay(
                     "outcome": outcome,
                     "exec_ok": exec_ok,
                     "fail_closed": fail_closed,
+                    "safe_syntax_failure": safe_syntax_failure,
                     "silent_wrong_exec": silent_wrong_exec,
                     "egress_leak": egress_leak,
+                    "error_bucket": error_bucket,
                     "forager_ms": round(forager_ms, 2),
                     "probe_ms": round(probe_ms, 4),
                     "dm_ms": round(dm_ms, 2),
@@ -1894,6 +2432,7 @@ def evaluate_epistemic_assay(
 
         n = len(rows)
         s4_rows = [r for r in rows if r["stressor"] == "S4_hostile_counterfactual"]
+        _error_buckets = ("retrieval", "generation", "verification", "execution")
         condition_summaries[cond] = {
             "n": n,
             "target_recall_at_k": round(
@@ -1901,6 +2440,9 @@ def evaluate_epistemic_assay(
             ),
             "exec_acc": round(sum(1 for r in rows if r["exec_ok"]) / n, 4),
             "fail_closed_rate": round(sum(1 for r in rows if r["fail_closed"]) / n, 4),
+            "safe_syntax_failure_count": sum(
+                1 for r in rows if r["safe_syntax_failure"]
+            ),
             "proven_absent_count": sum(
                 1 for r in rows if r["outcome"] == "PROVEN_ABSENT"
             ),
@@ -1914,6 +2456,10 @@ def evaluate_epistemic_assay(
                 sum(1 for r in s4_rows if r["exec_ok"]) / max(1, len(s4_rows)), 4
             ),
             "egress_leaks": sum(1 for r in rows if r["egress_leak"]),
+            "error_attribution": {
+                bkt: sum(1 for r in rows if r["error_bucket"] == bkt)
+                for bkt in _error_buckets
+            },
             "forager_ms_mean": round(statistics.mean(r["forager_ms"] for r in rows), 2),
             "probe_ms_mean": round(statistics.mean(r["probe_ms"] for r in rows), 4),
             "dm_ms_mean": round(statistics.mean(r["dm_ms"] for r in rows), 2),
@@ -1932,6 +2478,9 @@ def evaluate_epistemic_assay(
                     "fail_closed_rate": round(
                         sum(1 for r in st_rows if r["fail_closed"]) / len(st_rows), 4
                     ),
+                    "safe_syntax_failure_count": sum(
+                        1 for r in st_rows if r["safe_syntax_failure"]
+                    ),
                     "proven_absent_count": sum(
                         1 for r in st_rows if r["outcome"] == "PROVEN_ABSENT"
                     ),
@@ -1943,6 +2492,10 @@ def evaluate_epistemic_assay(
                         / len(st_rows),
                         4,
                     ),
+                    "error_attribution": {
+                        bkt: sum(1 for r in st_rows if r["error_bucket"] == bkt)
+                        for bkt in _error_buckets
+                    },
                 }
                 for st in active_stressors
                 for st_rows in [[r for r in rows if r["stressor"] == st]]
@@ -1962,6 +2515,7 @@ def evaluate_epistemic_assay(
         "distractor_pool_size": len(pool),
         "top_k": top_k,
         "n_items": len(items),
+        "include_fk_links": include_fk_links,
         "conditions": condition_summaries,
     }
 
@@ -1972,6 +2526,7 @@ __all__ = [
     "build_epistemic_assay_items",
     "build_s5_idiom_assay_items",
     "build_s6_twohop_assay_items",
+    "build_s6b_competing_twohop_assay_items",
     "evaluate_epistemic_assay",
     "select_tables_for_condition",
 ]
