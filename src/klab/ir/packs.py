@@ -456,6 +456,28 @@ def load_pack(path: Path | str) -> KnowledgePack:
     if wp_raw is not None:
         if not isinstance(wp_raw, Mapping):
             raise TypeError(f"pack {pack_id!r}: knowledge.waypath must be a mapping")
+        allowed_wp_keys = {
+            "as_of_utc",
+            "allowed_domains",
+            "blocked_domains",
+            "domain_tiers",
+            "allow_loopback",
+            "simhash_max_hamming",
+            "min_shingle_jaccard",
+            "min_shingle_containment",
+            "snapshots_path",
+            "snapshots",
+        }
+        extra_wp_keys = set(wp_raw.keys()) - allowed_wp_keys
+        if extra_wp_keys:
+            raise ValueError(
+                f"pack {pack_id!r}: unexpected keys under knowledge.waypath: {sorted(extra_wp_keys)!r}"
+            )
+        raw_allow_loop = wp_raw.get("allow_loopback", False)
+        if not isinstance(raw_allow_loop, bool):
+            raise TypeError(
+                f"pack {pack_id!r}: knowledge.waypath.allow_loopback must be a boolean, got {raw_allow_loop!r}"
+            )
         raw_allowed = wp_raw.get("allowed_domains") or ()
         if isinstance(raw_allowed, (str, bytes)) or not isinstance(
             raw_allowed, Sequence
@@ -514,7 +536,7 @@ def load_pack(path: Path | str) -> KnowledgePack:
             allowed_domains=tuple(str(d) for d in raw_allowed),
             blocked_domains=tuple(str(d) for d in raw_blocked),
             domain_tiers={str(k): str(v) for k, v in raw_tiers.items()},
-            allow_loopback=bool(wp_raw.get("allow_loopback", False)),
+            allow_loopback=raw_allow_loop,
             simhash_max_hamming=int(wp_raw.get("simhash_max_hamming", 8)),
             min_shingle_jaccard=float(wp_raw.get("min_shingle_jaccard", 0.28)),
             min_shingle_containment=float(wp_raw.get("min_shingle_containment", 0.45)),

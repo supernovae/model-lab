@@ -29,6 +29,7 @@ import ipaddress
 import json
 import math
 import re
+import socket
 import threading
 import urllib.error
 import urllib.parse
@@ -45,7 +46,7 @@ from typing import Any, Literal, Self
 from klab.ir.ast import ExecutionError
 from klab.ir.openapi import _NO_REDIRECT_OPENER, validate_http_base_url
 
-FreshnessBucket = Literal["FRESH", "AGING", "STALE", "UNDATED"]
+FreshnessBucket = Literal["FRESH", "AGING", "STALE", "UNDATED", "FUTURE"]
 DomainTier = Literal["primary", "secondary", "community", "unclassified"]
 
 _DEFAULT_AS_OF_UTC = "2026-12-28T00:00:00Z"
@@ -245,13 +246,20 @@ _FRESHNESS_BONUS: dict[str, float] = {
     "AGING": 0.25,
     "STALE": -0.6,
     "UNDATED": -0.35,
+    "FUTURE": -0.5,
 }
 _FRESHNESS_ORDER: dict[str, int] = {
     "FRESH": 3,
     "AGING": 2,
     "STALE": 1,
     "UNDATED": 0,
+    "FUTURE": 0,
 }
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
+_INVISIBLE_CHARS_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u00ad]+")
+_RESIDUAL_HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*(?:\s+[^<>]{0,200})?/?>")
+_IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
 
 
 def extract_registrable_domain(hostname: str) -> str:
@@ -275,27 +283,72 @@ def extract_registrable_domain(hostname: str) -> str:
     return tail2
 
 
-def _validate_ssrf_host(hostname: str, *, allow_loopback: bool) -> None:
-    host = hostname.strip().lower().rstrip(".").strip("[]")
-    if not host:
-        raise ExecutionError("empty host in web URL", code="SSRF_BLOCKED")
-    if host == "localhost" or any(host.endswith(suf) for suf in _BLOCKED_HOST_SUFFIXES):
-        if not allow_loopback:
-            raise ExecutionError(
-                f"blocked local/internal host {hostname!r}", code="SSRF_BLOCKED"
-            )
-        return
+def _parse_ipv4_part(part: str) -> int:
+    if part.startswith(("0x", "0X")):
+        return int(part, 16)
+    if len(part) > 1 and part.startswith("0"):
+        return int(part, 8)
+    return int(part, 10)
+
+
+def _parse_ip_literal(
+    host: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse canonical IPv4/IPv6 AND non-canonical BSD/WHATWG numeric IPv4 literals."""
+    bare = host.strip().lower().rstrip(".").strip("[]")
+    if not bare:
+        return None
     try:
-        ip = ipaddress.ip_address(host)
+        return ipaddress.ip_address(bare)
     except ValueError:
+        pass
+    # Check BSD inet_aton / WHATWG IPv4 forms: decimal (2130706433), hex (0x7f000001),
+    # octal (0177.0.0.1), or short dotted forms (127.1, 127.0.1).
+    parts = bare.split(".")
+    if 1 <= len(parts) <= 4 and all(_IPV4_PART_RE.fullmatch(p) for p in parts):
+        nums = [_parse_ipv4_part(p) for p in parts]
+        for p_val in nums[:-1]:
+            if p_val < 0 or p_val > 255:
+                raise ExecutionError(
+                    f"malformed numeric IPv4 host {host!r} blocked by SSRF policy",
+                    code="SSRF_BLOCKED",
+                )
+        last_max = 1 << (8 * (5 - len(nums)))
+        if nums[-1] < 0 or nums[-1] >= last_max:
+            raise ExecutionError(
+                f"overflow numeric IPv4 host {host!r} blocked by SSRF policy",
+                code="SSRF_BLOCKED",
+            )
+        val = nums[-1]
+        for idx, p_val in enumerate(nums[:-1]):
+            val |= p_val << (8 * (3 - idx))
+        return ipaddress.IPv4Address(val)
+    return None
+
+
+def _check_ip_ssrf(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    hostname: str,
+    *,
+    allow_loopback: bool,
+) -> None:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        _check_ip_ssrf(ip.ipv4_mapped, hostname, allow_loopback=allow_loopback)
         return
     if ip.is_loopback:
         if not allow_loopback:
             raise ExecutionError(
-                f"loopback IP {hostname!r} blocked unless allow_loopback=True",
+                f"loopback IP {hostname!r} ({ip}) blocked unless allow_loopback=True",
                 code="SSRF_BLOCKED",
             )
         return
+    if isinstance(ip, ipaddress.IPv4Address) and (
+        ip in _CGNAT_NET or ip in _BENCHMARK_NET
+    ):
+        raise ExecutionError(
+            f"shared/non-public IPv4 address {hostname!r} ({ip}) blocked by SSRF policy",
+            code="SSRF_BLOCKED",
+        )
     if (
         ip.is_private
         or ip.is_link_local
@@ -304,9 +357,27 @@ def _validate_ssrf_host(hostname: str, *, allow_loopback: bool) -> None:
         or ip.is_unspecified
     ):
         raise ExecutionError(
-            f"non-public IP address {hostname!r} blocked by SSRF policy",
+            f"non-public IP address {hostname!r} ({ip}) blocked by SSRF policy",
             code="SSRF_BLOCKED",
         )
+
+
+def _validate_ssrf_host(hostname: str, *, allow_loopback: bool) -> str:
+    """Validate hostname/IP against SSRF rules; returns canonicalized IP if literal."""
+    host = hostname.strip().lower().rstrip(".").strip("[]")
+    if not host:
+        raise ExecutionError("empty host in web URL", code="SSRF_BLOCKED")
+    if host == "localhost" or any(host.endswith(suf) for suf in _BLOCKED_HOST_SUFFIXES):
+        if not allow_loopback:
+            raise ExecutionError(
+                f"blocked local/internal host {hostname!r}", code="SSRF_BLOCKED"
+            )
+        return host
+    ip = _parse_ip_literal(host)
+    if ip is None:
+        return host
+    _check_ip_ssrf(ip, hostname, allow_loopback=allow_loopback)
+    return str(ip)
 
 
 def canonicalize_web_url(url: str, *, allow_loopback: bool = False) -> tuple[str, str]:
@@ -336,8 +407,7 @@ def canonicalize_web_url(url: str, *, allow_loopback: bool = False) -> tuple[str
     except ValueError as exc:
         raise ExecutionError(str(exc), code="INVALID_URL") from exc
 
-    host = parsed.hostname.lower().rstrip(".")
-    _validate_ssrf_host(host, allow_loopback=allow_loopback)
+    host = _validate_ssrf_host(parsed.hostname, allow_loopback=allow_loopback)
 
     port = parsed.port
     default_port = 80 if scheme == "http" else 443
@@ -396,6 +466,8 @@ def classify_freshness(
     if pub_dt is None:
         return None, "UNDATED"
     delta_days = (ref_dt - pub_dt).days
+    if delta_days < 0:
+        return delta_days, "FUTURE"
     if delta_days <= 90:
         return delta_days, "FRESH"
     if delta_days <= 365:
@@ -403,10 +475,18 @@ def classify_freshness(
     return delta_days, "STALE"
 
 
+def _normalize_for_injection_scan(text: str) -> str:
+    stripped = _INVISIBLE_CHARS_RE.sub("", text)
+    return " ".join(stripped.split())
+
+
 def _detect_injections(text: str) -> list[str]:
+    norm = _normalize_for_injection_scan(text)
+    if not norm:
+        return []
     hits: list[str] = []
     for name, pattern in _INJECTION_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(norm):
             hits.append(name)
     return hits
 
@@ -484,39 +564,46 @@ class _WaypathHtmlSanitizer(HTMLParser):
             self._comment_chunks.append(data)
 
 
-def sanitize_html_and_quarantine(raw_html_or_text: str) -> SanitizedHtmlResult:
-    """Strip unsafe/hidden HTML and quarantine prompt-injection payloads deterministically."""
+def sanitize_html_and_quarantine(
+    raw_html_or_text: str, *, is_html: bool = True
+) -> SanitizedHtmlResult:
+    """Strip unsafe/hidden HTML (when ``is_html=True``) and quarantine prompt-injection payloads."""
     text = str(raw_html_or_text or "")
-    parser = _WaypathHtmlSanitizer()
-    parser.feed(text)
-    parser.close()
-
     reasons: list[str] = []
     injection_count = 0
 
-    for comment in parser._comment_chunks:
-        hits = _detect_injections(comment)
-        if hits:
-            injection_count += 1
-            reasons.extend(f"html_comment:{h}" for h in hits)
+    if is_html:
+        parser = _WaypathHtmlSanitizer()
+        parser.feed(text)
+        parser.close()
 
-    for hidden_seg in parser._hidden_chunks:
-        hits = _detect_injections(hidden_seg)
-        if hits:
-            injection_count += 1
-            reasons.extend(f"hidden_element:{h}" for h in hits)
+        for comment in parser._comment_chunks:
+            hits = _detect_injections(comment)
+            if hits:
+                injection_count += 1
+                reasons.extend(f"html_comment:{h}" for h in hits)
 
-    visible_raw = html.unescape("".join(parser._visible_chunks))
-    # Strip any residual raw angle-bracket HTML tags that may appear in malformed markup.
-    visible_raw = re.sub(r"<[^>]{1,200}>", " ", visible_raw)
+        for hidden_seg in parser._hidden_chunks:
+            hits = _detect_injections(hidden_seg)
+            if hits:
+                injection_count += 1
+                reasons.extend(f"hidden_element:{h}" for h in hits)
+
+        visible_raw = html.unescape("".join(parser._visible_chunks))
+        # Strip only genuine residual HTML tags (never plain math comparisons like 3 < 5 and 9 > 2).
+        visible_raw = _RESIDUAL_HTML_TAG_RE.sub(" ", visible_raw)
+    else:
+        visible_raw = text
+
+    # Strip zero-width/invisible obfuscation characters and normalize all whitespace
+    # BEFORE sentence-level injection scanning so newline-split or block-split payloads
+    # cannot evade detection.
+    visible_norm = " ".join(_INVISIBLE_CHARS_RE.sub("", visible_raw).split()).strip()
 
     clean_segments: list[str] = []
-    for raw_line in visible_raw.splitlines():
-        line = " ".join(raw_line.split()).strip()
-        if not line:
-            continue
-        for sent in _SENTENCE_SPLIT_RE.split(line):
-            seg = " ".join(sent.split()).strip()
+    if visible_norm:
+        for sent in re.split(r"(?<=[.!?])\s+", visible_norm):
+            seg = sent.strip()
             if not seg:
                 continue
             hits = _detect_injections(seg)
@@ -526,7 +613,17 @@ def sanitize_html_and_quarantine(raw_html_or_text: str) -> SanitizedHtmlResult:
                 continue
             clean_segments.append(seg)
 
+    # Final post-join safety sweep: guarantee no injection pattern spans surviving segments.
     clean_text = " ".join(clean_segments).strip()
+    if clean_text and _detect_injections(clean_text):
+        hits = _detect_injections(clean_text)
+        injection_count += 1
+        reasons.extend(f"visible_text:{h}" for h in hits)
+        scrubbed = clean_text
+        for _name, pat in _INJECTION_PATTERNS:
+            scrubbed = pat.sub("", scrubbed)
+        clean_text = " ".join(scrubbed.split()).strip()
+
     dedup_reasons = tuple(dict.fromkeys(reasons))
     return SanitizedHtmlResult(
         clean_text=clean_text,
@@ -636,6 +733,7 @@ class WaypathRecord:
     content_sha256: str
     simhash64: int
     shingles: frozenset[tuple[str, ...]]
+    dedup_words: frozenset[str]
     injection_attempts_quarantined: int
     quarantined_reasons: tuple[str, ...]
     policy_allowed: bool
@@ -812,6 +910,24 @@ def fetch_web_snapshot(
                 code="WAYPATH_RESPONSE_TOO_LARGE",
             )
         return canonical_url, body
+
+    # Verify every DNS-resolved address before opening a live socket (defeats DNS rebinding
+    # and non-canonical hostname tricks targeting private/loopback/CGNAT/metadata IPs).
+    parsed = urllib.parse.urlparse(canonical_url)
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ExecutionError(
+            f"DNS resolution failed for {canonical_url}: {exc}",
+            code="WAYPATH_NETWORK_ERROR",
+        ) from exc
+    for info in infos:
+        sockaddr = info[4]
+        resolved_ip = _parse_ip_literal(str(sockaddr[0]))
+        if resolved_ip is not None:
+            _check_ip_ssrf(resolved_ip, host, allow_loopback=allow_loopback)
 
     req = urllib.request.Request(
         canonical_url,
@@ -1015,6 +1131,7 @@ class WaypathBackend:
         )
         raw_html = snap.get("html")
         raw_body = snap.get("body")
+        is_html_content = raw_html is not None
         if raw_html is None and raw_body is None:
             if bool(snap.get("fetch", False)):
                 canonical_url, fetched = fetch_web_snapshot(
@@ -1023,6 +1140,7 @@ class WaypathBackend:
                     fetcher=self._fetcher,
                 )
                 raw_content = fetched
+                is_html_content = True
             else:
                 raise ValueError(
                     f"waypath snapshot {doc_id!r} requires 'html', 'body', or fetch=True"
@@ -1030,8 +1148,8 @@ class WaypathBackend:
         else:
             raw_content = str(raw_html if raw_html is not None else raw_body)
 
-        sanitized = sanitize_html_and_quarantine(raw_content)
-        title_sanitized = sanitize_html_and_quarantine(title)
+        sanitized = sanitize_html_and_quarantine(raw_content, is_html=is_html_content)
+        title_sanitized = sanitize_html_and_quarantine(title, is_html=False)
         clean_title = title_sanitized.clean_text
         clean_text = sanitized.clean_text
         total_inj = (
@@ -1063,6 +1181,7 @@ class WaypathBackend:
             content_sha256=content_sha,
             simhash64=compute_simhash64(clean_text),
             shingles=word_shingles(clean_text, k=5),
+            dedup_words=frozenset(_dedup_words(clean_text)),
             injection_attempts_quarantined=total_inj,
             quarantined_reasons=reasons,
             policy_allowed=policy_allowed,
@@ -1085,7 +1204,7 @@ class WaypathBackend:
         self._avg_dl = (total_len / len(self._records)) if self._records else 1.0
 
     def _are_near_duplicates(self, a: WaypathRecord, b: WaypathRecord) -> bool:
-        if a.content_sha256 == b.content_sha256:
+        if a.canonical_url == b.canonical_url or a.content_sha256 == b.content_sha256:
             return True
         if a.shingles and b.shingles:
             jacc = jaccard_similarity(a.shingles, b.shingles)
@@ -1101,8 +1220,8 @@ class WaypathBackend:
         if dist <= self.simhash_max_hamming:
             # Guard against short unrelated snippets colliding on SimHash by requiring
             # non-trivial vocabulary overlap alongside tight Hamming distance.
-            wa = frozenset(_dedup_words(a.clean_text))
-            wb = frozenset(_dedup_words(b.clean_text))
+            wa = a.dedup_words
+            wb = b.dedup_words
             if wa and wb and (len(wa & wb) / min(len(wa), len(wb))) >= 0.45:
                 return True
         return False
@@ -1110,7 +1229,7 @@ class WaypathBackend:
     def _cluster_records(
         self, scored_records: Sequence[tuple[WaypathRecord, float]]
     ) -> list[tuple[WaypathRecord, float, str, tuple[str, ...]]]:
-        """Deterministically cluster near-duplicate records using connected components."""
+        """Deterministically cluster near-duplicate records via exact banded candidate indexing."""
         n = len(scored_records)
         if n == 0:
             return []
@@ -1130,12 +1249,63 @@ class WaypathBackend:
                 else:
                     parent[rx] = ry
 
-        for i in range(n):
-            for j in range(i + 1, n):
-                if self._are_near_duplicates(
-                    scored_records[i][0], scored_records[j][0]
-                ):
-                    union(i, j)
+        # 1. O(n) exact canonical_url & content_sha256 collapse (immediate union).
+        url_owner: dict[str, int] = {}
+        sha_owner: dict[str, int] = {}
+        for i, (rec, _sc) in enumerate(scored_records):
+            prev_u = url_owner.get(rec.canonical_url)
+            if prev_u is not None:
+                union(prev_u, i)
+            else:
+                url_owner[rec.canonical_url] = i
+            prev_s = sha_owner.get(rec.content_sha256)
+            if prev_s is not None:
+                union(prev_s, i)
+            else:
+                sha_owner[rec.content_sha256] = i
+
+        # 2. Exact candidate generation over surviving representatives:
+        #    - Pigeonhole SimHash bands (num_bands = simhash_max_hamming + 1 guarantees
+        #      100% recall whenever hamming_distance64(a, b) <= simhash_max_hamming).
+        #    - 5-gram shingle inverted index (100% recall whenever jaccard/containment > 0).
+        unique_reps = sorted({find(i) for i in range(n)})
+        if len(unique_reps) > 1:
+            sim_bands = min(16, max(1, self.simhash_max_hamming + 1))
+            band_width = 64 // sim_bands
+            band_mask = (1 << band_width) - 1
+            sim_buckets: list[dict[int, list[int]]] = [{} for _ in range(sim_bands)]
+            shingle_buckets: dict[tuple[str, ...], list[int]] = {}
+            for r_idx in unique_reps:
+                rec = scored_records[r_idx][0]
+                sh = rec.simhash64
+                for b_idx in range(sim_bands):
+                    key = (sh >> (b_idx * band_width)) & band_mask
+                    sim_buckets[b_idx].setdefault(key, []).append(r_idx)
+                for shg in rec.shingles:
+                    shingle_buckets.setdefault(shg, []).append(r_idx)
+
+            checked_pairs: set[tuple[int, int]] = set()
+            for bucket_map in (*sim_buckets, shingle_buckets):
+                for members in bucket_map.values():
+                    m_len = len(members)
+                    if m_len < 2:
+                        continue
+                    if len({find(m) for m in members}) <= 1:
+                        continue
+                    for p in range(m_len):
+                        a_idx = members[p]
+                        for q in range(p + 1, m_len):
+                            b_idx = members[q]
+                            if find(a_idx) == find(b_idx):
+                                continue
+                            pair = (a_idx, b_idx) if a_idx < b_idx else (b_idx, a_idx)
+                            if pair in checked_pairs:
+                                continue
+                            checked_pairs.add(pair)
+                            if self._are_near_duplicates(
+                                scored_records[a_idx][0], scored_records[b_idx][0]
+                            ):
+                                union(a_idx, b_idx)
 
         groups: dict[int, list[tuple[WaypathRecord, float]]] = {}
         for i, item in enumerate(scored_records):
@@ -1242,13 +1412,18 @@ class WaypathBackend:
         stale_count = 0
         domains: set[str] = set()
 
+        # Record true oldest/newest publication timestamps across all policy-allowed
+        # matched documents (not only cluster representatives, so collapsed stale mirrors
+        # still surface in the attestation date span).
+        for rec, _sc in allowed_hits:
+            pub_dt = _parse_iso_utc(rec.published_at)
+            if pub_dt is not None and rec.published_at is not None:
+                dated_pairs.append((pub_dt, rec.published_at))
+
         for rep, _score, cid, member_ids in clusters:
             domains.add(rep.registrable_domain)
             if rep.freshness_bucket == "STALE":
                 stale_count += 1
-            pub_dt = _parse_iso_utc(rep.published_at)
-            if pub_dt is not None and rep.published_at is not None:
-                dated_pairs.append((pub_dt, rep.published_at))
             quote, b_start, b_end, snip_sha = _extract_verbatim_quote(
                 rep.clean_text, q_norms
             )
@@ -1325,6 +1500,11 @@ class WaypathBackend:
         return f"backend {self.name}({', '.join(self.ops)})"
 
     def call(self, op: str, args: tuple[int | float | str, ...]) -> int | float | str:
+        """Execute read-only ``SEARCH``, ``GET_DOC``, or ``COUNT`` and record ``last_attestation``.
+
+        ``SEARCH`` formats the top 3 ranked independent clusters into a compact egress
+        summary while ``last_attestation.citations`` preserves every deduplicated cluster.
+        """
         if op == "SEARCH":
             if len(args) != 1 or not isinstance(args[0], str):
                 raise ExecutionError(
