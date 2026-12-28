@@ -1509,6 +1509,163 @@ def _compatible_targets(unit: str) -> tuple[str, ...]:
 V4_ADDITIVE_IDIOM_REGIME = "v4_idiom_unit_grounding"
 V4_ADDITIVE_IDIOM_FRACTION = 0.15
 
+# Rung 20 additive train-only 2-hop waypoint navigation (~4% train-only skeletons,
+# zero carve-out from REGIMES_V4 or v4g). Schema exposes a 3-table chain (A, B, C)
+# in randomized order; prompt names anchor (table_A, key_A) plus target key_C and a
+# target physical concept grounded via Table C's [unit] tag.
+V4_ADDITIVE_WAYPOINT_REGIME = "v4_twohop_waypoint_nav"
+V4_ADDITIVE_WAYPOINT_FRACTION = 0.04
+
+_V4H_WAYPOINT_TARGET_SPECS: tuple[
+    tuple[str, str, tuple[str, ...], float, float, tuple[str, ...]], ...
+] = (
+    (
+        "temperature_k",
+        "degK",
+        ("kelvin_limit", "thermal_cap_k", "vessel_temp_k", "trip_kelvin"),
+        280.0,
+        460.0,
+        (
+            "kelvin limit",
+            "thermal boundary",
+            "operating temperature",
+            "heat threshold",
+        ),
+    ),
+    (
+        "temperature_c",
+        "degC",
+        ("core_temp_c", "jacket_temp_c", "bath_temp_c", "stage_temp_c"),
+        15.0,
+        140.0,
+        (
+            "celsius reading",
+            "jacket temperature",
+            "bath warmth",
+            "thermal level",
+        ),
+    ),
+    (
+        "flow_rate",
+        "lpm",
+        ("fluid_lpm", "pump_lpm", "duct_lpm", "stream_lpm"),
+        10.0,
+        180.0,
+        (
+            "fluid throughput",
+            "volumetric flow",
+            "pumping rate",
+            "duct flow rate",
+        ),
+    ),
+    (
+        "molarity_um",
+        "uM",
+        ("assay_um", "molar_um", "solute_um", "reagent_um"),
+        1.0,
+        400.0,
+        (
+            "molar strength",
+            "assay concentration",
+            "molarity level",
+            "solution molarity",
+        ),
+    ),
+    (
+        "molarity_nm",
+        "nM",
+        ("trace_nm", "aliquot_nm", "buffer_nm", "analyte_nm"),
+        5.0,
+        900.0,
+        (
+            "nanomolar concentration",
+            "analyte molarity",
+            "buffer molarity",
+            "trace molarity",
+        ),
+    ),
+    (
+        "pressure",
+        "bar",
+        ("duct_bar", "vessel_bar", "tank_bar", "chamber_bar"),
+        1.0,
+        45.0,
+        (
+            "operating pressure",
+            "chamber pressure",
+            "head pressure",
+            "vessel bar reading",
+        ),
+    ),
+    (
+        "power",
+        "W",
+        ("input_w", "drive_w", "stage_w", "rail_w"),
+        25.0,
+        850.0,
+        (
+            "electrical draw",
+            "drive wattage",
+            "supply power",
+            "active wattage",
+        ),
+    ),
+    (
+        "mass",
+        "kg",
+        ("payload_kg", "hopper_kg", "cart_kg", "ballast_kg"),
+        2.0,
+        220.0,
+        (
+            "payload mass",
+            "hopper weight",
+            "cart mass",
+            "ballast weight",
+        ),
+    ),
+)
+
+_V4H_WAYPOINT_ANCHOR_COLS: tuple[tuple[str, str, float, float], ...] = (
+    ("bias_v", "V", 1.0, 24.0),
+    ("feed_bar", "bar", 1.5, 30.0),
+    ("charge_mg_kg", "mg/kg", 1.0, 60.0),
+    ("pulse_ms", "ms", 2.0, 180.0),
+    ("tare_kg", "kg", 2.0, 95.0),
+    ("coil_a", "A", 1.0, 45.0),
+)
+
+_V4H_WAYPOINT_BRIDGE_COLS: tuple[str, ...] = (
+    "ratio_pct",
+    "factor_pct",
+    "blend_pct",
+    "trim_pct",
+)
+
+_V4H_WAYPOINT_LOOKUP_TEMPLATES: tuple[str, ...] = (
+    "Trace {concept} starting at {ta} {ka} and ending at record {kc}.",
+    "Follow the chain from {ta} {ka} to item {kc} and report its {concept}.",
+    "Retrieve the {concept} at destination {kc}, routed from {ta} {ka}.",
+    "Starting from anchor {ta} {ka}, look up the {concept} for target {kc}.",
+    "Inspect {concept} for downstream node {kc} reached via {ta} {ka}.",
+    "Resolve {concept} at terminal record {kc} associated with {ta} {ka}.",
+    "Determine the {concept} mapped from {ta} {ka} through the bridge to {kc}.",
+    "Read {concept} for endpoint {kc} connected to {ta} {ka}.",
+    "Find the {concept} at {kc} traced from upstream row {ta} {ka}.",
+    "Given origin {ta} {ka}, fetch the {concept} stored under {kc}.",
+)
+
+_V4H_WAYPOINT_CONVERT_TEMPLATES: tuple[str, ...] = (
+    "Follow the chain from {ta} {ka} to item {kc} and convert its {concept} to {dst_u}.",
+    "Trace {concept} starting at {ta} {ka} to terminal record {kc} in {dst_u}.",
+    "Starting from anchor {ta} {ka}, retrieve {concept} for destination {kc} converted to {dst_u}.",
+    "Resolve {concept} at endpoint {kc} routed from {ta} {ka} and express it in {dst_u}.",
+)
+
+_V4H_WAYPOINT_JOIN_TEMPLATES: tuple[str, ...] = (
+    "Multiply {ta} {ka} {col_a} by the {concept} at downstream record {kc}.",
+    "Compute the product of anchor {ta} {ka} {col_a} and the {concept} stored under {kc}.",
+)
+
 _V4E_SINGLE_UNIT_IDIOMS: tuple[
     tuple[str, str, tuple[str, ...], float, float, tuple[str, ...]], ...
 ] = (
@@ -2868,6 +3025,199 @@ def _build_v4_idiom_unit_grounding(
     )
 
 
+def _build_v4_twohop_waypoint_nav(
+    *,
+    branch_idx: int,
+    world_seed: int,
+    rng: random.Random,
+) -> tuple[str, IrProgram, str, SchemaSpec, BackendRegistry, tuple[str, ...]]:
+    """Build an additive train-only 2-hop waypoint navigation skeleton over 3 tables (A, B, C)."""
+    proc_names: set[str] = set()
+    proc_keys: set[str] = set()
+
+    def _fresh_tbl() -> str:
+        for _ in range(200):
+            cand = f"{rng.choice(_PROC_TABLE_PREFIXES)}_{rng.choice(_PROC_TABLE_NOUNS)}"
+            if cand not in proc_names and cand not in _V4_EVAL_TABLE_NAMES:
+                proc_names.add(cand)
+                return cand
+        fallback = f"proc_wp_{rng.randint(1000, 9999)}"
+        proc_names.add(fallback)
+        return fallback
+
+    def _fresh_kcol() -> str:
+        cands = [
+            k
+            for k in _PROC_KEY_COLS
+            if k not in proc_keys and k not in _V4_EVAL_COL_NAMES
+        ]
+        kc = rng.choice(cands) if cands else f"wp_k{len(proc_keys)}"
+        proc_keys.add(kc)
+        return kc
+
+    fam_name, target_u, col_pool, lo_c, hi_c, concepts = _V4H_WAYPOINT_TARGET_SPECS[
+        branch_idx % len(_V4H_WAYPOINT_TARGET_SPECS)
+    ]
+    valid_target_cols = [c for c in col_pool if c not in _V4_EVAL_COL_NAMES]
+    col_c = rng.choice(valid_target_cols)
+    concept = rng.choice(concepts)
+
+    anchor_pool = [
+        spec
+        for spec in _V4H_WAYPOINT_ANCHOR_COLS
+        if spec[1] != target_u and spec[0] not in _V4_EVAL_COL_NAMES
+    ]
+    col_a, unit_a, lo_a, hi_a = rng.choice(anchor_pool)
+    bridge_pool = [c for c in _V4H_WAYPOINT_BRIDGE_COLS if c not in _V4_EVAL_COL_NAMES]
+    col_b = rng.choice(bridge_pool)
+
+    name_a, name_b, name_c = _fresh_tbl(), _fresh_tbl(), _fresh_tbl()
+    kcol_a, kcol_b, kcol_c = _fresh_kcol(), _fresh_kcol(), _fresh_kcol()
+
+    tpl_a = V4TableTemplate(
+        name=name_a,
+        key_col=kcol_a,
+        columns=(
+            ColumnSpec(kcol_a, "TEXT"),
+            ColumnSpec(col_a, "REAL", low=lo_a, high=hi_a, precision=2, unit=unit_a),
+        ),
+        writable=False,
+        key_style=rng.choice((0, 1, 2)),
+    )
+    tpl_b = V4TableTemplate(
+        name=name_b,
+        key_col=kcol_b,
+        columns=(
+            ColumnSpec(kcol_b, "TEXT"),
+            ColumnSpec(col_b, "REAL", low=10.0, high=95.0, precision=2, unit="pct"),
+        ),
+        writable=False,
+        key_style=rng.choice((0, 1, 2)),
+    )
+    tpl_c = V4TableTemplate(
+        name=name_c,
+        key_col=kcol_c,
+        columns=(
+            ColumnSpec(kcol_c, "TEXT"),
+            ColumnSpec(col_c, "REAL", low=lo_c, high=hi_c, precision=2, unit=target_u),
+        ),
+        writable=False,
+        key_style=rng.choice((0, 1, 2)),
+    )
+
+    bundle = build_v4_world_bundle(
+        split="train",
+        world_seed=world_seed,
+        rng=rng,
+        primary_tables=(tpl_a, tpl_b, tpl_c),
+        include_fts=False,
+        include_repo=False,
+        num_total_tables=3,
+    )
+    tmap = bundle.schema.table_map()
+    ta_spec, tc_spec = tmap[name_a], tmap[name_c]
+    ka = bundle.table_keys[name_a][0]
+    kc = bundle.table_keys[name_c][0]
+
+    sub_roll = rng.random()
+    compat_targets = _compatible_targets(target_u)
+    if sub_roll < 0.75 or (sub_roll < 0.90 and not compat_targets):
+        prompt = rng.choice(_V4H_WAYPOINT_LOOKUP_TEMPLATES).format(
+            concept=concept,
+            ta=ta_spec.name,
+            ka=ka,
+            kc=kc,
+        )
+        prog = IrProgram(
+            ops=(
+                Lookup(
+                    dst=RegRef("r0"),
+                    table=tc_spec.name,
+                    key_col=tc_spec.key_col,
+                    key_val=BoundLiteral(kc),
+                    fields=(col_c,),
+                ),
+                Emit(fields=(RegRef("r0", col_c),)),
+            )
+        )
+        bkey = f"{V4_ADDITIVE_WAYPOINT_REGIME}:lookup_{fam_name}"
+    elif sub_roll < 0.90:
+        dst_u = rng.choice(compat_targets)
+        prompt = rng.choice(_V4H_WAYPOINT_CONVERT_TEMPLATES).format(
+            concept=concept,
+            ta=ta_spec.name,
+            ka=ka,
+            kc=kc,
+            dst_u=dst_u,
+        )
+        prog = IrProgram(
+            ops=(
+                Lookup(
+                    dst=RegRef("r0"),
+                    table=tc_spec.name,
+                    key_col=tc_spec.key_col,
+                    key_val=BoundLiteral(kc),
+                    fields=(col_c,),
+                ),
+                Call(
+                    dst=RegRef("r1"),
+                    backend="units",
+                    op="CONVERT",
+                    args=(
+                        RegRef("r0", col_c),
+                        BoundLiteral(target_u),
+                        BoundLiteral(dst_u),
+                    ),
+                ),
+                Emit(fields=(RegRef("r1"),)),
+            )
+        )
+        bkey = f"{V4_ADDITIVE_WAYPOINT_REGIME}:convert_{fam_name}_{dst_u}"
+    else:
+        prompt = rng.choice(_V4H_WAYPOINT_JOIN_TEMPLATES).format(
+            concept=concept,
+            ta=ta_spec.name,
+            ka=ka,
+            col_a=col_a,
+            kc=kc,
+        )
+        prog = IrProgram(
+            ops=(
+                Lookup(
+                    dst=RegRef("r0"),
+                    table=ta_spec.name,
+                    key_col=ta_spec.key_col,
+                    key_val=BoundLiteral(ka),
+                    fields=(col_a,),
+                ),
+                Lookup(
+                    dst=RegRef("r1"),
+                    table=tc_spec.name,
+                    key_col=tc_spec.key_col,
+                    key_val=BoundLiteral(kc),
+                    fields=(col_c,),
+                ),
+                Calc(
+                    dst=RegRef("r2"),
+                    func="MUL",
+                    lhs=RegRef("r0", col_a),
+                    rhs=RegRef("r1", col_c),
+                ),
+                Emit(fields=(RegRef("r2"),)),
+            )
+        )
+        bkey = f"{V4_ADDITIVE_WAYPOINT_REGIME}:join_{fam_name}"
+
+    return (
+        prompt,
+        prog,
+        bkey,
+        bundle.schema,
+        bundle.registry,
+        bundle.writable_tables,
+    )
+
+
 # --- 6. Regime Builders (12 Balanced Regimes) -------------------------------
 
 
@@ -3033,6 +3383,15 @@ def build_v4_regime(
         if target_split != "train":
             raise ValueError("v4_idiom_unit_grounding is strictly train-only")
         return _build_v4_idiom_unit_grounding(
+            branch_idx=branch_idx,
+            world_seed=world_seed,
+            rng=rng,
+        )
+
+    if regime == V4_ADDITIVE_WAYPOINT_REGIME:
+        if target_split != "train":
+            raise ValueError("v4_twohop_waypoint_nav is strictly train-only")
+        return _build_v4_twohop_waypoint_nav(
             branch_idx=branch_idx,
             world_seed=world_seed,
             rng=rng,
@@ -4190,6 +4549,93 @@ def waymark_negative_for_v4_skeleton(
                 False,
             )
 
+    # 0b. Rung 20 2-hop waypoint navigation matched negatives:
+    # Querying anchor Table A or bridge Table B instead of target Table C -> insufficient K.
+    if sk.regime == V4_ADDITIVE_WAYPOINT_REGIME and len(tables) >= 2:
+        anchor_tbl = next((t for t in tables if t.name in sk.prompt), None)
+        target_tbl_name = (
+            ops[1].table
+            if len(ops) >= 2 and isinstance(ops[1], Lookup)
+            else (ops[0].table if isinstance(ops[0], Lookup) else "")
+        )
+        roll = rng.random()
+        if (
+            roll < 0.55
+            and anchor_tbl is not None
+            and anchor_tbl.name != target_tbl_name
+        ):
+            anchor_cols = [
+                c.name for c in anchor_tbl.columns if c.name != anchor_tbl.key_col
+            ]
+            anchor_key = next(
+                (k for k in anchor_tbl.row_keys if k in sk.prompt),
+                anchor_tbl.row_keys[0] if anchor_tbl.row_keys else "K-001",
+            )
+            if anchor_cols:
+                bad_prog = IrProgram(
+                    ops=(
+                        Lookup(
+                            dst=RegRef("r0"),
+                            table=anchor_tbl.name,
+                            key_col=anchor_tbl.key_col,
+                            key_val=BoundLiteral(anchor_key),
+                            fields=(anchor_cols[0],),
+                        ),
+                        Emit(fields=(RegRef("r0", anchor_cols[0]),)),
+                    )
+                )
+                return bad_prog, True, False, True, False
+        if roll < 0.80:
+            bridge_tbls = [
+                t
+                for t in tables
+                if t.name != target_tbl_name
+                and (anchor_tbl is None or t.name != anchor_tbl.name)
+            ]
+            wrong_t = bridge_tbls[0] if bridge_tbls else tables[0]
+            wrong_cols = [c.name for c in wrong_t.columns if c.name != wrong_t.key_col]
+            key_val = (
+                ops[0].key_val
+                if isinstance(ops[0], Lookup)
+                else BoundLiteral(wrong_t.row_keys[0] if wrong_t.row_keys else "K-001")
+            )
+            if wrong_cols:
+                bad_prog = IrProgram(
+                    ops=(
+                        Lookup(
+                            dst=RegRef("r0"),
+                            table=wrong_t.name,
+                            key_col=wrong_t.key_col,
+                            key_val=key_val,
+                            fields=(wrong_cols[0],),
+                        ),
+                        Emit(fields=(RegRef("r0", wrong_cols[0]),)),
+                    )
+                )
+                return bad_prog, True, False, True, False
+        if (
+            ":convert_" in sk.branch_key
+            and len(ops) == 3
+            and isinstance(ops[0], Lookup)
+            and ops[0].fields
+        ):
+            return (
+                IrProgram(ops=(ops[0], Emit(fields=(RegRef("r0", ops[0].fields[0]),)))),
+                True,
+                False,
+                True,
+                False,
+            )
+        from klab.ir import OutOfScope
+
+        return (
+            IrProgram(ops=(OutOfScope(unknown_concept="UNSUPPORTED_DOMAIN"),)),
+            True,
+            False,
+            False,
+            False,
+        )
+
     # 1. Multi-table wrong-table negative: swap LOOKUP table to a DIFFERENT table in schema
     if len(tables) >= 2 and isinstance(ops[0], Lookup) and rng.random() < 0.35:
         src_lkp = ops[0]
@@ -4330,6 +4776,7 @@ def waymark_minimal_pairs_for_v4_skeleton(
         "v4_multitable_repo",
         "v4_multitable_propose_write",
         V4_ADDITIVE_IDIOM_REGIME,
+        V4_ADDITIVE_WAYPOINT_REGIME,
     ):
         proxy_sk = replace(sk, regime="fabric_sympy_sqlite")
         pairs = waymark_minimal_pairs_for_v3_skeleton(
@@ -4360,6 +4807,10 @@ def waymark_minimal_pairs_for_v4_skeleton(
 
 __all__ = [
     "REGIMES_V4",
+    "V4_ADDITIVE_IDIOM_FRACTION",
+    "V4_ADDITIVE_IDIOM_REGIME",
+    "V4_ADDITIVE_WAYPOINT_FRACTION",
+    "V4_ADDITIVE_WAYPOINT_REGIME",
     "V4_CAPABILITY_SLICES",
     "V4_SCI_UNIT_TARGETS",
     "V4RegimeName",

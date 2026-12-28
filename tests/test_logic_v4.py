@@ -166,10 +166,14 @@ def test_v4_corpus_compile_antishortcut_multitable_and_zero_leakage(
     assert manifest["parse_errors"] == 0
     assert manifest["lexicon_violations"] == 0
     assert manifest["bytelevel_alignment_warnings"] == 0
-    from klab.corpus.logic_v4 import V4_ADDITIVE_IDIOM_REGIME
+    from klab.corpus.logic_v4 import (
+        V4_ADDITIVE_IDIOM_REGIME,
+        V4_ADDITIVE_WAYPOINT_REGIME,
+    )
 
     assert set(manifest["regime_counts"].keys()) == set(REGIMES_V4) | {
-        V4_ADDITIVE_IDIOM_REGIME
+        V4_ADDITIVE_IDIOM_REGIME,
+        V4_ADDITIVE_WAYPOINT_REGIME,
     }
 
     # Anti-shortcut controls: prompt_blind & candidate_blind stay near majority/chance
@@ -453,7 +457,10 @@ def test_v4b_procedural_high_cardinality_and_v3_retention_share() -> None:
 
 def test_v4_small_skeleton_counts_match_exact_total(tmp_path: Path) -> None:
     """compile_logic_corpus(v4) emits exact base + additive (+15%) train+val counts at floor counts (48, 60)."""
-    from klab.corpus.logic_v4 import V4_ADDITIVE_IDIOM_FRACTION
+    from klab.corpus.logic_v4 import (
+        V4_ADDITIVE_IDIOM_FRACTION,
+        V4_ADDITIVE_WAYPOINT_FRACTION,
+    )
 
     for skel in (48, 60):
         out_dir = tmp_path / f"v4_{skel}"
@@ -464,7 +471,11 @@ def test_v4_small_skeleton_counts_match_exact_total(tmp_path: Path) -> None:
             corpus_version="v4",
             waymark_gate_bits=4,
         )
-        expected_total = skel + max(1, round(skel * V4_ADDITIVE_IDIOM_FRACTION))
+        expected_total = (
+            skel
+            + max(1, round(skel * V4_ADDITIVE_IDIOM_FRACTION))
+            + max(1, round(skel * V4_ADDITIVE_WAYPOINT_FRACTION))
+        )
         assert manifest["skeletons"] == skel
         assert sum(manifest["regime_counts"].values()) == expected_total
         assert (
@@ -1023,10 +1034,17 @@ def test_rung14_v4f_additive_relational_curriculum_zero_leakage(
     assert manifest["parse_errors"] == 0
     assert manifest["lexicon_violations"] == 0
     assert manifest["bytelevel_alignment_warnings"] == 0
+    from klab.corpus.logic_v4 import (
+        V4_ADDITIVE_WAYPOINT_FRACTION,
+        V4_ADDITIVE_WAYPOINT_REGIME,
+    )
+
     expected_add = round(base_sk * V4_ADDITIVE_IDIOM_FRACTION)
+    expected_wp = round(base_sk * V4_ADDITIVE_WAYPOINT_FRACTION)
     assert manifest["regime_counts"][V4_ADDITIVE_IDIOM_REGIME] == expected_add
+    assert manifest["regime_counts"][V4_ADDITIVE_WAYPOINT_REGIME] == expected_wp
     assert manifest["train_skeletons"] == (
-        base_sk - manifest["validation_skeletons"] + expected_add
+        base_sk - manifest["validation_skeletons"] + expected_add + expected_wp
     )
     # Verify explicit multi-table regimes were NOT carved out (each gets full weight share)
     assert manifest["regime_counts"]["v4_multitable_lookup"] == base_sk // 10
@@ -1130,3 +1148,159 @@ def test_rung19_v4g_3col_procedural_role_diversity_and_s6_zero_leakage() -> None
     assert len(seen_perms) == 6, seen_perms
     assert seen_lit_minus >= 15, seen_lit_minus
     assert seen_twohop >= 10, seen_twohop
+
+
+def test_rung20_v4h_twohop_waypoint_nav_and_zero_leakage(tmp_path) -> None:
+    """Rung 20 Gate 1: v4h 2-hop waypoint navigation has 0% overlap with S6/S1..S5/Gate0/packs."""
+    from klab.corpus.logic_compiler import (
+        _compile_one_skeleton,
+        compile_logic_corpus,
+        default_domains,
+    )
+    from klab.corpus.logic_v4 import (
+        _V4_EVAL_COL_NAMES,
+        _V4_EVAL_TABLE_NAMES,
+        _V4H_WAYPOINT_ANCHOR_COLS,
+        _V4H_WAYPOINT_BRIDGE_COLS,
+        _V4H_WAYPOINT_CONVERT_TEMPLATES,
+        _V4H_WAYPOINT_JOIN_TEMPLATES,
+        _V4H_WAYPOINT_LOOKUP_TEMPLATES,
+        _V4H_WAYPOINT_TARGET_SPECS,
+        V4_ADDITIVE_WAYPOINT_REGIME,
+        build_v4_regime,
+        waymark_negative_for_v4_skeleton,
+    )
+    from klab.probes.epistemic_assay import (
+        build_epistemic_assay_items,
+        build_s5_idiom_assay_items,
+        build_s6_twohop_assay_items,
+    )
+    from klab.probes.language_transfer import build_paired_literal_idiom_probe
+
+    all_assay = (
+        *build_epistemic_assay_items(seed=10101),
+        *build_s5_idiom_assay_items(seed=10101),
+        *build_s6_twohop_assay_items(seed=10101),
+    )
+    assay_tables = {t.name.lower() for it in all_assay for t in it.target_tables}
+    assay_cols = {
+        c.name.lower() for it in all_assay for t in it.target_tables for c in t.columns
+    }
+    s6_prompts = {it.prompt.lower() for it in build_s6_twohop_assay_items(seed=10101)}
+    gate0_cols = {
+        c.name.lower()
+        for it in build_paired_literal_idiom_probe(seed=14001)
+        for t in it.tables
+        for c in t.columns
+    }
+
+    # 1. Static zero-overlap check on v4h column names & prompt templates
+    v4h_cols = {
+        *(c for spec in _V4H_WAYPOINT_TARGET_SPECS for c in spec[2]),
+        *(spec[0] for spec in _V4H_WAYPOINT_ANCHOR_COLS),
+        *_V4H_WAYPOINT_BRIDGE_COLS,
+    }
+    assert v4h_cols.isdisjoint(assay_cols), v4h_cols & assay_cols
+    assert v4h_cols.isdisjoint(gate0_cols), v4h_cols & gate0_cols
+    assert v4h_cols.isdisjoint(_V4_EVAL_COL_NAMES), v4h_cols & _V4_EVAL_COL_NAMES
+    for col in v4h_cols:
+        _assert_zero_pack_overlap(col, "v4h_waypoint_col")
+
+    forbidden_s6_phrases = (
+        "linked from",
+        "to entry",
+        "safe heat ceiling",
+        "coolant circulation speed",
+        "binding potency",
+    )
+    for tpl in (
+        *_V4H_WAYPOINT_LOOKUP_TEMPLATES,
+        *_V4H_WAYPOINT_CONVERT_TEMPLATES,
+        *_V4H_WAYPOINT_JOIN_TEMPLATES,
+    ):
+        low = tpl.lower()
+        for phrase in forbidden_s6_phrases:
+            assert phrase not in low, (tpl, phrase)
+
+    # 2. Sample 240 v4h skeletons: verify randomized target table positions (0, 1, 2),
+    #    sub-regime diversity, 0% overlap, and Waymark wrong-table waypoint negative -> K.
+    rng = random.Random(202620)
+    doms = default_domains()
+    target_positions: Counter[int] = Counter()
+    seen_subs: set[str] = set()
+    wrong_anchor_neg_seen = 0
+    for b in range(240):
+        prompt, prog, bkey, schema, _reg, _wr = build_v4_regime(
+            regime=V4_ADDITIVE_WAYPOINT_REGIME,  # type: ignore[arg-type]
+            domain=doms[b % len(doms)],
+            branch_idx=b,
+            world_seed=7000 + b,
+            rng=rng,
+            split="train",
+        )
+        assert len(schema.tables) == 3
+        assert prompt.lower() not in s6_prompts
+        for phrase in forbidden_s6_phrases:
+            assert phrase not in prompt.lower(), (prompt, phrase)
+        sub = bkey.split(":", 1)[1].split("_", 1)[0]
+        seen_subs.add(sub)
+        target_lkp = prog.ops[1] if sub == "join" else prog.ops[0]
+        assert isinstance(target_lkp, Lookup)
+        t_names = [t.name for t in schema.tables]
+        target_positions[t_names.index(target_lkp.table)] += 1
+        for t in schema.tables:
+            assert t.name.lower() not in assay_tables
+            assert t.name not in _V4_EVAL_TABLE_NAMES
+            _assert_zero_pack_overlap(t.name, bkey)
+            for c in t.columns:
+                assert c.name.lower() not in assay_cols
+                assert c.name.lower() not in gate0_cols
+                _assert_zero_pack_overlap(c.name, bkey)
+
+    # Verify Waymark wrong-table waypoint trap emits insufficient K (prov=1, suff=0, scope=1, op=0)
+    wm_rng = random.Random(99)
+    for b in range(40):
+        sk = _compile_one_skeleton(
+            skeleton_idx=b,
+            domain=doms[b % len(doms)],
+            regime=V4_ADDITIVE_WAYPOINT_REGIME,  # type: ignore[arg-type]
+            branch_idx=b,
+            seed=9000 + b,
+            split="train",
+            minimal_lookup_fields=True,
+        )
+        bad_prog, prov, suff, scope, op = waymark_negative_for_v4_skeleton(
+            sk, doms[b % len(doms)], wm_rng, split="train", waymark_gate_bits=4
+        )
+        if (
+            isinstance(bad_prog.ops[0], Lookup)
+            and isinstance(sk.program.ops[0], Lookup)
+            and bad_prog.ops[0].table != sk.program.ops[0].table
+            and bad_prog.ops[0].table in sk.prompt
+        ):
+            assert (prov, suff, scope, op) == (True, False, True, False)
+            wrong_anchor_neg_seen += 1
+
+    assert seen_subs == {"lookup", "convert", "join"}, seen_subs
+    assert (
+        target_positions[0] > 20
+        and target_positions[1] > 20
+        and target_positions[2] > 20
+    )
+    assert wrong_anchor_neg_seen >= 8, wrong_anchor_neg_seen
+
+    # 3. Smoke compile_logic_corpus and confirm 0 lint/lexicon errors + unbiased Waymark controls
+    manifest = compile_logic_corpus(
+        tmp_path / "v4h_smoke",
+        skeletons=len(REGIMES_V4) * 20,
+        seed=42,
+        validation_fraction=0.10,
+        waymark_gate_bits=4,
+        corpus_version="v4",
+    )
+    assert manifest["parse_errors"] == 0
+    assert manifest["lexicon_violations"] == 0
+    assert manifest["bytelevel_alignment_warnings"] == 0
+    wm_ctrl = manifest["waymark_controls"]
+    assert wm_ctrl["prompt_blind_ir_only"]["joint_accuracy"] < 0.65, wm_ctrl
+    assert wm_ctrl["candidate_blind_prompt_only"]["joint_accuracy"] < 0.65, wm_ctrl

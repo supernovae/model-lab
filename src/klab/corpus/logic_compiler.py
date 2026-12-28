@@ -1963,7 +1963,10 @@ def _compile_one_skeleton(
         prompt, prog, branch_key, active_keys = build_halt_residual(
             domain, branch_idx, rng, split=split
         )
-    elif regime in REGIMES_V4 or regime == "v4_idiom_unit_grounding":
+    elif regime in REGIMES_V4 or regime in (
+        "v4_idiom_unit_grounding",
+        "v4_twohop_waypoint_nav",
+    ):
         from klab.corpus.logic_v4 import build_v4_regime
 
         prompt, prog, branch_key, world_schema, registry, _writable = build_v4_regime(
@@ -2602,7 +2605,10 @@ def _waymark_records_for_skeleton(
             scope_ok=scope_ok,
             op_entailment_ok=op_ok,
         )
-    elif sk.regime in REGIMES_V4 or sk.regime == "v4_idiom_unit_grounding":
+    elif sk.regime in REGIMES_V4 or sk.regime in (
+        "v4_idiom_unit_grounding",
+        "v4_twohop_waypoint_nav",
+    ):
         from klab.corpus.logic_v4 import (
             waymark_minimal_pairs_for_v4_skeleton,
             waymark_negative_for_v4_skeleton,
@@ -3001,12 +3007,15 @@ def compile_logic_corpus(
             val_items.append((sk, domain))
             idx += 1
 
-    # Rung 14: strictly additive train-only crossed relational & idiom skeletons (+15%)
-    # appended AFTER base REGIMES_V4 so explicit multi-table & validation splits stay 100% intact.
+    # Rung 14 (+15% idiom/3-col contrast) + Rung 20 (+4% 2-hop waypoint navigation):
+    # strictly additive train-only skeletons appended AFTER base REGIMES_V4 so
+    # explicit multi-table & validation splits stay 100% intact.
     if corpus_version == "v4":
         from klab.corpus.logic_v4 import (
             V4_ADDITIVE_IDIOM_FRACTION,
             V4_ADDITIVE_IDIOM_REGIME,
+            V4_ADDITIVE_WAYPOINT_FRACTION,
+            V4_ADDITIVE_WAYPOINT_REGIME,
         )
 
         additive_count = max(1, round(skeletons * V4_ADDITIVE_IDIOM_FRACTION))
@@ -3018,6 +3027,22 @@ def compile_logic_corpus(
                 regime=V4_ADDITIVE_IDIOM_REGIME,  # type: ignore[arg-type]
                 branch_idx=add_i,
                 seed=seed ^ 0x1D104F,
+                split="train",
+                oov_byte_symbol_fraction=oov_byte_symbol_fraction,
+                minimal_lookup_fields=True,
+            )
+            train_items.append((sk, domain))
+            idx += 1
+
+        waypoint_count = max(1, round(skeletons * V4_ADDITIVE_WAYPOINT_FRACTION))
+        for wp_i in range(waypoint_count):
+            domain = train_domains[wp_i % len(train_domains)]
+            sk = _compile_one_skeleton(
+                skeleton_idx=idx,
+                domain=domain,
+                regime=V4_ADDITIVE_WAYPOINT_REGIME,  # type: ignore[arg-type]
+                branch_idx=wp_i,
+                seed=seed ^ 0x240F9A,
                 split="train",
                 oov_byte_symbol_fraction=oov_byte_symbol_fraction,
                 minimal_lookup_fields=True,
