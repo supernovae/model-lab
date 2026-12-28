@@ -456,7 +456,7 @@ def test_v4b_procedural_high_cardinality_and_v3_retention_share() -> None:
 
 
 def test_v4_small_skeleton_counts_match_exact_total(tmp_path: Path) -> None:
-    """compile_logic_corpus(v4) emits exact base + additive (+15%) train+val counts at floor counts (48, 60)."""
+    """compile_logic_corpus(v4) emits exact base + additive (+15% idiom, +4% waypoint) counts at floor counts (48, 60)."""
     from klab.corpus.logic_v4 import (
         V4_ADDITIVE_IDIOM_FRACTION,
         V4_ADDITIVE_WAYPOINT_FRACTION,
