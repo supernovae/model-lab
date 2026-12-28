@@ -134,7 +134,7 @@ _EXTRA_UNIT_DIMS: dict[str, str] = {
 }
 
 _KNOWN_BACKENDS: frozenset[str] = frozenset(
-    {"units", "sympy", "fts", "repo", "state", "sqlite"}
+    {"units", "sympy", "fts", "repo", "state", "sqlite", "waypath"}
 )
 
 

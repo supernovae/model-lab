@@ -1084,6 +1084,57 @@ def _build_fts_backend(params: Mapping[str, Any] | None) -> FabricBackend:
     )
 
 
+def _build_waypath_backend(params: Mapping[str, Any] | None) -> FabricBackend:
+    from klab.ir.waypath import WaypathBackend
+
+    cfg = dict(params or {})
+    allowed = {
+        "snapshots",
+        "allowed_domains",
+        "blocked_domains",
+        "domain_tiers",
+        "as_of_utc",
+        "allow_loopback",
+        "simhash_max_hamming",
+        "min_shingle_jaccard",
+        "min_shingle_containment",
+    }
+    extra = set(cfg) - allowed
+    if extra:
+        raise ValueError(
+            f"built-in 'waypath' backend got unexpected keys {sorted(extra)!r}"
+        )
+    raw_snapshots = cfg.get("snapshots", ())
+    if isinstance(raw_snapshots, (str, bytes)) or not isinstance(
+        raw_snapshots, Sequence
+    ):
+        raise TypeError("built-in 'waypath' backend 'snapshots' must be a sequence")
+    raw_allowed = cfg.get("allowed_domains", ())
+    if isinstance(raw_allowed, (str, bytes)) or not isinstance(raw_allowed, Sequence):
+        raise TypeError(
+            "built-in 'waypath' backend 'allowed_domains' must be a sequence"
+        )
+    raw_blocked = cfg.get("blocked_domains", ())
+    if isinstance(raw_blocked, (str, bytes)) or not isinstance(raw_blocked, Sequence):
+        raise TypeError(
+            "built-in 'waypath' backend 'blocked_domains' must be a sequence"
+        )
+    raw_tiers = cfg.get("domain_tiers")
+    if raw_tiers is not None and not isinstance(raw_tiers, Mapping):
+        raise TypeError("built-in 'waypath' backend 'domain_tiers' must be a mapping")
+    return WaypathBackend(
+        snapshots=tuple(raw_snapshots),
+        allowed_domains=tuple(str(d) for d in raw_allowed),
+        blocked_domains=tuple(str(d) for d in raw_blocked),
+        domain_tiers=dict(raw_tiers) if raw_tiers is not None else None,
+        as_of_utc=str(cfg.get("as_of_utc", "2026-12-28T00:00:00Z")),
+        allow_loopback=bool(cfg.get("allow_loopback", False)),
+        simhash_max_hamming=int(cfg.get("simhash_max_hamming", 8)),
+        min_shingle_jaccard=float(cfg.get("min_shingle_jaccard", 0.28)),
+        min_shingle_containment=float(cfg.get("min_shingle_containment", 0.45)),
+    )
+
+
 def _build_state_backend(params: Mapping[str, Any] | None) -> FabricBackend:
     cfg = dict(params or {})
     extra = set(cfg) - {"handles", "units"}
@@ -1128,6 +1179,12 @@ BUILTIN_BACKENDS: Mapping[str, BackendSpec] = {
             ops=FtsBackend.ops,
             build=_build_fts_backend,
             description="Generic READ_ONLY SQLite FTS5 full-text document search",
+        ),
+        BackendSpec(
+            name="waypath",
+            ops=("SEARCH", "GET_DOC", "COUNT"),
+            build=_build_waypath_backend,
+            description="Generic READ_ONLY messy-web forensics, deduplication, and injection quarantine",
         ),
         BackendSpec(
             name="state",

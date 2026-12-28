@@ -107,6 +107,7 @@ from klab.ir.packs import (
     PackFtsSpec,
     PackPresetSpec,
     PackTableSpec,
+    PackWaypathSpec,
     load_pack,
     materialize_pack_db,
     resolve_pack_runtime_params,
@@ -121,6 +122,18 @@ from klab.ir.provenance import (
 )
 from klab.ir.provenance import (
     verify_static_provenance as _py_verify_static_provenance,
+)
+from klab.ir.waypath import (
+    WaypathAttestation,
+    WaypathBackend,
+    WaypathCitation,
+    WaypathRecord,
+    WaypathSnapshotServer,
+    canonicalize_web_url,
+    classify_freshness,
+    compute_simhash64,
+    sanitize_html_and_quarantine,
+    verify_verbatim_citation,
 )
 from klab.ir.world import ColumnSpec, SchemaSpec, SqliteMicroWorld, TableSpec
 
@@ -226,6 +239,7 @@ __all__ = [
     "PackFtsSpec",
     "PackPresetSpec",
     "PackTableSpec",
+    "PackWaypathSpec",
     "PlanDiff",
     "ProposeWrite",
     "ProvenanceError",
@@ -245,13 +259,21 @@ __all__ = [
     "UnboundVar",
     "UnitsBackend",
     "VerifiedTrace",
+    "WaypathAttestation",
+    "WaypathBackend",
+    "WaypathCitation",
+    "WaypathRecord",
+    "WaypathSnapshotServer",
     "analyze_ssa_ambiguity",
     "backend_spec",
     "build_backend",
     "builtin_backend_names",
     "canonical_backend_params",
     "canonical_scalar_key",
+    "canonicalize_web_url",
     "check_zero_identity_lexicon",
+    "classify_freshness",
+    "compute_simhash64",
     "crystallize_from_program",
     "discover_backends",
     "format_egress_input",
@@ -275,9 +297,11 @@ __all__ = [
     "render_canonical_egress",
     "require_zero_identity",
     "resolve_pack_runtime_params",
+    "sanitize_html_and_quarantine",
     "serialize_ir",
     "unit_dimension",
     "validate_http_base_url",
     "validate_pack",
     "verify_static_provenance",
+    "verify_verbatim_citation",
 ]

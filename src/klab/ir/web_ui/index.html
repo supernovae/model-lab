@@ -111,6 +111,41 @@
   }
   .preset-btn:hover { border-color: var(--accent); }
   .preset-btn .ptag { font-family: var(--mono); font-size: 10px; color: var(--accent); display: block; margin-bottom: 2px; }
+  .attest-card {
+    margin-top: 10px;
+    border: 1px solid rgba(94, 234, 212, 0.38);
+    background: rgba(15, 23, 35, 0.92);
+    border-radius: 6px;
+    padding: 9px 10px;
+  }
+  .attest-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--accent);
+    font-weight: 700;
+    margin-bottom: 6px;
+  }
+  .cite-item {
+    border-top: 1px solid var(--border);
+    padding: 6px 0 2px;
+    margin-top: 6px;
+    font-size: 12px;
+  }
+  .cite-quote {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text);
+    background: #0b1017;
+    border-left: 2px solid var(--accent);
+    padding: 4px 7px;
+    margin: 4px 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
   .command-bar {
     display: grid;
     grid-template-columns: 1fr auto;
@@ -293,6 +328,7 @@
         <div id="traceMeta" class="kv"></div>
         <div id="outputsTable"></div>
         <div id="stepsTable"></div>
+        <div id="waypathAttestationBox"></div>
         <div id="planApprovalBox"></div>
       </div>
     </section>
@@ -502,6 +538,53 @@ function renderResult(res) {
       + `</tbody></table>`;
   } else {
     stepsDiv.innerHTML = "";
+  }
+
+  const attDiv = document.getElementById("waypathAttestationBox");
+  const att = res.waypath_attestation;
+  if (att) {
+    const injBadge = att.injection_attempts_quarantined > 0
+      ? `<span class="badge badge-warn">QUARANTINED: ${esc(att.injection_attempts_quarantined)} INJECTIONS</span>`
+      : `<span class="badge badge-ok">0 INJECTIONS</span>`;
+    const dupBadge = att.duplicates_collapsed > 0
+      ? `<span class="badge badge-info">${esc(att.duplicates_collapsed)} MIRRORS COLLAPSED</span>`
+      : "";
+    const citesHtml = (att.citations || []).map(c => `
+      <div class="cite-item">
+        <div class="kv">
+          <span><strong>${esc(c.doc_id)}</strong></span>
+          <span>domain: <strong>${esc(c.registrable_domain)}</strong> (${esc(c.domain_tier)})</span>
+          <span>date: <strong>${esc(c.published_at || "UNDATED")}</strong></span>
+          <span class="badge ${c.freshness_bucket === 'FRESH' ? 'badge-ok' : (c.freshness_bucket === 'STALE' ? 'badge-warn' : 'badge-info')}">${esc(c.freshness_bucket)}</span>
+          ${c.cluster_size > 1 ? `<span>cluster: <strong>${esc(c.cluster_size)} docs</strong></span>` : ""}
+        </div>
+        <div class="cite-quote">${esc(c.quote)}</div>
+        <div class="kv">
+          <span>bytes: <strong>${esc(c.byte_start)}..${esc(c.byte_end)}</strong></span>
+          <span>sha256: <strong>${esc(String(c.snippet_sha256 || "").slice(0, 12))}…</strong></span>
+          <span>url: <strong>${esc(c.canonical_url)}</strong></span>
+        </div>
+      </div>
+    `).join("");
+    attDiv.innerHTML = `
+      <div class="attest-card">
+        <div class="attest-head">
+          <span>WAYPATH ATTESTATION CARD · READ-ONLY WEB FORENSICS</span>
+          <div>${injBadge} ${dupBadge}</div>
+        </div>
+        <div class="kv">
+          <span>independent_sources: <strong>${esc(att.independent_sources)}</strong> / raw: <strong>${esc(att.total_raw_hits)}</strong></span>
+          <span>unique_domains: <strong>${esc(att.unique_domains)}</strong></span>
+          <span>policy_blocked: <strong>${esc(att.policy_blocked_count)}</strong></span>
+          <span>stale_sources: <strong>${esc(att.stale_source_count)}</strong></span>
+          <span>dates: <strong>${esc(att.oldest_published_at || "n/a")} .. ${esc(att.newest_published_at || "n/a")}</strong></span>
+          <span>hash: <strong>${esc(String(att.attestation_hash || "").slice(0, 14))}…</strong></span>
+        </div>
+        ${citesHtml || '<div class="kv">No independent policy-allowed citations matched.</div>'}
+      </div>
+    `;
+  } else {
+    attDiv.innerHTML = "";
   }
 
   const planDiv = document.getElementById("planApprovalBox");

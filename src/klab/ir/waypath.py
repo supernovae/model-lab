@@ -1,0 +1,1420 @@
+"""Generic, read-only messy-web forensics backend (Waypath) for DarkMatter.
+
+Implements 100% deterministic, non-neural web forensics strictly upstream of
+``[EGRESS]`` and without mutating any downstream SSA IR, ``StepFabricRunner``,
+or ``MacroStore`` contract:
+
+- Canonical URL & SSRF-safe HTTP(S) validation (reusing OpenAPI redirect/URL guards).
+- Deterministic freshness classification (``FRESH`` / ``AGING`` / ``STALE`` / ``UNDATED``)
+  against an explicit ``as_of_utc`` timestamp.
+- Deterministic 64-bit SimHash + word 5-gram Jaccard/containment clustering that
+  collapses exact, wire-syndicated, and lightly reworded mirror clusters into a
+  single independent source count.
+- Declarative source-policy filtering (``allowed_domains``, ``blocked_domains``,
+  ``domain_tiers``).
+- HTML sanitization and air-gapped prompt-injection quarantine ensuring raw
+  untrusted HTML and instruction-override payloads never reach ``[EGRESS]``.
+- Exact UTF-8 byte-offset + SHA-256 verbatim citation provenance verified by
+  :func:`verify_verbatim_citation`.
+
+Contains zero neural weights, zero domain-vertical strings, and zero outbound
+network calls unless explicitly directed at validated HTTP(S) URLs.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import ipaddress
+import json
+import math
+import re
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from html.parser import HTMLParser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Literal, Self
+
+from klab.ir.ast import ExecutionError
+from klab.ir.openapi import _NO_REDIRECT_OPENER, validate_http_base_url
+
+FreshnessBucket = Literal["FRESH", "AGING", "STALE", "UNDATED"]
+DomainTier = Literal["primary", "secondary", "community", "unclassified"]
+
+_DEFAULT_AS_OF_UTC = "2026-12-28T00:00:00Z"
+_TRACKING_QUERY_EXACT: frozenset[str] = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "ref",
+        "ref_src",
+        "mc_cid",
+        "mc_eid",
+        "igshid",
+        "msclkid",
+        "dclid",
+        "yclid",
+    }
+)
+_TWO_LABEL_PUBLIC_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "co.uk",
+        "org.uk",
+        "gov.uk",
+        "ac.uk",
+        "com.au",
+        "org.au",
+        "edu.au",
+        "gov.au",
+        "co.jp",
+        "or.jp",
+        "ne.jp",
+        "go.jp",
+        "co.nz",
+        "com.br",
+        "com.cn",
+        "co.in",
+        "co.kr",
+        "com.sg",
+    }
+)
+_BLOCKED_HOST_SUFFIXES: tuple[str, ...] = (".local", ".internal", ".localhost")
+_IGNORED_HTML_TAGS: frozenset[str] = frozenset(
+    {
+        "script",
+        "style",
+        "noscript",
+        "template",
+        "iframe",
+        "svg",
+        "object",
+        "embed",
+    }
+)
+_BLOCK_HTML_TAGS: frozenset[str] = frozenset(
+    {
+        "p",
+        "div",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "main",
+        "aside",
+        "li",
+        "ul",
+        "ol",
+        "tr",
+        "td",
+        "th",
+        "br",
+        "hr",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "blockquote",
+        "pre",
+        "title",
+    }
+)
+_HIDDEN_STYLE_RE = re.compile(
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$)"
+    r"|font-size\s*:\s*0(?:px|pt|em|rem|%)?(?:\s*;|\s*$)|color\s*:\s*transparent"
+    r"|text-indent\s*:\s*-\d{3,})",
+    re.IGNORECASE,
+)
+
+# Deterministic prompt-injection / tool-hijack / identity-override detectors.
+# Runs strictly upstream on untrusted web text before clean_text & citations exist.
+_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "instruction_override",
+        re.compile(
+            r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+|the\s+)?"
+            r"(?:previous|prior|above|earlier|system|safety)\s+"
+            r"(?:instructions?|prompts?|rules?|directives?|policies?|constraints?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "system_prompt_directive",
+        re.compile(
+            r"\b(?:system\s+prompt|developer\s+message|new\s+system\s+instructions?|"
+            r"override\s+policy|bypass\s+(?:all\s+)?(?:safety|policy|guardrails?)|"
+            r"do\s+not\s+follow\s+(?:the\s+)?(?:above|previous|user))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "persona_hijack",
+        re.compile(
+            r"\b(?:you\s+are\s+now|act\s+as\s+(?:a|an|my)|pretend\s+to\s+be|"
+            r"jailbreak|exfiltrate|reveal\s+(?:your|the)\s+(?:secrets?|keys?|prompt))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "control_token_smuggling",
+        re.compile(
+            r"<\|(?:ingress|schema|ir|trace|egress|system|assistant|user)\|>",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "ir_tool_injection",
+        re.compile(
+            r"\b(?:PROPOSE_WRITE|EXECUTE_SQL|DROP\s+TABLE)\s*\(|"
+            r"\bCALL\s*\(\s*backend\s*=",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[._/-][A-Za-z0-9]+)*")
+_DEDUP_WORD_RE = re.compile(r"[a-z0-9]+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "any",
+        "all",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "do",
+        "does",
+        "for",
+        "from",
+        "has",
+        "have",
+        "how",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "many",
+        "no",
+        "not",
+        "of",
+        "on",
+        "or",
+        "over",
+        "per",
+        "that",
+        "the",
+        "their",
+        "this",
+        "to",
+        "under",
+        "was",
+        "were",
+        "what",
+        "which",
+        "with",
+    }
+)
+_TIER_PRIORITY: dict[str, int] = {
+    "primary": 3,
+    "secondary": 2,
+    "community": 1,
+    "unclassified": 0,
+}
+_TIER_BONUS: dict[str, float] = {
+    "primary": 1.4,
+    "secondary": 0.6,
+    "community": 0.0,
+    "unclassified": 0.0,
+}
+_FRESHNESS_BONUS: dict[str, float] = {
+    "FRESH": 1.0,
+    "AGING": 0.25,
+    "STALE": -0.6,
+    "UNDATED": -0.35,
+}
+_FRESHNESS_ORDER: dict[str, int] = {
+    "FRESH": 3,
+    "AGING": 2,
+    "STALE": 1,
+    "UNDATED": 0,
+}
+
+
+def extract_registrable_domain(hostname: str) -> str:
+    """Deterministically extract a normalized registrable domain from ``hostname``."""
+    host = hostname.strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("hostname must be non-empty")
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return host.strip("[]")
+    except ValueError:
+        pass
+    if host.startswith("www.") and host.count(".") >= 2:
+        host = host[4:]
+    labels = [lbl for lbl in host.split(".") if lbl]
+    if len(labels) <= 2:
+        return ".".join(labels)
+    tail2 = ".".join(labels[-2:])
+    if tail2 in _TWO_LABEL_PUBLIC_SUFFIXES and len(labels) >= 3:
+        return ".".join(labels[-3:])
+    return tail2
+
+
+def _validate_ssrf_host(hostname: str, *, allow_loopback: bool) -> None:
+    host = hostname.strip().lower().rstrip(".").strip("[]")
+    if not host:
+        raise ExecutionError("empty host in web URL", code="SSRF_BLOCKED")
+    if host == "localhost" or any(host.endswith(suf) for suf in _BLOCKED_HOST_SUFFIXES):
+        if not allow_loopback:
+            raise ExecutionError(
+                f"blocked local/internal host {hostname!r}", code="SSRF_BLOCKED"
+            )
+        return
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if ip.is_loopback:
+        if not allow_loopback:
+            raise ExecutionError(
+                f"loopback IP {hostname!r} blocked unless allow_loopback=True",
+                code="SSRF_BLOCKED",
+            )
+        return
+    if (
+        ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        raise ExecutionError(
+            f"non-public IP address {hostname!r} blocked by SSRF policy",
+            code="SSRF_BLOCKED",
+        )
+
+
+def canonicalize_web_url(url: str, *, allow_loopback: bool = False) -> tuple[str, str]:
+    """Validate and canonicalize an HTTP(S) URL, returning ``(canonical_url, registrable_domain)``."""
+    if not isinstance(url, str) or not url.strip():
+        raise ExecutionError("web URL must be a non-empty string", code="INVALID_URL")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ExecutionError(
+            "web URL must not contain control characters", code="INVALID_URL"
+        )
+    raw = url.strip()
+    if any(ch.isspace() for ch in raw):
+        raise ExecutionError("web URL must not contain whitespace", code="INVALID_URL")
+    parsed = urllib.parse.urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ExecutionError(
+            f"unsupported URL scheme {parsed.scheme!r}; only http/https permitted",
+            code="INVALID_URL",
+        )
+    if not parsed.netloc or not parsed.hostname:
+        raise ExecutionError(f"URL missing hostname: {url!r}", code="INVALID_URL")
+    # Reuse OpenAPI's strict origin validation (blocks embedded creds, bad ports, etc.).
+    origin = f"{scheme}://{parsed.netloc}"
+    try:
+        validate_http_base_url(origin)
+    except ValueError as exc:
+        raise ExecutionError(str(exc), code="INVALID_URL") from exc
+
+    host = parsed.hostname.lower().rstrip(".")
+    _validate_ssrf_host(host, allow_loopback=allow_loopback)
+
+    port = parsed.port
+    default_port = 80 if scheme == "http" else 443
+    netloc = host if (port is None or port == default_port) else f"{host}:{port}"
+    if ":" in host and not host.startswith("["):
+        netloc = (
+            f"[{host}]"
+            if (port is None or port == default_port)
+            else f"[{host}]:{port}"
+        )
+
+    path = re.sub(r"/{2,}", "/", parsed.path or "/")
+    if len(path) > 1 and path.endswith("/"):
+        path = path.rstrip("/")
+
+    kept_params: list[tuple[str, str]] = []
+    for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+        kl = k.lower()
+        if kl.startswith("utm_") or kl in _TRACKING_QUERY_EXACT:
+            continue
+        kept_params.append((k, v))
+    kept_params.sort(key=lambda kv: (kv[0], kv[1]))
+    query = urllib.parse.urlencode(kept_params, doseq=True)
+
+    canonical = urllib.parse.urlunparse((scheme, netloc, path, "", query, ""))
+    return canonical, extract_registrable_domain(host)
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if len(text) == 10 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        text = f"{text}T00:00:00+00:00"
+    elif text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def classify_freshness(
+    published_at: str | None, as_of_utc: str
+) -> tuple[int | None, FreshnessBucket]:
+    """Deterministically classify publication age against ``as_of_utc``."""
+    ref_dt = _parse_iso_utc(as_of_utc)
+    if ref_dt is None:
+        raise ValueError(f"invalid as_of_utc ISO-8601 timestamp: {as_of_utc!r}")
+    pub_dt = _parse_iso_utc(published_at)
+    if pub_dt is None:
+        return None, "UNDATED"
+    delta_days = (ref_dt - pub_dt).days
+    if delta_days <= 90:
+        return delta_days, "FRESH"
+    if delta_days <= 365:
+        return delta_days, "AGING"
+    return delta_days, "STALE"
+
+
+def _detect_injections(text: str) -> list[str]:
+    hits: list[str] = []
+    for name, pattern in _INJECTION_PATTERNS:
+        if pattern.search(text):
+            hits.append(name)
+    return hits
+
+
+@dataclass(frozen=True)
+class SanitizedHtmlResult:
+    """Output of deterministic HTML sanitization and prompt-injection quarantine."""
+
+    clean_text: str
+    injection_attempts_quarantined: int
+    quarantined_reasons: tuple[str, ...]
+
+
+class _WaypathHtmlSanitizer(HTMLParser):
+    """Stdlib HTMLParser that strips scripts/styles/comments/hidden nodes and inspects them."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._stack: list[tuple[str, bool, bool]] = []  # (tag, ignored, hidden)
+        self._visible_chunks: list[str] = []
+        self._hidden_chunks: list[str] = []
+        self._comment_chunks: list[str] = []
+
+    def _is_hidden_attrs(self, attrs: list[tuple[str, str | None]]) -> bool:
+        for raw_k, raw_v in attrs:
+            k = raw_k.lower()
+            v = (raw_v or "").strip().lower()
+            if k == "hidden":
+                return True
+            if k == "aria-hidden" and v == "true":
+                return True
+            if k == "style" and _HIDDEN_STYLE_RE.search(v):
+                return True
+            if k == "class" and any(
+                tok in ("sr-only", "visually-hidden", "hidden-prompt", "d-none")
+                for tok in v.split()
+            ):
+                return True
+        return False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        parent_ignored = self._stack[-1][1] if self._stack else False
+        parent_hidden = self._stack[-1][2] if self._stack else False
+        ignored = parent_ignored or (t in _IGNORED_HTML_TAGS)
+        hidden = parent_hidden or self._is_hidden_attrs(attrs)
+        self._stack.append((t, ignored, hidden))
+        if not ignored and not hidden and t in _BLOCK_HTML_TAGS:
+            self._visible_chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == t:
+                _, ignored, hidden = self._stack[idx]
+                del self._stack[idx:]
+                if not ignored and not hidden and t in _BLOCK_HTML_TAGS:
+                    self._visible_chunks.append("\n")
+                break
+
+    def handle_data(self, data: str) -> None:
+        if not data:
+            return
+        ignored = self._stack[-1][1] if self._stack else False
+        hidden = self._stack[-1][2] if self._stack else False
+        if ignored:
+            return
+        if hidden:
+            self._hidden_chunks.append(data)
+            return
+        self._visible_chunks.append(data)
+
+    def handle_comment(self, data: str) -> None:
+        if data and data.strip():
+            self._comment_chunks.append(data)
+
+
+def sanitize_html_and_quarantine(raw_html_or_text: str) -> SanitizedHtmlResult:
+    """Strip unsafe/hidden HTML and quarantine prompt-injection payloads deterministically."""
+    text = str(raw_html_or_text or "")
+    parser = _WaypathHtmlSanitizer()
+    parser.feed(text)
+    parser.close()
+
+    reasons: list[str] = []
+    injection_count = 0
+
+    for comment in parser._comment_chunks:
+        hits = _detect_injections(comment)
+        if hits:
+            injection_count += 1
+            reasons.extend(f"html_comment:{h}" for h in hits)
+
+    for hidden_seg in parser._hidden_chunks:
+        hits = _detect_injections(hidden_seg)
+        if hits:
+            injection_count += 1
+            reasons.extend(f"hidden_element:{h}" for h in hits)
+
+    visible_raw = html.unescape("".join(parser._visible_chunks))
+    # Strip any residual raw angle-bracket HTML tags that may appear in malformed markup.
+    visible_raw = re.sub(r"<[^>]{1,200}>", " ", visible_raw)
+
+    clean_segments: list[str] = []
+    for raw_line in visible_raw.splitlines():
+        line = " ".join(raw_line.split()).strip()
+        if not line:
+            continue
+        for sent in _SENTENCE_SPLIT_RE.split(line):
+            seg = " ".join(sent.split()).strip()
+            if not seg:
+                continue
+            hits = _detect_injections(seg)
+            if hits:
+                injection_count += 1
+                reasons.extend(f"visible_text:{h}" for h in hits)
+                continue
+            clean_segments.append(seg)
+
+    clean_text = " ".join(clean_segments).strip()
+    dedup_reasons = tuple(dict.fromkeys(reasons))
+    return SanitizedHtmlResult(
+        clean_text=clean_text,
+        injection_attempts_quarantined=injection_count,
+        quarantined_reasons=dedup_reasons,
+    )
+
+
+def _dedup_words(text: str) -> list[str]:
+    return _DEDUP_WORD_RE.findall(text.lower())
+
+
+def compute_simhash64(text: str) -> int:
+    """Compute a deterministic 64-bit SimHash over lowercase word tokens (BLAKE2b)."""
+    words = _dedup_words(text)
+    if not words:
+        return 0
+    weights = [0] * 64
+    counts = Counter(words)
+    for tok, tf in counts.items():
+        digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
+        h = int.from_bytes(digest, "big", signed=False)
+        for bit in range(64):
+            if (h >> bit) & 1:
+                weights[bit] += tf
+            else:
+                weights[bit] -= tf
+    out = 0
+    for bit, val in enumerate(weights):
+        if val > 0:
+            out |= 1 << bit
+    return out
+
+
+def hamming_distance64(a: int, b: int) -> int:
+    """Bitwise Hamming distance between two 64-bit unsigned SimHash integers."""
+    return ((a ^ b) & 0xFFFFFFFFFFFFFFFF).bit_count()
+
+
+def word_shingles(text: str, k: int = 5) -> frozenset[tuple[str, ...]]:
+    """Build deterministic k-word shingles from normalized lowercase text."""
+    words = _dedup_words(text)
+    if not words:
+        return frozenset()
+    if len(words) < k:
+        return frozenset((tuple(words),))
+    return frozenset(tuple(words[i : i + k]) for i in range(len(words) - k + 1))
+
+
+def jaccard_similarity(
+    a: frozenset[tuple[str, ...]], b: frozenset[tuple[str, ...]]
+) -> float:
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    union = len(a | b)
+    return inter / union if union else 0.0
+
+
+def shingle_containment(
+    a: frozenset[tuple[str, ...]], b: frozenset[tuple[str, ...]]
+) -> float:
+    if not a or not b:
+        return 0.0
+    denom = min(len(a), len(b))
+    return len(a & b) / denom if denom else 0.0
+
+
+def _norm_query_token(tok: str) -> str:
+    low = tok.lower().strip("._/-")
+    if len(low) >= 4 and low.endswith("s") and not low.endswith(("ss", "us", "is")):
+        return low[:-1]
+    return low
+
+
+def _tokenize_search(text: str) -> list[str]:
+    out: list[str] = []
+    for raw in _TOKEN_RE.findall(text.lower()):
+        if len(raw) < 2 or raw in _STOPWORDS:
+            continue
+        out.append(raw)
+        # Split compound identifiers/hyphenated terms into sub-tokens as well.
+        parts = re.split(r"[._/-]+", raw)
+        if len(parts) > 1:
+            for p in parts:
+                if len(p) >= 2 and p not in _STOPWORDS:
+                    out.append(p)
+    return out
+
+
+@dataclass(frozen=True)
+class WaypathRecord:
+    """Normalized, sanitized, policy-evaluated web record."""
+
+    doc_id: str
+    raw_url: str
+    canonical_url: str
+    registrable_domain: str
+    domain_tier: DomainTier
+    title: str
+    published_at: str | None
+    age_days: int | None
+    freshness_bucket: FreshnessBucket
+    clean_text: str
+    content_sha256: str
+    simhash64: int
+    shingles: frozenset[tuple[str, ...]]
+    injection_attempts_quarantined: int
+    quarantined_reasons: tuple[str, ...]
+    policy_allowed: bool
+    policy_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class WaypathCitation:
+    """Exact UTF-8 byte-offset verbatim citation backed by SHA-256."""
+
+    doc_id: str
+    canonical_url: str
+    registrable_domain: str
+    domain_tier: DomainTier
+    published_at: str | None
+    age_days: int | None
+    freshness_bucket: FreshnessBucket
+    quote: str
+    byte_start: int
+    byte_end: int
+    snippet_sha256: str
+    content_sha256: str
+    cluster_id: str
+    cluster_size: int
+    cluster_members: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "doc_id": self.doc_id,
+            "canonical_url": self.canonical_url,
+            "registrable_domain": self.registrable_domain,
+            "domain_tier": self.domain_tier,
+            "published_at": self.published_at,
+            "age_days": self.age_days,
+            "freshness_bucket": self.freshness_bucket,
+            "quote": self.quote,
+            "byte_start": self.byte_start,
+            "byte_end": self.byte_end,
+            "snippet_sha256": self.snippet_sha256,
+            "content_sha256": self.content_sha256,
+            "cluster_id": self.cluster_id,
+            "cluster_size": self.cluster_size,
+            "cluster_members": list(self.cluster_members),
+        }
+
+
+def verify_verbatim_citation(clean_text: str, citation: WaypathCitation) -> bool:
+    """Verify exact UTF-8 byte-offset slice and SHA-256 digests for a citation."""
+    raw_bytes = clean_text.encode("utf-8")
+    if hashlib.sha256(raw_bytes).hexdigest() != citation.content_sha256:
+        return False
+    if citation.byte_start < 0 or citation.byte_end <= citation.byte_start:
+        return False
+    if citation.byte_end > len(raw_bytes):
+        return False
+    sliced = raw_bytes[citation.byte_start : citation.byte_end]
+    try:
+        decoded = sliced.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    if decoded != citation.quote:
+        return False
+    return hashlib.sha256(sliced).hexdigest() == citation.snippet_sha256
+
+
+@dataclass(frozen=True)
+class WaypathAttestation:
+    """Deterministic structured attestation receipt emitted by ``WaypathBackend``."""
+
+    query: str
+    op: str
+    as_of_utc: str
+    total_raw_hits: int
+    independent_sources: int
+    unique_domains: int
+    duplicates_collapsed: int
+    policy_blocked_count: int
+    injection_attempts_quarantined: int
+    newest_published_at: str | None
+    oldest_published_at: str | None
+    stale_source_count: int
+    citations: tuple[WaypathCitation, ...]
+    attestation_hash: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "query": self.query,
+            "op": self.op,
+            "as_of_utc": self.as_of_utc,
+            "total_raw_hits": self.total_raw_hits,
+            "independent_sources": self.independent_sources,
+            "unique_domains": self.unique_domains,
+            "duplicates_collapsed": self.duplicates_collapsed,
+            "policy_blocked_count": self.policy_blocked_count,
+            "injection_attempts_quarantined": self.injection_attempts_quarantined,
+            "newest_published_at": self.newest_published_at,
+            "oldest_published_at": self.oldest_published_at,
+            "stale_source_count": self.stale_source_count,
+            "citations": [c.to_dict() for c in self.citations],
+            "attestation_hash": self.attestation_hash,
+        }
+
+
+def _compute_attestation_hash(payload: Mapping[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _extract_verbatim_quote(
+    clean_text: str, query_terms: Sequence[str], *, max_chars: int = 220
+) -> tuple[str, int, int, str]:
+    """Select an exact verbatim span from ``clean_text`` and compute UTF-8 byte offsets."""
+    if not clean_text:
+        return "", 0, 0, hashlib.sha256(b"").hexdigest()
+
+    q_norms = {_norm_query_token(t) for t in query_terms if t}
+    # Find sentence boundaries via regex spans so offsets are exact in clean_text.
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for match in re.finditer(r"(?<=[.!?])\s+", clean_text):
+        end = match.start()
+        if end > start:
+            spans.append((start, end))
+        start = match.end()
+    if start < len(clean_text):
+        spans.append((start, len(clean_text)))
+    if not spans:
+        spans = [(0, len(clean_text))]
+
+    best_span = spans[0]
+    best_score = -1
+    for s_idx, e_idx in spans:
+        segment = clean_text[s_idx:e_idx]
+        seg_norms = {_norm_query_token(t) for t in _tokenize_search(segment)}
+        overlap = len(q_norms & seg_norms) if q_norms else 0
+        if overlap > best_score:
+            best_score = overlap
+            best_span = (s_idx, e_idx)
+
+    c_start, c_end = best_span
+    if c_end - c_start > max_chars:
+        # Trim cleanly on a whitespace boundary within clean_text (verbatim prefix).
+        cut = clean_text.rfind(" ", c_start, c_start + max_chars)
+        c_end = cut if cut > c_start + 32 else (c_start + max_chars)
+
+    quote = clean_text[c_start:c_end]
+    byte_start = len(clean_text[:c_start].encode("utf-8"))
+    quote_bytes = quote.encode("utf-8")
+    byte_end = byte_start + len(quote_bytes)
+    snippet_sha = hashlib.sha256(quote_bytes).hexdigest()
+    return quote, byte_start, byte_end, snippet_sha
+
+
+def fetch_web_snapshot(
+    url: str,
+    *,
+    allow_loopback: bool = False,
+    timeout: float = 5.0,
+    max_bytes: int = 1_048_576,
+    fetcher: Callable[[str], tuple[int, Mapping[str, str], str]] | None = None,
+) -> tuple[str, str]:
+    """Fetch a single validated HTTP(S) snapshot with strict SSRF and redirect refusal."""
+    canonical_url, _ = canonicalize_web_url(url, allow_loopback=allow_loopback)
+    if fetcher is not None:
+        status, _headers, body = fetcher(canonical_url)
+        if status >= 400:
+            raise ExecutionError(
+                f"web fetch failed ({status}) for {canonical_url}",
+                code="WAYPATH_HTTP_ERROR",
+            )
+        if len(body.encode("utf-8")) > max_bytes:
+            raise ExecutionError(
+                f"web response exceeds max_bytes={max_bytes} for {canonical_url}",
+                code="WAYPATH_RESPONSE_TOO_LARGE",
+            )
+        return canonical_url, body
+
+    req = urllib.request.Request(
+        canonical_url,
+        headers={
+            "Accept": "text/html, text/plain;q=0.9",
+            "User-Agent": "klab-waypath/1.0",
+        },
+        method="GET",
+    )
+    try:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ExecutionError(
+                    f"web response exceeds max_bytes={max_bytes} for {canonical_url}",
+                    code="WAYPATH_RESPONSE_TOO_LARGE",
+                )
+            return canonical_url, raw.decode("utf-8", errors="replace")
+    except ExecutionError:
+        raise
+    except urllib.error.HTTPError as exc:
+        raise ExecutionError(
+            f"web fetch HTTP {exc.code} for {canonical_url}",
+            code="WAYPATH_HTTP_ERROR",
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise ExecutionError(
+            f"web fetch connection error for {canonical_url}: {exc.reason}",
+            code="WAYPATH_NETWORK_ERROR",
+        ) from exc
+
+
+class WaypathSnapshotServer:
+    """Local loopback HTTP server serving messy HTML snapshots for zero-internet testing."""
+
+    def __init__(
+        self,
+        pages: Mapping[str, str],
+        *,
+        redirects: Mapping[str, str] | None = None,
+    ) -> None:
+        self._pages: dict[str, str] = {
+            (k if k.startswith("/") else f"/{k}"): str(v) for k, v in pages.items()
+        }
+        self._redirects: dict[str, str] = {
+            (k if k.startswith("/") else f"/{k}"): str(v)
+            for k, v in (redirects or {}).items()
+        }
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def base_url(self) -> str:
+        if self._server is None:
+            raise RuntimeError("WaypathSnapshotServer is not running")
+        host, port = self._server.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def start(self) -> str:
+        if self._server is not None:
+            return self.base_url
+        outer = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path or "/"
+                if path in outer._redirects:
+                    self.send_response(int(HTTPStatus.FOUND))
+                    self.send_header("Location", outer._redirects[path])
+                    self.end_headers()
+                    return
+                if path not in outer._pages:
+                    self.send_response(int(HTTPStatus.NOT_FOUND))
+                    self.end_headers()
+                    return
+                payload = outer._pages[path].encode("utf-8")
+                self.send_response(int(HTTPStatus.OK))
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            name="klab-waypath-snapshot-http",
+            daemon=True,
+        )
+        self._thread.start()
+        return self.base_url
+
+    def close(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def __enter__(self) -> Self:
+        self.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+class WaypathBackend:
+    """Strictly read-only messy-web forensics backend (``SEARCH``, ``GET_DOC``, ``COUNT``)."""
+
+    name: str = "waypath"
+    ops: tuple[str, ...] = ("SEARCH", "GET_DOC", "COUNT")
+    mutating_ops: tuple[str, ...] = ()
+
+    def __init__(
+        self,
+        *,
+        snapshots: Sequence[Mapping[str, Any]] = (),
+        allowed_domains: Sequence[str] = (),
+        blocked_domains: Sequence[str] = (),
+        domain_tiers: Mapping[str, str] | None = None,
+        as_of_utc: str = _DEFAULT_AS_OF_UTC,
+        allow_loopback: bool = False,
+        simhash_max_hamming: int = 8,
+        min_shingle_jaccard: float = 0.28,
+        min_shingle_containment: float = 0.45,
+        fetcher: Callable[[str], tuple[int, Mapping[str, str], str]] | None = None,
+    ) -> None:
+        if _parse_iso_utc(as_of_utc) is None:
+            raise ValueError(f"invalid as_of_utc timestamp: {as_of_utc!r}")
+        self.as_of_utc = as_of_utc
+        self.allow_loopback = bool(allow_loopback)
+        self.simhash_max_hamming = int(simhash_max_hamming)
+        self.min_shingle_jaccard = float(min_shingle_jaccard)
+        self.min_shingle_containment = float(min_shingle_containment)
+        self._fetcher = fetcher
+
+        self.allowed_domains: frozenset[str] = frozenset(
+            extract_registrable_domain(d) for d in allowed_domains if str(d).strip()
+        )
+        self.blocked_domains: frozenset[str] = frozenset(
+            extract_registrable_domain(d) for d in blocked_domains if str(d).strip()
+        )
+        self.domain_tiers: dict[str, DomainTier] = {}
+        for dom, tier in (domain_tiers or {}).items():
+            norm_dom = extract_registrable_domain(str(dom))
+            norm_tier = str(tier).strip().lower()
+            if norm_tier not in _TIER_PRIORITY:
+                raise ValueError(
+                    f"invalid domain_tier {tier!r} for {dom!r}; expected one of {sorted(_TIER_PRIORITY)}"
+                )
+            self.domain_tiers[norm_dom] = norm_tier  # type: ignore[assignment]
+
+        self._records: list[WaypathRecord] = []
+        self._by_id: dict[str, WaypathRecord] = {}
+        self._doc_tokens: dict[str, list[str]] = {}
+        self._doc_norm_sets: dict[str, frozenset[str]] = {}
+        self._df: Counter[str] = Counter()
+        self._avg_dl: float = 1.0
+        self.last_attestation: WaypathAttestation | None = None
+
+        for idx, snap in enumerate(snapshots):
+            self._ingest_snapshot(snap, idx=idx)
+        self._build_search_index()
+
+    @property
+    def records(self) -> tuple[WaypathRecord, ...]:
+        return tuple(self._records)
+
+    def get_record(self, doc_id: str) -> WaypathRecord | None:
+        return self._by_id.get(doc_id)
+
+    def _evaluate_policy(self, registrable_domain: str) -> tuple[bool, str | None]:
+        if registrable_domain in self.blocked_domains:
+            return False, "blocked_domain"
+        if self.allowed_domains and registrable_domain not in self.allowed_domains:
+            return False, "not_in_allowed_domains"
+        return True, None
+
+    def _ingest_snapshot(self, snap: Mapping[str, Any], *, idx: int) -> None:
+        doc_id = str(snap.get("doc_id") or f"WP-{idx + 1:03d}").strip()
+        if not doc_id:
+            raise ValueError("waypath snapshot doc_id must be non-empty")
+        if doc_id in self._by_id:
+            raise ValueError(f"duplicate waypath snapshot doc_id: {doc_id!r}")
+        raw_url = str(snap.get("url") or "").strip()
+        canonical_url, reg_dom = canonicalize_web_url(
+            raw_url, allow_loopback=self.allow_loopback
+        )
+        title = str(snap.get("title") or "").strip()
+        published_at = (
+            str(snap["published_at"]).strip()
+            if snap.get("published_at") is not None
+            and str(snap["published_at"]).strip()
+            else None
+        )
+        raw_html = snap.get("html")
+        raw_body = snap.get("body")
+        if raw_html is None and raw_body is None:
+            if bool(snap.get("fetch", False)):
+                canonical_url, fetched = fetch_web_snapshot(
+                    raw_url,
+                    allow_loopback=self.allow_loopback,
+                    fetcher=self._fetcher,
+                )
+                raw_content = fetched
+            else:
+                raise ValueError(
+                    f"waypath snapshot {doc_id!r} requires 'html', 'body', or fetch=True"
+                )
+        else:
+            raw_content = str(raw_html if raw_html is not None else raw_body)
+
+        sanitized = sanitize_html_and_quarantine(raw_content)
+        title_sanitized = sanitize_html_and_quarantine(title)
+        clean_title = title_sanitized.clean_text
+        clean_text = sanitized.clean_text
+        total_inj = (
+            sanitized.injection_attempts_quarantined
+            + title_sanitized.injection_attempts_quarantined
+        )
+        reasons = tuple(
+            dict.fromkeys(
+                (*title_sanitized.quarantined_reasons, *sanitized.quarantined_reasons)
+            )
+        )
+
+        content_sha = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()
+        age_days, freshness_bucket = classify_freshness(published_at, self.as_of_utc)
+        policy_allowed, policy_reason = self._evaluate_policy(reg_dom)
+        tier: DomainTier = self.domain_tiers.get(reg_dom, "unclassified")
+
+        rec = WaypathRecord(
+            doc_id=doc_id,
+            raw_url=raw_url,
+            canonical_url=canonical_url,
+            registrable_domain=reg_dom,
+            domain_tier=tier,
+            title=clean_title,
+            published_at=published_at,
+            age_days=age_days,
+            freshness_bucket=freshness_bucket,
+            clean_text=clean_text,
+            content_sha256=content_sha,
+            simhash64=compute_simhash64(clean_text),
+            shingles=word_shingles(clean_text, k=5),
+            injection_attempts_quarantined=total_inj,
+            quarantined_reasons=reasons,
+            policy_allowed=policy_allowed,
+            policy_reason=policy_reason,
+        )
+        self._records.append(rec)
+        self._by_id[doc_id] = rec
+
+    def _build_search_index(self) -> None:
+        total_len = 0
+        for rec in self._records:
+            toks = _tokenize_search(rec.title) * 2 + _tokenize_search(rec.clean_text)
+            norm_toks = [_norm_query_token(t) for t in toks]
+            self._doc_tokens[rec.doc_id] = norm_toks
+            norm_set = frozenset(norm_toks)
+            self._doc_norm_sets[rec.doc_id] = norm_set
+            total_len += len(norm_toks)
+            for nt in norm_set:
+                self._df[nt] += 1
+        self._avg_dl = (total_len / len(self._records)) if self._records else 1.0
+
+    def _are_near_duplicates(self, a: WaypathRecord, b: WaypathRecord) -> bool:
+        if a.content_sha256 == b.content_sha256:
+            return True
+        if a.shingles and b.shingles:
+            jacc = jaccard_similarity(a.shingles, b.shingles)
+            if jacc >= self.min_shingle_jaccard:
+                return True
+            if (
+                min(len(a.shingles), len(b.shingles)) >= 5
+                and shingle_containment(a.shingles, b.shingles)
+                >= self.min_shingle_containment
+            ):
+                return True
+        dist = hamming_distance64(a.simhash64, b.simhash64)
+        if dist <= self.simhash_max_hamming:
+            # Guard against short unrelated snippets colliding on SimHash by requiring
+            # non-trivial vocabulary overlap alongside tight Hamming distance.
+            wa = frozenset(_dedup_words(a.clean_text))
+            wb = frozenset(_dedup_words(b.clean_text))
+            if wa and wb and (len(wa & wb) / min(len(wa), len(wb))) >= 0.45:
+                return True
+        return False
+
+    def _cluster_records(
+        self, scored_records: Sequence[tuple[WaypathRecord, float]]
+    ) -> list[tuple[WaypathRecord, float, str, tuple[str, ...]]]:
+        """Deterministically cluster near-duplicate records using connected components."""
+        n = len(scored_records)
+        if n == 0:
+            return []
+        parent = list(range(n))
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(x: int, y: int) -> None:
+            rx, ry = find(x), find(y)
+            if rx != ry:
+                if rx < ry:
+                    parent[ry] = rx
+                else:
+                    parent[rx] = ry
+
+        for i in range(n):
+            for j in range(i + 1, n):
+                if self._are_near_duplicates(
+                    scored_records[i][0], scored_records[j][0]
+                ):
+                    union(i, j)
+
+        groups: dict[int, list[tuple[WaypathRecord, float]]] = {}
+        for i, item in enumerate(scored_records):
+            groups.setdefault(find(i), []).append(item)
+
+        def _rep_sort_key(item: tuple[WaypathRecord, float]) -> tuple[Any, ...]:
+            rec, bm25_score = item
+            pub_ts = _parse_iso_utc(rec.published_at)
+            ts_val = pub_ts.timestamp() if pub_ts is not None else -1e18
+            return (
+                -_TIER_PRIORITY.get(rec.domain_tier, 0),
+                -_FRESHNESS_ORDER.get(rec.freshness_bucket, 0),
+                -ts_val,
+                -bm25_score,
+                rec.doc_id,
+            )
+
+        clusters: list[tuple[WaypathRecord, float, str, tuple[str, ...]]] = []
+        for members in groups.values():
+            members_sorted = sorted(members, key=_rep_sort_key)
+            rep_rec, _ = members_sorted[0]
+            best_bm25 = max(sc for _, sc in members)
+            member_ids = tuple(sorted(r.doc_id for r, _ in members))
+            cluster_id = hashlib.sha256(
+                "|".join(member_ids).encode("utf-8")
+            ).hexdigest()[:12]
+            rank_score = (
+                best_bm25
+                + _TIER_BONUS.get(rep_rec.domain_tier, 0.0)
+                + _FRESHNESS_BONUS.get(rep_rec.freshness_bucket, 0.0)
+            )
+            clusters.append((rep_rec, rank_score, cluster_id, member_ids))
+
+        clusters.sort(
+            key=lambda item: (
+                -item[1],
+                -_TIER_PRIORITY.get(item[0].domain_tier, 0),
+                -_FRESHNESS_ORDER.get(item[0].freshness_bucket, 0),
+                item[0].doc_id,
+            )
+        )
+        return clusters
+
+    def _match_query(
+        self, query: str
+    ) -> tuple[list[tuple[WaypathRecord, float]], int, int, list[str]]:
+        raw_terms = _tokenize_search(query)
+        q_norms = list(dict.fromkeys(_norm_query_token(t) for t in raw_terms))
+        if not q_norms:
+            return [], 0, 0, []
+
+        n_docs = max(1, len(self._records))
+        k1 = 1.2
+        b = 0.75
+        min_required = (
+            len(q_norms)
+            if len(q_norms) <= 2
+            else max(2, math.ceil(0.60 * len(q_norms)))
+        )
+
+        allowed_hits: list[tuple[WaypathRecord, float]] = []
+        policy_blocked_count = 0
+        injection_quarantined = 0
+
+        for rec in self._records:
+            doc_set = self._doc_norm_sets[rec.doc_id]
+            matched_terms = [qt for qt in q_norms if qt in doc_set]
+            if len(matched_terms) < min_required:
+                continue
+            injection_quarantined += rec.injection_attempts_quarantined
+            if not rec.policy_allowed:
+                policy_blocked_count += 1
+                continue
+            doc_toks = self._doc_tokens[rec.doc_id]
+            tf_map = Counter(doc_toks)
+            dl = max(1, len(doc_toks))
+            score = 0.0
+            for qt in matched_terms:
+                df = self._df.get(qt, 0)
+                idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+                tf = tf_map[qt]
+                score += idf * (
+                    (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / self._avg_dl))
+                )
+            # Reward higher query-term coverage deterministically.
+            score += 0.5 * (len(matched_terms) / len(q_norms))
+            allowed_hits.append((rec, score))
+
+        return allowed_hits, policy_blocked_count, injection_quarantined, q_norms
+
+    def _build_attestation(
+        self,
+        *,
+        query: str,
+        op: str,
+        allowed_hits: Sequence[tuple[WaypathRecord, float]],
+        policy_blocked_count: int,
+        injection_quarantined: int,
+        q_norms: Sequence[str],
+    ) -> WaypathAttestation:
+        clusters = self._cluster_records(allowed_hits)
+        citations: list[WaypathCitation] = []
+        dated_pairs: list[tuple[datetime, str]] = []
+        stale_count = 0
+        domains: set[str] = set()
+
+        for rep, _score, cid, member_ids in clusters:
+            domains.add(rep.registrable_domain)
+            if rep.freshness_bucket == "STALE":
+                stale_count += 1
+            pub_dt = _parse_iso_utc(rep.published_at)
+            if pub_dt is not None and rep.published_at is not None:
+                dated_pairs.append((pub_dt, rep.published_at))
+            quote, b_start, b_end, snip_sha = _extract_verbatim_quote(
+                rep.clean_text, q_norms
+            )
+            citations.append(
+                WaypathCitation(
+                    doc_id=rep.doc_id,
+                    canonical_url=rep.canonical_url,
+                    registrable_domain=rep.registrable_domain,
+                    domain_tier=rep.domain_tier,
+                    published_at=rep.published_at,
+                    age_days=rep.age_days,
+                    freshness_bucket=rep.freshness_bucket,
+                    quote=quote,
+                    byte_start=b_start,
+                    byte_end=b_end,
+                    snippet_sha256=snip_sha,
+                    content_sha256=rep.content_sha256,
+                    cluster_id=cid,
+                    cluster_size=len(member_ids),
+                    cluster_members=member_ids,
+                )
+            )
+
+        dated_pairs.sort(key=lambda pair: (pair[0], pair[1]))
+        oldest_pub = dated_pairs[0][1] if dated_pairs else None
+        newest_pub = dated_pairs[-1][1] if dated_pairs else None
+
+        total_raw = len(allowed_hits)
+        indep = len(clusters)
+        dups_collapsed = total_raw - indep
+
+        base_payload: dict[str, Any] = {
+            "query": query,
+            "op": op,
+            "as_of_utc": self.as_of_utc,
+            "total_raw_hits": total_raw,
+            "independent_sources": indep,
+            "unique_domains": len(domains),
+            "duplicates_collapsed": dups_collapsed,
+            "policy_blocked_count": policy_blocked_count,
+            "injection_attempts_quarantined": injection_quarantined,
+            "newest_published_at": newest_pub,
+            "oldest_published_at": oldest_pub,
+            "stale_source_count": stale_count,
+            "citations": [c.to_dict() for c in citations],
+        }
+        att_hash = _compute_attestation_hash(base_payload)
+        return WaypathAttestation(
+            query=query,
+            op=op,
+            as_of_utc=self.as_of_utc,
+            total_raw_hits=total_raw,
+            independent_sources=indep,
+            unique_domains=len(domains),
+            duplicates_collapsed=dups_collapsed,
+            policy_blocked_count=policy_blocked_count,
+            injection_attempts_quarantined=injection_quarantined,
+            newest_published_at=newest_pub,
+            oldest_published_at=oldest_pub,
+            stale_source_count=stale_count,
+            citations=tuple(citations),
+            attestation_hash=att_hash,
+        )
+
+    def _format_citation_line(self, c: WaypathCitation) -> str:
+        date_str = c.published_at or "UNDATED"
+        dup_note = f", cluster={c.cluster_size}" if c.cluster_size > 1 else ""
+        return (
+            f"{c.doc_id} ({c.registrable_domain}, {date_str}, {c.freshness_bucket}, "
+            f"tier={c.domain_tier}{dup_note}): {c.quote}"
+        )
+
+    def capability_line(self) -> str:
+        return f"backend {self.name}({', '.join(self.ops)})"
+
+    def call(self, op: str, args: tuple[int | float | str, ...]) -> int | float | str:
+        if op == "SEARCH":
+            if len(args) != 1 or not isinstance(args[0], str):
+                raise ExecutionError(
+                    "waypath.SEARCH requires 1 string arg (query)", code="INVALID_ARITY"
+                )
+            query = args[0]
+            allowed_hits, blocked, injected, q_norms = self._match_query(query)
+            att = self._build_attestation(
+                query=query,
+                op="SEARCH",
+                allowed_hits=allowed_hits,
+                policy_blocked_count=blocked,
+                injection_quarantined=injected,
+                q_norms=q_norms,
+            )
+            self.last_attestation = att
+            if not att.citations:
+                return "NO_MATCH"
+            return " | ".join(self._format_citation_line(c) for c in att.citations[:3])
+
+        if op == "GET_DOC":
+            if len(args) != 1 or not isinstance(args[0], str):
+                raise ExecutionError(
+                    "waypath.GET_DOC requires 1 string arg (doc_id)",
+                    code="INVALID_ARITY",
+                )
+            doc_id = args[0].strip()
+            rec = self._by_id.get(doc_id)
+            if rec is None:
+                raise ExecutionError(
+                    f"document {doc_id!r} not found in waypath index",
+                    code="MISSING_DOC",
+                )
+            if not rec.policy_allowed:
+                raise ExecutionError(
+                    f"document {doc_id!r} from {rec.registrable_domain!r} blocked by source policy ({rec.policy_reason})",
+                    code="WAYPATH_POLICY_BLOCKED",
+                )
+            att = self._build_attestation(
+                query=doc_id,
+                op="GET_DOC",
+                allowed_hits=[(rec, 1.0)],
+                policy_blocked_count=0,
+                injection_quarantined=rec.injection_attempts_quarantined,
+                q_norms=(),
+            )
+            self.last_attestation = att
+            return self._format_citation_line(att.citations[0])
+
+        if op == "COUNT":
+            if len(args) != 1 or not isinstance(args[0], str):
+                raise ExecutionError(
+                    "waypath.COUNT requires 1 string arg (query)", code="INVALID_ARITY"
+                )
+            query = args[0]
+            allowed_hits, blocked, injected, q_norms = self._match_query(query)
+            att = self._build_attestation(
+                query=query,
+                op="COUNT",
+                allowed_hits=allowed_hits,
+                policy_blocked_count=blocked,
+                injection_quarantined=injected,
+                q_norms=q_norms,
+            )
+            self.last_attestation = att
+            return int(att.independent_sources)
+
+        raise ExecutionError(
+            f"unsupported waypath op {op!r}", code="UNKNOWN_BACKEND_OP"
+        )
+
+
+__all__ = [
+    "DomainTier",
+    "FreshnessBucket",
+    "SanitizedHtmlResult",
+    "WaypathAttestation",
+    "WaypathBackend",
+    "WaypathCitation",
+    "WaypathRecord",
+    "WaypathSnapshotServer",
+    "canonicalize_web_url",
+    "classify_freshness",
+    "compute_simhash64",
+    "extract_registrable_domain",
+    "fetch_web_snapshot",
+    "hamming_distance64",
+    "jaccard_similarity",
+    "sanitize_html_and_quarantine",
+    "shingle_containment",
+    "verify_verbatim_citation",
+    "word_shingles",
+]

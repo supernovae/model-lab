@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -67,13 +67,34 @@ class PackFtsSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class PackWaypathSpec:
+    """Declarative generic read-only Waypath messy-web forensics descriptor."""
+
+    as_of_utc: str = "2026-12-28T00:00:00Z"
+    allowed_domains: tuple[str, ...] = ()
+    blocked_domains: tuple[str, ...] = ()
+    domain_tiers: dict[str, str] = None  # type: ignore[assignment]
+    allow_loopback: bool = False
+    simhash_max_hamming: int = 8
+    min_shingle_jaccard: float = 0.28
+    min_shingle_containment: float = 0.45
+    snapshots_path: Path | None = None
+    snapshots: tuple[dict[str, Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.domain_tiers is None:
+            object.__setattr__(self, "domain_tiers", {})
+
+
+@dataclass(frozen=True, slots=True)
 class KnowledgeGraphSpec:
-    """Graph 1: Knowledge sources (SQLite tables, units, FTS5 index, repo root, or OpenAPI 3.x)."""
+    """Graph 1: Knowledge sources (SQLite tables, units, FTS5, Waypath, repo root, or OpenAPI 3.x)."""
 
     schema_id: str
     db_path: Path | None = None
     tables: tuple[PackTableSpec, ...] = ()
     fts: PackFtsSpec | None = None
+    waypath: PackWaypathSpec | None = None
     repo_root: Path | None = None
     world_seed: int = 42
     openapi_spec: Path | None = None
@@ -189,6 +210,17 @@ class KnowledgePack:
                         "seed_doc_count": len(self.knowledge.fts.seed_docs),
                     }
                     if self.knowledge.fts is not None
+                    else None
+                ),
+                "waypath": (
+                    {
+                        "as_of_utc": self.knowledge.waypath.as_of_utc,
+                        "allowed_domains": list(self.knowledge.waypath.allowed_domains),
+                        "blocked_domains": list(self.knowledge.waypath.blocked_domains),
+                        "domain_tiers": dict(self.knowledge.waypath.domain_tiers),
+                        "snapshot_count": len(self.knowledge.waypath.snapshots),
+                    }
+                    if self.knowledge.waypath is not None
                     else None
                 ),
                 "repo_root": (
@@ -419,11 +451,83 @@ def load_pack(path: Path | str) -> KnowledgePack:
             seed_docs=tuple(seed_docs),
         )
 
+    waypath_spec: PackWaypathSpec | None = None
+    wp_raw = k_raw.get("waypath")
+    if wp_raw is not None:
+        if not isinstance(wp_raw, Mapping):
+            raise TypeError(f"pack {pack_id!r}: knowledge.waypath must be a mapping")
+        raw_allowed = wp_raw.get("allowed_domains") or ()
+        if isinstance(raw_allowed, (str, bytes)) or not isinstance(
+            raw_allowed, Sequence
+        ):
+            raise TypeError(
+                f"pack {pack_id!r}: knowledge.waypath.allowed_domains must be a list"
+            )
+        raw_blocked = wp_raw.get("blocked_domains") or ()
+        if isinstance(raw_blocked, (str, bytes)) or not isinstance(
+            raw_blocked, Sequence
+        ):
+            raise TypeError(
+                f"pack {pack_id!r}: knowledge.waypath.blocked_domains must be a list"
+            )
+        raw_tiers = wp_raw.get("domain_tiers") or {}
+        if not isinstance(raw_tiers, Mapping):
+            raise TypeError(
+                f"pack {pack_id!r}: knowledge.waypath.domain_tiers must be a mapping"
+            )
+        snapshots_path = _resolve_rel(base_dir, wp_raw.get("snapshots_path"))
+        raw_snaps: list[Any] = list(wp_raw.get("snapshots") or ())
+        if snapshots_path is not None:
+            if not snapshots_path.is_file():
+                raise FileNotFoundError(
+                    f"pack {pack_id!r}: waypath snapshots_path not found: {snapshots_path}"
+                )
+            loaded_snaps = yaml.safe_load(snapshots_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_snaps, Mapping):
+                loaded_snaps = loaded_snaps.get("snapshots", [])
+            if not isinstance(loaded_snaps, list):
+                raise TypeError(
+                    f"pack {pack_id!r}: waypath snapshots file must contain a list"
+                )
+            raw_snaps.extend(loaded_snaps)
+        parsed_snaps: list[dict[str, Any]] = []
+        for s_raw in raw_snaps:
+            if not isinstance(s_raw, Mapping):
+                raise TypeError(
+                    f"pack {pack_id!r}: waypath snapshot entry must be a mapping"
+                )
+            if not s_raw.get("doc_id") or not s_raw.get("url"):
+                raise ValueError(
+                    f"pack {pack_id!r}: waypath snapshot requires 'doc_id' and 'url'"
+                )
+            if (
+                s_raw.get("html") is None
+                and s_raw.get("body") is None
+                and not bool(s_raw.get("fetch", False))
+            ):
+                raise ValueError(
+                    f"pack {pack_id!r}: waypath snapshot {s_raw.get('doc_id')!r} requires 'html', 'body', or fetch=True"
+                )
+            parsed_snaps.append(dict(s_raw))
+        waypath_spec = PackWaypathSpec(
+            as_of_utc=str(wp_raw.get("as_of_utc", "2026-12-28T00:00:00Z")),
+            allowed_domains=tuple(str(d) for d in raw_allowed),
+            blocked_domains=tuple(str(d) for d in raw_blocked),
+            domain_tiers={str(k): str(v) for k, v in raw_tiers.items()},
+            allow_loopback=bool(wp_raw.get("allow_loopback", False)),
+            simhash_max_hamming=int(wp_raw.get("simhash_max_hamming", 8)),
+            min_shingle_jaccard=float(wp_raw.get("min_shingle_jaccard", 0.28)),
+            min_shingle_containment=float(wp_raw.get("min_shingle_containment", 0.45)),
+            snapshots_path=snapshots_path,
+            snapshots=tuple(parsed_snaps),
+        )
+
     knowledge = KnowledgeGraphSpec(
         schema_id=schema_id,
         db_path=db_path,
         tables=tuple(tables),
         fts=fts_spec,
+        waypath=waypath_spec,
         repo_root=repo_root,
         world_seed=world_seed,
         openapi_spec=openapi_spec,
@@ -452,6 +556,10 @@ def load_pack(path: Path | str) -> KnowledgePack:
     if "fts" in raw_backends and knowledge.fts is None:
         raise ValueError(
             f"pack {pack_id!r}: capability enables 'fts' but knowledge.fts is not declared"
+        )
+    if "waypath" in raw_backends and knowledge.waypath is None:
+        raise ValueError(
+            f"pack {pack_id!r}: capability enables 'waypath' but knowledge.waypath is not declared"
         )
     raw_bparams = c_raw.get("backend_params") or {}
     if not isinstance(raw_bparams, Mapping):
@@ -657,12 +765,26 @@ def resolve_pack_runtime_params(
         repo_cfg = dict(params.get("repo", {}))
         repo_cfg.setdefault("repo_root", str(pack.knowledge.repo_root))
         params["repo"] = repo_cfg
+    if "waypath" in pack.capability.backends and pack.knowledge.waypath is not None:
+        wp = pack.knowledge.waypath
+        wp_cfg = dict(params.get("waypath", {}))
+        wp_cfg.setdefault("as_of_utc", wp.as_of_utc)
+        wp_cfg.setdefault("allowed_domains", list(wp.allowed_domains))
+        wp_cfg.setdefault("blocked_domains", list(wp.blocked_domains))
+        wp_cfg.setdefault("domain_tiers", dict(wp.domain_tiers))
+        wp_cfg.setdefault("allow_loopback", wp.allow_loopback)
+        wp_cfg.setdefault("simhash_max_hamming", wp.simhash_max_hamming)
+        wp_cfg.setdefault("min_shingle_jaccard", wp.min_shingle_jaccard)
+        wp_cfg.setdefault("min_shingle_containment", wp.min_shingle_containment)
+        wp_cfg.setdefault("snapshots", [dict(s) for s in wp.snapshots])
+        params["waypath"] = wp_cfg
     return db_path, params
 
 
 def validate_pack(path: Path | str) -> dict[str, Any]:
     """Validate a ``pack.yaml`` manifest including schema, units, backends & replay IRs."""
     from klab.ir import IrFormat, parse_ir
+    from klab.ir.waypath import WaypathBackend
 
     pack = load_pack(path)
     if pack.knowledge.repo_root is not None and not pack.knowledge.repo_root.is_dir():
@@ -678,6 +800,19 @@ def validate_pack(path: Path | str) -> dict[str, Any]:
         raise FileNotFoundError(
             f"pack {pack.pack_id!r}: db_path does not exist and no seed tables declared: {pack.knowledge.db_path}"
         )
+    if pack.knowledge.waypath is not None:
+        wp = pack.knowledge.waypath
+        WaypathBackend(
+            snapshots=wp.snapshots,
+            allowed_domains=wp.allowed_domains,
+            blocked_domains=wp.blocked_domains,
+            domain_tiers=wp.domain_tiers,
+            as_of_utc=wp.as_of_utc,
+            allow_loopback=wp.allow_loopback,
+            simhash_max_hamming=wp.simhash_max_hamming,
+            min_shingle_jaccard=wp.min_shingle_jaccard,
+            min_shingle_containment=wp.min_shingle_containment,
+        )
     for preset in pack.presets:
         if preset.replay_ir is not None:
             parse_ir(preset.replay_ir, IrFormat.SSA)
@@ -687,6 +822,12 @@ def validate_pack(path: Path | str) -> dict[str, Any]:
         "name": pack.name,
         "tables": len(pack.knowledge.tables),
         "has_fts": pack.knowledge.fts is not None,
+        "has_waypath": pack.knowledge.waypath is not None,
+        "waypath_snapshots": (
+            len(pack.knowledge.waypath.snapshots)
+            if pack.knowledge.waypath is not None
+            else 0
+        ),
         "has_repo_root": pack.knowledge.repo_root is not None,
         "has_openapi": pack.knowledge.openapi_spec is not None,
         "openapi_endpoints": pack.knowledge.openapi_endpoint_count,
@@ -705,6 +846,7 @@ __all__ = [
     "PackFtsSpec",
     "PackPresetSpec",
     "PackTableSpec",
+    "PackWaypathSpec",
     "load_pack",
     "materialize_pack_db",
     "resolve_pack_runtime_params",

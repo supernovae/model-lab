@@ -78,7 +78,14 @@ def _duckdb_spec() -> BackendSpec:
 
 
 def test_klab_backends_entry_point_discovery_and_execution(monkeypatch) -> None:
-    assert set(builtin_backend_names()) == {"units", "sympy", "repo", "fts", "state"}
+    assert set(builtin_backend_names()) == {
+        "units",
+        "sympy",
+        "repo",
+        "fts",
+        "waypath",
+        "state",
+    }
 
     ext_spec = _duckdb_spec()
     fake_ep = _FakeEntryPoint("duckdb", ext_spec)
