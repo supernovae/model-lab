@@ -481,7 +481,7 @@ def resolve_architecture_forecast(
     """Resolve ``hidden_dim`` and non-embedding active trunk params from CLI/config/declaration."""
     resolved_hidden = spec.hidden_dim
     resolved_trunk = spec.trunk_active_parameters
-    config_ref: str | None = None
+    config_sha256: str | None = None
     if model_config is not None:
         from klab.config import load_config
         from klab.model.inspection import parameter_inventory
@@ -503,7 +503,7 @@ def resolve_architecture_forecast(
             )
         resolved_hidden = cfg_hidden
         resolved_trunk = cfg_trunk
-        config_ref = str(cfg_path)
+        config_sha256 = sha256_file(cfg_path)
     if hidden_dim is not None:
         if hidden_dim <= 0:
             raise ValueError("hidden_dim must be positive")
@@ -515,7 +515,7 @@ def resolve_architecture_forecast(
         "trunk_active_parameters": (
             int(resolved_trunk) if resolved_trunk is not None else None
         ),
-        "model_config": config_ref,
+        "model_config_sha256": config_sha256,
     }
 
 

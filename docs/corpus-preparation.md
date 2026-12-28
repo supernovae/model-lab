@@ -5400,19 +5400,23 @@ remain to be measured. [#485](https://github.com/supernovae/model-lab/issues/485
 
 ### Tokenizer bakeoff
 
-`klab corpus tokenizer-bakeoff DECLARATION --output DIR` instead fits several
-vocabulary sizes on one training sample, scores them on held-out families and
-selects the smallest within `near_best_ratio` of the best.
+`klab corpus tokenizer-bakeoff DECLARATION --output DIR [--hidden-dim N | --model-config CONFIG]`
+instead fits several vocabulary sizes on one training sample, scores them on
+held-out families and selects the smallest within `near_best_ratio` of the best.
 
-A declaration has no schema version. Its fields are the options, all required
-and recorded in the report's `identity.declaration`, so a selection states what
-produced it: `groups` (the ordered measured groups; a group with both train and
-validation documents may not be left out), `eval_split`, `max_fit_bytes`,
+A declaration has no schema version. Its core fields are required and recorded
+in the report's `identity.declaration`, so a selection states what produced it:
+`groups` (the ordered measured groups; a group with both train and validation
+documents may not be left out), `eval_split`, `max_fit_bytes`,
 `eval_max_docs_per_group`, `near_best_ratio`, and `train_token_scope`
 (`grouped_documents` counts train tokens only in the measured groups;
 `all_selected_sources` counts every selected normalized source, including kinds
-outside the nine groups). The report also lists unmeasured groups and
-unclassified source kinds.
+outside the nine groups). Optional architecture-forecast fields `hidden_dim`
+and `trunk_active_parameters` (or CLI `--hidden-dim` / `--model-config`) let
+bakeoff emit `tied_embedding_parameters`, `active_parameters`, and
+`relative_compute_per_byte` per candidate under `identity.architecture_forecast`
+(defaulting to `hidden_dim = 768` when omitted; selection remains compression-only).
+The report also lists unmeasured groups and unclassified source kinds.
 
 Bakeoff resolves train and validation members through the verified release
 reader. Selection reads the document table once for both splits, and the

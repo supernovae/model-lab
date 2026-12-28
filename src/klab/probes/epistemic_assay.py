@@ -1390,7 +1390,7 @@ def build_s6b_competing_twohop_assay_items(
         columns=(
             ColumnSpec("as_tag", "TEXT"),
             ColumnSpec(
-                "margin_pct", "REAL", low=5.0, high=40.0, precision=2, unit="pct"
+                "subc_frac_pct", "REAL", low=5.0, high=40.0, precision=2, unit="pct"
             ),
         ),
         row_keys=("AS-11", "AS-12"),
@@ -1414,7 +1414,7 @@ def build_s6b_competing_twohop_assay_items(
         columns=(
             ColumnSpec("vb_tag", "TEXT"),
             ColumnSpec(
-                "ratio_pct", "REAL", low=10.0, high=85.0, precision=2, unit="pct"
+                "boil_frac_pct", "REAL", low=10.0, high=85.0, precision=2, unit="pct"
             ),
         ),
         row_keys=("VB-11", "VB-12"),
@@ -1494,7 +1494,7 @@ def build_s6b_competing_twohop_assay_items(
         key_col="sv_ref",
         columns=(
             ColumnSpec("sv_ref", "TEXT"),
-            ColumnSpec("idle_bar", "REAL", low=1.0, high=4.0, precision=2, unit="bar"),
+            ColumnSpec("suct_bar", "REAL", low=1.0, high=4.0, precision=2, unit="bar"),
         ),
         row_keys=("SV-21", "SV-22"),
         writable=False,
@@ -1561,7 +1561,7 @@ def build_s6b_competing_twohop_assay_items(
         key_col="rf_id",
         columns=(
             ColumnSpec("rf_id", "TEXT"),
-            ColumnSpec("rail_v", "REAL", low=24.0, high=48.0, precision=2, unit="V"),
+            ColumnSpec("feeder_v", "REAL", low=24.0, high=48.0, precision=2, unit="V"),
         ),
         row_keys=("RF-31", "RF-32"),
         writable=False,
@@ -1571,7 +1571,9 @@ def build_s6b_competing_twohop_assay_items(
         key_col="st_tag",
         columns=(
             ColumnSpec("st_tag", "TEXT"),
-            ColumnSpec("duty_pct", "REAL", low=5.0, high=25.0, precision=2, unit="pct"),
+            ColumnSpec(
+                "sleep_frac_pct", "REAL", low=5.0, high=25.0, precision=2, unit="pct"
+            ),
         ),
         row_keys=("ST-31", "ST-32"),
         writable=False,
@@ -1683,7 +1685,7 @@ def build_s6b_competing_twohop_assay_items(
         columns=(
             ColumnSpec("ia_tag", "TEXT"),
             ColumnSpec(
-                "yield_pct", "REAL", low=40.0, high=95.0, precision=2, unit="pct"
+                "inhib_frac_pct", "REAL", low=40.0, high=95.0, precision=2, unit="pct"
             ),
         ),
         row_keys=("IA-41", "IA-42"),
@@ -1752,7 +1754,7 @@ def build_s6b_competing_twohop_assay_items(
         columns=(
             ColumnSpec("rs_tag", "TEXT"),
             ColumnSpec(
-                "trim_pct", "REAL", low=10.0, high=70.0, precision=2, unit="pct"
+                "stub_frac_pct", "REAL", low=10.0, high=70.0, precision=2, unit="pct"
             ),
         ),
         row_keys=("RS-91", "RS-92"),
