@@ -1093,6 +1093,12 @@ def test_rung7b_dual_modifier_binding_disjoint_and_decision_label_smoothing(
 
 
 def test_missing_lexical_replay_fails_before_generation(tmp_path: Path) -> None:
+    with pytest.raises(IsADirectoryError):
+        compile_logic_corpus(
+            tmp_path / "out",
+            lexical_replay_path=tmp_path,
+            lexical_replay_fraction=0.1,
+        )
     with pytest.raises(FileNotFoundError, match="missing.jsonl"):
         compile_logic_corpus(
             tmp_path / "out",

@@ -2312,24 +2312,16 @@ def compile_code_synth_corpus(
     lexical_replay_max_chars: int = 400,
 ) -> dict[str, Any]:
     """Compile mechanically verified Lobe 4 multi-line code synthesis & repair corpus."""
-    from klab.corpus.logic_compiler import load_zero_identity_replay_records
+    from klab.corpus.logic_compiler import (
+        load_zero_identity_replay_records,
+        validate_lexical_replay,
+    )
 
     if examples < 100:
         raise ValueError(f"examples must be >= 100, got {examples}")
     if not 0.05 <= validation_fraction <= 0.5:
         raise ValueError("validation_fraction must be in [0.05, 0.5]")
-    if not 0.0 <= lexical_replay_fraction < 0.5:
-        raise ValueError("lexical_replay_fraction must be in [0.0, 0.5)")
-    if lexical_replay_fraction > 0.0 and lexical_replay_path is None:
-        raise ValueError(
-            "lexical_replay_path is required when lexical_replay_fraction > 0"
-        )
-    if (
-        lexical_replay_fraction > 0
-        and lexical_replay_path is not None
-        and not Path(lexical_replay_path).exists()
-    ):
-        raise FileNotFoundError(lexical_replay_path)
+    validate_lexical_replay(lexical_replay_path, lexical_replay_fraction)
 
     grouped_archetypes = _all_archetype_specs(seed)
     all_specs = [sp for _name, variants in grouped_archetypes for sp in variants]

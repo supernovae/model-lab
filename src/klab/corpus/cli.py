@@ -2019,7 +2019,15 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     command.add_argument("--examples", type=int, default=12000)
     command.add_argument("--seed", type=int, default=42)
     command.add_argument("--validation-fraction", type=float, default=0.1)
-    command.add_argument("--lexical-replay-path", type=Path, default=None)
+    command.add_argument(
+        "--lexical-replay-path",
+        type=Path,
+        default=None,
+        help=(
+            "Train-only target_only lexical replay from verified zero-identity JSONL "
+            "(unsupervised lead-in, up to 400 UTF-8 bytes per source chunk)"
+        ),
+    )
     command.add_argument("--lexical-replay-fraction", type=float, default=0.0)
     command.set_defaults(handler=_handle)
     command = sub.add_parser(

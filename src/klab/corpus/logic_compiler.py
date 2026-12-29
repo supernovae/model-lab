@@ -2868,6 +2868,25 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> str:
     return sha256_file(path)
 
 
+def validate_lexical_replay(path: Path | None, fraction: float) -> None:
+    """Check replay inputs before either compiler starts generating rows."""
+    if not 0.0 <= fraction < 0.5:
+        raise ValueError("lexical_replay_fraction must be in [0.0, 0.5)")
+    if not fraction:
+        return
+    if path is None:
+        raise ValueError(
+            "lexical_replay_path is required when lexical_replay_fraction > 0"
+        )
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(path)
+    if path.is_dir():
+        raise IsADirectoryError(path)
+    if not path.is_file():
+        raise ValueError(f"lexical replay requires a regular file: {path}")
+
+
 def load_zero_identity_replay_records(
     replay_path: Path,
     count: int,
@@ -2976,18 +2995,7 @@ def compile_logic_corpus(
         raise ValueError("oov_byte_symbol_fraction must be in [0.0, 1.0]")
     if waymark_gate_bits not in (3, 4):
         raise ValueError("waymark_gate_bits must be 3 or 4")
-    if not 0.0 <= lexical_replay_fraction < 0.5:
-        raise ValueError("lexical_replay_fraction must be in [0.0, 0.5)")
-    if lexical_replay_fraction > 0.0 and lexical_replay_path is None:
-        raise ValueError(
-            "lexical_replay_path is required when lexical_replay_fraction > 0"
-        )
-    if (
-        lexical_replay_fraction > 0
-        and lexical_replay_path is not None
-        and not Path(lexical_replay_path).exists()
-    ):
-        raise FileNotFoundError(lexical_replay_path)
+    validate_lexical_replay(lexical_replay_path, lexical_replay_fraction)
 
     if corpus_version in ("v2", "v3", "v4"):
         from klab.corpus.logic_v2 import v2_train_domains, v2_unseen_domains
