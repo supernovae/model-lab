@@ -2926,11 +2926,17 @@ needs measurement where the table gives historical or fixture evidence.
 
 ### Recovery acceptance batches
 
-Use the retained Workshop release and its pinned inputs for the production
-evidence in [#485](https://github.com/supernovae/model-lab/issues/485).
-Completed stage measurements below establish which boundaries already have
-evidence and where a new fault run is needed. Three remaining batches group
-the verification work by the inputs and outputs each trial exercises.
+Use the retained Workshop release and its pinned inputs for production trials.
+[#485](https://github.com/supernovae/model-lab/issues/485) preserves the incident history
+and earlier measurements. Each current trial has a specific stopping point.
+
+- [#985](https://github.com/supernovae/model-lab/issues/985) measures interrupted native release assembly.
+- [#986](https://github.com/supernovae/model-lab/issues/986) checks a native multi-segment preparation and loader handoff.
+- [#987](https://github.com/supernovae/model-lab/issues/987) measures manual training and development evaluation replay.
+- [#988](https://github.com/supernovae/model-lab/issues/988) covers an opt-in supervised restart on the same layout.
+
+The table below records the wider coverage still needed. Each trial qualifies
+only the workload, fault point and layout it exercises.
 
 The [retained 12B-target packing trials](runtime.md#retained-recovery-after-an-appended-block)
 cover checkpoint recovery for exact and changed contiguous array generations.
@@ -2943,14 +2949,14 @@ and slower-storage trials remain open.
 | --- | --- | --- |
 | Acquisition through release | Extend the [measured Git and archive restart trials](design/corpus-workarea.md#interrupted-transfer-and-file-selection) to wider dump ranges. Run the outstanding native index, duplicate-group, family split and finalization faults on the retained workload, including remaining unmeasured verification and publication boundaries. Profile the held-out template screen and the biggest replay units. Include slower storage where practical. | State the largest replayed range, group, sort, transfer or publication step. Compare the resumed release and audit outputs with an uninterrupted run and retain the corrupt-checkpoint refusals. |
 | Release through prepared training inputs | Run the ordinary preparation commands on the pinned release and one plain local workload. Interrupt encoding, final assembly and the release-to-prepared handoff. Compare contiguous and referenced preparation and loading on the same schedule. Measure native snapshot replay, pinned tokenizer verification and the replay cost of the native fit call. | Record reused files and ranges, bytes read and rewritten, and identical tokens, masks, selected counts and schedule order. Identify any full fit, source scan or finalization step that still exceeds its intended replay bound. |
-| Prepared inputs through training and results | Verify recovery of model, optimizer, RNG and data-order state in a supported supervised training run. Link the device-layout evidence from [#516](https://github.com/supernovae/model-lab/issues/516). Measure the replay units for warmup, evaluation and probes, post-training objectives and weight export. | Compare uninterrupted and resumed state and outputs at the declared recovery granularity. Record the observed maximum lost work, checkpoint overhead, scratch and retention, and the progress and refusal evidence for each path. |
+| Prepared inputs through training and results | Verify recovery of model, optimizer, RNG and data-order state in a supported supervised training run. Record the device layout and any acknowledged changes as described in [checkpointing](checkpointing.md#resume). Measure the replay units for warmup, evaluation and probes, post-training objectives and weight export. | Compare uninterrupted and resumed state and outputs at the declared recovery granularity. Record the observed maximum lost work, checkpoint overhead, scratch and retention, and the progress and refusal evidence for each path. |
 
 For each batch, record the pinned workload and revision, carried-forward
 receipts, fault point, fresh and resumed wall time, peak RSS, peak scratch,
-and logical and device I/O. The issue closes after the remaining paths have
-measured replay bounds and verified equivalent outcomes on their supported
-configurations. An indivisible operation with a costly replay remains a
-closeout item until the bound is addressed or explicitly accepted. An
+and logical and device I/O. Record which paths have measured replay
+bounds and verified equivalent outcomes on their supported configurations.
+Track expensive indivisible operations separately until their replay cost
+is reduced or explicitly accepted. An
 isolated fixture demonstrates its own workload and recovery boundary.
 
 #### Retained release audit and receipt reuse
@@ -3064,7 +3070,7 @@ groups. These were single trials with the host's page cache in place.
 The document index seals after duplicate validation and source-order
 sorting. Interrupting inside the document pass or sort
 can still repeat that pass. Raw replay and downstream lineage, freeze
-and export remain under [#485](https://github.com/supernovae/model-lab/issues/485).
+and export remain in the [recovery matrix](#recovery-acceptance-batches).
 
 ##### Signed streaming row index phases
 
@@ -3566,7 +3572,7 @@ audit process. The host's NVMe counter advanced 9.81 GB during the retry.
 These single trials used four workers and the host's existing cache.
 The snapshot identity and rights checks passed through to the same
 boundary. Production row and lineage replay, interruption inside a
-snapshot, freeze and export remain under [#485](https://github.com/supernovae/model-lab/issues/485).
+snapshot, freeze and export remain in the [recovery matrix](#recovery-acceptance-batches).
 
 ##### Source manifest reuse
 
@@ -4975,19 +4981,19 @@ with a valid one from another range and confirms full report parity.
 | Streaming `data prepare` | Sealed encoding chunks, signed assembly windows and a cleanup ledger committed before publication. | Recheck pre-assembly chunks and replay in-flight records. A trusted retry reuses matching final arrays and cleanup members and checks changed generations before deleting scratch. | See [interrupted preparation](runtime.md#interrupted-preparation) and [recovery after publication](runtime.md#recovery-after-publication). |
 | Token-store and mixture packing paths | Verified encodings, signed mixture training blocks and validation document boundaries, completed splits, and the prepared bundle. | Resume training packing at its signed cursor and eligible validation packing at its signed source offset. Verify the committed prefix of any spool changed by a later write. Receipt-backed retries can publish a sealed mixture bundle or reopen it from the writer's evidence. | See [training-mixture packing recovery](runtime.md#training-mixture-packing-recovery), [validation-mixture packing recovery](runtime.md#validation-mixture-packing-recovery), [mixture split recovery](runtime.md#mixture-split-recovery), and [mixture speed](token-store.md#mixture-speed). |
 | Stage validation and warmup | Complete verified stage bundle. Prepared inputs can be reused separately. | Restart the interrupted disposable pilot using the same declared inputs. | Runtime-specific interruption cost unmeasured. |
-| Training and post-training objectives | Full-state checkpoint at a committed optimizer update, including data cursor and random state. | Resume from the newest valid checkpoint and repeat updates since that checkpoint. Supported device-layout changes require explicit runtime options and record numerical drift. | Validate cadence and preemption costs with [#516](https://github.com/supernovae/model-lab/issues/516). See [Checkpoints](checkpointing.md#resume) and [Post-training](post-training.md). |
+| Training and post-training objectives | Full-state checkpoint at a committed optimizer update, including data cursor and random state. | Resume from the newest valid checkpoint and repeat updates since that checkpoint. Supported device-layout changes require explicit runtime options and record numerical drift. | Measure manual resume costs in [#987](https://github.com/supernovae/model-lab/issues/987). See [Checkpoints](checkpointing.md#resume) and [Post-training](post-training.md). |
 | Evaluation and fixed panels | Complete result for one checkpoint and panel. A panel can retain incomplete accounting. | Repeat the interrupted pass over the same panel and checkpoint. | Per-panel recovery cost unmeasured. |
 | Probe battery | Sealed result per invocation, including evidence from a graceful interruption when available. | Replay the interrupted battery on the same authorized split, subject to the final-split rules. | Current tier-specific recovery cost unmeasured. See [Probes](probes.md). |
 | Post-training weight export and quantization | Completed exported artifact or quantization result. | Restart the interrupted export, or repeat conversion and its evaluation from the source checkpoint. | Large-checkpoint replay cost unmeasured. |
 
-The recovery checklist tracks phase and scale gaps. [#485](https://github.com/supernovae/model-lab/issues/485)
+The [recovery matrix](#recovery-acceptance-batches) tracks phase and scale gaps.
 Preparation can reuse exact local file hashes and completed split audits across
 retries. [Local source hashes and split audits](runtime.md#local-source-hashes-and-split-audits)
 
 Related work covers release verification [#450](https://github.com/supernovae/model-lab/issues/450),
 reference releases [#567](https://github.com/supernovae/model-lab/issues/567),
 token schedules [#569](https://github.com/supernovae/model-lab/issues/569),
-and training recovery [#516](https://github.com/supernovae/model-lab/issues/516).
+and supervised recovery [#988](https://github.com/supernovae/model-lab/issues/988).
 
 ## Guard held-out data across releases
 
