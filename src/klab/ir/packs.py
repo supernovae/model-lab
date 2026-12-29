@@ -98,6 +98,7 @@ class PackWaypathSpec:
     min_shingle_containment: float = 0.45
     snapshots_path: Path | None = None
     snapshots: tuple[dict[str, Any], ...] = ()
+    fetch_workers: int = 1
 
     def __post_init__(self) -> None:
         if self.domain_tiers is None:
@@ -513,6 +514,7 @@ def load_pack(path: Path | str) -> KnowledgePack:
             "blocked_domains",
             "domain_tiers",
             "allow_loopback",
+            "fetch_workers",
             "simhash_max_hamming",
             "min_shingle_jaccard",
             "min_shingle_containment",
@@ -588,6 +590,7 @@ def load_pack(path: Path | str) -> KnowledgePack:
             blocked_domains=tuple(str(d) for d in raw_blocked),
             domain_tiers={str(k): str(v) for k, v in raw_tiers.items()},
             allow_loopback=raw_allow_loop,
+            fetch_workers=wp_raw.get("fetch_workers", 1),
             simhash_max_hamming=int(wp_raw.get("simhash_max_hamming", 8)),
             min_shingle_jaccard=float(wp_raw.get("min_shingle_jaccard", 0.28)),
             min_shingle_containment=float(wp_raw.get("min_shingle_containment", 0.45)),
@@ -917,6 +920,7 @@ def resolve_pack_runtime_params(
         wp_cfg.setdefault("blocked_domains", list(wp.blocked_domains))
         wp_cfg.setdefault("domain_tiers", dict(wp.domain_tiers))
         wp_cfg.setdefault("allow_loopback", wp.allow_loopback)
+        wp_cfg.setdefault("fetch_workers", wp.fetch_workers)
         wp_cfg.setdefault("simhash_max_hamming", wp.simhash_max_hamming)
         wp_cfg.setdefault("min_shingle_jaccard", wp.min_shingle_jaccard)
         wp_cfg.setdefault("min_shingle_containment", wp.min_shingle_containment)
@@ -976,6 +980,7 @@ def validate_pack(path: Path | str) -> dict[str, Any]:
             domain_tiers=wp.domain_tiers,
             as_of_utc=wp.as_of_utc,
             allow_loopback=wp.allow_loopback,
+            fetch_workers=wp.fetch_workers,
             simhash_max_hamming=wp.simhash_max_hamming,
             min_shingle_jaccard=wp.min_shingle_jaccard,
             min_shingle_containment=wp.min_shingle_containment,

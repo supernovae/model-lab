@@ -26,6 +26,13 @@ direct connection to a validated IP address and refuses redirects. It ignores
 `HTTP_PROXY` and `HTTPS_PROXY`, including their lowercase forms. A proxy
 that resolves the origin independently could select a different address.
 
+For multiple live snapshots, set `knowledge.waypath.fetch_workers` to an
+integer from 1 to 16. The default of 1 keeps requests serial. Higher values
+allow overlapping reads and publish results in declaration order. Any
+injected Python fetcher must be thread-safe when concurrency is enabled.
+A failure can leave other reads in flight. URL validation, address pinning
+and per-response limits still apply to each built-in request.
+
 Where egress must pass through a proxy, leave live fetching disabled. Acquire
 the snapshot through the approved process and supply its `url` and `html`
 or plain-text `body` in the pack. An injected Python fetcher is responsible

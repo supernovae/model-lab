@@ -1184,6 +1184,39 @@ class WaypathSnapshotServer:
         self.close()
 
 
+def _band_pairs(
+    members: list[int], hashes: list[int], fallback: list[bool], radius: int
+):
+    """Screen common bands in fixed-size tiles without dropping close pairs."""
+    if len(members) <= 32:
+        for pos, a in enumerate(members):
+            for b in members[pos + 1 :]:
+                if (
+                    fallback[a]
+                    or fallback[b]
+                    or (hashes[a] ^ hashes[b]).bit_count() <= radius
+                ):
+                    yield a, b
+        return
+
+    import numpy as np
+
+    values = np.array([hashes[i] for i in members], dtype=np.uint64)
+    keep = np.array([fallback[i] for i in members])
+    tile = 128
+    for row in range(0, len(members), tile):
+        left = slice(row, row + tile)
+        for col in range(row, len(members), tile):
+            right = slice(col, col + tile)
+            distance = np.bitwise_count(values[left, None] ^ values[None, right])
+            mask = (distance <= radius) | keep[left, None] | keep[None, right]
+            if row == col:
+                mask = np.triu(mask, k=1)
+            rows, cols = np.nonzero(mask)
+            for i, j in zip(rows.tolist(), cols.tolist(), strict=True):
+                yield members[row + i], members[col + j]
+
+
 class WaypathBackend:
     """Strictly read-only messy-web forensics backend (``SEARCH``, ``GET_DOC``, ``COUNT``)."""
 
@@ -1204,6 +1237,7 @@ class WaypathBackend:
         min_shingle_jaccard: float = 0.28,
         min_shingle_containment: float = 0.45,
         max_shingle_posting_list: int = 256,
+        fetch_workers: int = 1,
         fetcher: Callable[[str], tuple[int, Mapping[str, str], str]] | None = None,
     ) -> None:
         if _parse_iso_utc(as_of_utc) is None:
@@ -1244,8 +1278,34 @@ class WaypathBackend:
         self._avg_dl: float = 1.0
         self.last_attestation: WaypathAttestation | None = None
 
+        if type(fetch_workers) is not int or not 1 <= fetch_workers <= 16:
+            raise ValueError("fetch_workers must be an integer from 1 to 16")
+        ids: set[str] = set()
+        prepared = []
         for idx, snap in enumerate(snapshots):
-            self._ingest_snapshot(snap, idx=idx)
+            doc_id = str(snap.get("doc_id") or f"WP-{idx + 1:03d}").strip()
+            if not doc_id:
+                raise ValueError("waypath snapshot doc_id must be non-empty")
+            if doc_id in ids:
+                raise ValueError(f"duplicate waypath snapshot doc_id: {doc_id!r}")
+            ids.add(doc_id)
+            raw_url = str(snap.get("url") or "").strip()
+            canonical_url, reg_dom = canonicalize_web_url(
+                raw_url, allow_loopback=self.allow_loopback
+            )
+            prepared.append((snap, doc_id, raw_url, canonical_url, reg_dom))
+
+        if fetch_workers > 1 and any(s.get("fetch") for s in snapshots):
+            from concurrent.futures import ThreadPoolExecutor
+
+            # Only the caller publishes records, in declaration order.
+            with ThreadPoolExecutor(max_workers=fetch_workers) as pool:
+                self._records.extend(
+                    pool.map(self._prepare_snapshot, prepared, buffersize=fetch_workers)
+                )
+        else:
+            self._records.extend(map(self._prepare_snapshot, prepared))
+        self._by_id.update((rec.doc_id, rec) for rec in self._records)
         self._build_search_index()
 
     @property
@@ -1262,16 +1322,10 @@ class WaypathBackend:
             return False, "not_in_allowed_domains"
         return True, None
 
-    def _ingest_snapshot(self, snap: Mapping[str, Any], *, idx: int) -> None:
-        doc_id = str(snap.get("doc_id") or f"WP-{idx + 1:03d}").strip()
-        if not doc_id:
-            raise ValueError("waypath snapshot doc_id must be non-empty")
-        if doc_id in self._by_id:
-            raise ValueError(f"duplicate waypath snapshot doc_id: {doc_id!r}")
-        raw_url = str(snap.get("url") or "").strip()
-        canonical_url, reg_dom = canonicalize_web_url(
-            raw_url, allow_loopback=self.allow_loopback
-        )
+    def _prepare_snapshot(
+        self, item: tuple[Mapping[str, Any], str, str, str, str]
+    ) -> WaypathRecord:
+        snap, doc_id, raw_url, canonical_url, reg_dom = item
         title = str(snap.get("title") or "").strip()
         published_at = (
             str(snap["published_at"]).strip()
@@ -1317,7 +1371,7 @@ class WaypathBackend:
         policy_allowed, policy_reason = self._evaluate_policy(reg_dom)
         tier: DomainTier = self.domain_tiers.get(reg_dom, "unclassified")
 
-        rec = WaypathRecord(
+        return WaypathRecord(
             doc_id=doc_id,
             raw_url=raw_url,
             canonical_url=canonical_url,
@@ -1337,8 +1391,6 @@ class WaypathBackend:
             policy_allowed=policy_allowed,
             policy_reason=policy_reason,
         )
-        self._records.append(rec)
-        self._by_id[doc_id] = rec
 
     def _build_search_index(self) -> None:
         total_len = 0
@@ -1451,21 +1503,38 @@ class WaypathBackend:
                 pair = (a_idx, b_idx) if a_idx < b_idx else (b_idx, a_idx)
                 if pair in checked_pairs:
                     return
-                checked_pairs.add(pair)
+                # This cache is only a speedup. Bound it even for dense ties.
+                if len(checked_pairs) < 32 * n:
+                    checked_pairs.add(pair)
                 if self._are_near_duplicates(
                     scored_records[a_idx][0], scored_records[b_idx][0]
                 ):
                     union(a_idx, b_idx)
 
+            # A shared small posting gets its own exact comparison below.
+            # A pair sharing only oversized postings can still match through
+            # a SimHash band. For the smaller set of size s, with h hot
+            # shingles, its best possible scores are h/(2*s-h) and h/s.
+            # Retain even distant hashes if that fallback could matter.
+            hashes = [item.simhash64 for item, _ in scored_records]
+            fallback = [False] * n
+            for idx in content_reps:
+                shingles = scored_records[idx][0].shingles
+                size = len(shingles)
+                if size:
+                    hot = sum(len(shingle_buckets[g]) > max_posting for g in shingles)
+                    fallback[idx] = hot / (2 * size - hot) >= self.min_shingle_jaccard or (
+                        size >= 5 and hot / size >= self.min_shingle_containment
+                    )
+
             for bucket_map in sim_buckets:
                 for members in bucket_map.values():
-                    m_len = len(members)
-                    if m_len < 2 or len({find(m) for m in members}) <= 1:
+                    if len(members) < 2 or len({find(m) for m in members}) <= 1:
                         continue
-                    for p in range(m_len):
-                        a_idx = members[p]
-                        for q in range(p + 1, m_len):
-                            _check_pair(a_idx, members[q])
+                    for a_idx, b_idx in _band_pairs(
+                        members, hashes, fallback, self.simhash_max_hamming
+                    ):
+                        _check_pair(a_idx, b_idx)
 
             anchor_k = min(16, max_posting)
             for members in shingle_buckets.values():

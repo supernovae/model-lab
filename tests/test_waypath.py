@@ -338,6 +338,7 @@ knowledge:
       seed_rows:
         - { spec_id: SP-1, max_power_w: 120.0 }
   waypath:
+    fetch_workers: 2
     as_of_utc: "2026-12-28T00:00:00Z"
     blocked_domains:
       - spam-ring.example
@@ -381,6 +382,7 @@ presets:
     assert summary["waypath_snapshots"] == 4
 
     pack = load_pack(pack_yaml)
+    assert pack.knowledge.waypath.fetch_workers == 2
     step_res = run_fabric_step(
         mode="run",
         ir_text='r0 = CALL(backend=waypath, op=COUNT, args=[ "Power module SP-1" ])\nEMIT(r0)',
@@ -907,3 +909,70 @@ def test_rung24_waypath_issues_954_and_955_hardening(
     assert att_c.total_raw_hits == 270
     assert att_c.independent_sources == 1
     assert att_c.duplicates_collapsed == 269
+
+
+def test_ordered_bounded_fetch_and_invalid_worker_count() -> None:
+    import threading
+
+    snapshots = [
+        {"doc_id": str(i), "url": f"https://reports.example/{i}", "fetch": True}
+        for i in range(4)
+    ]
+    pair = threading.Barrier(2, timeout=10)
+    calls = []
+
+    def fetch(url):
+        calls.append(url)
+        pair.wait()
+        return 200, {}, f"<p>Thermal report {url[-1]}</p>"
+
+    for workers in (0, 17, True):
+        with pytest.raises(ValueError, match="fetch_workers"):
+            WaypathBackend(snapshots=snapshots, fetch_workers=workers, fetcher=fetch)
+    with pytest.raises(ValueError, match="duplicate"):
+        WaypathBackend(snapshots=[snapshots[0]] * 2, fetch_workers=2, fetcher=fetch)
+    assert not calls
+    backend = WaypathBackend(snapshots=snapshots, fetch_workers=2, fetcher=fetch)
+    assert len(calls) == 4
+    assert [rec.doc_id for rec in backend.records] == ["0", "1", "2", "3"]
+    assert [rec.clean_text for rec in backend.records] == [
+        f"Thermal report {i}" for i in range(4)
+    ]
+
+
+def test_large_simhash_band_keeps_non_anchor_matches(monkeypatch) -> None:
+    import random
+
+    rng = random.Random(52)
+    backend = WaypathBackend(
+        snapshots=[
+            {
+                "doc_id": str(i),
+                "url": f"https://reports.example/{i}",
+                "body": f"sample{i} unique{i} result{i} value{i} meter{i}",
+            }
+            for i in range(300)
+        ],
+        max_shingle_posting_list=4,
+    )
+    # Force one shared seven-bit band and a near match across tile boundaries.
+    records = [
+        replace(rec, simhash64=rng.getrandbits(64) & ~127) for rec in backend.records
+    ]
+    records[-1] = replace(
+        records[-1],
+        simhash64=records[37].simhash64 ^ (1 << 30),
+        dedup_words=records[37].dedup_words,
+    )
+    checks = 0
+    check = backend._are_near_duplicates
+
+    def counted(a, b):
+        nonlocal checks
+        checks += 1
+        return check(a, b)
+
+    monkeypatch.setattr(backend, "_are_near_duplicates", counted)
+    groups = backend._cluster_records([(r, 1.0) for r in records])
+    assert any(set(group[3]) == {"37", "299"} for group in groups)
+    assert checks < len(records)
