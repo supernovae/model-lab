@@ -103,9 +103,9 @@ the glue this design needs and would not give `fsdp`. Lab's own code is the glue
   primary's host and written in the one-device layout. Restore runs no
   collective: the primary cuts each optimizer-state tensor on the host and hands
   every rank its own slice over its pipe, and the ranks' position-weighted
-  checksums must add up to the checkpoint tensor's. A run moves between modes and device
-  counts, which is the resume rule of
-  [#485](https://github.com/supernovae/model-lab/issues/485).
+  checksums must add up to the checkpoint tensor's. To change the device
+  layout or parallel mode on [resume](../checkpointing.md#resume), use
+  `--allow-runtime-optimization` and record the change.
 - **Options, not versions.** `runtime.parallel` is omitted from the recorded
   config while `replicated`, so existing records and digests do not change.
 
