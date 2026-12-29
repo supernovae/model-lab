@@ -277,7 +277,15 @@ def test_source_policy_blocking_and_ungroundable_no_match() -> None:
     assert wp.call("COUNT", ("quantum teleportation widget Z99",)) == 0
 
 
-def test_loopback_snapshot_server_and_redirect_blocking() -> None:
+def test_loopback_snapshot_server_and_redirect_blocking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Force an ambient proxy user to fail even on loopback. The built-in
+    # transport must still connect directly to the validated test server.
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "")
     pages = {
         "/spec.html": (
             "<html><body><p>Turbine housing T7 peak limit is 145 W.</p>"

@@ -995,7 +995,12 @@ def fetch_web_snapshot(
     max_bytes: int = 1_048_576,
     fetcher: Callable[[str], tuple[int, Mapping[str, str], str]] | None = None,
 ) -> tuple[str, str]:
-    """Fetch a single validated HTTP(S) snapshot with pinned-IP SSRF and redirect refusal."""
+    """Fetch a validated HTTP(S) snapshot.
+
+    The built-in transport connects directly to a validated address, refuses
+    redirects and ignores HTTP_PROXY and HTTPS_PROXY. In proxy-only networks
+    supply snapshot content offline. An injected fetcher owns its transport.
+    """
     canonical_url, _ = canonicalize_web_url(url, allow_loopback=allow_loopback)
     if fetcher is not None:
         status, _headers, body = fetcher(canonical_url)

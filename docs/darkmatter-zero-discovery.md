@@ -19,6 +19,18 @@ Symbolic Transducer + Waymark-Seed Gate** seed fabric.
   zero-fallback, strictly typed Python parity kernel that delegates to
   `_klab_ir_native` when compiled.
 
+### Waypath network requirements
+
+With `fetch: true` and no inline content, the built-in HTTP(S) client opens a
+direct connection to a validated IP address and refuses redirects. It ignores
+`HTTP_PROXY` and `HTTPS_PROXY`, including their lowercase forms. A proxy
+that resolves the origin independently could select a different address.
+
+Where egress must pass through a proxy, leave live fetching disabled. Acquire
+the snapshot through the approved process and supply its `url` and `html`
+or plain-text `body` in the pack. An injected Python fetcher is responsible
+for enforcing its own network policy.
+
 ## 2. `model-lab` Extension Seams
 
 | Subsystem | Module Paths | Role in DarkMatter-Zero |
