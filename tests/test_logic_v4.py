@@ -1716,3 +1716,25 @@ def test_v4j_code_airlock_corpus_zero_overlap_and_waymark_balance(
     wm_ctrl = manifest["waymark_controls"]
     assert wm_ctrl["prompt_blind_ir_only"]["joint_accuracy"] < 0.65, wm_ctrl
     assert wm_ctrl["candidate_blind_prompt_only"]["joint_accuracy"] < 0.65, wm_ctrl
+
+
+def test_parallel_compiler_preserves_every_artifact(tmp_path: Path) -> None:
+    import pytest
+
+    def build(workers: int) -> dict[str, bytes]:
+        out = tmp_path / str(workers)
+        compile_logic_corpus(
+            out,
+            skeletons=240,
+            seed=701,
+            corpus_version="v4",
+            waymark_gate_bits=4,
+            workers=workers,
+        )
+        return {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+
+    with pytest.raises(ValueError, match="workers"):
+        build(0)
+    serial = build(1)
+    assert "manifest.json" in serial
+    assert build(2) == serial

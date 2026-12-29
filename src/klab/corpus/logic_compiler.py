@@ -2961,10 +2961,60 @@ def load_zero_identity_replay_records(
     return selected, unique
 
 
+@dataclass(frozen=True, slots=True)
+class _SkeletonTask:
+    skeleton_idx: int
+    domain: DomainSpec
+    regime: RegimeName
+    branch_idx: int
+    seed: int
+    split: str
+    oov_byte_symbol_fraction: float = 0.0
+    minimal_lookup_fields: bool = False
+
+    def compile(self) -> CompiledSkeleton:
+        return _compile_one_skeleton(
+            self.skeleton_idx,
+            self.domain,
+            self.regime,
+            self.branch_idx,
+            self.seed,
+            split=self.split,
+            oov_byte_symbol_fraction=self.oov_byte_symbol_fraction,
+            minimal_lookup_fields=self.minimal_lookup_fields,
+        )
+
+
+def _compile_tasks(tasks: list[_SkeletonTask], workers: int):
+    """Return results in plan order with bounded work queued to spawned workers."""
+    if workers == 1:
+        for task in tasks:
+            yield task.compile()
+        return
+
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    from klab.corpus.shards import workers_without_main
+
+    size = min(workers, len(tasks))
+    chunk = max(1, min(32, len(tasks) // (4 * size)))
+    with (
+        workers_without_main(),
+        ProcessPoolExecutor(
+            max_workers=size, mp_context=multiprocessing.get_context("spawn")
+        ) as pool,
+    ):
+        yield from pool.map(
+            _SkeletonTask.compile, tasks, chunksize=chunk, buffersize=2 * size
+        )
+
+
 def compile_logic_corpus(
     output_dir: Path,
     *,
     skeletons: int = 4000,
+    workers: int = 1,
     seed: int = 42,
     validation_fraction: float = 0.1,
     oov_byte_symbol_fraction: float = 0.0,
@@ -2975,6 +3025,8 @@ def compile_logic_corpus(
     corpus_version: Literal["v1", "v2", "v3", "v4"] = "v1",
 ) -> dict[str, Any]:
     """Compile paired SSA/SExpr transducer corpora and Waymark-Seed gate data."""
+    if type(workers) is not int or workers < 1:
+        raise ValueError("workers must be a positive integer")
     if corpus_version not in ("v1", "v2", "v3", "v4"):
         raise ValueError(f"unsupported corpus_version: {corpus_version!r}")
     if corpus_version == "v4":
@@ -3037,8 +3089,7 @@ def compile_logic_corpus(
         for r in active_regimes:
             per_regime_counts[r] = per_regime
 
-    train_items: list[tuple[CompiledSkeleton, DomainSpec]] = []
-    val_items: list[tuple[CompiledSkeleton, DomainSpec]] = []
+    tasks: list[_SkeletonTask] = []
     use_v2_minimal_fields = corpus_version in ("v2", "v3", "v4")
     prefix_rng = (
         random.Random(seed ^ 0x3C3C3C3C)
@@ -3068,7 +3119,7 @@ def compile_logic_corpus(
             ):
                 dc_replace_fn, sample_prefix = sample_oov_prefix_fn
                 domain = dc_replace_fn(domain, key_prefix=sample_prefix(prefix_rng))
-            sk = _compile_one_skeleton(
+            task = _SkeletonTask(
                 skeleton_idx=idx,
                 domain=domain,
                 regime=regime,
@@ -3078,11 +3129,11 @@ def compile_logic_corpus(
                 oov_byte_symbol_fraction=oov_byte_symbol_fraction,
                 minimal_lookup_fields=use_v2_minimal_fields,
             )
-            train_items.append((sk, domain))
+            tasks.append(task)
             idx += 1
         for branch_idx in range(val_per_regime):
             domain = val_domains[branch_idx % len(val_domains)]
-            sk = _compile_one_skeleton(
+            task = _SkeletonTask(
                 skeleton_idx=idx,
                 domain=domain,
                 regime=regime,
@@ -3091,7 +3142,7 @@ def compile_logic_corpus(
                 split="validation",
                 minimal_lookup_fields=use_v2_minimal_fields,
             )
-            val_items.append((sk, domain))
+            tasks.append(task)
             idx += 1
 
     # Rung 14 (+15% idiom/3-col contrast) + Rung 20 (+4% 2-hop waypoint navigation)
@@ -3112,7 +3163,7 @@ def compile_logic_corpus(
         additive_count = max(1, round(skeletons * V4_ADDITIVE_IDIOM_FRACTION))
         for add_i in range(additive_count):
             domain = train_domains[add_i % len(train_domains)]
-            sk = _compile_one_skeleton(
+            task = _SkeletonTask(
                 skeleton_idx=idx,
                 domain=domain,
                 regime=V4_ADDITIVE_IDIOM_REGIME,  # type: ignore[arg-type]
@@ -3122,13 +3173,13 @@ def compile_logic_corpus(
                 oov_byte_symbol_fraction=oov_byte_symbol_fraction,
                 minimal_lookup_fields=True,
             )
-            train_items.append((sk, domain))
+            tasks.append(task)
             idx += 1
 
         waypoint_count = max(1, round(skeletons * V4_ADDITIVE_WAYPOINT_FRACTION))
         for wp_i in range(waypoint_count):
             domain = train_domains[wp_i % len(train_domains)]
-            sk = _compile_one_skeleton(
+            task = _SkeletonTask(
                 skeleton_idx=idx,
                 domain=domain,
                 regime=V4_ADDITIVE_WAYPOINT_REGIME,  # type: ignore[arg-type]
@@ -3138,13 +3189,13 @@ def compile_logic_corpus(
                 oov_byte_symbol_fraction=oov_byte_symbol_fraction,
                 minimal_lookup_fields=True,
             )
-            train_items.append((sk, domain))
+            tasks.append(task)
             idx += 1
 
         waypath_count = max(1, round(skeletons * V4_ADDITIVE_WAYPATH_FRACTION))
         for wpath_i in range(waypath_count):
             domain = train_domains[wpath_i % len(train_domains)]
-            sk = _compile_one_skeleton(
+            task = _SkeletonTask(
                 skeleton_idx=idx,
                 domain=domain,
                 regime=V4_ADDITIVE_WAYPATH_REGIME,  # type: ignore[arg-type]
@@ -3154,13 +3205,13 @@ def compile_logic_corpus(
                 oov_byte_symbol_fraction=oov_byte_symbol_fraction,
                 minimal_lookup_fields=True,
             )
-            train_items.append((sk, domain))
+            tasks.append(task)
             idx += 1
 
         code_count = max(1, round(skeletons * V4_ADDITIVE_CODE_FRACTION))
         for code_i in range(code_count):
             domain = train_domains[code_i % len(train_domains)]
-            sk = _compile_one_skeleton(
+            task = _SkeletonTask(
                 skeleton_idx=idx,
                 domain=domain,
                 regime=V4_ADDITIVE_CODE_REGIME,  # type: ignore[arg-type]
@@ -3170,8 +3221,16 @@ def compile_logic_corpus(
                 oov_byte_symbol_fraction=oov_byte_symbol_fraction,
                 minimal_lookup_fields=True,
             )
-            train_items.append((sk, domain))
+            tasks.append(task)
             idx += 1
+
+    # Only the coordinator consumes prefix, shuffle and gate RNG streams.
+    train_items: list[tuple[CompiledSkeleton, DomainSpec]] = []
+    val_items: list[tuple[CompiledSkeleton, DomainSpec]] = []
+    for task, sk in zip(tasks, _compile_tasks(tasks, workers), strict=True):
+        bucket = train_items if task.split == "train" else val_items
+        bucket.append((sk, task.domain))
+    del tasks
 
     # Deterministic seeded shuffle within each disjoint split.
     rng_train = random.Random(seed)

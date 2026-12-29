@@ -55,6 +55,12 @@ The other five cover gated writes, multi-turn state, clarification, residuals
 and out-of-scope requests. ByteLevel alignment failures stop compilation,
 so a completed manifest records `bytelevel_alignment_warnings` as zero.
 
+For large builds, `klab corpus compile-logic --workers 4` distributes
+skeleton compilation across four processes. The default is one. The parent
+plans domains and seeds, collects results in order and generates the gate
+negatives. Changing the worker count leaves the files and manifest unchanged.
+Use one worker for small builds where process startup dominates.
+
 With lexical replay enabled, only the training split receives replay rows.
 Each source chunk is capped at 400 UTF-8 bytes by default. Its lead-in is
 unsupervised and the rest uses `target_only`. The manifest counts selected

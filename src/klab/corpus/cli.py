@@ -237,6 +237,7 @@ def _run(args: argparse.Namespace) -> None:
         manifest = compile_logic_corpus(
             args.output,
             skeletons=args.skeletons,
+            workers=args.workers,
             seed=args.seed,
             validation_fraction=args.validation_fraction,
             oov_byte_symbol_fraction=args.oov_byte_symbol_fraction,
@@ -1977,6 +1978,9 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     )
     command.add_argument("--output", type=Path, required=True)
     command.add_argument("--skeletons", type=int, default=4000)
+    command.add_argument(
+        "--workers", type=int, default=1, help="Parallel skeleton compiler processes"
+    )
     command.add_argument("--seed", type=int, default=42)
     command.add_argument("--validation-fraction", type=float, default=0.1)
     command.add_argument("--oov-byte-symbol-fraction", type=float, default=0.0)
