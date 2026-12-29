@@ -249,15 +249,22 @@ class ForwardRows:
 
     def __init__(self, rows: Iterator[JSONLRecord]):
         self.rows = rows
+        self.failure: ValueError | None = None
         self.ordinal = 0
         self.current = None
 
     def get(self, ordinal: int) -> JSONLRecord:
+        if self.failure is not None:
+            raise self.failure
         if type(ordinal) is not int or ordinal < 1 or ordinal < self.ordinal:
             raise ValueError("source replay requires increasing positive row ordinals")
         while self.ordinal < ordinal:
             try:
                 self.current = next(self.rows)
+            except ValueError as error:
+                # A failed record iterator cannot validate the remaining bytes.
+                self.failure = error
+                raise
             except StopIteration as error:
                 raise ValueError(
                     "source replay row exceeds source inventory"
@@ -280,12 +287,15 @@ def forward_rows(
                 reader, source=str(path), max_record_bytes=max_record_bytes
             )
         ) as rows:
-            yield ForwardRows(rows)
+            cursor = ForwardRows(rows)
+            yield cursor
+            if cursor.failure is not None:
+                raise cursor.failure
             # Preserve complete JSON validation even for rows with no kept document.
             for _ in rows:
                 pass
-        # The digest covers consumed bytes. Also detect a rewrite behind the
-        # cursor or a replacement at the path while the file was open.
+        # The digest covers consumed bytes. Metadata checks are best effort
+        # for concurrent edits to buffered data. Snapshots must be immutable.
         after = os.fstat(stream.fileno())
         if (
             reader.digest.hexdigest() != expected_sha256

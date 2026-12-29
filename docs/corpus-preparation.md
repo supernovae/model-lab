@@ -3631,6 +3631,15 @@ twice. The reviewed verifier uses the pinned digest in its JSONL cursor or
 checks the in-memory bytes it already loaded. Snapshot verification and
 the source, rights and document checks still run independently.
 
+Keep each source snapshot immutable while verification runs. For JSONL
+forward replay, the digest covers the bytes the verifier read, including
+skipped rows and the unread tail. File identity, size and timestamps provide
+an additional best-effort check. An equal-length in-place edit to bytes
+already buffered can escape detection within one filesystem timestamp tick.
+A successful replay therefore verifies the stream consumed during the run.
+It cannot guarantee the contents of a mutable path at completion. Publish
+revisions as separate snapshots and acquire a new lock before using them.
+
 A synthetic NVMe run replayed 85,714 selected documents from a 120,000-row,
 516 MB JSONL source against 423 MB of documents and 44 MB of spans. The
 table shows medians of three trials, with cache eviction requested before

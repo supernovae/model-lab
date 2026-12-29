@@ -79,3 +79,19 @@ def test_forward_rows_detects_replacement_after_read(tmp_path):
 
     with pytest.raises(ValueError, match="source replay file changed"):
         replay()
+
+
+@pytest.mark.parametrize("bad_index", [0, 1, 2])
+def test_caught_parse_failure_survives_replay_exit(tmp_path, bad_index):
+    lines = [b'{"id": 1}\n', b'{"id": 2}\n', b'{"id": 3}\n']
+    lines[bad_index] = b'{"id": oops\n'
+    path, digest = _write_source(tmp_path, b"".join(lines))
+    with (
+        pytest.raises(ValueError, match="malformed JSON") as exit_error,
+        forward_rows(path, max_record_bytes=None, expected_sha256=digest) as rows,
+    ):
+        with pytest.raises(ValueError, match="malformed JSON") as original:
+            rows.get(3)
+        with pytest.raises(ValueError, match="malformed JSON"):
+            rows.get(3)
+    assert exit_error.value is original.value
