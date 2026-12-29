@@ -137,7 +137,8 @@ def test_a_tokenizer_change_compares_bits_per_byte_on_the_same_text(
     from klab.config.loading import load_tokenizer_config
     from klab.data.tokenizer import train_tokenizer
     from klab.evaluation.inference import load_run
-    from klab.evaluation.text_bits import heldout_documents
+    from klab.evaluation.text_bits import difference_se, heldout_documents
+    from klab.lab_mode import compare, summarize
     from klab.probes.scoring import rolling_score
 
     root, baseline = lab
@@ -173,6 +174,24 @@ def test_a_tokenizer_change_compares_bits_per_byte_on_the_same_text(
     assert comparison["heldout_delta"] == pytest.approx(
         texts[1]["bits_per_byte"] - texts[0]["bits_per_byte"]
     )
+    se = difference_se(*texts)
+    assert se is not None and se > 0
+    assert comparison["bits_per_byte_delta_se"] == pytest.approx(se)
+    assert f"paired SE {se:.6f}" in summarize(record)
+
+    base = record["arms"]["baseline"]
+    same = compare(base, base)
+    assert same["metric"] == "loss"
+    assert same["bits_per_byte_delta"] == same["bits_per_byte_delta_se"] == 0
+
+    # Earlier reports can supply the point estimate alone.
+    older = json.loads(json.dumps(base))
+    for key in ("document_nats", "document_bytes"):
+        del older["heldout"]["text"][key]
+    point = compare(older, record["arms"]["candidate"], record["changed_variables"])
+    assert point["heldout_delta"] == comparison["heldout_delta"]
+    assert "bits_per_byte_delta_se" not in point
+
     # The batched score equals scoring each document alone.
     candidate = record["arms"]["candidate"]
     loaded = load_run(candidate["run_id"], root / "work/lab/runs")

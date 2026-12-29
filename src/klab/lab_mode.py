@@ -829,10 +829,18 @@ def compare(
         "heldout_relative": delta / base_value if base_value else None,
         **checks,
     }
-    if metric == "loss" and texts["same_text"] and texts["finite_bits_per_byte"]:
-        result["bits_per_byte_delta"] = float(
-            candidate["heldout"]["text"]["bits_per_byte"]
-        ) - float(baseline["heldout"]["text"]["bits_per_byte"])
+    if texts["same_text"] and texts["finite_bits_per_byte"]:
+        from klab.evaluation.text_bits import difference_se
+
+        base_text = baseline["heldout"]["text"]
+        cand_text = candidate["heldout"]["text"]
+        if metric == "loss":
+            result["bits_per_byte_delta"] = float(cand_text["bits_per_byte"]) - float(
+                base_text["bits_per_byte"]
+            )
+        se = difference_se(base_text, cand_text)
+        if se is not None:
+            result["bits_per_byte_delta_se"] = se
     return result
 
 
@@ -1441,6 +1449,12 @@ def summarize(
                 f"  verdict: {comparison['verdict']}  Δ {measure} "
                 f"{comparison['heldout_delta']:+.4f}"
             )
+            if "bits_per_byte_delta_se" in comparison:
+                delta = comparison.get(
+                    "bits_per_byte_delta", comparison["heldout_delta"]
+                )
+                se = comparison["bits_per_byte_delta_se"]
+                lines.append(f"  Δ bits/byte {delta:+.6f}  paired SE {se:.6f}")
     leakage = record.get("leakage")
     if leakage:
         lines.append(f"  leakage: {leakage['status']}  (n={leakage.get('n')})")
