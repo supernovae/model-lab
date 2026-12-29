@@ -1523,7 +1523,8 @@ class WaypathBackend:
                 size = len(shingles)
                 if size:
                     hot = sum(len(shingle_buckets[g]) > max_posting for g in shingles)
-                    fallback[idx] = hot / (2 * size - hot) >= self.min_shingle_jaccard or (
+                    best_jaccard = hot / (2 * size - hot)
+                    fallback[idx] = best_jaccard >= self.min_shingle_jaccard or (
                         size >= 5 and hot / size >= self.min_shingle_containment
                     )
 
