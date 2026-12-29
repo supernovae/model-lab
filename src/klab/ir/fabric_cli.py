@@ -1666,6 +1666,7 @@ def run_fabric_selftest(pack_paths: Sequence[Path] = ()) -> dict[str, Any]:
         def _check_code_airlock() -> str:
             from klab.ir.code_airlock import (
                 CodeAirlockBackend,
+                is_bwrap_sandbox_available,
                 materialize_seed_git_repo,
             )
 
@@ -1682,11 +1683,22 @@ def run_fabric_selftest(pack_paths: Sequence[Path] = ()) -> dict[str, Any]:
                 root / "code_selftest_repo",
                 overwrite=True,
             )
-            cb = CodeAirlockBackend(repo_root=repo_dir, checks=("syntax", "pytest"))
+            allow_unsandboxed = not is_bwrap_sandbox_available()
+            cb = CodeAirlockBackend(
+                repo_root=repo_dir,
+                checks=("syntax", "pytest"),
+                allow_unsandboxed_checks=allow_unsandboxed,
+            )
             assert "src/calc.py" in str(cb.call("FIND_SYMBOL", ("inc",)))
             assert "tests/test_calc.py" in str(cb.call("LIST_TESTS", ("src/calc.py",)))
             reg = BackendRegistry(
-                (cb,), backend_params={"code": {"repo_root": str(repo_dir)}}
+                (cb,),
+                backend_params={
+                    "code": {
+                        "repo_root": str(repo_dir),
+                        "allow_unsandboxed_checks": allow_unsandboxed,
+                    }
+                },
             )
             runner = StepFabricRunner(world=None, registry=reg)
             # Secret read blocked

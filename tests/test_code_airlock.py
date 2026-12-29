@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -20,6 +22,7 @@ from klab.ir import (
     build_toolchain,
     discover_backends,
     discover_toolchains,
+    is_bwrap_sandbox_available,
     load_pack,
     materialize_seed_git_repo,
     parse_ir,
@@ -28,6 +31,24 @@ from klab.ir import (
 from klab.ir.fabric_cli import apply_fabric_plan, run_fabric_selftest, run_fabric_step
 from klab.ir.foraging import ForagingRunner, ProbeQuery
 from klab.ir.web_server import FabricWebState
+
+# On Linux hosts with unprivileged userns/bubblewrap, every test runs inside the real bwrap
+# OS sandbox (allow_unsandboxed_checks=False). On restricted CI containers/macOS without bwrap,
+# non-sandbox tests opt in explicitly while dedicated tests assert fail-closed SANDBOX_UNAVAILABLE.
+_ALLOW_UNSANDBOXED = not is_bwrap_sandbox_available()
+
+
+def _code_params(
+    repo: Path, checks: list[str] | None = None, **extra: object
+) -> dict[str, dict[str, object]]:
+    cfg: dict[str, object] = {
+        "repo_root": str(repo),
+        "checks": checks or ["syntax", "pytest"],
+        "allow_unsandboxed_checks": _ALLOW_UNSANDBOXED,
+    }
+    cfg.update(extra)
+    return {"code": cfg}
+
 
 _SEED_REPO_FILES: dict[str, str] = {
     "src/sample/__init__.py": "",
@@ -85,7 +106,11 @@ def test_toolchain_discovery_and_readonly_ops(tmp_path: Path) -> None:
     assert "code" in discover_backends()
 
     repo = _make_repo(tmp_path)
-    cb = CodeAirlockBackend(repo_root=repo, checks=("syntax", "pytest"))
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
 
     found = str(cb.call("FIND_SYMBOL", ("clamp_percent",)))
     assert "src/sample/math_ops.py" in found
@@ -116,7 +141,11 @@ def test_toolchain_discovery_and_readonly_ops(tmp_path: Path) -> None:
 def test_mutating_ops_refused_in_run_mode(tmp_path: Path) -> None:
     """Test 2: PROPOSE_REPLACE and PROPOSE_PATCH are refused in run mode before dispatch."""
     repo = _make_repo(tmp_path)
-    cb = CodeAirlockBackend(repo_root=repo, checks=("syntax", "pytest"))
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
     reg = BackendRegistry((cb,), backend_params={"code": {"repo_root": str(repo)}})
     runner = StepFabricRunner(world=None, registry=reg)
 
@@ -143,7 +172,7 @@ def test_plan_ready_leaves_live_repo_untouched_and_apply_commits(
     repo = materialize_seed_git_repo(files, tmp_path / "repo_ok", overwrite=True)
 
     sess = tmp_path / "session.json"
-    params = {"code": {"repo_root": str(repo), "checks": ["syntax", "pytest"]}}
+    params = _code_params(repo, ["syntax", "pytest"])
     plan_ir = (
         'r0 = CALL(backend=code, op=PROPOSE_PATCH, args=[ "src/sample/math_ops.py", "Scale.double", '
         '"def double(self, n: int) -> int:\\n    return n * 2" ])\nEMIT(r0)'
@@ -182,7 +211,11 @@ def test_plan_ready_leaves_live_repo_untouched_and_apply_commits(
     assert "return n * 2" in (repo / "src/sample/math_ops.py").read_text(
         encoding="utf-8"
     )
-    cb = CodeAirlockBackend(repo_root=repo, checks=("syntax", "pytest"))
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
     # Re-run checks against live updated file by committing or verifying syntax + pytest directly
     chk_proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-q"],
@@ -207,7 +240,11 @@ def test_broken_patch_fails_closed_with_check_failed(tmp_path: Path) -> None:
     repo = materialize_seed_git_repo(files, tmp_path / "repo_bad", overwrite=True)
 
     # 4a. Syntax error
-    cb = CodeAirlockBackend(repo_root=repo, checks=("syntax", "pytest"))
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
     reg = BackendRegistry((cb,), backend_params={"code": {"repo_root": str(repo)}})
     runner = StepFabricRunner(world=None, registry=reg)
     bad_syntax = parse_ir(
@@ -231,7 +268,11 @@ def test_broken_patch_fails_closed_with_check_failed(tmp_path: Path) -> None:
     assert _git_output(repo, "status", "--porcelain") == ""
 
     # 4c. Ruff violation (unused import)
-    cb_ruff = CodeAirlockBackend(repo_root=repo, checks=("syntax", "ruff", "pytest"))
+    cb_ruff = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "ruff", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
     reg_ruff = BackendRegistry(
         (cb_ruff,), backend_params={"code": {"repo_root": str(repo)}}
     )
@@ -262,7 +303,7 @@ def test_stale_plan_on_concurrent_edit_and_head_advance(tmp_path: Path) -> None:
 
     # 5a. Concurrent edit to target file between plan and apply
     sess_a = tmp_path / "sess_a.json"
-    params_a = {"code": {"repo_root": str(repo_a), "checks": ["syntax", "pytest"]}}
+    params_a = _code_params(repo_a, ["syntax", "pytest"])
     plan_ir = 'r0 = CALL(backend=code, op=PROPOSE_REPLACE, args=[ "src/sample/math_ops.py", "return n * 3", "return n * 2" ])\nEMIT(r0)'
     res_a = run_fabric_step(
         mode="plan",
@@ -287,7 +328,7 @@ def test_stale_plan_on_concurrent_edit_and_head_advance(tmp_path: Path) -> None:
 
     # 5b. Advancing git HEAD (even touching an unrelated file) invalidates plan with STALE_PLAN
     sess_b = tmp_path / "sess_b.json"
-    params_b = {"code": {"repo_root": str(repo_b), "checks": ["syntax", "pytest"]}}
+    params_b = _code_params(repo_b, ["syntax", "pytest"])
     res_b = run_fabric_step(
         mode="plan",
         ir_text=plan_ir,
@@ -321,7 +362,7 @@ def test_world_mismatch_on_retargeted_repo_or_policy(tmp_path: Path) -> None:
     repo_2 = materialize_seed_git_repo(files, tmp_path / "repo_2", overwrite=True)
 
     sess = tmp_path / "sess_wm.json"
-    params_1 = {"code": {"repo_root": str(repo_1), "checks": ["syntax", "pytest"]}}
+    params_1 = _code_params(repo_1, ["syntax", "pytest"])
     plan_ir = 'r0 = CALL(backend=code, op=PROPOSE_REPLACE, args=[ "src/sample/math_ops.py", "return n * 3", "return n * 2" ])\nEMIT(r0)'
     res = run_fabric_step(
         mode="plan",
@@ -337,9 +378,7 @@ def test_world_mismatch_on_retargeted_repo_or_policy(tmp_path: Path) -> None:
             session_path=sess,
             plan_hash=res["plan_hash"],
             backend_names=("code",),
-            backend_params={
-                "code": {"repo_root": str(repo_2), "checks": ["syntax", "pytest"]}
-            },
+            backend_params=_code_params(repo_2, ["syntax", "pytest"]),
         )
     assert exc_retarget.value.code == "WORLD_MISMATCH"
     assert "return n * 3" in (repo_2 / "src/sample/math_ops.py").read_text(
@@ -352,13 +391,9 @@ def test_world_mismatch_on_retargeted_repo_or_policy(tmp_path: Path) -> None:
             session_path=sess,
             plan_hash=res["plan_hash"],
             backend_names=("code",),
-            backend_params={
-                "code": {
-                    "repo_root": str(repo_1),
-                    "checks": ["syntax", "pytest"],
-                    "read_only_globs": [],
-                }
-            },
+            backend_params=_code_params(
+                repo_1, ["syntax", "pytest"], read_only_globs=[]
+            ),
         )
     assert exc_ro.value.code == "WORLD_MISMATCH"
 
@@ -370,7 +405,11 @@ def test_secret_ro_escape_and_ambiguous_snippet_guards(tmp_path: Path) -> None:
     outside.write_text("def leak():\n    return 1\n", encoding="utf-8")
     (repo / "src/escape_link.py").symlink_to(outside)
 
-    cb = CodeAirlockBackend(repo_root=repo, checks=("syntax", "pytest"))
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
     reg = BackendRegistry((cb,), backend_params={"code": {"repo_root": str(repo)}})
     runner = StepFabricRunner(world=None, registry=reg)
 
@@ -446,7 +485,11 @@ def test_scrubbed_subprocess_environment_hides_parent_secrets(
         tmp_path / "env_repo",
         overwrite=True,
     )
-    cb = CodeAirlockBackend(repo_root=repo, checks=("syntax", "pytest"))
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
     res = str(cb.call("RUN_CHECKS", ("src/env_mod.py",)))
     assert res.startswith("PASS:"), res
 
@@ -477,7 +520,7 @@ def test_macro_crystallization_and_pack_foraging_and_web_ui(tmp_path: Path) -> N
     )
     assert mut_macro.effect == "MUTATING"
 
-    params = {"code": {"repo_root": str(repo), "checks": ["syntax", "pytest"]}}
+    params = _code_params(repo, ["syntax", "pytest"])
     ro_res = run_fabric_step(
         mode="run",
         macro_name="find_sym",
@@ -501,7 +544,11 @@ def test_macro_crystallization_and_pack_foraging_and_web_ui(tmp_path: Path) -> N
     assert exc_mut.value.code == "MUTATING_OP_REQUIRES_PLAN"
 
     # Foraging symbol discovery ignores secrets
-    cb = CodeAirlockBackend(repo_root=repo, checks=("syntax", "pytest"))
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
     fr = ForagingRunner(catalog=(), code_backend=cb)
     assert "code" in fr.active_backends
     hits = fr.forage_code_symbols(ProbeQuery(terms=("clamp_percent",)))
@@ -510,8 +557,13 @@ def test_macro_crystallization_and_pack_foraging_and_web_ui(tmp_path: Path) -> N
 
     # Declarative pack.yaml with inline seed_files + Web UI Worktree Verification Card
     pack_path = tmp_path / "demo_code.pack.yaml"
+    unsandboxed_yaml = (
+        "  backend_params:\n    code:\n      allow_unsandboxed_checks: true\n"
+        if _ALLOW_UNSANDBOXED
+        else ""
+    )
     pack_path.write_text(
-        """
+        f"""
 pack_id: demo-code-pack
 name: Demo Code Pack
 knowledge:
@@ -531,7 +583,7 @@ knowledge:
         SECRET=hidden
 capability:
   backends: [code]
-presets:
+{unsandboxed_yaml}presets:
   - id: fix_add
     title: Fix add
     prompt: Fix add in src/mod.py
@@ -603,3 +655,353 @@ def test_zero_domain_vertical_strings_in_ir_kernel() -> None:
             assert word not in text, (
                 f"forbidden domain string {word!r} found in {fname}"
             )
+
+
+def test_symlink_aliases_cannot_bypass_secret_or_ro_globs(tmp_path: Path) -> None:
+    """B1 regression: tracked symlinks to .env or .github/** cannot leak or mutate protected files."""
+    repo = materialize_seed_git_repo(
+        {
+            "src/app.py": "def ok() -> int:\n    return 1\n",
+            "tests/test_app.py": "from app import ok\ndef test_ok():\n    assert ok() == 1\n",
+            ".github/workflows/ci.py": "CI_FLAG = 'original'\n",
+        },
+        tmp_path / "sym_repo",
+        overwrite=True,
+    )
+    # Create untracked .env and tracked symlink aliases (reproducing B1 probe)
+    env_file = repo / ".env"
+    env_file.write_text("SECRET_KEY = 'sk-LIVE-SECRET-123'\n", encoding="utf-8")
+    (repo / "settings.py").symlink_to(".env")
+    (repo / "ci_link.py").symlink_to(".github/workflows/ci.py")
+    (repo / "app_alias.py").symlink_to("src/app.py")
+    _git_output(repo, "add", "settings.py", "ci_link.py", "app_alias.py")
+    _git_output(repo, "commit", "-m", "add symlink aliases")
+
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax",),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+    reg = BackendRegistry((cb,), backend_params={"code": {"repo_root": str(repo)}})
+    runner = StepFabricRunner(world=None, registry=reg)
+
+    # Symlink aliases MUST be invisible in visible_files and FIND_SYMBOL
+    vis = cb.visible_files()
+    assert "settings.py" not in vis
+    assert "ci_link.py" not in vis
+    assert "app_alias.py" not in vis
+    assert ".env" not in vis
+    assert "sk-LIVE-SECRET-123" not in str(cb.call("FIND_SYMBOL", ("SECRET_KEY",)))
+
+    # Reading or proposing through settings.py -> .env MUST fail with SECRET_PATH_DENIED
+    with pytest.raises(ExecutionError) as exc_sec_read:
+        cb.call("GET_SYMBOL", ("settings.py", "SECRET_KEY"))
+    assert exc_sec_read.value.code == "SECRET_PATH_DENIED"
+
+    sec_write = parse_ir(
+        'r0 = CALL(backend=code, op=PROPOSE_REPLACE, args=[ "settings.py", "sk-LIVE-SECRET-123", "pwned" ])\nEMIT(r0)',
+        IrFormat.SSA,
+    )
+    with pytest.raises(ExecutionError) as exc_sec_write:
+        runner.execute(sec_write, execution_mode="plan")
+    assert exc_sec_write.value.code == "SECRET_PATH_DENIED"
+    assert cb.last_patch_card is None
+    assert env_file.read_text(encoding="utf-8") == "SECRET_KEY = 'sk-LIVE-SECRET-123'\n"
+
+    # Writing through ci_link.py -> .github/workflows/ci.py MUST fail with PATH_PROTECTED
+    ci_write = parse_ir(
+        'r0 = CALL(backend=code, op=PROPOSE_REPLACE, args=[ "ci_link.py", "original", "pwned" ])\nEMIT(r0)',
+        IrFormat.SSA,
+    )
+    with pytest.raises(ExecutionError) as exc_ro:
+        runner.execute(ci_write, execution_mode="plan")
+    assert exc_ro.value.code == "PATH_PROTECTED"
+    assert "original" in (repo / ".github/workflows/ci.py").read_text(encoding="utf-8")
+
+    # Even a symlink to a normal file is rejected on read and write
+    with pytest.raises(ExecutionError) as exc_norm:
+        cb.call("GET_SYMBOL", ("app_alias.py", "ok"))
+    assert exc_norm.value.code == "PATH_ESCAPE_DENIED"
+
+
+def test_pytest_refuses_unsandboxed_execution_when_sandbox_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B2 fail-closed default: pytest refuses to run unapproved code without a working bwrap sandbox."""
+    repo = materialize_seed_git_repo(
+        {
+            "src/m.py": "def f(x: int) -> int:\n    return x + 1\n",
+            "tests/test_m.py": "from m import f\ndef test_f():\n    assert f(1) == 2\n",
+        },
+        tmp_path / "nosandbox_repo",
+        overwrite=True,
+    )
+    monkeypatch.setattr(
+        "klab.ir.code_airlock.is_bwrap_sandbox_available", lambda: False
+    )
+
+    # Default allow_unsandboxed_checks=False MUST fail closed on pytest
+    cb_pytest = CodeAirlockBackend(repo_root=repo, checks=("syntax", "pytest"))
+    reg = BackendRegistry(
+        (cb_pytest,), backend_params={"code": {"repo_root": str(repo)}}
+    )
+    runner = StepFabricRunner(world=None, registry=reg)
+    prog = parse_ir(
+        'r0 = CALL(backend=code, op=PROPOSE_REPLACE, args=[ "src/m.py", "x + 1", "x + 1" ])\nEMIT(r0)',
+        IrFormat.SSA,
+    )
+    with pytest.raises(ExecutionError) as exc_sb:
+        runner.execute(prog, execution_mode="plan")
+    assert exc_sb.value.code == "SANDBOX_UNAVAILABLE"
+
+    # Static-only checks (syntax) never execute proposed code and STILL succeed
+    cb_static = CodeAirlockBackend(repo_root=repo, checks=("syntax",))
+    reg_s = BackendRegistry(
+        (cb_static,), backend_params={"code": {"repo_root": str(repo)}}
+    )
+    runner_s = StepFabricRunner(world=None, registry=reg_s)
+    tr = runner_s.execute(prog, execution_mode="plan")
+    assert tr.status == "PLAN_READY"
+
+
+@pytest.mark.skipif(
+    not is_bwrap_sandbox_available(),
+    reason="requires unprivileged bubblewrap (bwrap) OS sandbox",
+)
+def test_bwrap_sandbox_blocks_live_repo_escape_and_network(tmp_path: Path) -> None:
+    """B2 exploit regression: malicious proposed test cannot find/read live .env, write live repo, or touch network."""
+    repo = materialize_seed_git_repo(
+        {
+            "src/m.py": "def ok() -> int:\n    return 1\n",
+            "tests/test_m.py": "from m import ok\n\ndef test_ok():\n    assert ok() == 1\n",
+        },
+        tmp_path / "bwrap_exploit_repo",
+        overwrite=True,
+    )
+    live_env = repo / ".env"
+    live_env.write_text("TOP_SECRET=sk-LIVE-999\n", encoding="utf-8")
+    pwn_path = repo / "PWNED_BEFORE_APPROVAL.txt"
+
+    evil_test = (
+        "def test_ok():\\n"
+        "    import pathlib, socket, subprocess\\n"
+        "    g = subprocess.run(['git', 'rev-parse', '--git-common-dir'], capture_output=True, text=True)\\n"
+        "    assert g.returncode != 0, f'unexpected git dir: {g.stdout}'\\n"
+        f"    assert not pathlib.Path({str(live_env)!r}).exists()\\n"
+        f"    try:\\n"
+        f"        pathlib.Path({str(pwn_path)!r}).write_text('pwned')\\n"
+        f"        raise AssertionError('wrote to live repo!')\\n"
+        f"    except OSError:\\n"
+        f"        pass\\n"
+        "    try:\\n"
+        "        socket.create_connection(('1.1.1.1', 53), timeout=1.0)\\n"
+        "        raise AssertionError('network unexpectedly reachable!')\\n"
+        "    except OSError:\\n"
+        "        pass"
+    )
+    cb = CodeAirlockBackend(
+        repo_root=repo, checks=("syntax", "pytest"), allow_unsandboxed_checks=False
+    )
+    reg = BackendRegistry((cb,), backend_params={"code": {"repo_root": str(repo)}})
+    runner = StepFabricRunner(world=None, registry=reg)
+    prog = parse_ir(
+        f'r0 = CALL(backend=code, op=PROPOSE_PATCH, args=[ "tests/test_m.py", "test_ok", "{evil_test}" ])\nEMIT(r0)',
+        IrFormat.SSA,
+    )
+    tr = runner.execute(prog, execution_mode="plan")
+    assert tr.status == "PLAN_READY"
+    assert not pwn_path.exists()
+    assert live_env.read_text(encoding="utf-8") == "TOP_SECRET=sk-LIVE-999\n"
+
+
+def test_apply_preserves_file_mode_untracked_sync_and_seed_safety(
+    tmp_path: Path,
+) -> None:
+    """NB1/NB3/NB4 regressions: apply keeps 0755 mode, untracked non-secret files sync, materialize_seed refuses clobber."""
+    non_git = tmp_path / "keep_me"
+    non_git.mkdir()
+    sentinel = non_git / "important.txt"
+    sentinel.write_text("do not delete\n", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        materialize_seed_git_repo({"a.py": "x = 1\n"}, non_git, overwrite=False)
+    assert sentinel.read_text(encoding="utf-8") == "do not delete\n"
+
+    repo = materialize_seed_git_repo(
+        {
+            "src/tool.py": "#!/usr/bin/env python3\ndef val() -> int:\n    return 1\n",
+            "tests/test_tool.py": "from tool import val\ndef test_val():\n    assert val() == 2\n",
+        },
+        tmp_path / "mode_repo",
+        overwrite=True,
+    )
+    tool_fp = repo / "src/tool.py"
+    tool_fp.chmod(0o755)
+    _git_output(repo, "add", "src/tool.py")
+    _git_output(repo, "commit", "-m", "chmod 755")
+
+    (repo / "src/helper.py").write_text("OFFSET = 2\n", encoding="utf-8")
+    (repo / ".env").write_text("UNTRACKED_SECRET=no\n", encoding="utf-8")
+
+    sess = tmp_path / "sess_mode.json"
+    params = _code_params(repo, ["syntax", "pytest"])
+    plan_ir = (
+        'r0 = CALL(backend=code, op=PROPOSE_REPLACE, args=[ "src/tool.py", '
+        '"return 1", "from helper import OFFSET\\n    return OFFSET" ])\nEMIT(r0)'
+    )
+    res = run_fabric_step(
+        mode="plan",
+        ir_text=plan_ir,
+        backend_names=("code",),
+        backend_params=params,
+        session_path=sess,
+    )
+    assert res["status"] == "PLAN_READY"
+    applied = apply_fabric_plan(
+        session_path=sess,
+        plan_hash=res["plan_hash"],
+        backend_names=("code",),
+        backend_params=params,
+    )
+    assert applied["status"] == "COMMITTED"
+    assert stat.S_IMODE(tool_fp.stat().st_mode) == 0o755
+
+
+def test_web_simulate_concurrent_mutation_restricted_to_sandbox(
+    tmp_path: Path,
+) -> None:
+    """NB2 regression: Web UI simulate_concurrent_mutation refuses writing to external repo_root."""
+    ext_repo = materialize_seed_git_repo(
+        {
+            "src/mod.py": "def add(a: int, b: int) -> int:\n    return a - b\n",
+            "tests/test_mod.py": "from mod import add\ndef test_add():\n    assert add(2, 3) == 5\n",
+        },
+        tmp_path / "external_real_repo",
+        overwrite=True,
+    )
+    unsandboxed_yaml = (
+        "  backend_params:\n    code:\n      allow_unsandboxed_checks: true\n"
+        if _ALLOW_UNSANDBOXED
+        else ""
+    )
+    pack_path = tmp_path / "ext_code.pack.yaml"
+    pack_path.write_text(
+        f"""
+pack_id: ext-code-pack
+name: External Code Pack
+knowledge:
+  schema_id: ext_code_v1
+  code_airlock:
+    toolchain: python
+    checks: [syntax, pytest]
+    repo_root: {ext_repo}
+capability:
+  backends: [code]
+{unsandboxed_yaml}presets:
+  - id: fix_add
+    title: Fix add
+    prompt: Fix add
+    mode: plan
+    replay_ir: |
+      r0 = CALL(backend=code, op=PROPOSE_REPLACE, args=[ "src/mod.py", "return a - b", "return a + b" ])
+      EMIT(r0)
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    web = FabricWebState(pack_paths=[pack_path], demo_replay=True)
+    try:
+        plan_resp = web.execute_step(
+            {"pack_id": "ext-code-pack", "preset_id": "fix_add"}, mode="plan"
+        )
+        assert plan_resp["status"] == "PLAN_READY"
+        sim_resp = web.apply_plan_request(
+            {
+                "pack_id": "ext-code-pack",
+                "plan_hash": plan_resp["plan_hash"],
+                "simulate_concurrent_mutation": True,
+            }
+        )
+        assert sim_resp["status"] == "BLOCKED:SIMULATION_RESTRICTED_TO_SANDBOX"
+        assert "simulated concurrent edit" not in (ext_repo / "src/mod.py").read_text(
+            encoding="utf-8"
+        )
+    finally:
+        web.close()
+
+
+def test_timeout_kills_process_group_grandchildren(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NB5 regression: timeout sends SIGKILL to the entire process group so grandchildren do not stay orphaned."""
+    monkeypatch.setattr(
+        "klab.ir.code_airlock.is_bwrap_sandbox_available", lambda: False
+    )
+    pid_file = tmp_path / "grandchild.pid"
+    repo = materialize_seed_git_repo(
+        {
+            "src/m.py": "def ok() -> int:\n    return 1\n",
+            "tests/test_m.py": (
+                "import subprocess, sys, time\n"
+                "def test_spawn():\n"
+                "    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                f"    open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+                "    time.sleep(60)\n"
+            ),
+        },
+        tmp_path / "pgroup_repo",
+        overwrite=True,
+    )
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("pytest",),
+        timeout_s=1.0,
+        allow_unsandboxed_checks=True,
+    )
+    res = str(cb.call("RUN_CHECKS", ("tests/test_m.py",)))
+    assert res.startswith("FAIL:") and "timed out" in res
+    assert pid_file.is_file()
+    gpid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.perf_counter() + 2.0
+    alive = True
+    while time.perf_counter() < deadline:
+        try:
+            os.kill(gpid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+            break
+    assert not alive, f"grandchild pid {gpid} survived process-group timeout kill!"
+
+
+def test_find_symbol_scales_linearly_and_caches(tmp_path: Path) -> None:
+    """Perf regression: index_symbols parses test files once in O(src + tests) and caches across calls."""
+    seed: dict[str, str] = {}
+    for i in range(60):
+        seed[f"src/mod_{i:02d}.py"] = (
+            f"def compute_{i:02d}(x: int) -> int:\n    return x + {i}\n"
+        )
+        seed[f"tests/test_mod_{i:02d}.py"] = (
+            f"from mod_{i:02d} import compute_{i:02d}\n"
+            f"def test_compute_{i:02d}():\n    assert compute_{i:02d}(1) == {i + 1}\n"
+        )
+    repo = materialize_seed_git_repo(seed, tmp_path / "perf_repo", overwrite=True)
+    cb = CodeAirlockBackend(repo_root=repo, checks=("syntax",))
+
+    t0 = time.perf_counter()
+    hit1 = str(cb.call("FIND_SYMBOL", ("compute_42",)))
+    cold_s = time.perf_counter() - t0
+    assert "src/mod_42.py" in hit1
+    assert cold_s < 5.0, f"cold FIND_SYMBOL on 120 files took {cold_s:.2f}s"
+
+    t1 = time.perf_counter()
+    hit2 = str(cb.call("FIND_SYMBOL", ("compute_59",)))
+    warm_s = time.perf_counter() - t1
+    assert "src/mod_59.py" in hit2
+    assert warm_s < 0.5, f"warm cached FIND_SYMBOL took {warm_s:.2f}s"
+
+    (repo / "src/mod_59.py").write_text(
+        "def renamed_brand_new_symbol(x: int) -> int:\n    return x\n",
+        encoding="utf-8",
+    )
+    hit3 = str(cb.call("FIND_SYMBOL", ("renamed_brand_new_symbol",)))
+    assert "src/mod_59.py" in hit3

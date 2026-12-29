@@ -559,10 +559,33 @@ class FabricWebState:
                     code_params = (entry.get("backend_params") or {}).get("code") or {}
                     repo_root_str = code_params.get("repo_root")
                     target_rel = entry["trace"]["plan_diff"].get("key_val")
+                    is_seed_pack = bool(
+                        pack.knowledge.code_airlock is not None
+                        and pack.knowledge.code_airlock.seed_files
+                    )
                     if repo_root_str and target_rel:
-                        target_fp = (Path(repo_root_str) / str(target_rel)).resolve()
-                        if target_fp.is_file() and target_fp.is_relative_to(
-                            Path(repo_root_str).resolve()
+                        repo_resolved = Path(repo_root_str).resolve()
+                        in_sandbox = repo_resolved.is_relative_to(
+                            self.sandbox_dir.resolve()
+                        ) or (".pack_cache" in repo_resolved.parts)
+                        if not (is_seed_pack and in_sandbox):
+                            return {
+                                "format": "klab-fabric-apply-v1",
+                                "execution_badge": self.execution_badge,
+                                "status": "BLOCKED:SIMULATION_RESTRICTED_TO_SANDBOX",
+                                "error_code": "SIMULATION_RESTRICTED_TO_SANDBOX",
+                                "error": (
+                                    "simulate_concurrent_mutation is restricted to sandboxed "
+                                    "seed_files/.pack_cache code repositories"
+                                ),
+                                "plan_hash": plan_hash,
+                                "output": "Simulation refused: external repo_root is protected.",
+                            }
+                        target_fp = (repo_resolved / str(target_rel)).resolve()
+                        if (
+                            target_fp.is_file()
+                            and not target_fp.is_symlink()
+                            and target_fp.is_relative_to(repo_resolved)
                         ):
                             target_fp.write_text(
                                 target_fp.read_text(encoding="utf-8")

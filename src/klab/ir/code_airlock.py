@@ -1,8 +1,8 @@
 """Generic, security-first Code Airlock backend & pluggable ToolchainAdapter.
 
 Provides deterministic codebase symbol discovery, test discovery, scrubbed
-read-only check execution, and ephemeral ``git worktree`` verified code
-mutations strictly behind DarkMatter's ``MUTATING -> propose() -> PLAN_READY ->
+read-only check execution, and isolated snapshot-verified code mutations
+strictly behind DarkMatter's ``MUTATING -> propose() -> PLAN_READY ->
 apply_plan()`` contract:
 
 - **Pluggable ``ToolchainAdapter`` protocol** (``klab.toolchains`` entry point
@@ -10,20 +10,25 @@ apply_plan()`` contract:
   (stdlib ``ast`` symbol indexing, deterministic test discovery, and bounded
   ``shell=False`` ``syntax`` / ``ruff`` / ``pytest`` checks).
 - **Two-tier path & secret isolation:** strict repository containment (rejects
-  absolute paths, ``..``, NUL bytes, ``.git/**``, and escaping symlinks),
-  completely invisible ``secret_globs`` (``SECRET_PATH_DENIED`` on read and
-  write), and writable-protected ``read_only_globs`` (``PATH_PROTECTED`` on
-  write, readable for context).
-- **Scrubbed subprocess environment:** explicit allowlist only; parent tokens
-  and credentials are never passed into child check processes.
-- **Ephemeral ``git worktree`` verification:** every ``PROPOSE_REPLACE`` /
-  ``PROPOSE_PATCH`` edit is staged and checked strictly inside an ephemeral
-  detached worktree cleaned up unconditionally in ``finally:``. Failed checks
-  fail closed with ``CHECK_FAILED`` (0 bytes touched in the live repo).
+  absolute paths, ``..``, NUL bytes, ``.git/**``, and all symlinks on read and
+  write), completely invisible ``secret_globs`` (``SECRET_PATH_DENIED`` on read
+  and write, checked on both requested and resolved paths), and
+  writable-protected ``read_only_globs`` (``PATH_PROTECTED`` on write, readable
+  for context).
+- **OS sandbox & scrubbed subprocess environment:** checks run inside an
+  isolated temporary checkout (created from ``git archive HEAD`` plus
+  non-secret dirty/untracked files, with zero ``.git`` pointer back to the live
+  repo) under a ``bwrap`` OS sandbox (read-only runtime binds, writable
+  ``/workspace`` only, ``--unshare-net``, ``--unshare-pid``, ``--clearenv``,
+  ``--die-with-parent``, and no mount of the live repo or ``$HOME``). On hosts
+  where ``bwrap`` is unavailable, code-executing checks such as ``pytest`` fail
+  closed with ``SANDBOX_UNAVAILABLE`` unless ``allow_unsandboxed_checks=True``
+  is explicitly opted into; timeouts terminate the entire process group.
 - **Optimistic concurrency & target binding:** ``apply()`` re-verifies live
   ``target_identity()``, live ``git HEAD``, and live file ``before_blob_sha256``
-  (raising ``WORLD_MISMATCH`` / ``STALE_PLAN`` on drift) before an atomic
-  ``tmp -> fsync -> os.replace`` commit verified against ``after_blob_sha256``.
+  (raising ``WORLD_MISMATCH`` / ``STALE_PLAN`` on drift) before a
+  mode-preserving atomic ``tmp -> fsync -> os.replace`` commit verified against
+  ``after_blob_sha256``.
 
 Contains zero neural weights and zero domain-vertical strings.
 """
@@ -31,21 +36,27 @@ Contains zero neural weights and zero domain-vertical strings.
 from __future__ import annotations
 
 import ast
+import contextlib
 import difflib
 import hashlib
+import io
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from importlib.metadata import entry_points
 from pathlib import Path, PurePosixPath
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from klab.canonical import canonical_digest
 from klab.ir.ast import ExecutionError, PlanDiff
@@ -72,6 +83,7 @@ DEFAULT_TIMEOUT_S: float = 15.0
 
 _TOOLCHAIN_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _VALID_PYTHON_CHECKS: frozenset[str] = frozenset({"syntax", "ruff", "pytest"})
+_STATIC_CHECKS: frozenset[str] = frozenset({"syntax", "ruff"})
 _ENV_ALLOWLIST: tuple[str, ...] = (
     "PATH",
     "LANG",
@@ -91,6 +103,10 @@ _IGNORED_SCAN_DIRS: frozenset[str] = frozenset(
         ".venv",
         "venv",
         "node_modules",
+        "target",
+        "build",
+        "dist",
+        ".eggs",
     }
 )
 
@@ -163,7 +179,20 @@ def _validate_rel_path(
     rel_posix = "/".join(parts)
     root_resolved = repo_root.resolve()
 
-    # Check symlink escapes on every parent prefix AND the leaf BEFORE reading/writing.
+    # Check secret/RO globs on the caller-supplied path first.
+    if _matches_any_glob(rel_posix, secret_globs):
+        raise ExecutionError(
+            f"path {rel_posix!r} matches secret_globs and is strictly invisible",
+            code="SECRET_PATH_DENIED",
+        )
+    if allow_write and _matches_any_glob(rel_posix, read_only_globs):
+        raise ExecutionError(
+            f"path {rel_posix!r} matches read_only_globs and cannot be mutated",
+            code="PATH_PROTECTED",
+        )
+
+    # Refuse ALL symlinks on every parent component AND leaf (read and write)
+    # so symlink aliases can never bypass secret_globs, read_only_globs, or root containment.
     cur = repo_root
     for seg in parts:
         cur = cur / seg
@@ -175,11 +204,22 @@ def _validate_rel_path(
                     f"unresolvable symlink {rel_posix!r}: {exc}",
                     code="PATH_ESCAPE_DENIED",
                 ) from exc
-            if not resolved_target.is_relative_to(root_resolved):
-                raise ExecutionError(
-                    f"symlink {rel_posix!r} escapes repository root",
-                    code="PATH_ESCAPE_DENIED",
-                )
+            if resolved_target.is_relative_to(root_resolved):
+                target_rel = resolved_target.relative_to(root_resolved).as_posix()
+                if _matches_any_glob(target_rel, secret_globs):
+                    raise ExecutionError(
+                        f"symlink {rel_posix!r} targets secret path matching secret_globs",
+                        code="SECRET_PATH_DENIED",
+                    )
+                if allow_write and _matches_any_glob(target_rel, read_only_globs):
+                    raise ExecutionError(
+                        f"symlink {rel_posix!r} targets protected path matching read_only_globs",
+                        code="PATH_PROTECTED",
+                    )
+            raise ExecutionError(
+                f"symlink {rel_posix!r} is forbidden inside code airlock",
+                code="PATH_ESCAPE_DENIED",
+            )
 
     candidate = (repo_root / rel_posix).resolve()
     if not candidate.is_relative_to(root_resolved) or candidate == root_resolved:
@@ -188,14 +228,16 @@ def _validate_rel_path(
             code="PATH_ESCAPE_DENIED",
         )
 
-    if _matches_any_glob(rel_posix, secret_globs):
+    # Defense in depth: also verify resolved repo-relative path against globs.
+    resolved_rel = candidate.relative_to(root_resolved).as_posix()
+    if _matches_any_glob(resolved_rel, secret_globs):
         raise ExecutionError(
-            f"path {rel_posix!r} matches secret_globs and is strictly invisible",
+            f"path {rel_posix!r} resolves to a secret_globs path and is strictly invisible",
             code="SECRET_PATH_DENIED",
         )
-    if allow_write and _matches_any_glob(rel_posix, read_only_globs):
+    if allow_write and _matches_any_glob(resolved_rel, read_only_globs):
         raise ExecutionError(
-            f"path {rel_posix!r} matches read_only_globs and cannot be mutated",
+            f"path {rel_posix!r} resolves to a read_only_globs path and cannot be mutated",
             code="PATH_PROTECTED",
         )
     if must_exist and not candidate.is_file():
@@ -286,14 +328,236 @@ def _git_dir_identity(repo_root: Path) -> tuple[int, int]:
     return int(st.st_dev), int(st.st_ino)
 
 
+def _run_subprocess_pgroup(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    timeout_s: float,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``cmd`` in its own session and kill the entire process group on timeout."""
+    proc = subprocess.Popen(
+        list(cmd),
+        cwd=str(cwd),
+        env=dict(env),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        shell=False,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError, PermissionError, OSError:
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.communicate(timeout=5.0)
+        raise
+    return subprocess.CompletedProcess(
+        args=list(cmd),
+        returncode=int(proc.returncode or 0),
+        stdout=stdout or "",
+        stderr=stderr or "",
+    )
+
+
+@lru_cache(maxsize=1)
+def is_bwrap_sandbox_available() -> bool:
+    """Return True if unprivileged bubblewrap (``bwrap``) sandboxing works on this host."""
+    bwrap_bin = shutil.which("bwrap")
+    if bwrap_bin is None:
+        return False
+    probe_cmd = [
+        bwrap_bin,
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-net",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+    ]
+    for sys_dir in ("/usr", "/bin", "/lib", "/lib64", "/sbin"):
+        if os.path.exists(sys_dir):
+            probe_cmd.extend(["--ro-bind", sys_dir, sys_dir])
+    probe_cmd.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
+    true_bin = "/bin/true" if os.path.exists("/bin/true") else "/usr/bin/true"
+    if not os.path.exists(true_bin):
+        return False
+    probe_cmd.append(true_bin)
+    try:
+        proc = subprocess.run(
+            probe_cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+            timeout=5.0,
+        )
+        return proc.returncode == 0
+    except OSError, subprocess.TimeoutExpired:
+        return False
+
+
+def _build_bwrap_command(
+    inner_cmd: Sequence[str],
+    *,
+    worktree_root: Path,
+    env: Mapping[str, str],
+    extra_ro_paths: Sequence[Path] = (),
+) -> list[str]:
+    """Wrap ``inner_cmd`` in a networkless ``bwrap`` sandbox exposing only ``/workspace`` writable."""
+    bwrap_bin = shutil.which("bwrap")
+    if bwrap_bin is None:
+        raise ExecutionError("bwrap executable not found", code="SANDBOX_UNAVAILABLE")
+
+    cmd: list[str] = [
+        bwrap_bin,
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-net",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+    ]
+    # Mount standard read-only OS runtime roots.
+    for sys_path in (
+        "/usr",
+        "/bin",
+        "/lib",
+        "/lib64",
+        "/sbin",
+        "/etc/alternatives",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.conf",
+        "/etc/ld.so.conf.d",
+    ):
+        if os.path.exists(sys_path):
+            cmd.extend(["--ro-bind", sys_path, sys_path])
+
+    # Mount only the specific read-only Python runtime / venv / tool dirs needed to run
+    # checks — never $HOME and never the live repository root.
+    ro_dirs: set[str] = set()
+    candidates = [
+        Path(sys.executable).parent,
+        Path(sys.executable).resolve().parent,
+        Path(sys.prefix),
+        Path(sys.base_prefix),
+        *extra_ro_paths,
+    ]
+    for p in candidates:
+        for variant in (p, p.resolve()):
+            s = str(variant)
+            if not os.path.exists(s):
+                continue
+            if any(
+                s == root or s.startswith(f"{root}/")
+                for root in ("/usr", "/bin", "/lib", "/lib64", "/sbin")
+            ):
+                continue
+            ro_dirs.add(s)
+    # Sort shortest-first so parent dirs mount before nested children if any overlap.
+    for d in sorted(ro_dirs, key=lambda x: (len(x), x)):
+        cmd.extend(["--ro-bind", d, d])
+
+    cmd.extend(
+        [
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--bind",
+            str(worktree_root.resolve()),
+            "/workspace",
+            "--chdir",
+            "/workspace",
+            "--clearenv",
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
+            "TMPDIR",
+            "/tmp",
+            "--setenv",
+            "TEMP",
+            "/tmp",
+            "--setenv",
+            "TMP",
+            "/tmp",
+            "--setenv",
+            "PYTHONDONTWRITEBYTECODE",
+            "1",
+            "--setenv",
+            "UV_NO_SYNC",
+            "1",
+            "--setenv",
+            "GIT_TERMINAL_PROMPT",
+            "0",
+        ]
+    )
+    py_paths = ["/workspace/src", "/workspace"]
+    if not (worktree_root / "src").is_dir():
+        py_paths = ["/workspace"]
+    cmd.extend(["--setenv", "PYTHONPATH", os.pathsep.join(py_paths)])
+    path_parts = [str(Path(sys.executable).parent), "/usr/bin", "/bin"]
+    for ep in extra_ro_paths:
+        ep_s = str(ep)
+        if ep_s not in path_parts:
+            path_parts.insert(0, ep_s)
+    cmd.extend(["--setenv", "PATH", os.pathsep.join(path_parts)])
+    for key in ("LANG", "LC_ALL", "TERM"):
+        if env.get(key):
+            cmd.extend(["--setenv", key, str(env[key])])
+    cmd.extend(str(part) for part in inner_cmd)
+    return cmd
+
+
 def _list_visible_files(
     repo_root: Path,
     *,
     secret_globs: Sequence[str],
 ) -> tuple[str, ...]:
-    """Deterministically list all non-secret, non-escaping files inside ``repo_root``."""
+    """Deterministically list all non-secret, non-symlink files inside ``repo_root``."""
     root_resolved = repo_root.resolve()
     found: list[str] = []
+
+    # Fast path for git repositories: honor .gitignore and skip huge ignored dirs (.venv, target).
+    if (root_resolved / ".git").exists():
+        proc = _run_git(
+            root_resolved,
+            ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            check=False,
+        )
+        if proc.returncode == 0:
+            for raw_rel in proc.stdout.split("\x00"):
+                rel = raw_rel.strip()
+                if not rel:
+                    continue
+                parts = rel.split("/")
+                if any(seg in _IGNORED_SCAN_DIRS for seg in parts):
+                    continue
+                if _matches_any_glob(rel, secret_globs):
+                    continue
+                # Reject symlinks on any component or leaf.
+                cur = root_resolved
+                is_link = False
+                for seg in parts:
+                    cur = cur / seg
+                    if cur.is_symlink():
+                        is_link = True
+                        break
+                if is_link or not cur.is_file():
+                    continue
+                found.append(rel)
+            found.sort()
+            return tuple(dict.fromkeys(found))
+
     for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
         dir_p = Path(dirpath)
         kept_dirs: list[str] = []
@@ -302,11 +566,6 @@ def _list_visible_files(
                 continue
             child_d = dir_p / d
             if child_d.is_symlink():
-                try:
-                    if not child_d.resolve().is_relative_to(root_resolved):
-                        continue
-                except OSError:
-                    continue
                 continue  # Never descend into symlinked directories
             rel_d = child_d.relative_to(root_resolved).as_posix()
             if _matches_any_glob(rel_d, secret_globs) or _matches_any_glob(
@@ -319,11 +578,7 @@ def _list_visible_files(
         for fn in sorted(filenames):
             fp = dir_p / fn
             if fp.is_symlink():
-                try:
-                    if not fp.resolve().is_relative_to(root_resolved):
-                        continue
-                except OSError:
-                    continue
+                continue  # Symlinks are strictly excluded from airlock visibility
             rel = fp.relative_to(root_resolved).as_posix()
             if _matches_any_glob(rel, secret_globs):
                 continue
@@ -504,27 +759,111 @@ class PythonToolchainAdapter:
 
     name: str = "python"
 
+    @staticmethod
+    def _build_test_lookup(
+        repo_root: Path, visible_files: Sequence[str]
+    ) -> tuple[
+        dict[str, list[str]],
+        list[tuple[str, str]],
+        dict[str, list[str]],
+        set[str],
+    ]:
+        """Parse test imports ONCE in O(tests) so index_symbols is O(src + tests)."""
+        by_exact_name: dict[str, list[str]] = {}
+        test_stems_and_paths: list[tuple[str, str]] = []
+        by_import: dict[str, list[str]] = {}
+        visible_test_set: set[str] = set()
+
+        for rel in sorted(visible_files):
+            if not rel.endswith(".py"):
+                continue
+            rp = PurePosixPath(rel)
+            is_test_file = (
+                rp.name.startswith("test_")
+                or rp.name.endswith("_test.py")
+                or "tests" in rp.parts
+            )
+            if not is_test_file or rp.name == "__init__.py" or rp.name == "conftest.py":
+                continue
+            visible_test_set.add(rel)
+            by_exact_name.setdefault(rp.name, []).append(rel)
+            test_stems_and_paths.append((rp.name, rel))
+            fp = repo_root / rel
+            if fp.is_file() and not fp.is_symlink():
+                try:
+                    imported = _extract_imported_names(
+                        fp.read_text(encoding="utf-8", errors="replace")
+                    )
+                except OSError:
+                    continue
+                for name in imported:
+                    by_import.setdefault(name, []).append(rel)
+        return by_exact_name, test_stems_and_paths, by_import, visible_test_set
+
+    @staticmethod
+    def _lookup_tests_for_path(
+        rel: str,
+        *,
+        by_exact_name: Mapping[str, list[str]],
+        test_stems_and_paths: Sequence[tuple[str, str]],
+        by_import: Mapping[str, list[str]],
+        visible_test_set: set[str],
+    ) -> tuple[str, ...]:
+        norm = rel.strip().lstrip("/")
+        p = PurePosixPath(norm)
+        if p.name.startswith("test_") or p.name.endswith("_test.py"):
+            return (norm,) if norm in visible_test_set else ()
+
+        stem = p.stem
+        parts = list(p.with_suffix("").parts)
+        if parts and parts[0] == "src":
+            parts = parts[1:]
+        dotted = ".".join(parts) if parts else stem
+
+        matched: list[str] = []
+        prefix = f"test_{stem}_"
+        for exact_name in (f"test_{stem}.py", f"{stem}_test.py"):
+            for tr in by_exact_name.get(exact_name, ()):
+                if tr != norm:
+                    matched.append(tr)
+        for tname, tr in test_stems_and_paths:
+            if tr != norm and tname.startswith(prefix):
+                matched.append(tr)
+        if dotted:
+            for tr in by_import.get(dotted, ()):
+                if tr != norm:
+                    matched.append(tr)
+        if stem and stem != dotted:
+            for tr in by_import.get(stem, ()):
+                if tr != norm:
+                    matched.append(tr)
+        return tuple(dict.fromkeys(matched))
+
     def index_symbols(
         self, repo_root: Path, *, visible_files: Sequence[str]
     ) -> tuple[SymbolEntry, ...]:
         entries: list[SymbolEntry] = []
-        test_cache: dict[str, tuple[str, ...]] = {}
+        by_exact, stems_paths, by_import, visible_tests = self._build_test_lookup(
+            repo_root, visible_files
+        )
         for rel in sorted(visible_files):
             if not rel.endswith(".py"):
                 continue
             fp = repo_root / rel
-            if not fp.is_file():
+            if not fp.is_file() or fp.is_symlink():
                 continue
             try:
                 src = fp.read_text(encoding="utf-8", errors="replace")
                 tree = ast.parse(src, filename=rel)
             except OSError, SyntaxError:
                 continue
-            if rel not in test_cache:
-                test_cache[rel] = self.discover_tests(
-                    repo_root, rel, visible_files=visible_files
-                )
-            tests = test_cache[rel]
+            tests = self._lookup_tests_for_path(
+                rel,
+                by_exact_name=by_exact,
+                test_stems_and_paths=stems_paths,
+                by_import=by_import,
+                visible_test_set=visible_tests,
+            )
             for node in tree.body:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     entries.append(
@@ -692,6 +1031,7 @@ class PythonToolchainAdapter:
         target: str | None,
         env: Mapping[str, str],
         timeout_s: float,
+        sandbox: Literal["bwrap", "none"] = "none",
     ) -> tuple[CheckOutcome, ...]:
         norm_checks = tuple(str(c).strip().lower() for c in checks if str(c).strip())
         for chk in norm_checks:
@@ -766,22 +1106,27 @@ class PythonToolchainAdapter:
                         "ruff executable not found for requested 'ruff' check",
                         code="TOOLCHAIN_UNAVAILABLE",
                     )
-                cmd = [ruff_bin, "check", "--no-cache"]
+                inner_cmd = [ruff_bin, "check", "--no-cache"]
                 if target:
-                    cmd.append(target)
+                    inner_cmd.append(target)
                 else:
-                    cmd.append(".")
-                try:
-                    proc = subprocess.run(
-                        cmd,
-                        cwd=str(worktree_root),
+                    inner_cmd.append(".")
+                exec_cmd = (
+                    _build_bwrap_command(
+                        inner_cmd,
+                        worktree_root=worktree_root,
                         env=run_env,
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        shell=False,
-                        check=False,
-                        timeout=timeout_s,
+                        extra_ro_paths=(Path(ruff_bin).parent,),
+                    )
+                    if sandbox == "bwrap"
+                    else inner_cmd
+                )
+                try:
+                    proc = _run_subprocess_pgroup(
+                        exec_cmd,
+                        cwd=worktree_root,
+                        env=run_env,
+                        timeout_s=timeout_s,
                     )
                     dt_ms = (time.perf_counter() - t0) * 1000.0
                     ok = proc.returncode == 0
@@ -812,17 +1157,21 @@ class PythonToolchainAdapter:
                         )
                     )
             elif chk == "pytest":
-                tmp_base = Path(run_env["TMPDIR"])
-                basetemp = tmp_base / "pytest-base"
-                cachedir = tmp_base / "pytest-cache"
-                cmd = [
+                if sandbox == "bwrap":
+                    basetemp_str = "/tmp/pytest-base"
+                    cachedir_str = "/tmp/pytest-cache"
+                else:
+                    tmp_base = Path(run_env["TMPDIR"])
+                    basetemp_str = str(tmp_base / "pytest-base")
+                    cachedir_str = str(tmp_base / "pytest-cache")
+                inner_cmd = [
                     sys.executable,
                     "-m",
                     "pytest",
                     "-q",
                     "-o",
-                    f"cache_dir={cachedir}",
-                    f"--basetemp={basetemp}",
+                    f"cache_dir={cachedir_str}",
+                    f"--basetemp={basetemp_str}",
                 ]
                 if target:
                     tp = worktree_root / target
@@ -832,25 +1181,29 @@ class PythonToolchainAdapter:
                             tp.name.startswith("test_") or tp.name.endswith("_test.py")
                         )
                     ):
-                        cmd.append(target)
+                        inner_cmd.append(target)
                     else:
                         visible = _list_visible_files(worktree_root, secret_globs=())
                         discovered = self.discover_tests(
                             worktree_root, target, visible_files=visible
                         )
                         if discovered:
-                            cmd.extend(discovered)
-                try:
-                    proc = subprocess.run(
-                        cmd,
-                        cwd=str(worktree_root),
+                            inner_cmd.extend(discovered)
+                exec_cmd = (
+                    _build_bwrap_command(
+                        inner_cmd,
+                        worktree_root=worktree_root,
                         env=run_env,
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        shell=False,
-                        check=False,
-                        timeout=timeout_s,
+                    )
+                    if sandbox == "bwrap"
+                    else inner_cmd
+                )
+                try:
+                    proc = _run_subprocess_pgroup(
+                        exec_cmd,
+                        cwd=worktree_root,
+                        env=run_env,
+                        timeout_s=timeout_s,
                     )
                     dt_ms = (time.perf_counter() - t0) * 1000.0
                     ok = proc.returncode == 0
@@ -1008,8 +1361,13 @@ def materialize_seed_git_repo(
     """Deterministically materialize inline YAML ``seed_files`` into a real ``git init`` repo."""
     repo_dir = Path(target_dir).resolve()
     if repo_dir.exists():
-        if not overwrite and (repo_dir / ".git").exists():
-            return repo_dir
+        if not overwrite:
+            if (repo_dir / ".git").exists():
+                return repo_dir
+            raise FileExistsError(
+                f"target directory {repo_dir} already exists without a .git repository; "
+                "pass overwrite=True to replace it"
+            )
         shutil.rmtree(repo_dir)
     repo_dir.mkdir(parents=True, exist_ok=True)
     for rel_path, content in sorted(seed_files.items()):
@@ -1071,6 +1429,7 @@ class CodeAirlockBackend:
         read_only_globs: Sequence[str] = DEFAULT_READ_ONLY_GLOBS,
         secret_globs: Sequence[str] = DEFAULT_SECRET_GLOBS,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        allow_unsandboxed_checks: bool = False,
     ) -> None:
         root = Path(repo_root).resolve()
         if not root.is_dir():
@@ -1091,9 +1450,47 @@ class CodeAirlockBackend:
         self.timeout_s: float = float(timeout_s)
         if self.timeout_s <= 0.0:
             raise ValueError(f"timeout_s must be > 0, got {timeout_s!r}")
+        self.allow_unsandboxed_checks: bool = bool(allow_unsandboxed_checks)
         # Ensure repo is a real git repo with HEAD immediately.
         _git_head_sha(self.repo_root)
         self.last_patch_card: CodePatchCard | None = None
+        self._symbol_cache_key: tuple[str, tuple[tuple[str, int, int], ...]] | None = (
+            None
+        )
+        self._symbol_cache_value: tuple[SymbolEntry, ...] | None = None
+
+    def _index_cache_key(self) -> tuple[str, tuple[tuple[str, int, int], ...]]:
+        head_sha = _git_head_sha(self.repo_root)
+        proc = _run_git(
+            self.repo_root,
+            ["status", "--porcelain", "-z", "-uall"],
+            check=False,
+        )
+        dirty_items: list[tuple[str, int, int]] = []
+        if proc.returncode == 0 and proc.stdout:
+            tokens = proc.stdout.split("\x00")
+            i = 0
+            while i < len(tokens):
+                entry = tokens[i]
+                i += 1
+                if len(entry) < 4:
+                    continue
+                status = entry[:2]
+                rel = entry[3:]
+                if status[0] in ("R", "C") or status[1] in ("R", "C"):
+                    i += 1
+                if not rel or _matches_any_glob(rel, self.secret_globs):
+                    continue
+                fp = self.repo_root / rel
+                if fp.is_symlink():
+                    continue
+                if fp.is_file():
+                    st = fp.stat()
+                    dirty_items.append((rel, int(st.st_mtime_ns), int(st.st_size)))
+                else:
+                    dirty_items.append((rel, -1, -1))
+        dirty_items.sort()
+        return head_sha, tuple(dirty_items)
 
     def capability_line(self) -> str:
         return f"backend {self.name}({', '.join(self.ops)})"
@@ -1116,9 +1513,15 @@ class CodeAirlockBackend:
         return _list_visible_files(self.repo_root, secret_globs=self.secret_globs)
 
     def index_symbols(self) -> tuple[SymbolEntry, ...]:
-        return self.adapter.index_symbols(
+        cache_key = self._index_cache_key()
+        if self._symbol_cache_key == cache_key and self._symbol_cache_value is not None:
+            return self._symbol_cache_value
+        entries = self.adapter.index_symbols(
             self.repo_root, visible_files=self.visible_files()
         )
+        self._symbol_cache_key = cache_key
+        self._symbol_cache_value = entries
+        return entries
 
     def _compute_candidate_text(
         self, op: str, args: tuple[int | float | str, ...], original_text: str
@@ -1199,81 +1602,149 @@ class CodeAirlockBackend:
         candidate_bytes: bytes | None = None,
         target: str | None = None,
     ) -> tuple[CheckOutcome, ...]:
+        needs_code_exec = any(chk not in _STATIC_CHECKS for chk in self.checks)
+        bwrap_ok = is_bwrap_sandbox_available()
+        if needs_code_exec and not bwrap_ok and not self.allow_unsandboxed_checks:
+            raise ExecutionError(
+                "OS sandbox (bwrap) is unavailable; refusing to execute untrusted code checks "
+                f"({', '.join(self.checks)}) before approval. Install bubblewrap or explicitly "
+                "set allow_unsandboxed_checks=True for trusted local fixtures.",
+                code="SANDBOX_UNAVAILABLE",
+            )
+        sandbox_mode: Literal["bwrap", "none"] = "bwrap" if bwrap_ok else "none"
+
         tmp_parent = Path(tempfile.mkdtemp(prefix="klab-code-airlock-wt-"))
         wt_dir = tmp_parent / "worktree"
+        wt_dir.mkdir(parents=True, exist_ok=True)
+        wt_resolved = wt_dir.resolve()
         env = _scrubbed_env(tmp_parent)
         try:
-            _run_git(
-                self.repo_root,
-                ["worktree", "add", "--detach", "-q", str(wt_dir), head_sha],
+            # Export a standalone detached snapshot of HEAD with ZERO .git directory or
+            # worktree pointer back to self.repo_root, stripping symlinks and secret_globs.
+            arch_proc = subprocess.run(
+                ["git", "archive", "--format=tar", head_sha],
+                cwd=str(self.repo_root),
                 env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                shell=False,
+                check=False,
+                timeout=30.0,
             )
-            # Remove any secret_globs files that might have been tracked in git so
-            # untrusted tests inside the worktree never observe secrets on disk.
-            for dirpath, _dirnames, filenames in os.walk(wt_dir, followlinks=False):
-                dp = Path(dirpath)
-                if ".git" in dp.parts:
-                    continue
-                for fn in filenames:
-                    fp = dp / fn
-                    if fp.is_symlink():
+            if arch_proc.returncode != 0:
+                raise ExecutionError(
+                    f"git archive failed (rc={arch_proc.returncode}): "
+                    f"{arch_proc.stderr.decode('utf-8', errors='replace').strip()}",
+                    code="GIT_ERROR",
+                )
+            with tarfile.open(fileobj=io.BytesIO(arch_proc.stdout), mode="r:") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        # Skip directories (created on demand), symlinks, hardlinks, devices.
                         continue
-                    rel = fp.relative_to(wt_dir).as_posix()
+                    rel = PurePosixPath(member.name).as_posix().lstrip("./")
+                    if not rel or rel == "." or rel.startswith("/"):
+                        continue
+                    parts = rel.split("/")
+                    if any(seg in ("", ".", "..", ".git") for seg in parts):
+                        continue
+                    if any(seg in _IGNORED_SCAN_DIRS for seg in parts):
+                        continue
                     if _matches_any_glob(rel, self.secret_globs):
-                        fp.unlink(missing_ok=True)
+                        continue
+                    dest = (wt_resolved / rel).resolve()
+                    if not dest.is_relative_to(wt_resolved):
+                        continue
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    extracted = tf.extractfile(member)
+                    if extracted is not None:
+                        dest.write_bytes(extracted.read())
 
-            # Sync non-secret modified tracked files from the live working tree so
-            # RUN_CHECKS and sequential patches reflect previously applied edits.
-            diff_proc = _run_git(
+            # Sync BOTH modified tracked files AND untracked non-secret files from the
+            # live working tree (and mirror deletions) so checks match what apply() sees.
+            status_proc = _run_git(
                 self.repo_root,
-                ["diff", "--name-only", "--no-renames", "-z", "HEAD"],
+                ["status", "--porcelain", "-z", "-uall"],
                 env=env,
                 check=False,
             )
-            if diff_proc.returncode == 0 and diff_proc.stdout:
-                for raw_rel in diff_proc.stdout.split("\x00"):
-                    rel_mod = raw_rel.strip()
-                    if not rel_mod or _matches_any_glob(rel_mod, self.secret_globs):
+            if status_proc.returncode == 0 and status_proc.stdout:
+                tokens = status_proc.stdout.split("\x00")
+                idx = 0
+                while idx < len(tokens):
+                    entry = tokens[idx]
+                    idx += 1
+                    if len(entry) < 4:
+                        continue
+                    xy = entry[:2]
+                    rel_mod = entry[3:].strip()
+                    if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+                        old_rel = tokens[idx].strip() if idx < len(tokens) else ""
+                        idx += 1
+                        if old_rel:
+                            old_dst = (wt_resolved / old_rel).resolve()
+                            if (
+                                old_dst.is_relative_to(wt_resolved)
+                                and old_dst.is_file()
+                            ):
+                                old_dst.unlink(missing_ok=True)
+                    if not rel_mod:
+                        continue
+                    parts = rel_mod.split("/")
+                    if any(seg in ("", ".", "..", ".git") for seg in parts):
+                        continue
+                    if any(seg in _IGNORED_SCAN_DIRS for seg in parts):
+                        continue
+                    if _matches_any_glob(rel_mod, self.secret_globs):
                         continue
                     src_fp = self.repo_root / rel_mod
-                    dst_fp = (wt_dir / rel_mod).resolve()
-                    if not dst_fp.is_relative_to(wt_dir.resolve()):
+                    dst_fp = (wt_resolved / rel_mod).resolve()
+                    if not dst_fp.is_relative_to(wt_resolved):
                         continue
-                    if src_fp.is_symlink():
+                    # Reject symlinks on any path component in live tree.
+                    cur = self.repo_root
+                    has_symlink = False
+                    for seg in parts:
+                        cur = cur / seg
+                        if cur.is_symlink():
+                            has_symlink = True
+                            break
+                    if has_symlink:
                         continue
-                    if src_fp.is_file():
+                    if "D" in xy or not src_fp.exists():
+                        if dst_fp.is_file():
+                            dst_fp.unlink(missing_ok=True)
+                    elif src_fp.is_file():
                         dst_fp.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(src_fp, dst_fp)
-                    elif not src_fp.exists() and dst_fp.exists():
-                        dst_fp.unlink(missing_ok=True)
 
             if rel_path is not None and candidate_bytes is not None:
-                dest = (wt_dir / rel_path).resolve()
-                if not dest.is_relative_to(wt_dir.resolve()):
+                dest = (wt_resolved / rel_path).resolve()
+                if not dest.is_relative_to(wt_resolved):
                     raise ExecutionError(
                         f"worktree destination escapes root: {rel_path!r}",
                         code="PATH_ESCAPE_DENIED",
                     )
+                dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(candidate_bytes)
+            if isinstance(self.adapter, PythonToolchainAdapter):
+                return self.adapter.run_checks(
+                    wt_resolved,
+                    checks=self.checks,
+                    target=target,
+                    env=env,
+                    timeout_s=self.timeout_s,
+                    sandbox=sandbox_mode,
+                )
             return self.adapter.run_checks(
-                wt_dir,
+                wt_resolved,
                 checks=self.checks,
                 target=target,
                 env=env,
                 timeout_s=self.timeout_s,
             )
         finally:
-            try:
-                if wt_dir.exists():
-                    _run_git(
-                        self.repo_root,
-                        ["worktree", "remove", "--force", str(wt_dir)],
-                        env=env,
-                        check=False,
-                    )
-                _run_git(self.repo_root, ["worktree", "prune"], env=env, check=False)
-            finally:
-                shutil.rmtree(tmp_parent, ignore_errors=True)
+            shutil.rmtree(tmp_parent, ignore_errors=True)
 
     def call(self, op: str, args: tuple[int | float | str, ...]) -> int | float | str:
         """Execute strictly READ_ONLY code discovery and check ops."""
@@ -1534,12 +2005,14 @@ class CodeAirlockBackend:
                 code="STALE_PLAN",
             )
 
-        # Atomic tmp -> fsync -> os.replace in target parent directory.
+        # Atomic mode-preserving tmp -> fsync -> os.replace in target parent directory.
+        orig_mode = stat.S_IMODE(os.stat(full_path).st_mode)
         tmp_fd, tmp_name = tempfile.mkstemp(
             prefix=".klab-airlock-", dir=str(full_path.parent)
         )
         tmp_path = Path(tmp_name)
         try:
+            os.fchmod(tmp_fd, orig_mode)
             with os.fdopen(tmp_fd, "wb") as fh:
                 fh.write(candidate_bytes)
                 fh.flush()
@@ -1575,5 +2048,6 @@ __all__ = [
     "ToolchainSpec",
     "build_toolchain",
     "discover_toolchains",
+    "is_bwrap_sandbox_available",
     "materialize_seed_git_repo",
 ]

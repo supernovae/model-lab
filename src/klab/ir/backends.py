@@ -1152,6 +1152,7 @@ def _build_code_airlock_backend(params: Mapping[str, Any] | None) -> FabricBacke
         "read_only_globs",
         "secret_globs",
         "timeout_s",
+        "allow_unsandboxed_checks",
     }
     extra = set(cfg) - allowed
     if extra:
@@ -1176,6 +1177,7 @@ def _build_code_airlock_backend(params: Mapping[str, Any] | None) -> FabricBacke
         read_only_globs=tuple(str(g) for g in raw_ro),
         secret_globs=tuple(str(g) for g in raw_sec),
         timeout_s=float(cfg.get("timeout_s", DEFAULT_TIMEOUT_S)),
+        allow_unsandboxed_checks=bool(cfg.get("allow_unsandboxed_checks", False)),
     )
 
 

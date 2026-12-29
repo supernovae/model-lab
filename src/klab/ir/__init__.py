@@ -85,6 +85,7 @@ from klab.ir.code_airlock import (
     ToolchainSpec,
     build_toolchain,
     discover_toolchains,
+    is_bwrap_sandbox_available,
     materialize_seed_git_repo,
 )
 from klab.ir.crystallize import (
@@ -316,6 +317,7 @@ __all__ = [
     "format_string",
     "has_zero_identity_violation",
     "is_builtin_backend",
+    "is_bwrap_sandbox_available",
     "is_known_unit",
     "lint_ir_bytelevel_alignment",
     "load_openapi_spec",
