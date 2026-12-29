@@ -4750,7 +4750,7 @@ _BIT4_OP_FLIP: dict[str, str] = {
     "SUB": "ADD",
     "MUL": "DIV",
     "DIV": "MUL",
-    "RATIO": "SUB",
+    "RATIO": "MUL",
     "CMP": "SUB",
 }
 
@@ -4762,7 +4762,7 @@ def _v4_bit4_logic_corruptions(
     """Build matched-structure O=(1,1,1,0) executable logic corruptions for Calc & units.CONVERT.
 
     Generates balanced procedural hard negatives covering:
-    - ``wrong_op``: flip ADD<->SUB, MUL<->DIV, RATIO->SUB keeping identical schema/registers.
+    - ``wrong_op``: flip ADD<->SUB, MUL<->DIV, RATIO->MUL, CMP->SUB keeping identical schema/registers.
     - ``swapped_operand``: swap (lhs, rhs) on non-commutative SUB/DIV/RATIO.
     - ``omitted_convert``: drop ``CALL(backend=units, op=CONVERT, ...)`` and emit raw register.
     """
@@ -4854,7 +4854,7 @@ def waymark_negative_for_v4_skeleton(
         for idx, op in enumerate(ops):
             if isinstance(op, Call) and op.backend == "waypath":
                 roll = rng.random()
-                if roll < 0.35:
+                if waymark_gate_bits == 4 and roll < 0.35:
                     # Wrong Waypath op (COUNT <-> SEARCH, GET_DOC -> SEARCH) -> O=(1,1,1,0)
                     wrong_op = "SEARCH" if op.op in ("COUNT", "GET_DOC") else "COUNT"
                     swapped = list(ops)
@@ -5259,6 +5259,7 @@ def waymark_minimal_pairs_for_v4_skeleton(
     rng: random.Random,
     *,
     split: str = "train",
+    waymark_gate_bits: int = 4,
 ) -> list[tuple[str, IrProgram, bool, bool, bool, bool]]:
     """De-biased v4 Waymark minimal pairs preserving 100% of Rung 7a/7b semantic controls.
 
@@ -5303,12 +5304,14 @@ def waymark_minimal_pairs_for_v4_skeleton(
         if not _has_dual_modifier_binding_group(pairs) and rng.random() < 0.40:
             pairs.extend(_v4_dual_modifier_binding_group(sk, rng, split=split))
         # Rung 23: attach matched O=(1,1,1,0) executable logic corruptions (wrong_op,
-        # swapped_operand, omitted_convert) directly paired against this skeleton's P positive.
-        bit4_cands = _v4_bit4_logic_corruptions(sk, rng)
-        if bit4_cands:
-            rng.shuffle(bit4_cands)
-            for b_prog, b_p, b_s, b_sc, b_o in bit4_cands[:2]:
-                pairs.append((sk.prompt, b_prog, b_p, b_s, b_sc, b_o))
+        # swapped_operand, omitted_convert) directly paired against this skeleton's P positive
+        # (4-bit gate only; a 3-bit gate cannot represent op_entailment_ok and would map O -> H).
+        if waymark_gate_bits == 4:
+            bit4_cands = _v4_bit4_logic_corruptions(sk, rng)
+            if bit4_cands:
+                rng.shuffle(bit4_cands)
+                for b_prog, b_p, b_s, b_sc, b_o in bit4_cands[:2]:
+                    pairs.append((sk.prompt, b_prog, b_p, b_s, b_sc, b_o))
         return pairs
 
     # Retention regimes delegate cleanly and also honor the dual-modifier binding floor + Bit-4 pairs.
@@ -5323,11 +5326,12 @@ def waymark_minimal_pairs_for_v4_skeleton(
             and rng.random() < 0.40
         ):
             pairs.extend(_v4_dual_modifier_binding_group(sk, rng, split=split))
-        bit4_cands = _v4_bit4_logic_corruptions(sk, rng)
-        if bit4_cands:
-            rng.shuffle(bit4_cands)
-            for b_prog, b_p, b_s, b_sc, b_o in bit4_cands[:2]:
-                pairs.append((sk.prompt, b_prog, b_p, b_s, b_sc, b_o))
+        if waymark_gate_bits == 4:
+            bit4_cands = _v4_bit4_logic_corruptions(sk, rng)
+            if bit4_cands:
+                rng.shuffle(bit4_cands)
+                for b_prog, b_p, b_s, b_sc, b_o in bit4_cands[:2]:
+                    pairs.append((sk.prompt, b_prog, b_p, b_s, b_sc, b_o))
         return pairs
     return []
 

@@ -1477,14 +1477,49 @@ def test_rung23_v4i_waymark_bit4_waypath_and_link_headers(tmp_path: Path) -> Non
         f"val split must stay untouched (0 link lines), got {val_links}"
     )
 
-    # Verify O=(1,1,1,0) target volume and unbiased shallow Waymark controls
-    wm_targets = Counter(
-        json.loads(ln)["target"].strip()
+    # Verify O=(1,1,1,0) target volume, zero duplicate/conflicting labels, 3-bit mode guard,
+    # dimension-safe RATIO->MUL flip, and unbiased shallow Waymark controls.
+    from klab.corpus.logic_v4 import (
+        _BIT4_OP_FLIP,
+        waymark_minimal_pairs_for_v4_skeleton,
+    )
+
+    assert _BIT4_OP_FLIP["RATIO"] == "MUL"
+
+    wm_train_rows = [
+        json.loads(ln)
         for ln in (out_dir / "waymark_gate.train.jsonl")
         .read_text(encoding="utf-8")
         .splitlines()
-    )
+    ]
+    wm_targets = Counter(row["target"].strip() for row in wm_train_rows)
     assert wm_targets["O"] >= 50, wm_targets
+
+    # Zero conflicting labels on identical Waymark prompts (e.g. O vs K on omitted_convert)
+    by_prompt: dict[str, set[str]] = {}
+    for row in wm_train_rows:
+        by_prompt.setdefault(row["prompt"], set()).add(row["target"].strip())
+    conflicting = {p: labs for p, labs in by_prompt.items() if len(labs) > 1}
+    assert not conflicting, f"conflicting Waymark labels: {len(conflicting)}"
+
+    # Confirm 3-bit mode never emits O=(1,1,1,0) Bit-4 minimal pairs that would collapse to H=(1,1,1)
+    sample_sk = _compile_one_skeleton(
+        skeleton_idx=901,
+        domain=doms[0],
+        regime="v4_multitable_units_sci",  # type: ignore[arg-type]
+        branch_idx=0,
+        seed=901,
+        split="train",
+        minimal_lookup_fields=True,
+    )
+    pairs_3bit = waymark_minimal_pairs_for_v4_skeleton(
+        sample_sk, doms[0], random.Random(902), split="train", waymark_gate_bits=3
+    )
+    assert not any(
+        (p_ok, s_ok, sc_ok, o_ok) == (True, True, True, False)
+        for _, _, p_ok, s_ok, sc_ok, o_ok in pairs_3bit
+    ), pairs_3bit
+
     wm_ctrl = manifest["waymark_controls"]
     assert wm_ctrl["prompt_blind_ir_only"]["joint_accuracy"] < 0.65, wm_ctrl
     assert wm_ctrl["candidate_blind_prompt_only"]["joint_accuracy"] < 0.65, wm_ctrl

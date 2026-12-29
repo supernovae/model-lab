@@ -2388,6 +2388,8 @@ def _waymark_records_for_skeleton(
         else None
     )
 
+    seen_prompt_candidates: set[tuple[str, str]] = set()
+
     def add_record(
         candidate_prog: IrProgram | None,
         candidate_ir: str,
@@ -2399,6 +2401,10 @@ def _waymark_records_for_skeleton(
         prompt_text: str | None = None,
     ) -> None:
         effective_prompt = sk.prompt if prompt_text is None else prompt_text
+        dedup_key = (effective_prompt, candidate_ir)
+        if dedup_key in seen_prompt_candidates:
+            return
+        seen_prompt_candidates.add(dedup_key)
         effective_header = sk.schema_header
         # Mix ~20% compact legacy <|schema|> headers in v4 train Waymark triples so
         # Waymark generalizes seamlessly across both compact and annotated headers.
@@ -2652,7 +2658,9 @@ def _waymark_records_for_skeleton(
             s_ok,
             sc_ok,
             o_ok,
-        ) in waymark_minimal_pairs_for_v4_skeleton(sk, domain, rng, split=split):
+        ) in waymark_minimal_pairs_for_v4_skeleton(
+            sk, domain, rng, split=split, waymark_gate_bits=waymark_gate_bits
+        ):
             add_record(
                 pair_prog,
                 serialize_ir(pair_prog, ir_fmt),
