@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import random
 import statistics
 from collections import Counter, defaultdict
 from fractions import Fraction
 from pathlib import Path
 
-from klab.canonical import reject_duplicate_keys
+import numpy as np
+
+from klab.canonical import canonical_digest, reject_duplicate_keys
 
 _MAX_BYTES = 16 * 1024**2
 _MAX_DRAWS = 20_000
@@ -54,31 +55,32 @@ def _permutation_null(
     cells: list[list[tuple[bool, ...]]],
     observed: int,
     *,
+    expected: Fraction,
     draws: int,
     seed: int,
 ) -> dict:
-    # Each slot is independently reassigned among worlds in its own stratum.
-    # The first slot may stay fixed: a common row permutation leaves the
-    # number of all-correct rows unchanged.
-    rng = random.Random(seed)
-    columns = [[list(c) for c in zip(*cell, strict=True)] for cell in cells]
+    # Within a stratum the surviving rows after each slot form a subset of
+    # size k. Intersecting it with a uniformly permuted column of m hits
+    # among n rows gives Hypergeometric(m, n - m, k) hits. Sampling this
+    # overlap directly preserves the permutation law without a draws x n array.
+    rng = np.random.default_rng(seed)
     total = sum(map(len, cells))
-    null_counts = []
-    for _ in range(draws):
-        hits = 0
-        for first, *rest in columns:
-            for column in rest:
-                rng.shuffle(column)
-            hits += sum(map(all, zip(first, *rest, strict=True)))
-        null_counts.append(hits)
-    null_counts.sort()
+    counts = np.zeros(draws, dtype=np.int64)
+    for cell in cells:
+        first, *rest = (sum(column) for column in zip(*cell, strict=True))
+        hits = np.full(draws, first, dtype=np.int64)
+        for correct in rest:
+            hits = rng.hypergeometric(correct, len(cell) - correct, hits)
+        counts += hits
+    null_counts = sorted(counts.tolist())
     std = statistics.stdev(null_counts) / total
     lo = null_counts[math.ceil(0.025 * draws) - 1]
     hi = null_counts[math.ceil(0.975 * draws) - 1]
     return {
         "draws": draws,
         "seed": seed,
-        "mean": statistics.mean(null_counts) / total,
+        "mean": float(expected),
+        "simulated_mean": statistics.mean(null_counts) / total,
         "sample_standard_deviation": std,
         "monte_carlo_se_of_mean": std / math.sqrt(draws),
         "central_95_interval": [lo / total, hi / total],
@@ -143,6 +145,7 @@ def summarize_coherence(
             **_permutation_null(
                 [rows for _, rows in sorted(cells.items())],
                 observed,
+                expected=expected,
                 draws=draws,
                 seed=seed,
             ),
@@ -189,9 +192,11 @@ def score_answer_coherence(
     for path in receipts:
         try:
             receipt, digest = _read(path)
-            if digest in seen_receipts:
+            # Preserve raw hashes in reports while ignoring formatting for identity.
+            receipt_key = canonical_digest(receipt)
+            if receipt_key in seen_receipts:
                 raise ValueError("duplicate answer receipt")
-            seen_receipts.add(digest)
+            seen_receipts.add(receipt_key)
             if receipt["source"] != "standalone_answers":
                 raise ValueError("expected a standalone native answer receipt")
             answers, identity = receipt["answers"], receipt["identity"]

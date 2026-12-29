@@ -32,6 +32,7 @@ def test_heterogeneous_but_conditionally_independent_fixture():
     assert adjusted["independence_baseline"] == 82 / 512
     assert adjusted["normalized_excess"] == 0
     assert null["central_95_interval"][0] <= 82 / 512 <= null["central_95_interval"][1]
+    assert null["mean"] == adjusted["independence_baseline"]
     assert 0 < null["monte_carlo_se_of_mean"]
     assert summarize_coherence(worlds, strata=strata, draws=999, seed=77) == report
 
@@ -180,3 +181,26 @@ def test_refuses_incompatible_coherence_inputs(tmp_path, mutator, message):
         score_answer_coherence(
             [a, b], "joint", strata if strata.exists() else None, draws=99, seed=12
         )
+
+
+def test_permutation_null_matches_two_row_enumeration():
+    # Of the four permutations of the two remaining columns, only one
+    # places both successes on the first slot's one correct row.
+    worlds = {"a": (True, True, True), "b": (False, False, False)}
+    null = summarize_coherence(worlds, draws=10_000, seed=7)["permutation_null"]
+    assert null["mean"] == 1 / 8
+    assert null["simulated_mean"] == pytest.approx(1 / 8, abs=0.01)
+    assert null["p_at_or_above"] == pytest.approx(0.25, abs=0.02)
+    assert null["p_at_or_below"] == 1.0
+
+
+@pytest.mark.parametrize("indent", [None, 2])
+def test_duplicate_receipt_ignores_serialization(tmp_path, indent):
+    from klab.evaluation.coherence import score_answer_coherence
+
+    receipt = _receipt("1" * 64, [(True, True), (False, False)])
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    a.write_text(json.dumps(receipt))
+    b.write_text(json.dumps(receipt, sort_keys=indent is not None, indent=indent))
+    with pytest.raises(ValueError, match="duplicate answer receipt"):
+        score_answer_coherence([a, b], "joint", None, draws=20, seed=42)

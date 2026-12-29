@@ -235,13 +235,18 @@ are correct on every world or that a model implemented the rule.
 
 With difficulty declared, the adjusted L and U are the world-count
 weighted sums of the within-stratum products and minima. The permutation
-null shuffles slot hits only inside the same stratum, preserving the
-counts in each slot. Its central interval is a **null interval**, not a
-confidence interval for model quality; the Monte Carlo standard error
-covers estimation of the null mean, not model uncertainty across seeds.
+null preserves each slot's hit count within each stratum. It samples the
+overlap with each successive slot from the hypergeometric distribution.
+The exact `mean` equals the weighted independence baseline. The
+`simulated_mean` and `monte_carlo_se_of_mean` describe sampling error in
+the simulated draws. The central 95% interval describes the null distribution.
+It does not measure model uncertainty across training seeds.
 Tail probabilities assume exchangeability inside the declared strata.
 Small strata or residual difficulty can limit interpretation. Without a
 stratum file, the null is explicitly unadjusted.
+
+Each receipt can appear only once, even if its JSON keys or whitespace
+are rearranged. The reported `receipt_sha256` still identifies the exact file.
 
 Do not promote higher coherence to intended-effect, invariant or
 composition qualification. Compare fixed save grids, and predeclare
