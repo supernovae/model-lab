@@ -25,15 +25,15 @@ from __future__ import annotations
 
 import hashlib
 import html
+import http.client
 import ipaddress
 import json
 import math
 import re
 import socket
+import ssl
 import threading
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -44,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Literal, Self
 
 from klab.ir.ast import ExecutionError
-from klab.ir.openapi import _NO_REDIRECT_OPENER, validate_http_base_url
+from klab.ir.openapi import validate_http_base_url
 
 FreshnessBucket = Literal["FRESH", "AGING", "STALE", "UNDATED", "FUTURE"]
 DomainTier = Literal["primary", "secondary", "community", "unclassified"]
@@ -504,7 +504,10 @@ class _WaypathHtmlSanitizer(HTMLParser):
     """Stdlib HTMLParser that strips scripts/styles/comments/hidden nodes and inspects them."""
 
     def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
+        # Keep character references escaped during HTML parsing so residual-tag
+        # regex cleanup runs BEFORE html.unescape (preserving escaped text like
+        # ``Vec&lt;String&gt;`` as ``Vec<String>``).
+        super().__init__(convert_charrefs=False)
         self._stack: list[tuple[str, bool, bool]] = []  # (tag, ignored, hidden)
         self._visible_chunks: list[str] = []
         self._hidden_chunks: list[str] = []
@@ -559,6 +562,12 @@ class _WaypathHtmlSanitizer(HTMLParser):
             return
         self._visible_chunks.append(data)
 
+    def handle_entityref(self, name: str) -> None:
+        self.handle_data(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        self.handle_data(f"&#{name};")
+
     def handle_comment(self, data: str) -> None:
         if data and data.strip():
             self._comment_chunks.append(data)
@@ -578,20 +587,24 @@ def sanitize_html_and_quarantine(
         parser.close()
 
         for comment in parser._comment_chunks:
-            hits = _detect_injections(comment)
+            hits = _detect_injections(html.unescape(comment))
             if hits:
                 injection_count += 1
                 reasons.extend(f"html_comment:{h}" for h in hits)
 
         for hidden_seg in parser._hidden_chunks:
-            hits = _detect_injections(hidden_seg)
+            hits = _detect_injections(html.unescape(hidden_seg))
             if hits:
                 injection_count += 1
                 reasons.extend(f"hidden_element:{h}" for h in hits)
 
-        visible_raw = html.unescape("".join(parser._visible_chunks))
-        # Strip only genuine residual HTML tags (never plain math comparisons like 3 < 5 and 9 > 2).
-        visible_raw = _RESIDUAL_HTML_TAG_RE.sub(" ", visible_raw)
+        # Strip genuine residual unclosed/malformed HTML tags BEFORE unescaping
+        # HTML entities so escaped code/type text like ``Vec&lt;String&gt;`` survives
+        # intact as ``Vec<String>``.
+        visible_escaped = _RESIDUAL_HTML_TAG_RE.sub(
+            " ", "".join(parser._visible_chunks)
+        )
+        visible_raw = html.unescape(visible_escaped)
     else:
         visible_raw = text
 
@@ -887,6 +900,69 @@ def _extract_verbatim_quote(
     return quote, byte_start, byte_end, snippet_sha
 
 
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection connecting strictly to pre-validated sockaddrs (defeats DNS rebinding)."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        pinned_sockaddrs: Sequence[tuple[int, int, int, tuple[Any, ...]]],
+        *,
+        timeout: float,
+    ) -> None:
+        super().__init__(host=host, port=port, timeout=timeout)
+        self._pinned_sockaddrs = tuple(pinned_sockaddrs)
+
+    def connect(self) -> None:
+        last_exc: OSError | None = None
+        for family, socktype, proto, sockaddr in self._pinned_sockaddrs:
+            sock: socket.socket | None = None
+            try:
+                sock = socket.socket(family, socktype, proto)
+                sock.settimeout(self.timeout)
+                sock.connect(sockaddr)
+                self.sock = sock
+                return
+            except OSError as exc:
+                last_exc = exc
+                if sock is not None:
+                    sock.close()
+        raise last_exc or OSError("failed to connect to any validated address")
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection connecting strictly to pre-validated sockaddrs while preserving TLS SNI."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        pinned_sockaddrs: Sequence[tuple[int, int, int, tuple[Any, ...]]],
+        *,
+        timeout: float,
+        context: ssl.SSLContext,
+    ) -> None:
+        super().__init__(host=host, port=port, timeout=timeout, context=context)
+        self._pinned_sockaddrs = tuple(pinned_sockaddrs)
+
+    def connect(self) -> None:
+        last_exc: OSError | None = None
+        for family, socktype, proto, sockaddr in self._pinned_sockaddrs:
+            sock: socket.socket | None = None
+            try:
+                sock = socket.socket(family, socktype, proto)
+                sock.settimeout(self.timeout)
+                sock.connect(sockaddr)
+                self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+                return
+            except OSError as exc:
+                last_exc = exc
+                if sock is not None:
+                    sock.close()
+        raise last_exc or OSError("failed to connect to any validated address")
+
+
 def fetch_web_snapshot(
     url: str,
     *,
@@ -895,7 +971,7 @@ def fetch_web_snapshot(
     max_bytes: int = 1_048_576,
     fetcher: Callable[[str], tuple[int, Mapping[str, str], str]] | None = None,
 ) -> tuple[str, str]:
-    """Fetch a single validated HTTP(S) snapshot with strict SSRF and redirect refusal."""
+    """Fetch a single validated HTTP(S) snapshot with pinned-IP SSRF and redirect refusal."""
     canonical_url, _ = canonicalize_web_url(url, allow_loopback=allow_loopback)
     if fetcher is not None:
         status, _headers, body = fetcher(canonical_url)
@@ -911,8 +987,9 @@ def fetch_web_snapshot(
             )
         return canonical_url, body
 
-    # Verify every DNS-resolved address before opening a live socket (defeats DNS rebinding
-    # and non-canonical hostname tricks targeting private/loopback/CGNAT/metadata IPs).
+    # Resolve DNS exactly once, validate EVERY returned IP against SSRF rules, and pin
+    # the validated sockaddrs directly on the HTTP(S) connection (preserving original
+    # Host header and TLS SNI) so a second DNS lookup / DNS rebinding TOCTOU is impossible.
     parsed = urllib.parse.urlparse(canonical_url)
     host = parsed.hostname or ""
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -923,41 +1000,79 @@ def fetch_web_snapshot(
             f"DNS resolution failed for {canonical_url}: {exc}",
             code="WAYPATH_NETWORK_ERROR",
         ) from exc
+    if not infos:
+        raise ExecutionError(
+            f"DNS resolution returned no addresses for {canonical_url}",
+            code="WAYPATH_NETWORK_ERROR",
+        )
+    pinned_sockaddrs: list[tuple[int, int, int, tuple[Any, ...]]] = []
     for info in infos:
-        sockaddr = info[4]
+        family, socktype, proto, _canon, sockaddr = info
         resolved_ip = _parse_ip_literal(str(sockaddr[0]))
-        if resolved_ip is not None:
-            _check_ip_ssrf(resolved_ip, host, allow_loopback=allow_loopback)
+        if resolved_ip is None:
+            raise ExecutionError(
+                f"DNS returned non-IP address {sockaddr[0]!r} for {canonical_url}",
+                code="SSRF_BLOCKED",
+            )
+        _check_ip_ssrf(resolved_ip, host, allow_loopback=allow_loopback)
+        pinned_sockaddrs.append((int(family), int(socktype), int(proto), sockaddr))
 
-    req = urllib.request.Request(
-        canonical_url,
-        headers={
-            "Accept": "text/html, text/plain;q=0.9",
-            "User-Agent": "klab-waypath/1.0",
-        },
-        method="GET",
-    )
+    target_path = parsed.path or "/"
+    if parsed.query:
+        target_path = f"{target_path}?{parsed.query}"
+
+    conn: http.client.HTTPConnection
+    if parsed.scheme == "https":
+        conn = _PinnedHTTPSConnection(
+            host=host,
+            port=port,
+            pinned_sockaddrs=pinned_sockaddrs,
+            timeout=timeout,
+            context=ssl.create_default_context(),
+        )
+    else:
+        conn = _PinnedHTTPConnection(
+            host=host,
+            port=port,
+            pinned_sockaddrs=pinned_sockaddrs,
+            timeout=timeout,
+        )
     try:
-        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
-            raw = resp.read(max_bytes + 1)
-            if len(raw) > max_bytes:
-                raise ExecutionError(
-                    f"web response exceeds max_bytes={max_bytes} for {canonical_url}",
-                    code="WAYPATH_RESPONSE_TOO_LARGE",
-                )
-            return canonical_url, raw.decode("utf-8", errors="replace")
+        conn.request(
+            "GET",
+            target_path,
+            headers={
+                "Accept": "text/html, text/plain;q=0.9",
+                "User-Agent": "klab-waypath/1.0",
+            },
+        )
+        resp = conn.getresponse()
+        if 300 <= resp.status < 400:
+            raise ExecutionError(
+                f"HTTP redirect ({resp.status}) blocked for {canonical_url}",
+                code="HTTP_REDIRECT_BLOCKED",
+            )
+        if resp.status >= 400:
+            raise ExecutionError(
+                f"web fetch HTTP {resp.status} for {canonical_url}",
+                code="WAYPATH_HTTP_ERROR",
+            )
+        raw = resp.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ExecutionError(
+                f"web response exceeds max_bytes={max_bytes} for {canonical_url}",
+                code="WAYPATH_RESPONSE_TOO_LARGE",
+            )
+        return canonical_url, raw.decode("utf-8", errors="replace")
     except ExecutionError:
         raise
-    except urllib.error.HTTPError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         raise ExecutionError(
-            f"web fetch HTTP {exc.code} for {canonical_url}",
-            code="WAYPATH_HTTP_ERROR",
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise ExecutionError(
-            f"web fetch connection error for {canonical_url}: {exc.reason}",
+            f"web fetch connection error for {canonical_url}: {exc}",
             code="WAYPATH_NETWORK_ERROR",
         ) from exc
+    finally:
+        conn.close()
 
 
 class WaypathSnapshotServer:
@@ -1059,15 +1174,21 @@ class WaypathBackend:
         simhash_max_hamming: int = 8,
         min_shingle_jaccard: float = 0.28,
         min_shingle_containment: float = 0.45,
+        max_shingle_posting_list: int = 256,
         fetcher: Callable[[str], tuple[int, Mapping[str, str], str]] | None = None,
     ) -> None:
         if _parse_iso_utc(as_of_utc) is None:
             raise ValueError(f"invalid as_of_utc timestamp: {as_of_utc!r}")
+        if int(max_shingle_posting_list) < 2:
+            raise ValueError(
+                f"max_shingle_posting_list must be >= 2, got {max_shingle_posting_list!r}"
+            )
         self.as_of_utc = as_of_utc
         self.allow_loopback = bool(allow_loopback)
         self.simhash_max_hamming = int(simhash_max_hamming)
         self.min_shingle_jaccard = float(min_shingle_jaccard)
         self.min_shingle_containment = float(min_shingle_containment)
+        self.max_shingle_posting_list = int(max_shingle_posting_list)
         self._fetcher = fetcher
 
         self.allowed_domains: frozenset[str] = frozenset(
@@ -1264,25 +1385,41 @@ class WaypathBackend:
             else:
                 sha_owner[rec.content_sha256] = i
 
-        # 2. Exact candidate generation over surviving representatives:
+        # 2. Exact, order-independent candidate generation over unique content digests:
+        #    - Deduplicate indexing strictly by exact ``content_sha256`` (identical text
+        #      has identical SimHash and shingles), NOT by ``canonical_url``, so two
+        #      distinct snapshots sharing a canonical URL both participate in near-dup
+        #      matching regardless of snapshot input order.
         #    - Pigeonhole SimHash bands (num_bands = simhash_max_hamming + 1 guarantees
         #      100% recall whenever hamming_distance64(a, b) <= simhash_max_hamming).
-        #    - 5-gram shingle inverted index (100% recall whenever jaccard/containment > 0).
-        unique_reps = sorted({find(i) for i in range(n)})
-        if len(unique_reps) > 1:
+        #    - 5-gram shingle inverted index with a posting-list cap so ultra-common
+        #      boilerplate shingles stay fast and bounded in RAM.
+        content_reps = sorted(sha_owner.values())
+        if len(content_reps) > 1:
             sim_bands = min(16, max(1, self.simhash_max_hamming + 1))
             band_width = 64 // sim_bands
             band_mask = (1 << band_width) - 1
             sim_buckets: list[dict[int, list[int]]] = [{} for _ in range(sim_bands)]
             shingle_buckets: dict[tuple[str, ...], list[int]] = {}
-            for r_idx in unique_reps:
+            boilerplate_shingles: set[tuple[str, ...]] = set()
+            max_posting = self.max_shingle_posting_list
+            for r_idx in content_reps:
                 rec = scored_records[r_idx][0]
                 sh = rec.simhash64
                 for b_idx in range(sim_bands):
                     key = (sh >> (b_idx * band_width)) & band_mask
                     sim_buckets[b_idx].setdefault(key, []).append(r_idx)
                 for shg in rec.shingles:
-                    shingle_buckets.setdefault(shg, []).append(r_idx)
+                    if shg in boilerplate_shingles:
+                        continue
+                    postings = shingle_buckets.get(shg)
+                    if postings is None:
+                        shingle_buckets[shg] = [r_idx]
+                    elif len(postings) >= max_posting:
+                        boilerplate_shingles.add(shg)
+                        del shingle_buckets[shg]
+                    else:
+                        postings.append(r_idx)
 
             checked_pairs: set[tuple[int, int]] = set()
             for bucket_map in (*sim_buckets, shingle_buckets):
@@ -1412,18 +1549,18 @@ class WaypathBackend:
         stale_count = 0
         domains: set[str] = set()
 
-        # Record true oldest/newest publication timestamps across all policy-allowed
-        # matched documents (not only cluster representatives, so collapsed stale mirrors
-        # still surface in the attestation date span).
+        # Record true oldest/newest publication timestamps, unique domains, and stale
+        # source counts across ALL policy-allowed matched documents (not only cluster
+        # representatives, so collapsed stale mirrors still surface accurately).
         for rec, _sc in allowed_hits:
+            domains.add(rec.registrable_domain)
+            if rec.freshness_bucket == "STALE":
+                stale_count += 1
             pub_dt = _parse_iso_utc(rec.published_at)
             if pub_dt is not None and rec.published_at is not None:
                 dated_pairs.append((pub_dt, rec.published_at))
 
         for rep, _score, cid, member_ids in clusters:
-            domains.add(rep.registrable_domain)
-            if rep.freshness_bucket == "STALE":
-                stale_count += 1
             quote, b_start, b_end, snip_sha = _extract_verbatim_quote(
                 rep.clean_text, q_norms
             )

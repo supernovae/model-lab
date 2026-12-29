@@ -151,7 +151,8 @@ def test_five_mirror_slop_collapse_vs_independent_primary_sources() -> None:
     assert att_slop.total_raw_hits == 5
     assert att_slop.independent_sources == 1
     assert att_slop.duplicates_collapsed == 4
-    assert att_slop.stale_source_count == 1
+    assert att_slop.stale_source_count == 5
+    assert att_slop.unique_domains == 1
     assert att_slop.citations[0].cluster_size == 5
 
     # 2. Combined 5 mirrors + 2 independent fresh primaries => 3 independent sources,
@@ -174,7 +175,7 @@ def test_five_mirror_slop_collapse_vs_independent_primary_sources() -> None:
     assert att.unique_domains == 3
     assert att.newest_published_at == "2026-12-05"
     assert att.oldest_published_at == "2021-05-01"
-    assert att.stale_source_count == 1
+    assert att.stale_source_count == 5
     assert [c.doc_id for c in att.citations[:2]] == ["PRIM-B", "PRIM-A"] or [
         c.doc_id for c in att.citations[:2]
     ] == ["PRIM-A", "PRIM-B"]
@@ -613,3 +614,239 @@ capability:
     )
     with pytest.raises(ValueError, match="unexpected keys"):
         load_pack(bad_key_pack)
+
+
+def test_rung24_waypath_issues_954_and_955_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close #954 & #955: allowed_hits counts, DNS-rebinding IP pin, HTML &lt;...&gt;, order-independent dedup, boilerplate cap."""
+    import itertools
+    import socket
+
+    from klab.ir import waypath as wp_mod
+
+    # 1. #954: stale_source_count & unique_domains scan all allowed_hits (including collapsed mirrors).
+    shared_body = (
+        "Cryogenic valve V9 operates safely at 42 bar continuous manifold pressure "
+        "under helium purge across steady state bench validation runs."
+    )
+    wp_954 = WaypathBackend(
+        as_of_utc="2026-12-28T00:00:00Z",
+        domain_tiers={"primary-lab.example": "primary"},
+        snapshots=(
+            {
+                "doc_id": "PRIM-2026",
+                "url": "https://primary-lab.example/valve-v9",
+                "published_at": "2026-12-01",
+                "body": shared_body,
+            },
+            {
+                "doc_id": "STALE-M1",
+                "url": "https://mirror-a.example/valve-v9",
+                "published_at": "2021-04-01",
+                "body": f"Mirror copy one. {shared_body}",
+            },
+            {
+                "doc_id": "STALE-M2",
+                "url": "https://mirror-b.example/valve-v9",
+                "published_at": "2021-04-02",
+                "body": f"Mirror copy two. {shared_body}",
+            },
+        ),
+    )
+    assert wp_954.call("COUNT", ("Cryogenic valve V9",)) == 1
+    att_954 = wp_954.last_attestation
+    assert att_954 is not None
+    assert att_954.total_raw_hits == 3
+    assert att_954.independent_sources == 1
+    assert att_954.duplicates_collapsed == 2
+    assert att_954.stale_source_count == 2
+    assert att_954.unique_domains == 3
+    assert att_954.oldest_published_at == "2021-04-01"
+    assert att_954.newest_published_at == "2026-12-01"
+
+    # 2. #955 (DNS-rebinding TOCTOU): getaddrinfo is called ONCE and socket connects strictly
+    #    to the validated pinned IP (preserving original Host header). Even if a second lookup
+    #    would return 127.0.0.1, the loopback listener is never touched.
+    with WaypathSnapshotServer({"/secret": "<p>loopback secret</p>"}) as srv:
+        port = int(srv.base_url.rsplit(":", 1)[1])
+        getaddr_calls: list[tuple[str, int]] = []
+        connected_addrs: list[tuple[object, ...]] = []
+
+        def fake_rebind_getaddrinfo(
+            host: str,
+            port_arg: int,
+            family: int = 0,
+            type: int = 0,
+            proto: int = 0,
+            flags: int = 0,
+        ) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+            getaddr_calls.append((host, int(port_arg)))
+            if len(getaddr_calls) == 1:
+                return [
+                    (
+                        socket.AF_INET,
+                        socket.SOCK_STREAM,
+                        socket.IPPROTO_TCP,
+                        "",
+                        ("93.184.216.34", int(port_arg)),
+                    )
+                ]
+            return [
+                (
+                    socket.AF_INET,
+                    socket.SOCK_STREAM,
+                    socket.IPPROTO_TCP,
+                    "",
+                    ("127.0.0.1", int(port_arg)),
+                )
+            ]
+
+        real_socket_connect = socket.socket.connect
+
+        def spy_connect(self_sock: socket.socket, address: tuple[object, ...]) -> None:
+            connected_addrs.append(address)
+            if address[0] == "93.184.216.34":
+                raise OSError("simulated unreachable public test IP")
+            return real_socket_connect(self_sock, address)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(socket, "getaddrinfo", fake_rebind_getaddrinfo)
+            mp.setattr(socket.socket, "connect", spy_connect)
+            with pytest.raises(ExecutionError) as exc_info:
+                fetch_web_snapshot(
+                    f"http://rebind.example:{port}/secret", allow_loopback=False
+                )
+            assert exc_info.value.code == "WAYPATH_NETWORK_ERROR"
+        assert len(getaddr_calls) == 1, f"DNS resolved more than once: {getaddr_calls}"
+        assert connected_addrs == [("93.184.216.34", port)]
+
+        connected_addrs.clear()
+
+        def fake_mixed_getaddrinfo(
+            host: str,
+            port_arg: int,
+            *args: object,
+            **kwargs: object,
+        ) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+            return [
+                (
+                    socket.AF_INET,
+                    socket.SOCK_STREAM,
+                    socket.IPPROTO_TCP,
+                    "",
+                    ("93.184.216.34", int(port_arg)),
+                ),
+                (
+                    socket.AF_INET,
+                    socket.SOCK_STREAM,
+                    socket.IPPROTO_TCP,
+                    "",
+                    ("127.0.0.1", int(port_arg)),
+                ),
+            ]
+
+        with monkeypatch.context() as mp:
+            mp.setattr(socket, "getaddrinfo", fake_mixed_getaddrinfo)
+            mp.setattr(socket.socket, "connect", spy_connect)
+            with pytest.raises(ExecutionError) as exc_info:
+                fetch_web_snapshot(
+                    f"http://rebind.example:{port}/secret", allow_loopback=False
+                )
+            assert exc_info.value.code == "SSRF_BLOCKED"
+        assert connected_addrs == []
+
+        def fake_loopback_alias(
+            host: str,
+            port_arg: int,
+            *args: object,
+            **kwargs: object,
+        ) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+            return [
+                (
+                    socket.AF_INET,
+                    socket.SOCK_STREAM,
+                    socket.IPPROTO_TCP,
+                    "",
+                    ("127.0.0.1", int(port_arg)),
+                )
+            ]
+
+        with monkeypatch.context() as mp:
+            mp.setattr(socket, "getaddrinfo", fake_loopback_alias)
+            canon, body = fetch_web_snapshot(
+                f"http://alias.example:{port}/secret", allow_loopback=True
+            )
+            assert canon == f"http://alias.example:{port}/secret"
+            assert "loopback secret" in body
+
+    # 3. #955 (HTML &lt;...&gt; entity preservation): escaped generics survive as Vec<String>.
+    san = wp_mod.sanitize_html_and_quarantine(
+        "<p>Generic <code>Vec&lt;String&gt;</code> and Map&lt;K, V&gt; with 3 &lt; 5 "
+        "survive intact while <b>bold</b> and <script>alert(1)</script> are stripped.</p>",
+        is_html=True,
+    )
+    assert "Vec<String>" in san.clean_text, san.clean_text
+    assert "Map<K, V>" in san.clean_text, san.clean_text
+    assert "3 < 5" in san.clean_text, san.clean_text
+    assert "alert(1)" not in san.clean_text
+    assert "<b>" not in san.clean_text
+
+    # 4. #955 (Order-independent same-URL dedup across all 6 permutations).
+    text_a = (
+        "Pump alpha calibration sheet reports 140 rpm nominal speed under ambient load."
+    )
+    text_b = (
+        "Pump alpha thermal endurance benchmark recorded 88 W steady dissipation across "
+        "fourteen continuous validation hours with stainless manifold fittings."
+    )
+    snaps = [
+        {
+            "doc_id": "U1",
+            "url": "https://same-url.example/pump-alpha?utm_source=1",
+            "published_at": "2026-11-01",
+            "body": text_a,
+        },
+        {
+            "doc_id": "U2",
+            "url": "https://same-url.example/pump-alpha?utm_source=2",
+            "published_at": "2026-11-02",
+            "body": text_b,
+        },
+        {
+            "doc_id": "M2",
+            "url": "https://mirror-site.example/repost/pump-alpha",
+            "published_at": "2026-11-03",
+            "body": f"Syndicated repost. {text_b} Subscribe today.",
+        },
+    ]
+    for perm in itertools.permutations(snaps):
+        wp_perm = WaypathBackend(as_of_utc="2026-12-28T00:00:00Z", snapshots=list(perm))
+        assert wp_perm.call("COUNT", ("Pump alpha",)) == 1
+        att_p = wp_perm.last_attestation
+        assert att_p is not None
+        assert att_p.independent_sources == 1
+        assert att_p.citations[0].cluster_members == ("M2", "U1", "U2")
+
+    # 5. #955 (Boilerplate shingle posting-list cap bounds worst-case fanout cleanly).
+    boilerplate_footer = (
+        "copyright all rights reserved standardized legal disclaimer footer notice"
+    )
+    bp_snaps = [
+        {
+            "doc_id": f"BP-{i:02d}",
+            "url": f"https://site-{i:02d}.example/doc",
+            "published_at": "2026-12-01",
+            "body": (
+                f"Distinct telemetry sensor node_{i:02d} measured {10 + i * 7} watts "
+                f"on channel ch_{i:02d} batch b_{i:02d}. {boilerplate_footer}."
+            ),
+        }
+        for i in range(20)
+    ]
+    wp_bp = WaypathBackend(
+        as_of_utc="2026-12-28T00:00:00Z",
+        snapshots=bp_snaps,
+        max_shingle_posting_list=4,
+    )
+    assert wp_bp.call("COUNT", ("Distinct telemetry",)) == 20
