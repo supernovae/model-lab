@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from klab.canonical import canonical_digest, canonical_json
+from klab.corpus.chunk_hashes import ChunkHashes
 from klab.ir import (
     BoundLiteral,
     Calc,
@@ -3408,7 +3409,7 @@ def _filter_files_to_shard(
     """Worker: stream-filter one or more source files into a temporary JSONL shard."""
     file_strs, shard_str, target_bytes, min_chars, max_chars = args
     shard_path = Path(shard_str)
-    seen_local: set[int] = set()
+    seen_local = ChunkHashes()
     kept_bytes = 0
     docs_scanned = 0
     chunks_kept = 0
@@ -3422,9 +3423,8 @@ def _filter_files_to_shard(
                 ):
                     chunk_bytes = chunk.encode("utf-8")
                     h = _chunk_hash64(chunk_bytes)
-                    if h in seen_local:
+                    if not seen_local.add(h):
                         continue
-                    seen_local.add(h)
                     out.write(json.dumps({"text": chunk}, ensure_ascii=False) + "\n")
                     kept_bytes += len(chunk_bytes)
                     chunks_kept += 1
@@ -3573,7 +3573,7 @@ def filter_zero_identity_lexical_corpus(
 
     try:
         # Pre-seed dedup set with any explicitly excluded JSONL splits (e.g., Rung 6a val).
-        seen_hashes: set[int] = set()
+        seen_hashes = ChunkHashes()
         excluded_chunks = 0
         excluded_bytes = 0
         for ex_files in collected_excludes:
@@ -3840,14 +3840,13 @@ def filter_zero_identity_lexical_corpus(
                         text = json.loads(raw_line)["text"]
                         text_bytes = text.encode("utf-8")
                         h = _chunk_hash64(text_bytes)
-                        if h in seen_hashes:
+                        if not seen_hashes.add(h):
                             continue
                         if "<|" in text or "|>" in text:
                             total_rejected_lexicon += 1
                             raise ValueError(
                                 "Zero-Identity Lexicon Filter violated in lexical corpus"
                             )
-                        seen_hashes.add(h)
                         line_bytes = raw_line.encode("utf-8")
                         tlen = len(text_bytes)
                         source_stats[src_idx]["chunks_kept"] += 1
