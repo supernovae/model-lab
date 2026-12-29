@@ -1295,7 +1295,10 @@ class WaypathBackend:
             )
             prepared.append((snap, doc_id, raw_url, canonical_url, reg_dom))
 
-        if fetch_workers > 1 and any(s.get("fetch") for s in snapshots):
+        if fetch_workers > 1 and any(
+            snap.get("fetch") and snap.get("html") is None and snap.get("body") is None
+            for snap, *_ in prepared
+        ):
             from concurrent.futures import ThreadPoolExecutor
 
             # Only the caller publishes records, in declaration order.

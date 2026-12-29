@@ -940,6 +940,21 @@ def test_ordered_bounded_fetch_and_invalid_worker_count() -> None:
     ]
 
 
+def test_inline_snapshots_skip_fetch_pool(monkeypatch) -> None:
+    def unexpected_pool(*args, **kwargs):
+        raise AssertionError("inline snapshots do not need fetch workers")
+
+    monkeypatch.setattr("concurrent.futures.ThreadPoolExecutor", unexpected_pool)
+    backend = WaypathBackend(
+        snapshots=[
+            {"url": "https://reports.example/1", "fetch": True, "body": "local"},
+            {"url": "https://reports.example/2", "fetch": True, "html": "<p>page</p>"},
+        ],
+        fetch_workers=2,
+    )
+    assert [rec.clean_text for rec in backend.records] == ["local", "page"]
+
+
 def test_large_simhash_band_keeps_non_anchor_matches(monkeypatch) -> None:
     import random
 
