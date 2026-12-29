@@ -3459,12 +3459,15 @@ def _filter_jsonl_batch(
     ]
 
 
-def _filtered_documents(path: Path, min_chars: int, max_chars: int, workers: int):
-    if (
-        workers == 1
-        or path.suffix.lower() != ".jsonl"
-        or path.stat().st_size <= _JSONL_BATCH_CHARS
-    ):
+def _filtered_documents(
+    path: Path, min_chars: int, max_chars: int, workers: int, target_bytes: int
+):
+    # A small requested prefix should not pay to launch a pool for a large
+    # file. Allow roughly two batches per worker before startup is worthwhile.
+    if workers > 1 and path.suffix.lower() == ".jsonl":
+        budget = min(path.stat().st_size, target_bytes)
+        workers = min(workers, budget // (2 * _JSONL_BATCH_CHARS))
+    if workers < 2 or path.suffix.lower() != ".jsonl":
         for text in _iter_file_texts(path):
             yield _chunk_zero_identity_text(
                 text, min_chars=min_chars, max_chars=max_chars
@@ -3480,7 +3483,6 @@ def _filtered_documents(path: Path, min_chars: int, max_chars: int, workers: int
     # Read complete lines with the same newline and decoding rules as serial.
     # Bounded submission lets a short byte budget stop a multi-GB source early.
     process = partial(_filter_jsonl_batch, min_chars=min_chars, max_chars=max_chars)
-    workers = min(workers, math.ceil(path.stat().st_size / _JSONL_BATCH_CHARS))
     with (
         path.open("r", encoding="utf-8", errors="ignore") as handle,
         workers_without_main(),
@@ -3508,7 +3510,9 @@ def _filter_files_to_shard(
     chunks_kept = 0
     with Path(shard_str).open("wb") as out:
         for name in file_strs:
-            documents = _filtered_documents(Path(name), min_chars, max_chars, workers)
+            documents = _filtered_documents(
+                Path(name), min_chars, max_chars, workers, target_bytes
+            )
             with closing(documents):
                 for chunks in documents:
                     docs_scanned += 1

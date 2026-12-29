@@ -44,7 +44,8 @@ for enforcing its own network policy.
 ### Filtering a large JSONL file
 
 `klab corpus filter-zero-identity --workers 4` also works with one large
-JSONL input. The reader submits bounded batches of complete lines. Workers
+JSONL input. Small files and small requested prefixes run serially to avoid
+process startup. The reader submits bounded batches of complete lines. Workers
 parse and filter the batches, then the writer deduplicates in source order
 and applies the same byte budget as a serial run. Temporary shards hold
 length-prefixed UTF-8 so embedded newlines survive without an extra JSON

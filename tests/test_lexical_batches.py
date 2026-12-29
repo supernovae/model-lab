@@ -52,3 +52,22 @@ def test_damaged_private_lexical_shard_is_refused(tmp_path: Path, data: bytes) -
     shard.write_bytes(data)
     with pytest.raises(ValueError, match="lexical shard"):
         list(compiler._read_filtered_chunks(shard, 100))
+
+
+def test_small_prefix_avoids_pool_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected_pool(*args, **kwargs):
+        raise AssertionError("small output budget started a process pool")
+
+    monkeypatch.setattr("concurrent.futures.ProcessPoolExecutor", unexpected_pool)
+    path = tmp_path / "large.jsonl"
+    with path.open("wb") as source:
+        for i in range(500):
+            text = f"Record {i} " + "thermal energy under constant pressure " * 4
+            source.write(json.dumps({"text": text}).encode() + b"\n")
+        source.truncate(8 * 1024**2)
+    result = compiler.filter_zero_identity_lexical_corpus(
+        [path], tmp_path / "out", workers=4, max_bytes=4096
+    )
+    assert result["total_utf8_bytes"] >= 4096
