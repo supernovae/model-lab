@@ -16,14 +16,15 @@ apply_plan()`` contract:
   writable-protected ``read_only_globs`` (``PATH_PROTECTED`` on write, readable
   for context).
 - **OS sandbox & scrubbed subprocess environment:** checks run inside an
-  isolated temporary checkout (created from ``git archive HEAD`` plus
+  isolated temporary checkout (created by streaming ``git archive HEAD`` plus
   non-secret dirty/untracked files, with zero ``.git`` pointer back to the live
-  repo) under a ``bwrap`` OS sandbox (read-only runtime binds, writable
-  ``/workspace`` only, ``--unshare-net``, ``--unshare-pid``, ``--clearenv``,
-  ``--die-with-parent``, and no mount of the live repo or ``$HOME``). On hosts
-  where ``bwrap`` is unavailable, code-executing checks such as ``pytest`` fail
-  closed with ``SANDBOX_UNAVAILABLE`` unless ``allow_unsandboxed_checks=True``
-  is explicitly opted into; timeouts terminate the entire process group.
+  repo) under a ``bwrap`` OS sandbox (read-only runtime binds walking all
+  intermediate Python/tool symlinks, writable ``/__klab_airlock_work__`` only,
+  ``--unshare-net``, ``--unshare-pid``, ``--clearenv``, ``--die-with-parent``,
+  and no mount of the live repo or ``$HOME``). On hosts where ``bwrap`` is
+  unavailable, code-executing checks such as ``pytest`` fail closed with
+  ``SANDBOX_UNAVAILABLE`` unless ``allow_unsandboxed_checks=True`` is
+  explicitly opted into; timeouts terminate the entire process group.
 - **Optimistic concurrency & target binding:** ``apply()`` re-verifies live
   ``target_identity()``, live ``git HEAD``, and live file ``before_blob_sha256``
   (raising ``WORLD_MISMATCH`` / ``STALE_PLAN`` on drift) before a
@@ -39,7 +40,6 @@ import ast
 import contextlib
 import difflib
 import hashlib
-import io
 import os
 import re
 import shutil
@@ -365,42 +365,88 @@ def _run_subprocess_pgroup(
     )
 
 
-@lru_cache(maxsize=1)
-def is_bwrap_sandbox_available() -> bool:
-    """Return True if unprivileged bubblewrap (``bwrap``) sandboxing works on this host."""
-    bwrap_bin = shutil.which("bwrap")
-    if bwrap_bin is None:
-        return False
-    probe_cmd = [
-        bwrap_bin,
-        "--die-with-parent",
-        "--new-session",
-        "--unshare-net",
-        "--unshare-pid",
-        "--unshare-ipc",
-        "--unshare-uts",
-    ]
-    for sys_dir in ("/usr", "/bin", "/lib", "/lib64", "/sbin"):
-        if os.path.exists(sys_dir):
-            probe_cmd.extend(["--ro-bind", sys_dir, sys_dir])
-    probe_cmd.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
-    true_bin = "/bin/true" if os.path.exists("/bin/true") else "/usr/bin/true"
-    if not os.path.exists(true_bin):
-        return False
-    probe_cmd.append(true_bin)
-    try:
-        proc = subprocess.run(
-            probe_cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            shell=False,
-            check=False,
-            timeout=5.0,
-        )
-        return proc.returncode == 0
-    except OSError, subprocess.TimeoutExpired:
-        return False
+_SANDBOX_WORK_MOUNT = "/__klab_airlock_work__"
+
+
+def _collect_runtime_ro_binds(paths: Sequence[Path]) -> list[str]:
+    """Collect read-only host directories for ``paths``, walking all symlinks step-by-step.
+
+    Handles ``uv``-managed Python layouts where ``.venv/bin/python`` symlinks into a
+    version-alias directory (e.g. ``cpython-3.14-linux-x86_64-gnu``) that is itself a
+    symlink to the concrete installation (``cpython-3.14.8-linux-x86_64-gnu``), without
+    mounting ``$HOME`` or parent workspace directories.
+    """
+    sys_roots = ("/usr", "/bin", "/lib", "/lib64", "/sbin")
+    binds: set[str] = set()
+    queue: list[Path] = [Path(p) for p in paths]
+    visited: set[str] = set()
+
+    def _add_dir(d: Path) -> None:
+        s = os.path.normpath(str(d))
+        if not s or s == "/" or not os.path.isdir(s):
+            return
+        if any(s == r or s.startswith(f"{r}/") for r in sys_roots):
+            return
+        binds.add(s)
+
+    while queue:
+        p = queue.pop()
+        p_str = os.path.normpath(str(p))
+        if not p_str or p_str in visited:
+            continue
+        visited.add(p_str)
+        if not os.path.lexists(p_str):
+            continue
+        p_norm = Path(p_str)
+        cur = Path("/") if p_norm.is_absolute() else Path()
+        for idx, part in enumerate(p_norm.parts):
+            if idx == 0 and part == "/":
+                cur = Path("/")
+                continue
+            cur = cur / part
+            cur_str = str(cur)
+            if os.path.islink(cur_str):
+                try:
+                    link_target = os.readlink(cur_str)
+                except OSError:
+                    break
+                resolved_step = (
+                    Path(link_target)
+                    if os.path.isabs(link_target)
+                    else (cur.parent / link_target)
+                )
+                resolved_norm = Path(os.path.normpath(str(resolved_step)))
+                if os.path.isdir(cur_str):
+                    # Bind BOTH the intermediate symlinked dir path AND its target dir.
+                    _add_dir(cur)
+                    _add_dir(resolved_norm)
+                    rest = p_norm.parts[idx + 1 :]
+                    queue.append(
+                        resolved_norm.joinpath(*rest) if rest else resolved_norm
+                    )
+                else:
+                    _add_dir(cur.parent)
+                    queue.append(resolved_norm)
+                break
+        else:
+            if os.path.isdir(p_str):
+                _add_dir(p_norm)
+            else:
+                _add_dir(p_norm.parent)
+        try:
+            real_p = p_norm.resolve()
+        except OSError:
+            continue
+        if str(real_p) not in visited:
+            queue.append(real_p)
+
+    sorted_binds = sorted(binds, key=lambda x: (len(x), x))
+    pruned: list[str] = []
+    for d in sorted_binds:
+        if any(d.startswith(f"{parent}/") for parent in pruned):
+            continue
+        pruned.append(d)
+    return pruned
 
 
 def _build_bwrap_command(
@@ -410,7 +456,7 @@ def _build_bwrap_command(
     env: Mapping[str, str],
     extra_ro_paths: Sequence[Path] = (),
 ) -> list[str]:
-    """Wrap ``inner_cmd`` in a networkless ``bwrap`` sandbox exposing only ``/workspace`` writable."""
+    """Wrap ``inner_cmd`` in a networkless ``bwrap`` sandbox exposing only ``/__klab_airlock_work__`` writable."""
     bwrap_bin = shutil.which("bwrap")
     if bwrap_bin is None:
         raise ExecutionError("bwrap executable not found", code="SANDBOX_UNAVAILABLE")
@@ -424,7 +470,8 @@ def _build_bwrap_command(
         "--unshare-ipc",
         "--unshare-uts",
     ]
-    # Mount standard read-only OS runtime roots.
+    # Mount standard read-only OS runtime roots and fresh isolated /proc, /dev, /tmp
+    # BEFORE runtime --ro-bind mounts so a scratch venv under /tmp isn't overmounted.
     for sys_path in (
         "/usr",
         "/bin",
@@ -439,44 +486,29 @@ def _build_bwrap_command(
         if os.path.exists(sys_path):
             cmd.extend(["--ro-bind", sys_path, sys_path])
 
-    # Mount only the specific read-only Python runtime / venv / tool dirs needed to run
-    # checks — never $HOME and never the live repository root.
-    ro_dirs: set[str] = set()
-    candidates = [
-        Path(sys.executable).parent,
-        Path(sys.executable).resolve().parent,
-        Path(sys.prefix),
-        Path(sys.base_prefix),
-        *extra_ro_paths,
-    ]
-    for p in candidates:
-        for variant in (p, p.resolve()):
-            s = str(variant)
-            if not os.path.exists(s):
-                continue
-            if any(
-                s == root or s.startswith(f"{root}/")
-                for root in ("/usr", "/bin", "/lib", "/lib64", "/sbin")
-            ):
-                continue
-            ro_dirs.add(s)
-    # Sort shortest-first so parent dirs mount before nested children if any overlap.
-    for d in sorted(ro_dirs, key=lambda x: (len(x), x)):
+    cmd.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
+
+    # Mount only the specific read-only Python runtime / venv / tool dirs (walking
+    # intermediate symlinks such as uv's cpython alias dirs) — never $HOME and never
+    # the live repository root.
+    ro_binds = _collect_runtime_ro_binds(
+        [
+            Path(sys.executable),
+            Path(sys.prefix),
+            Path(sys.base_prefix),
+            *extra_ro_paths,
+        ]
+    )
+    for d in ro_binds:
         cmd.extend(["--ro-bind", d, d])
 
     cmd.extend(
         [
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
             "--bind",
             str(worktree_root.resolve()),
-            "/workspace",
+            _SANDBOX_WORK_MOUNT,
             "--chdir",
-            "/workspace",
+            _SANDBOX_WORK_MOUNT,
             "--clearenv",
             "--setenv",
             "HOME",
@@ -501,21 +533,48 @@ def _build_bwrap_command(
             "0",
         ]
     )
-    py_paths = ["/workspace/src", "/workspace"]
+    py_paths = [f"{_SANDBOX_WORK_MOUNT}/src", _SANDBOX_WORK_MOUNT]
     if not (worktree_root / "src").is_dir():
-        py_paths = ["/workspace"]
+        py_paths = [_SANDBOX_WORK_MOUNT]
     cmd.extend(["--setenv", "PYTHONPATH", os.pathsep.join(py_paths)])
     path_parts = [str(Path(sys.executable).parent), "/usr/bin", "/bin"]
     for ep in extra_ro_paths:
-        ep_s = str(ep)
-        if ep_s not in path_parts:
-            path_parts.insert(0, ep_s)
+        ep_dir = str(ep if ep.is_dir() else ep.parent)
+        if ep_dir not in path_parts:
+            path_parts.insert(0, ep_dir)
     cmd.extend(["--setenv", "PATH", os.pathsep.join(path_parts)])
     for key in ("LANG", "LC_ALL", "TERM"):
         if env.get(key):
             cmd.extend(["--setenv", key, str(env[key])])
     cmd.extend(str(part) for part in inner_cmd)
     return cmd
+
+
+@lru_cache(maxsize=1)
+def is_bwrap_sandbox_available() -> bool:
+    """Return True if ``bwrap`` sandboxing can actually execute ``sys.executable`` on this host."""
+    if shutil.which("bwrap") is None:
+        return False
+    try:
+        with tempfile.TemporaryDirectory(prefix="klab-bwrap-probe-") as td:
+            td_path = Path(td)
+            probe_cmd = _build_bwrap_command(
+                [sys.executable, "-c", "raise SystemExit(0)"],
+                worktree_root=td_path,
+                env=_scrubbed_env(td_path),
+            )
+            proc = subprocess.run(
+                probe_cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                shell=False,
+                check=False,
+                timeout=5.0,
+            )
+            return proc.returncode == 0
+    except ExecutionError, OSError, subprocess.TimeoutExpired:
+        return False
 
 
 def _list_visible_files(
@@ -1116,7 +1175,7 @@ class PythonToolchainAdapter:
                         inner_cmd,
                         worktree_root=worktree_root,
                         env=run_env,
-                        extra_ro_paths=(Path(ruff_bin).parent,),
+                        extra_ro_paths=(Path(ruff_bin),),
                     )
                     if sandbox == "bwrap"
                     else inner_cmd
@@ -1619,46 +1678,62 @@ class CodeAirlockBackend:
         wt_resolved = wt_dir.resolve()
         env = _scrubbed_env(tmp_parent)
         try:
-            # Export a standalone detached snapshot of HEAD with ZERO .git directory or
-            # worktree pointer back to self.repo_root, stripping symlinks and secret_globs.
-            arch_proc = subprocess.run(
+            # Stream a standalone detached snapshot of HEAD with ZERO .git directory or
+            # worktree pointer back to self.repo_root, stripping symlinks and secret_globs
+            # without buffering the entire repository tarball in memory.
+            arch_proc = subprocess.Popen(
                 ["git", "archive", "--format=tar", head_sha],
                 cwd=str(self.repo_root),
                 env=env,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 shell=False,
-                check=False,
-                timeout=30.0,
             )
-            if arch_proc.returncode != 0:
+            assert arch_proc.stdout is not None and arch_proc.stderr is not None
+            tar_error: Exception | None = None
+            try:
+                with tarfile.open(fileobj=arch_proc.stdout, mode="r|") as tf:
+                    for member in tf:
+                        if not member.isfile():
+                            # Skip directories (created on demand), symlinks, hardlinks, devices.
+                            continue
+                        rel = PurePosixPath(member.name).as_posix().lstrip("./")
+                        if not rel or rel == "." or rel.startswith("/"):
+                            continue
+                        parts = rel.split("/")
+                        if any(seg in ("", ".", "..", ".git") for seg in parts):
+                            continue
+                        if any(seg in _IGNORED_SCAN_DIRS for seg in parts):
+                            continue
+                        if _matches_any_glob(rel, self.secret_globs):
+                            continue
+                        dest = (wt_resolved / rel).resolve()
+                        if not dest.is_relative_to(wt_resolved):
+                            continue
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        extracted = tf.extractfile(member)
+                        if extracted is not None:
+                            with dest.open("wb") as out_fh:
+                                shutil.copyfileobj(extracted, out_fh)
+            except (tarfile.TarError, OSError) as exc:
+                tar_error = exc
+            finally:
+                with contextlib.suppress(OSError):
+                    arch_proc.stdout.close()
+            stderr_bytes = arch_proc.stderr.read()
+            arch_rc = arch_proc.wait(timeout=30.0)
+            if arch_rc != 0:
                 raise ExecutionError(
-                    f"git archive failed (rc={arch_proc.returncode}): "
-                    f"{arch_proc.stderr.decode('utf-8', errors='replace').strip()}",
+                    f"git archive failed (rc={arch_rc}): "
+                    f"{stderr_bytes.decode('utf-8', errors='replace').strip()}",
                     code="GIT_ERROR",
                 )
-            with tarfile.open(fileobj=io.BytesIO(arch_proc.stdout), mode="r:") as tf:
-                for member in tf.getmembers():
-                    if not member.isfile():
-                        # Skip directories (created on demand), symlinks, hardlinks, devices.
-                        continue
-                    rel = PurePosixPath(member.name).as_posix().lstrip("./")
-                    if not rel or rel == "." or rel.startswith("/"):
-                        continue
-                    parts = rel.split("/")
-                    if any(seg in ("", ".", "..", ".git") for seg in parts):
-                        continue
-                    if any(seg in _IGNORED_SCAN_DIRS for seg in parts):
-                        continue
-                    if _matches_any_glob(rel, self.secret_globs):
-                        continue
-                    dest = (wt_resolved / rel).resolve()
-                    if not dest.is_relative_to(wt_resolved):
-                        continue
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    extracted = tf.extractfile(member)
-                    if extracted is not None:
-                        dest.write_bytes(extracted.read())
+            if tar_error is not None:
+                raise ExecutionError(
+                    f"failed extracting detached git archive: {tar_error}",
+                    code="GIT_ERROR",
+                ) from tar_error
 
             # Sync BOTH modified tracked files AND untracked non-secret files from the
             # live working tree (and mirror deletions) so checks match what apply() sees.

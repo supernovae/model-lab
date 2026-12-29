@@ -1005,3 +1005,77 @@ def test_find_symbol_scales_linearly_and_caches(tmp_path: Path) -> None:
     )
     hit3 = str(cb.call("FIND_SYMBOL", ("renamed_brand_new_symbol",)))
     assert "src/mod_59.py" in hit3
+
+
+def test_bwrap_mounts_uv_symlink_chain_and_avoids_workspace_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B3 regression: _collect_runtime_ro_binds walks uv chained symlinks and worktree binds off /workspace."""
+    from klab.ir.code_airlock import (
+        _SANDBOX_WORK_MOUNT,
+        _build_bwrap_command,
+        _collect_runtime_ro_binds,
+    )
+
+    # Simulate Docker /workspace checkout + uv chained Python symlink:
+    #   <tmp>/workspace/repo/.venv/bin/python -> <tmp>/uv/cpython-3.14-linux/bin/python3.14
+    #   <tmp>/uv/cpython-3.14-linux -> <tmp>/uv/cpython-3.14.8-linux
+    real_py_root = tmp_path / "uv" / "cpython-3.14.8-linux"
+    (real_py_root / "bin").mkdir(parents=True)
+    real_py_bin = real_py_root / "bin" / "python3.14"
+    real_py_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    alias_py_root = tmp_path / "uv" / "cpython-3.14-linux"
+    alias_py_root.symlink_to(real_py_root.name)
+
+    venv_root = tmp_path / "workspace" / "repo" / ".venv"
+    (venv_root / "bin").mkdir(parents=True)
+    venv_py = venv_root / "bin" / "python"
+    venv_py.symlink_to(alias_py_root / "bin" / "python3.14")
+
+    binds = _collect_runtime_ro_binds([venv_py, venv_root, alias_py_root])
+    # Must bind .venv, intermediate alias dir, AND real target dir — never parent workspace/ or uv/!
+    assert str(venv_root) in binds
+    assert str(alias_py_root) in binds
+    assert str(real_py_root) in binds
+    assert str(tmp_path / "workspace") not in binds
+    assert str(tmp_path / "uv") not in binds
+
+    # Verify _build_bwrap_command mounts the worktree at /__klab_airlock_work__ (never /workspace)
+    wt = tmp_path / "wt"
+    (wt / "src").mkdir(parents=True)
+    monkeypatch.setattr(
+        "klab.ir.code_airlock.shutil.which", lambda name: "/usr/bin/bwrap"
+    )
+    cmd = _build_bwrap_command(
+        [str(venv_py), "-m", "pytest"],
+        worktree_root=wt,
+        env={},
+        extra_ro_paths=(venv_py,),
+    )
+    assert _SANDBOX_WORK_MOUNT in cmd
+    assert "/workspace" not in cmd
+    bind_idx = cmd.index("--bind")
+    assert cmd[bind_idx + 2] == _SANDBOX_WORK_MOUNT
+    assert f"{_SANDBOX_WORK_MOUNT}/src:{_SANDBOX_WORK_MOUNT}" in cmd
+
+    # Also verify live bwrap execution when available (including /tmp-hosted symlinked dirs!)
+    monkeypatch.undo()
+    if is_bwrap_sandbox_available():
+        marker = real_py_root / "marker.txt"
+        marker.write_text("uv-chain-ok\n", encoding="utf-8")
+        live_cmd = _build_bwrap_command(
+            [
+                sys.executable,
+                "-c",
+                f"print(open({str(alias_py_root / 'marker.txt')!r}).read().strip())",
+            ],
+            worktree_root=wt,
+            env={},
+            extra_ro_paths=(alias_py_root / "marker.txt",),
+        )
+        proc = subprocess.run(
+            live_cmd, capture_output=True, text=True, check=False, timeout=10.0
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == "uv-chain-ok"
