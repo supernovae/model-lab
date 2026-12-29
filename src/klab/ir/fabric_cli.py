@@ -1165,6 +1165,17 @@ def run_fabric_step(
             wp_att = getattr(wp_backend, "last_attestation", None)
             if wp_att is not None:
                 out["waypath_attestation"] = wp_att.to_dict()
+        try:
+            code_backend = registry.get("code")
+        except ExecutionError:
+            code_backend = None
+        if code_backend is not None:
+            code_card = getattr(code_backend, "last_patch_card", None)
+            if code_card is not None:
+                card_dict = code_card.to_dict()
+                if plan_hash is not None:
+                    card_dict["plan_hash"] = plan_hash
+                out["code_patch_card"] = card_dict
         return out
     finally:
         if world is not None:
@@ -1650,6 +1661,79 @@ def run_fabric_selftest(pack_paths: Sequence[Path] = ()) -> dict[str, Any]:
             return "SimHash collapse, blocked domain, hidden HTML injection quarantine & SHA-256 citation verified"
 
         _record("generic_waypath_forensics_and_quarantine", _check_waypath)
+
+        # 3c. Generic Code Airlock ephemeral git-worktree verification & guards
+        def _check_code_airlock() -> str:
+            from klab.ir.code_airlock import (
+                CodeAirlockBackend,
+                materialize_seed_git_repo,
+            )
+
+            repo_dir = materialize_seed_git_repo(
+                {
+                    "src/calc.py": "def inc(x: int) -> int:\n    return x + 2\n",
+                    "tests/test_calc.py": (
+                        "from calc import inc\n\n"
+                        "def test_inc():\n    assert inc(3) == 4\n"
+                    ),
+                    ".env": "API_SECRET=do_not_expose\n",
+                    ".github/workflows/ci.yml": "name: ci\n",
+                },
+                root / "code_selftest_repo",
+                overwrite=True,
+            )
+            cb = CodeAirlockBackend(repo_root=repo_dir, checks=("syntax", "pytest"))
+            assert "src/calc.py" in str(cb.call("FIND_SYMBOL", ("inc",)))
+            assert "tests/test_calc.py" in str(cb.call("LIST_TESTS", ("src/calc.py",)))
+            reg = BackendRegistry(
+                (cb,), backend_params={"code": {"repo_root": str(repo_dir)}}
+            )
+            runner = StepFabricRunner(world=None, registry=reg)
+            # Secret read blocked
+            try:
+                cb.call("GET_SYMBOL", (".env", "API_SECRET"))
+                raise AssertionError("expected SECRET_PATH_DENIED")
+            except ExecutionError as exc:
+                assert exc.code == "SECRET_PATH_DENIED"
+            # Protected RO write blocked
+            ro_prog = parse_ir(
+                'r0 = CALL(backend=code, op=PROPOSE_REPLACE, args=[ ".github/workflows/ci.yml", "ci", "bad" ])\nEMIT(r0)',
+                IrFormat.SSA,
+            )
+            try:
+                runner.execute(ro_prog, execution_mode="plan")
+                raise AssertionError("expected PATH_PROTECTED")
+            except ExecutionError as exc:
+                assert exc.code == "PATH_PROTECTED"
+            # Failing test patch blocked with CHECK_FAILED
+            bad_prog = parse_ir(
+                'r0 = CALL(backend=code, op=PROPOSE_REPLACE, args=[ "src/calc.py", "return x + 2", "return x + 9" ])\nEMIT(r0)',
+                IrFormat.SSA,
+            )
+            try:
+                runner.execute(bad_prog, execution_mode="plan")
+                raise AssertionError("expected CHECK_FAILED")
+            except ExecutionError as exc:
+                assert exc.code == "CHECK_FAILED"
+            # Passing patch -> PLAN_READY (live repo still untouched) -> apply -> COMMITTED
+            good_prog = parse_ir(
+                'r0 = CALL(backend=code, op=PROPOSE_REPLACE, args=[ "src/calc.py", "return x + 2", "return x + 1" ])\nEMIT(r0)',
+                IrFormat.SSA,
+            )
+            tr = runner.execute(good_prog, execution_mode="plan")
+            assert tr.status == "PLAN_READY"
+            assert "return x + 2" in (repo_dir / "src/calc.py").read_text(
+                encoding="utf-8"
+            )
+            rec = runner.apply_plan(tr, approved=True)
+            assert rec.committed_value.startswith("src/calc.py@")
+            assert "return x + 1" in (repo_dir / "src/calc.py").read_text(
+                encoding="utf-8"
+            )
+            assert str(cb.call("RUN_CHECKS", ("src/calc.py",))).startswith("PASS:")
+            return "ephemeral worktree pytest PASS/CHECK_FAILED, SECRET_PATH_DENIED, PATH_PROTECTED & atomic apply verified"
+
+        _record("generic_code_airlock_worktree_and_guards", _check_code_airlock)
 
         # 4. STALE_PLAN + DB WORLD_MISMATCH + READ_ONLY_TABLE + COLUMN_DIMENSION_MISMATCH
         def _check_write_and_world_guards() -> str:

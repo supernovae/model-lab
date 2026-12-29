@@ -1,0 +1,1579 @@
+"""Generic, security-first Code Airlock backend & pluggable ToolchainAdapter.
+
+Provides deterministic codebase symbol discovery, test discovery, scrubbed
+read-only check execution, and ephemeral ``git worktree`` verified code
+mutations strictly behind DarkMatter's ``MUTATING -> propose() -> PLAN_READY ->
+apply_plan()`` contract:
+
+- **Pluggable ``ToolchainAdapter`` protocol** (``klab.toolchains`` entry point
+  group) with a zero-dependency built-in :class:`PythonToolchainAdapter`
+  (stdlib ``ast`` symbol indexing, deterministic test discovery, and bounded
+  ``shell=False`` ``syntax`` / ``ruff`` / ``pytest`` checks).
+- **Two-tier path & secret isolation:** strict repository containment (rejects
+  absolute paths, ``..``, NUL bytes, ``.git/**``, and escaping symlinks),
+  completely invisible ``secret_globs`` (``SECRET_PATH_DENIED`` on read and
+  write), and writable-protected ``read_only_globs`` (``PATH_PROTECTED`` on
+  write, readable for context).
+- **Scrubbed subprocess environment:** explicit allowlist only; parent tokens
+  and credentials are never passed into child check processes.
+- **Ephemeral ``git worktree`` verification:** every ``PROPOSE_REPLACE`` /
+  ``PROPOSE_PATCH`` edit is staged and checked strictly inside an ephemeral
+  detached worktree cleaned up unconditionally in ``finally:``. Failed checks
+  fail closed with ``CHECK_FAILED`` (0 bytes touched in the live repo).
+- **Optimistic concurrency & target binding:** ``apply()`` re-verifies live
+  ``target_identity()``, live ``git HEAD``, and live file ``before_blob_sha256``
+  (raising ``WORLD_MISMATCH`` / ``STALE_PLAN`` on drift) before an atomic
+  ``tmp -> fsync -> os.replace`` commit verified against ``after_blob_sha256``.
+
+Contains zero neural weights and zero domain-vertical strings.
+"""
+
+from __future__ import annotations
+
+import ast
+import difflib
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from importlib.metadata import entry_points
+from pathlib import Path, PurePosixPath
+from typing import Any, Protocol, runtime_checkable
+
+from klab.canonical import canonical_digest
+from klab.ir.ast import ExecutionError, PlanDiff
+
+TOOLCHAIN_ENTRY_POINT_GROUP = "klab.toolchains"
+
+DEFAULT_SECRET_GLOBS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*secret*",
+    "secrets/**",
+)
+DEFAULT_READ_ONLY_GLOBS: tuple[str, ...] = (
+    ".github/**",
+    "uv.lock",
+    "Cargo.lock",
+    "package-lock.json",
+)
+DEFAULT_CHECKS: tuple[str, ...] = ("syntax", "pytest")
+DEFAULT_TIMEOUT_S: float = 15.0
+
+_TOOLCHAIN_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_VALID_PYTHON_CHECKS: frozenset[str] = frozenset({"syntax", "ruff", "pytest"})
+_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "SYSTEMROOT",
+    "WINDIR",
+)
+_MAX_OUTPUT_CHARS = 4000
+_IGNORED_SCAN_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        ".venv",
+        "venv",
+        "node_modules",
+    }
+)
+
+
+def _truncate_output(text: str, limit: int = _MAX_OUTPUT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    half = max(64, limit // 2 - 20)
+    return (
+        f"{text[:half]}\n... [truncated {len(text) - limit} chars] ...\n{text[-half:]}"
+    )
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _matches_any_glob(rel_posix: str, globs: Sequence[str]) -> bool:
+    if not globs:
+        return False
+    p = PurePosixPath(rel_posix)
+    parts = p.parts
+    for raw_pat in globs:
+        pat = str(raw_pat).strip().lstrip("/")
+        if not pat:
+            continue
+        if p.full_match(pat):
+            return True
+        if "/" not in pat:
+            if PurePosixPath(p.name).full_match(pat):
+                return True
+            if any(PurePosixPath(seg).full_match(pat) for seg in parts[:-1]):
+                return True
+    return False
+
+
+def _validate_rel_path(
+    repo_root: Path,
+    raw_path: str,
+    *,
+    secret_globs: Sequence[str],
+    read_only_globs: Sequence[str],
+    allow_write: bool,
+    must_exist: bool = True,
+) -> tuple[str, Path]:
+    """Validate repo-relative path against traversal, symlink escape, secret, and RO rules."""
+    if not isinstance(raw_path, str):
+        raise ExecutionError("path must be a string", code="PATH_ESCAPE_DENIED")
+    cleaned = raw_path.strip()
+    if not cleaned:
+        raise ExecutionError("path must be non-empty", code="PATH_ESCAPE_DENIED")
+    if "\x00" in cleaned or "\\" in cleaned:
+        raise ExecutionError(
+            f"illegal path separator or NUL byte in {raw_path!r}",
+            code="PATH_ESCAPE_DENIED",
+        )
+    if cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
+        raise ExecutionError(
+            f"absolute path {raw_path!r} is forbidden inside code airlock",
+            code="PATH_ESCAPE_DENIED",
+        )
+    parts = cleaned.split("/")
+    for seg in parts:
+        if seg in ("", ".", "..", ".git"):
+            raise ExecutionError(
+                f"disallowed path segment {seg!r} in {raw_path!r}",
+                code="PATH_ESCAPE_DENIED",
+            )
+
+    rel_posix = "/".join(parts)
+    root_resolved = repo_root.resolve()
+
+    # Check symlink escapes on every parent prefix AND the leaf BEFORE reading/writing.
+    cur = repo_root
+    for seg in parts:
+        cur = cur / seg
+        if cur.is_symlink():
+            try:
+                resolved_target = cur.resolve()
+            except OSError as exc:
+                raise ExecutionError(
+                    f"unresolvable symlink {rel_posix!r}: {exc}",
+                    code="PATH_ESCAPE_DENIED",
+                ) from exc
+            if not resolved_target.is_relative_to(root_resolved):
+                raise ExecutionError(
+                    f"symlink {rel_posix!r} escapes repository root",
+                    code="PATH_ESCAPE_DENIED",
+                )
+
+    candidate = (repo_root / rel_posix).resolve()
+    if not candidate.is_relative_to(root_resolved) or candidate == root_resolved:
+        raise ExecutionError(
+            f"path {raw_path!r} escapes repository root",
+            code="PATH_ESCAPE_DENIED",
+        )
+
+    if _matches_any_glob(rel_posix, secret_globs):
+        raise ExecutionError(
+            f"path {rel_posix!r} matches secret_globs and is strictly invisible",
+            code="SECRET_PATH_DENIED",
+        )
+    if allow_write and _matches_any_glob(rel_posix, read_only_globs):
+        raise ExecutionError(
+            f"path {rel_posix!r} matches read_only_globs and cannot be mutated",
+            code="PATH_PROTECTED",
+        )
+    if must_exist and not candidate.is_file():
+        raise ExecutionError(
+            f"file {rel_posix!r} does not exist in repository",
+            code="FILE_NOT_FOUND",
+        )
+    return rel_posix, candidate
+
+
+def _scrubbed_env(
+    ephemeral_root: Path, *, extra: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Construct a strict allowlist subprocess environment with isolated HOME/TMPDIR."""
+    home_dir = ephemeral_root / "home"
+    tmp_dir = ephemeral_root / "tmp"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    env: dict[str, str] = {}
+    for key in _ENV_ALLOWLIST:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    env["HOME"] = str(home_dir)
+    env["TMPDIR"] = str(tmp_dir)
+    env["TEMP"] = str(tmp_dir)
+    env["TMP"] = str(tmp_dir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["UV_NO_SYNC"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if extra:
+        for k, v in extra.items():
+            env[str(k)] = str(v)
+    return env
+
+
+def _run_git(
+    repo_root: Path,
+    args: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    check: bool = True,
+    timeout_s: float = 15.0,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo_root),
+        env=dict(env) if env is not None else None,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+        timeout=timeout_s,
+    )
+    if check and proc.returncode != 0:
+        raise ExecutionError(
+            f"git {' '.join(args)} failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}",
+            code="GIT_ERROR",
+        )
+    return proc
+
+
+def _git_head_sha(repo_root: Path) -> str:
+    proc = _run_git(repo_root, ["rev-parse", "HEAD"], check=False)
+    if proc.returncode != 0:
+        raise ExecutionError(
+            f"{repo_root} is not a valid git repository with an initial commit",
+            code="NOT_A_GIT_REPO",
+        )
+    return proc.stdout.strip()
+
+
+def _git_dir_identity(repo_root: Path) -> tuple[int, int]:
+    proc = _run_git(repo_root, ["rev-parse", "--git-common-dir"], check=False)
+    if proc.returncode != 0:
+        raise ExecutionError(
+            f"{repo_root} is not a valid git repository",
+            code="NOT_A_GIT_REPO",
+        )
+    raw = proc.stdout.strip()
+    git_dir = Path(raw)
+    if not git_dir.is_absolute():
+        git_dir = (repo_root / git_dir).resolve()
+    else:
+        git_dir = git_dir.resolve()
+    st = git_dir.stat()
+    return int(st.st_dev), int(st.st_ino)
+
+
+def _list_visible_files(
+    repo_root: Path,
+    *,
+    secret_globs: Sequence[str],
+) -> tuple[str, ...]:
+    """Deterministically list all non-secret, non-escaping files inside ``repo_root``."""
+    root_resolved = repo_root.resolve()
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
+        dir_p = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in _IGNORED_SCAN_DIRS:
+                continue
+            child_d = dir_p / d
+            if child_d.is_symlink():
+                try:
+                    if not child_d.resolve().is_relative_to(root_resolved):
+                        continue
+                except OSError:
+                    continue
+                continue  # Never descend into symlinked directories
+            rel_d = child_d.relative_to(root_resolved).as_posix()
+            if _matches_any_glob(rel_d, secret_globs) or _matches_any_glob(
+                f"{rel_d}/x", secret_globs
+            ):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fn in sorted(filenames):
+            fp = dir_p / fn
+            if fp.is_symlink():
+                try:
+                    if not fp.resolve().is_relative_to(root_resolved):
+                        continue
+                except OSError:
+                    continue
+            rel = fp.relative_to(root_resolved).as_posix()
+            if _matches_any_glob(rel, secret_globs):
+                continue
+            found.append(rel)
+    found.sort()
+    return tuple(found)
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolEntry:
+    """Indexed code symbol inside a repository."""
+
+    path: str
+    symbol: str
+    kind: str
+    start_line: int
+    end_line: int
+    signature: str
+    calls: tuple[str, ...] = ()
+    test_files: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "symbol": self.symbol,
+            "kind": self.kind,
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "signature": self.signature,
+            "calls": list(self.calls),
+            "test_files": list(self.test_files),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CheckOutcome:
+    """Deterministic verification check outcome executed in an isolated worktree."""
+
+    check: str
+    ok: bool
+    returncode: int
+    duration_ms: float
+    summary: str
+    stdout: str = ""
+    stderr: str = ""
+    target: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "check": self.check,
+            "ok": self.ok,
+            "returncode": self.returncode,
+            "duration_ms": round(self.duration_ms, 3),
+            "summary": self.summary,
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "target": self.target,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CodePatchCard:
+    """Structured Worktree Verification Card for CLI JSON and Glass-Box UI."""
+
+    op: str
+    path: str
+    symbol: str | None
+    git_head: str
+    before_blob_sha256: str
+    after_blob_sha256: str
+    patch_sha256: str
+    check_receipt_sha256: str
+    unified_diff: str
+    checks: tuple[CheckOutcome, ...]
+    passed: bool
+    toolchain: str
+    read_only_globs: tuple[str, ...]
+    secret_globs: tuple[str, ...]
+    plan_hash: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "format": "klab-code-patch-card-v1",
+            "op": self.op,
+            "path": self.path,
+            "symbol": self.symbol,
+            "git_head": self.git_head,
+            "before_blob_sha256": self.before_blob_sha256,
+            "after_blob_sha256": self.after_blob_sha256,
+            "patch_sha256": self.patch_sha256,
+            "check_receipt_sha256": self.check_receipt_sha256,
+            "unified_diff": self.unified_diff,
+            "checks": [c.to_dict() for c in self.checks],
+            "passed": self.passed,
+            "toolchain": self.toolchain,
+            "read_only_globs": list(self.read_only_globs),
+            "secret_globs": list(self.secret_globs),
+            "plan_hash": self.plan_hash,
+        }
+
+
+@runtime_checkable
+class ToolchainAdapter(Protocol):
+    """4-method pluggable language adapter protocol for :class:`CodeAirlockBackend`."""
+
+    @property
+    def name(self) -> str: ...
+
+    def index_symbols(
+        self, repo_root: Path, *, visible_files: Sequence[str]
+    ) -> tuple[SymbolEntry, ...]: ...
+
+    def locate_symbol_span(self, source_text: str, symbol: str) -> tuple[int, int]: ...
+
+    def discover_tests(
+        self, repo_root: Path, target_path: str, *, visible_files: Sequence[str]
+    ) -> tuple[str, ...]: ...
+
+    def run_checks(
+        self,
+        worktree_root: Path,
+        *,
+        checks: Sequence[str],
+        target: str | None,
+        env: Mapping[str, str],
+        timeout_s: float,
+    ) -> tuple[CheckOutcome, ...]: ...
+
+
+def _extract_call_names(node: ast.AST) -> tuple[str, ...]:
+    names: list[str] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            fn = sub.func
+            if isinstance(fn, ast.Name):
+                names.append(fn.id)
+            elif isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+                names.append(f"{fn.value.id}.{fn.attr}")
+    return tuple(dict.fromkeys(names))
+
+
+def _format_func_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+    args_src = ast.unparse(node.args)
+    ret_src = f" -> {ast.unparse(node.returns)}" if node.returns is not None else ""
+    return f"{prefix} {node.name}({args_src}){ret_src}"
+
+
+def _node_start_line(
+    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+) -> int:
+    decs = getattr(node, "decorator_list", ()) or ()
+    return min([int(node.lineno), *(int(d.lineno) for d in decs)])
+
+
+def _extract_imported_names(source_text: str) -> frozenset[str]:
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return frozenset()
+    out: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                out.add(alias.name)
+                out.update(alias.name.split("."))
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                out.add(node.module)
+                out.update(node.module.split("."))
+            for alias in node.names:
+                out.add(alias.name)
+    return frozenset(out)
+
+
+class PythonToolchainAdapter:
+    """Built-in Python ``ToolchainAdapter`` backed by stdlib ``ast``, ``ruff``, and ``pytest``."""
+
+    name: str = "python"
+
+    def index_symbols(
+        self, repo_root: Path, *, visible_files: Sequence[str]
+    ) -> tuple[SymbolEntry, ...]:
+        entries: list[SymbolEntry] = []
+        test_cache: dict[str, tuple[str, ...]] = {}
+        for rel in sorted(visible_files):
+            if not rel.endswith(".py"):
+                continue
+            fp = repo_root / rel
+            if not fp.is_file():
+                continue
+            try:
+                src = fp.read_text(encoding="utf-8", errors="replace")
+                tree = ast.parse(src, filename=rel)
+            except OSError, SyntaxError:
+                continue
+            if rel not in test_cache:
+                test_cache[rel] = self.discover_tests(
+                    repo_root, rel, visible_files=visible_files
+                )
+            tests = test_cache[rel]
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    entries.append(
+                        SymbolEntry(
+                            path=rel,
+                            symbol=node.name,
+                            kind=(
+                                "async_function"
+                                if isinstance(node, ast.AsyncFunctionDef)
+                                else "function"
+                            ),
+                            start_line=_node_start_line(node),
+                            end_line=int(node.end_lineno or node.lineno),
+                            signature=_format_func_signature(node),
+                            calls=_extract_call_names(node),
+                            test_files=tests,
+                        )
+                    )
+                elif isinstance(node, ast.ClassDef):
+                    bases = ", ".join(ast.unparse(b) for b in node.bases)
+                    sig = (
+                        f"class {node.name}({bases})" if bases else f"class {node.name}"
+                    )
+                    entries.append(
+                        SymbolEntry(
+                            path=rel,
+                            symbol=node.name,
+                            kind="class",
+                            start_line=_node_start_line(node),
+                            end_line=int(node.end_lineno or node.lineno),
+                            signature=sig,
+                            calls=_extract_call_names(node),
+                            test_files=tests,
+                        )
+                    )
+                    for child in node.body:
+                        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            entries.append(
+                                SymbolEntry(
+                                    path=rel,
+                                    symbol=f"{node.name}.{child.name}",
+                                    kind="method",
+                                    start_line=_node_start_line(child),
+                                    end_line=int(child.end_lineno or child.lineno),
+                                    signature=_format_func_signature(child),
+                                    calls=_extract_call_names(child),
+                                    test_files=tests,
+                                )
+                            )
+        return tuple(entries)
+
+    def locate_symbol_span(self, source_text: str, symbol: str) -> tuple[int, int]:
+        sym = symbol.strip()
+        if not sym:
+            raise ExecutionError("symbol must be non-empty", code="SYMBOL_NOT_FOUND")
+        try:
+            tree = ast.parse(source_text)
+        except SyntaxError as exc:
+            raise ExecutionError(
+                f"source file has Python syntax error: {exc}", code="SYNTAX_ERROR"
+            ) from exc
+
+        top_matches: list[tuple[int, int]] = []
+        qualified_matches: list[tuple[int, int]] = []
+        method_matches: list[tuple[int, int]] = []
+
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                span = (_node_start_line(node), int(node.end_lineno or node.lineno))
+                if node.name == sym:
+                    top_matches.append(span)
+                if isinstance(node, ast.ClassDef):
+                    for child in node.body:
+                        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            cspan = (
+                                _node_start_line(child),
+                                int(child.end_lineno or child.lineno),
+                            )
+                            if f"{node.name}.{child.name}" == sym:
+                                qualified_matches.append(cspan)
+                            elif child.name == sym:
+                                method_matches.append(cspan)
+
+        if len(qualified_matches) == 1:
+            return qualified_matches[0]
+        if len(top_matches) == 1:
+            return top_matches[0]
+        if len(top_matches) > 1 or len(qualified_matches) > 1:
+            raise ExecutionError(
+                f"symbol {sym!r} matched multiple definitions",
+                code="AMBIGUOUS_SYMBOL",
+            )
+        if len(method_matches) == 1:
+            return method_matches[0]
+        if len(method_matches) > 1:
+            raise ExecutionError(
+                f"unqualified method {sym!r} matches multiple classes; qualify as ClassName.{sym}",
+                code="AMBIGUOUS_SYMBOL",
+            )
+        raise ExecutionError(
+            f"symbol {sym!r} not found in source file", code="SYMBOL_NOT_FOUND"
+        )
+
+    def discover_tests(
+        self, repo_root: Path, target_path: str, *, visible_files: Sequence[str]
+    ) -> tuple[str, ...]:
+        norm = target_path.strip().lstrip("/")
+        p = PurePosixPath(norm)
+        stem = p.stem
+        if p.name.startswith("test_") or p.name.endswith("_test.py"):
+            return (norm,) if norm in visible_files else ()
+
+        # Build dotted module hints (stripping leading src/ if present).
+        parts = list(p.with_suffix("").parts)
+        if parts and parts[0] == "src":
+            parts = parts[1:]
+        dotted = ".".join(parts) if parts else stem
+
+        matched: list[str] = []
+        for rel in sorted(visible_files):
+            if not rel.endswith(".py") or rel == norm:
+                continue
+            rp = PurePosixPath(rel)
+            is_test_file = (
+                rp.name.startswith("test_")
+                or rp.name.endswith("_test.py")
+                or "tests" in rp.parts
+            )
+            if not is_test_file or rp.name == "__init__.py" or rp.name == "conftest.py":
+                continue
+            if (
+                rp.name == f"test_{stem}.py"
+                or rp.name == f"{stem}_test.py"
+                or rp.name.startswith(f"test_{stem}_")
+            ):
+                matched.append(rel)
+                continue
+            fp = repo_root / rel
+            if fp.is_file():
+                try:
+                    imported = _extract_imported_names(
+                        fp.read_text(encoding="utf-8", errors="replace")
+                    )
+                except OSError:
+                    continue
+                if (dotted and dotted in imported) or (stem and stem in imported):
+                    matched.append(rel)
+        return tuple(dict.fromkeys(matched))
+
+    def _resolve_ruff(self) -> str | None:
+        for base in (
+            Path(sys.executable).parent,
+            Path(sys.executable).resolve().parent,
+        ):
+            sibling = base / "ruff"
+            if sibling.is_file() and os.access(sibling, os.X_OK):
+                return str(sibling)
+        return shutil.which("ruff")
+
+    def run_checks(
+        self,
+        worktree_root: Path,
+        *,
+        checks: Sequence[str],
+        target: str | None,
+        env: Mapping[str, str],
+        timeout_s: float,
+    ) -> tuple[CheckOutcome, ...]:
+        norm_checks = tuple(str(c).strip().lower() for c in checks if str(c).strip())
+        for chk in norm_checks:
+            if chk not in _VALID_PYTHON_CHECKS:
+                raise ExecutionError(
+                    f"unsupported python toolchain check {chk!r}; allowed: {sorted(_VALID_PYTHON_CHECKS)}",
+                    code="UNSUPPORTED_CHECK",
+                )
+
+        run_env = dict(env)
+        py_paths = [str(worktree_root)]
+        src_dir = worktree_root / "src"
+        if src_dir.is_dir():
+            py_paths.insert(0, str(src_dir))
+        if run_env.get("PYTHONPATH"):
+            py_paths.append(run_env["PYTHONPATH"])
+        run_env["PYTHONPATH"] = os.pathsep.join(py_paths)
+
+        outcomes: list[CheckOutcome] = []
+        for chk in norm_checks:
+            t0 = time.perf_counter()
+            if chk == "syntax":
+                py_files: list[Path] = []
+                if target:
+                    tp = worktree_root / target
+                    if tp.is_file() and tp.suffix == ".py":
+                        py_files = [tp]
+                    elif tp.is_dir():
+                        py_files = sorted(tp.rglob("*.py"))
+                if not py_files:
+                    py_files = [
+                        worktree_root / rel
+                        for rel in _list_visible_files(worktree_root, secret_globs=())
+                        if rel.endswith(".py")
+                    ]
+                errors: list[str] = []
+                for pf in py_files:
+                    try:
+                        src = pf.read_text(encoding="utf-8")
+                        compile(ast.parse(src, filename=str(pf)), str(pf), "exec")
+                    except (SyntaxError, ValueError, OSError) as exc:
+                        rel_err = pf.relative_to(worktree_root).as_posix()
+                        errors.append(f"{rel_err}: {exc}")
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                if errors:
+                    outcomes.append(
+                        CheckOutcome(
+                            check="syntax",
+                            ok=False,
+                            returncode=1,
+                            duration_ms=dt_ms,
+                            summary=f"{len(errors)} syntax error(s)",
+                            stderr=_truncate_output("\n".join(errors)),
+                            target=target or ".",
+                        )
+                    )
+                else:
+                    outcomes.append(
+                        CheckOutcome(
+                            check="syntax",
+                            ok=True,
+                            returncode=0,
+                            duration_ms=dt_ms,
+                            summary=f"syntax ok ({len(py_files)} file(s))",
+                            target=target or ".",
+                        )
+                    )
+            elif chk == "ruff":
+                ruff_bin = self._resolve_ruff()
+                if ruff_bin is None:
+                    raise ExecutionError(
+                        "ruff executable not found for requested 'ruff' check",
+                        code="TOOLCHAIN_UNAVAILABLE",
+                    )
+                cmd = [ruff_bin, "check", "--no-cache"]
+                if target:
+                    cmd.append(target)
+                else:
+                    cmd.append(".")
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(worktree_root),
+                        env=run_env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        shell=False,
+                        check=False,
+                        timeout=timeout_s,
+                    )
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    ok = proc.returncode == 0
+                    outcomes.append(
+                        CheckOutcome(
+                            check="ruff",
+                            ok=ok,
+                            returncode=int(proc.returncode),
+                            duration_ms=dt_ms,
+                            summary="ruff pass"
+                            if ok
+                            else f"ruff failed (rc={proc.returncode})",
+                            stdout=_truncate_output(proc.stdout.strip()),
+                            stderr=_truncate_output(proc.stderr.strip()),
+                            target=target or ".",
+                        )
+                    )
+                except subprocess.TimeoutExpired:
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    outcomes.append(
+                        CheckOutcome(
+                            check="ruff",
+                            ok=False,
+                            returncode=-1,
+                            duration_ms=dt_ms,
+                            summary=f"ruff timed out after {timeout_s:.1f}s",
+                            target=target or ".",
+                        )
+                    )
+            elif chk == "pytest":
+                tmp_base = Path(run_env["TMPDIR"])
+                basetemp = tmp_base / "pytest-base"
+                cachedir = tmp_base / "pytest-cache"
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "-o",
+                    f"cache_dir={cachedir}",
+                    f"--basetemp={basetemp}",
+                ]
+                if target:
+                    tp = worktree_root / target
+                    if tp.is_dir() or (
+                        tp.is_file()
+                        and (
+                            tp.name.startswith("test_") or tp.name.endswith("_test.py")
+                        )
+                    ):
+                        cmd.append(target)
+                    else:
+                        visible = _list_visible_files(worktree_root, secret_globs=())
+                        discovered = self.discover_tests(
+                            worktree_root, target, visible_files=visible
+                        )
+                        if discovered:
+                            cmd.extend(discovered)
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(worktree_root),
+                        env=run_env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        shell=False,
+                        check=False,
+                        timeout=timeout_s,
+                    )
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    ok = proc.returncode == 0
+                    last_line = ""
+                    for ln in reversed(proc.stdout.splitlines()):
+                        if ln.strip():
+                            last_line = ln.strip()
+                            break
+                    outcomes.append(
+                        CheckOutcome(
+                            check="pytest",
+                            ok=ok,
+                            returncode=int(proc.returncode),
+                            duration_ms=dt_ms,
+                            summary=last_line
+                            or (
+                                "pytest pass"
+                                if ok
+                                else f"pytest failed (rc={proc.returncode})"
+                            ),
+                            stdout=_truncate_output(proc.stdout.strip()),
+                            stderr=_truncate_output(proc.stderr.strip()),
+                            target=target or ".",
+                        )
+                    )
+                except subprocess.TimeoutExpired:
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    outcomes.append(
+                        CheckOutcome(
+                            check="pytest",
+                            ok=False,
+                            returncode=-1,
+                            duration_ms=dt_ms,
+                            summary=f"pytest timed out after {timeout_s:.1f}s",
+                            target=target or ".",
+                        )
+                    )
+        return tuple(outcomes)
+
+
+ToolchainBuilder = Callable[[], ToolchainAdapter]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolchainSpec:
+    """Registration descriptor for a built-in or ``klab.toolchains`` plugin adapter."""
+
+    name: str
+    build: ToolchainBuilder
+    description: str = ""
+    source: str = "builtin"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not _TOOLCHAIN_NAME_RE.fullmatch(
+            self.name
+        ):
+            raise ValueError(f"invalid toolchain name: {self.name!r}")
+
+
+BUILTIN_TOOLCHAINS: Mapping[str, ToolchainSpec] = {
+    "python": ToolchainSpec(
+        name="python",
+        build=PythonToolchainAdapter,
+        description="Stdlib AST symbol indexer, test discovery, and bounded syntax/ruff/pytest verifier",
+    ),
+}
+
+
+def _load_external_toolchain(
+    name: str, *, matches: Sequence[Any] | None = None
+) -> ToolchainSpec | None:
+    resolved = (
+        list(matches)
+        if matches is not None
+        else [
+            entry
+            for entry in entry_points(group=TOOLCHAIN_ENTRY_POINT_GROUP)
+            if entry.name == name
+        ]
+    )
+    if not resolved:
+        return None
+    if len(resolved) > 1:
+        owners = sorted(
+            entry.dist.name if entry.dist is not None else entry.value
+            for entry in resolved
+        )
+        raise ValueError(
+            f"toolchain {name!r} is registered by more than one package: {', '.join(owners)}"
+        )
+    entry = resolved[0]
+    loaded = entry.load()
+    if not isinstance(loaded, ToolchainSpec):
+        raise TypeError(
+            f"entry point {name!r} ({entry.value}) must name a klab.ir.code_airlock.ToolchainSpec"
+        )
+    if loaded.name != name:
+        raise ValueError(
+            f"entry point {name!r} names toolchain {loaded.name!r}; the two must match"
+        )
+    source = (
+        f"{entry.dist.name} {entry.dist.version}"
+        if entry.dist is not None
+        else entry.value
+    )
+    return replace(loaded, source=source)
+
+
+def discover_toolchains(*, include_builtins: bool = True) -> dict[str, ToolchainSpec]:
+    """Discover all built-in and installed ``klab.toolchains`` adapters."""
+    specs: dict[str, ToolchainSpec] = (
+        dict(BUILTIN_TOOLCHAINS) if include_builtins else {}
+    )
+    by_name: dict[str, list[Any]] = {}
+    for entry in entry_points(group=TOOLCHAIN_ENTRY_POINT_GROUP):
+        by_name.setdefault(entry.name, []).append(entry)
+    for name in sorted(by_name):
+        if name in BUILTIN_TOOLCHAINS:
+            raise ValueError(
+                f"external klab.toolchains entry point {name!r} collides with built-in toolchain"
+            )
+        loaded = _load_external_toolchain(name, matches=by_name[name])
+        if loaded is not None:
+            specs[name] = loaded
+    return specs
+
+
+def build_toolchain(name: str) -> ToolchainAdapter:
+    """Instantiate a validated :class:`ToolchainAdapter` by registered name."""
+    spec = BUILTIN_TOOLCHAINS.get(name)
+    if spec is None and isinstance(name, str) and _TOOLCHAIN_NAME_RE.fullmatch(name):
+        spec = _load_external_toolchain(name)
+    if spec is None:
+        raise ValueError(
+            f"unknown toolchain {name!r}; built-ins: {', '.join(sorted(BUILTIN_TOOLCHAINS))}"
+        )
+    adapter = spec.build()
+    if not isinstance(adapter, ToolchainAdapter):
+        raise TypeError(
+            f"toolchain builder for {name!r} returned {type(adapter).__name__}, expected ToolchainAdapter"
+        )
+    if adapter.name != spec.name:
+        raise ValueError(
+            f"toolchain builder for {name!r} returned adapter named {adapter.name!r}"
+        )
+    return adapter
+
+
+def materialize_seed_git_repo(
+    seed_files: Mapping[str, str],
+    target_dir: Path,
+    *,
+    overwrite: bool = False,
+) -> Path:
+    """Deterministically materialize inline YAML ``seed_files`` into a real ``git init`` repo."""
+    repo_dir = Path(target_dir).resolve()
+    if repo_dir.exists():
+        if not overwrite and (repo_dir / ".git").exists():
+            return repo_dir
+        shutil.rmtree(repo_dir)
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    for rel_path, content in sorted(seed_files.items()):
+        cleaned = str(rel_path).strip()
+        if (
+            not cleaned
+            or cleaned.startswith("/")
+            or "\\" in cleaned
+            or "\x00" in cleaned
+            or any(seg in ("", ".", "..", ".git") for seg in cleaned.split("/"))
+        ):
+            raise ValueError(f"invalid seed_files relative path: {rel_path!r}")
+        dest = (repo_dir / cleaned).resolve()
+        if not dest.is_relative_to(repo_dir):
+            raise ValueError(f"seed_files path escapes target repo: {rel_path!r}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(str(content), encoding="utf-8")
+
+    with tempfile.TemporaryDirectory(prefix="klab-git-init-") as tmp:
+        env = _scrubbed_env(
+            Path(tmp),
+            extra={
+                "GIT_AUTHOR_NAME": "klab-airlock",
+                "GIT_AUTHOR_EMAIL": "airlock@local.invalid",
+                "GIT_COMMITTER_NAME": "klab-airlock",
+                "GIT_COMMITTER_EMAIL": "airlock@local.invalid",
+                "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+                "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+            },
+        )
+        _run_git(repo_dir, ["init", "-q"], env=env)
+        _run_git(repo_dir, ["config", "user.name", "klab-airlock"], env=env)
+        _run_git(repo_dir, ["config", "user.email", "airlock@local.invalid"], env=env)
+        _run_git(repo_dir, ["add", "-A"], env=env)
+        _run_git(repo_dir, ["commit", "-q", "-m", "Initial airlock fixture"], env=env)
+    return repo_dir
+
+
+class CodeAirlockBackend:
+    """Generic security-first code discovery and worktree-verified patch airlock."""
+
+    name: str = "code"
+    ops: tuple[str, ...] = (
+        "FIND_SYMBOL",
+        "GET_SYMBOL",
+        "LIST_TESTS",
+        "RUN_CHECKS",
+        "PROPOSE_REPLACE",
+        "PROPOSE_PATCH",
+    )
+    mutating_ops: tuple[str, ...] = ("PROPOSE_REPLACE", "PROPOSE_PATCH")
+
+    def __init__(
+        self,
+        *,
+        repo_root: Path | str,
+        toolchain: str | ToolchainAdapter = "python",
+        checks: Sequence[str] = DEFAULT_CHECKS,
+        read_only_globs: Sequence[str] = DEFAULT_READ_ONLY_GLOBS,
+        secret_globs: Sequence[str] = DEFAULT_SECRET_GLOBS,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+    ) -> None:
+        root = Path(repo_root).resolve()
+        if not root.is_dir():
+            raise ValueError(f"code airlock repo_root does not exist: {repo_root}")
+        self.repo_root: Path = root
+        self.adapter: ToolchainAdapter = (
+            toolchain
+            if isinstance(toolchain, ToolchainAdapter)
+            else build_toolchain(str(toolchain))
+        )
+        self.checks: tuple[str, ...] = tuple(
+            str(c).strip().lower() for c in checks if str(c).strip()
+        )
+        if not self.checks:
+            raise ValueError("code airlock requires at least one check")
+        self.read_only_globs: tuple[str, ...] = tuple(str(g) for g in read_only_globs)
+        self.secret_globs: tuple[str, ...] = tuple(str(g) for g in secret_globs)
+        self.timeout_s: float = float(timeout_s)
+        if self.timeout_s <= 0.0:
+            raise ValueError(f"timeout_s must be > 0, got {timeout_s!r}")
+        # Ensure repo is a real git repo with HEAD immediately.
+        _git_head_sha(self.repo_root)
+        self.last_patch_card: CodePatchCard | None = None
+
+    def capability_line(self) -> str:
+        return f"backend {self.name}({', '.join(self.ops)})"
+
+    def target_identity(self) -> str:
+        st_dev, st_ino = _git_dir_identity(self.repo_root)
+        payload = {
+            "backend": self.name,
+            "repo_root": str(self.repo_root),
+            "git_dev": st_dev,
+            "git_ino": st_ino,
+            "toolchain": self.adapter.name,
+            "checks": list(self.checks),
+            "read_only_globs": list(self.read_only_globs),
+            "secret_globs": list(self.secret_globs),
+        }
+        return f"code:{canonical_digest(payload)[:24]}"
+
+    def visible_files(self) -> tuple[str, ...]:
+        return _list_visible_files(self.repo_root, secret_globs=self.secret_globs)
+
+    def index_symbols(self) -> tuple[SymbolEntry, ...]:
+        return self.adapter.index_symbols(
+            self.repo_root, visible_files=self.visible_files()
+        )
+
+    def _compute_candidate_text(
+        self, op: str, args: tuple[int | float | str, ...], original_text: str
+    ) -> tuple[str, str | None]:
+        if op == "PROPOSE_REPLACE":
+            if len(args) != 3 or not all(isinstance(a, str) for a in args):
+                raise ExecutionError(
+                    "code.PROPOSE_REPLACE requires (path: str, old_snippet: str, new_snippet: str)",
+                    code="INVALID_ARGS",
+                )
+            old_snippet = str(args[1])
+            new_snippet = str(args[2])
+            if not old_snippet:
+                raise ExecutionError(
+                    "code.PROPOSE_REPLACE old_snippet must be non-empty",
+                    code="INVALID_ARGS",
+                )
+            occurrences = original_text.count(old_snippet)
+            if occurrences == 0:
+                raise ExecutionError(
+                    f"snippet not found in {args[0]!r}",
+                    code="SNIPPET_NOT_FOUND",
+                )
+            if occurrences > 1:
+                raise ExecutionError(
+                    f"snippet matched {occurrences} locations in {args[0]!r}; must match exactly once",
+                    code="AMBIGUOUS_SNIPPET",
+                )
+            return original_text.replace(old_snippet, new_snippet, 1), None
+
+        if op == "PROPOSE_PATCH":
+            if len(args) != 3 or not all(isinstance(a, str) for a in args):
+                raise ExecutionError(
+                    "code.PROPOSE_PATCH requires (path: str, symbol: str, new_body: str)",
+                    code="INVALID_ARGS",
+                )
+            symbol = str(args[1]).strip()
+            new_body = str(args[2])
+            if not new_body.strip():
+                raise ExecutionError(
+                    "code.PROPOSE_PATCH new_body must be non-empty",
+                    code="INVALID_ARGS",
+                )
+            start_line, end_line = self.adapter.locate_symbol_span(
+                original_text, symbol
+            )
+            orig_lines = original_text.splitlines(keepends=True)
+            first_line = orig_lines[start_line - 1]
+            orig_indent = first_line[: len(first_line) - len(first_line.lstrip(" \t"))]
+
+            body_clean = new_body.replace("\r\n", "\n")
+            if orig_indent:
+                non_empty = [ln for ln in body_clean.splitlines() if ln.strip()]
+                min_lead = (
+                    min(len(ln) - len(ln.lstrip(" \t")) for ln in non_empty)
+                    if non_empty
+                    else 0
+                )
+                if min_lead < len(orig_indent):
+                    body_clean = textwrap.indent(
+                        textwrap.dedent(body_clean).strip("\n"), orig_indent
+                    )
+            if not body_clean.endswith("\n"):
+                body_clean += "\n"
+            replacement_lines = body_clean.splitlines(keepends=True)
+            new_lines = (
+                orig_lines[: start_line - 1] + replacement_lines + orig_lines[end_line:]
+            )
+            return "".join(new_lines), symbol
+
+        raise ExecutionError(f"unsupported mutating code op {op!r}", code="UNKNOWN_OP")
+
+    def _run_in_ephemeral_worktree(
+        self,
+        *,
+        head_sha: str,
+        rel_path: str | None = None,
+        candidate_bytes: bytes | None = None,
+        target: str | None = None,
+    ) -> tuple[CheckOutcome, ...]:
+        tmp_parent = Path(tempfile.mkdtemp(prefix="klab-code-airlock-wt-"))
+        wt_dir = tmp_parent / "worktree"
+        env = _scrubbed_env(tmp_parent)
+        try:
+            _run_git(
+                self.repo_root,
+                ["worktree", "add", "--detach", "-q", str(wt_dir), head_sha],
+                env=env,
+            )
+            # Remove any secret_globs files that might have been tracked in git so
+            # untrusted tests inside the worktree never observe secrets on disk.
+            for dirpath, _dirnames, filenames in os.walk(wt_dir, followlinks=False):
+                dp = Path(dirpath)
+                if ".git" in dp.parts:
+                    continue
+                for fn in filenames:
+                    fp = dp / fn
+                    if fp.is_symlink():
+                        continue
+                    rel = fp.relative_to(wt_dir).as_posix()
+                    if _matches_any_glob(rel, self.secret_globs):
+                        fp.unlink(missing_ok=True)
+
+            # Sync non-secret modified tracked files from the live working tree so
+            # RUN_CHECKS and sequential patches reflect previously applied edits.
+            diff_proc = _run_git(
+                self.repo_root,
+                ["diff", "--name-only", "--no-renames", "-z", "HEAD"],
+                env=env,
+                check=False,
+            )
+            if diff_proc.returncode == 0 and diff_proc.stdout:
+                for raw_rel in diff_proc.stdout.split("\x00"):
+                    rel_mod = raw_rel.strip()
+                    if not rel_mod or _matches_any_glob(rel_mod, self.secret_globs):
+                        continue
+                    src_fp = self.repo_root / rel_mod
+                    dst_fp = (wt_dir / rel_mod).resolve()
+                    if not dst_fp.is_relative_to(wt_dir.resolve()):
+                        continue
+                    if src_fp.is_symlink():
+                        continue
+                    if src_fp.is_file():
+                        dst_fp.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_fp, dst_fp)
+                    elif not src_fp.exists() and dst_fp.exists():
+                        dst_fp.unlink(missing_ok=True)
+
+            if rel_path is not None and candidate_bytes is not None:
+                dest = (wt_dir / rel_path).resolve()
+                if not dest.is_relative_to(wt_dir.resolve()):
+                    raise ExecutionError(
+                        f"worktree destination escapes root: {rel_path!r}",
+                        code="PATH_ESCAPE_DENIED",
+                    )
+                dest.write_bytes(candidate_bytes)
+            return self.adapter.run_checks(
+                wt_dir,
+                checks=self.checks,
+                target=target,
+                env=env,
+                timeout_s=self.timeout_s,
+            )
+        finally:
+            try:
+                if wt_dir.exists():
+                    _run_git(
+                        self.repo_root,
+                        ["worktree", "remove", "--force", str(wt_dir)],
+                        env=env,
+                        check=False,
+                    )
+                _run_git(self.repo_root, ["worktree", "prune"], env=env, check=False)
+            finally:
+                shutil.rmtree(tmp_parent, ignore_errors=True)
+
+    def call(self, op: str, args: tuple[int | float | str, ...]) -> int | float | str:
+        """Execute strictly READ_ONLY code discovery and check ops."""
+        if op in self.mutating_ops:
+            raise ExecutionError(
+                f"mutating op code.{op} cannot be executed via call(); use propose() -> apply()",
+                code="MUTATING_OP_REQUIRES_PLAN",
+            )
+        if op == "FIND_SYMBOL":
+            if len(args) != 1 or not isinstance(args[0], str):
+                raise ExecutionError(
+                    "code.FIND_SYMBOL requires (query: str)", code="INVALID_ARGS"
+                )
+            query = args[0].strip()
+            if not query:
+                raise ExecutionError(
+                    "code.FIND_SYMBOL query must be non-empty", code="INVALID_ARGS"
+                )
+            q_low = query.lower()
+            q_toks = [t for t in re.split(r"[^a-z0-9_]+", q_low) if t]
+            symbols = self.index_symbols()
+            scored: list[tuple[int, str, SymbolEntry]] = []
+            for entry in symbols:
+                sym_low = entry.symbol.lower()
+                path_low = entry.path.lower()
+                sig_low = entry.signature.lower()
+                score = 0
+                if sym_low == q_low or sym_low.endswith(f".{q_low}"):
+                    score += 100
+                elif q_low in sym_low:
+                    score += 40
+                elif q_low in sig_low or q_low in path_low:
+                    score += 20
+                for tok in q_toks:
+                    if tok in sym_low:
+                        score += 10
+                    elif tok in path_low or tok in sig_low:
+                        score += 4
+                if score > 0:
+                    scored.append((score, f"{entry.path}:{entry.symbol}", entry))
+            scored.sort(key=lambda r: (-r[0], r[1]))
+            if not scored:
+                return "NO_MATCH"
+            lines = [
+                f"{e.path}:{e.start_line}-{e.end_line} {e.kind} {e.symbol} | {e.signature}"
+                for _, _, e in scored[:8]
+            ]
+            return "; ".join(lines)
+
+        if op == "GET_SYMBOL":
+            if len(args) != 2 or not all(isinstance(a, str) for a in args):
+                raise ExecutionError(
+                    "code.GET_SYMBOL requires (path: str, symbol: str)",
+                    code="INVALID_ARGS",
+                )
+            rel_path, full_path = _validate_rel_path(
+                self.repo_root,
+                str(args[0]),
+                secret_globs=self.secret_globs,
+                read_only_globs=self.read_only_globs,
+                allow_write=False,
+            )
+            src = full_path.read_text(encoding="utf-8")
+            sym = str(args[1]).strip()
+            start_line, end_line = self.adapter.locate_symbol_span(src, sym)
+            snippet = "\n".join(src.splitlines()[start_line - 1 : end_line])
+            return f"{rel_path}:{start_line}-{end_line}\n{snippet}"
+
+        if op == "LIST_TESTS":
+            if len(args) != 1 or not isinstance(args[0], str):
+                raise ExecutionError(
+                    "code.LIST_TESTS requires (path: str)", code="INVALID_ARGS"
+                )
+            rel_path, _full = _validate_rel_path(
+                self.repo_root,
+                str(args[0]),
+                secret_globs=self.secret_globs,
+                read_only_globs=self.read_only_globs,
+                allow_write=False,
+            )
+            tests = self.adapter.discover_tests(
+                self.repo_root, rel_path, visible_files=self.visible_files()
+            )
+            return ", ".join(tests) if tests else "NO_TESTS"
+
+        if op == "RUN_CHECKS":
+            if len(args) > 1 or (len(args) == 1 and not isinstance(args[0], str)):
+                raise ExecutionError(
+                    "code.RUN_CHECKS requires () or (target: str)", code="INVALID_ARGS"
+                )
+            target_rel: str | None = None
+            if len(args) == 1 and str(args[0]).strip() and str(args[0]).strip() != ".":
+                raw_target = str(args[0]).strip()
+                # Allow either a file or directory inside the repo (never secrets/escapes).
+                rel_t, full_t = _validate_rel_path(
+                    self.repo_root,
+                    raw_target,
+                    secret_globs=self.secret_globs,
+                    read_only_globs=self.read_only_globs,
+                    allow_write=False,
+                    must_exist=False,
+                )
+                if not full_t.exists():
+                    raise ExecutionError(
+                        f"check target {rel_t!r} does not exist in repository",
+                        code="FILE_NOT_FOUND",
+                    )
+                target_rel = rel_t
+            head_sha = _git_head_sha(self.repo_root)
+            outcomes = self._run_in_ephemeral_worktree(
+                head_sha=head_sha, target=target_rel
+            )
+            all_ok = all(o.ok for o in outcomes)
+            parts = [
+                f"{o.check}={'PASS' if o.ok else 'FAIL'}({o.summary})" for o in outcomes
+            ]
+            status = "PASS" if all_ok else "FAIL"
+            return f"{status}: " + "; ".join(parts)
+
+        raise ExecutionError(f"unsupported code op {op!r}", code="UNKNOWN_OP")
+
+    def propose(self, op: str, args: tuple[int | float | str, ...]) -> dict[str, Any]:
+        """Dry-run stage and verify a code edit strictly inside an ephemeral git worktree."""
+        if op not in self.mutating_ops:
+            raise ExecutionError(f"code.{op} is not a mutating op", code="UNKNOWN_OP")
+        if not args or not isinstance(args[0], str):
+            raise ExecutionError(
+                f"code.{op} requires target path as first argument",
+                code="INVALID_ARGS",
+            )
+        rel_path, full_path = _validate_rel_path(
+            self.repo_root,
+            str(args[0]),
+            secret_globs=self.secret_globs,
+            read_only_globs=self.read_only_globs,
+            allow_write=True,
+            must_exist=True,
+        )
+        head_sha = _git_head_sha(self.repo_root)
+        before_bytes = full_path.read_bytes()
+        before_text = before_bytes.decode("utf-8")
+        before_blob_sha = _sha256_bytes(before_bytes)
+
+        candidate_text, symbol_name = self._compute_candidate_text(
+            op, args, before_text
+        )
+        candidate_bytes = candidate_text.encode("utf-8")
+        after_blob_sha = _sha256_bytes(candidate_bytes)
+        unified_diff = "".join(
+            difflib.unified_diff(
+                before_text.splitlines(keepends=True),
+                candidate_text.splitlines(keepends=True),
+                fromfile=f"a/{rel_path}",
+                tofile=f"b/{rel_path}",
+            )
+        )
+        patch_sha = _sha256_bytes(unified_diff.encode("utf-8"))
+
+        outcomes = self._run_in_ephemeral_worktree(
+            head_sha=head_sha,
+            rel_path=rel_path,
+            candidate_bytes=candidate_bytes,
+            target=rel_path,
+        )
+        all_ok = all(o.ok for o in outcomes)
+        check_receipt_sha = canonical_digest(
+            {
+                "toolchain": self.adapter.name,
+                "path": rel_path,
+                "git_head": head_sha,
+                "after_blob_sha256": after_blob_sha,
+                "checks": [
+                    {"check": o.check, "ok": o.ok, "returncode": o.returncode}
+                    for o in outcomes
+                ],
+            }
+        )
+        card = CodePatchCard(
+            op=op,
+            path=rel_path,
+            symbol=symbol_name,
+            git_head=head_sha,
+            before_blob_sha256=before_blob_sha,
+            after_blob_sha256=after_blob_sha,
+            patch_sha256=patch_sha,
+            check_receipt_sha256=check_receipt_sha,
+            unified_diff=unified_diff,
+            checks=outcomes,
+            passed=all_ok,
+            toolchain=self.adapter.name,
+            read_only_globs=self.read_only_globs,
+            secret_globs=self.secret_globs,
+        )
+        self.last_patch_card = card
+
+        if not all_ok:
+            failed_names = ", ".join(
+                f"{o.check}({o.summary})" for o in outcomes if not o.ok
+            )
+            err = ExecutionError(
+                f"ephemeral worktree verification failed for {rel_path!r}: {failed_names}",
+                code="CHECK_FAILED",
+            )
+            err.code_patch_card = card.to_dict()  # type: ignore[attr-defined]
+            raise err
+
+        return {
+            "table": "code",
+            "key_col": "path",
+            "key_val": rel_path,
+            "field": symbol_name or op,
+            "before": f"{head_sha[:12]}:{before_blob_sha[:16]}",
+            "after": f"{after_blob_sha[:16]}:{check_receipt_sha[:16]}",
+            "code_patch_card": card.to_dict(),
+        }
+
+    def apply(
+        self,
+        op: str,
+        args: tuple[int | float | str, ...],
+        diff: PlanDiff,
+    ) -> str:
+        """Atomically apply an approved plan ONLY if live HEAD and blob SHA match."""
+        if op not in self.mutating_ops:
+            raise ExecutionError(f"code.{op} is not a mutating op", code="UNKNOWN_OP")
+        rel_path, full_path = _validate_rel_path(
+            self.repo_root,
+            str(args[0]),
+            secret_globs=self.secret_globs,
+            read_only_globs=self.read_only_globs,
+            allow_write=True,
+            must_exist=True,
+        )
+        if rel_path != diff.key_val:
+            raise ExecutionError(
+                f"apply target path {rel_path!r} differs from planned key {diff.key_val!r}",
+                code="WORLD_MISMATCH",
+            )
+        live_head = _git_head_sha(self.repo_root)
+        live_bytes = full_path.read_bytes()
+        live_blob_sha = _sha256_bytes(live_bytes)
+        live_before = f"{live_head[:12]}:{live_blob_sha[:16]}"
+        if live_before != str(diff.before):
+            raise ExecutionError(
+                f"stale code plan for {rel_path!r}: expected {diff.before!r}, live is {live_before!r}",
+                code="STALE_PLAN",
+            )
+
+        candidate_text, _sym = self._compute_candidate_text(
+            op, args, live_bytes.decode("utf-8")
+        )
+        candidate_bytes = candidate_text.encode("utf-8")
+        expected_after_prefix = str(diff.after).split(":", 1)[0]
+        actual_after_sha = _sha256_bytes(candidate_bytes)
+        if actual_after_sha[:16] != expected_after_prefix:
+            raise ExecutionError(
+                f"recomputed patch digest {actual_after_sha[:16]!r} does not match planned {expected_after_prefix!r}",
+                code="STALE_PLAN",
+            )
+
+        # Atomic tmp -> fsync -> os.replace in target parent directory.
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            prefix=".klab-airlock-", dir=str(full_path.parent)
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(tmp_fd, "wb") as fh:
+                fh.write(candidate_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, full_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+        verified_sha = _sha256_bytes(full_path.read_bytes())
+        if verified_sha != actual_after_sha:
+            raise ExecutionError(
+                f"post-commit blob verification failed for {rel_path!r}",
+                code="COMMIT_VERIFY_FAILED",
+            )
+        return f"{rel_path}@{verified_sha[:16]}"
+
+
+__all__ = [
+    "BUILTIN_TOOLCHAINS",
+    "DEFAULT_CHECKS",
+    "DEFAULT_READ_ONLY_GLOBS",
+    "DEFAULT_SECRET_GLOBS",
+    "DEFAULT_TIMEOUT_S",
+    "TOOLCHAIN_ENTRY_POINT_GROUP",
+    "CheckOutcome",
+    "CodeAirlockBackend",
+    "CodePatchCard",
+    "PythonToolchainAdapter",
+    "SymbolEntry",
+    "ToolchainAdapter",
+    "ToolchainBuilder",
+    "ToolchainSpec",
+    "build_toolchain",
+    "discover_toolchains",
+    "materialize_seed_git_repo",
+]

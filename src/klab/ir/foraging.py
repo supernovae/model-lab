@@ -18,7 +18,7 @@ import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from klab.ir.backends import is_known_unit, unit_dimension
 from klab.ir.world import TableSpec
@@ -134,7 +134,7 @@ _EXTRA_UNIT_DIMS: dict[str, str] = {
 }
 
 _KNOWN_BACKENDS: frozenset[str] = frozenset(
-    {"units", "sympy", "fts", "repo", "state", "sqlite", "waypath"}
+    {"units", "sympy", "fts", "repo", "state", "sqlite", "waypath", "code"}
 )
 
 
@@ -549,6 +549,7 @@ class ForagingRunner:
         active_backends: Sequence[str] = ("units", "sympy"),
         seed: int = 10101,
         precomputed_index: Mapping[str, _IndexedTable] | None = None,
+        code_backend: Any | None = None,
     ) -> None:
         indexed_list: list[_IndexedTable] = []
         for t in catalog:
@@ -573,10 +574,44 @@ class ForagingRunner:
         self._fk_adj: dict[str, tuple[tuple[str, tuple[str, str, str]], ...]] = {
             name: tuple(neighbors) for name, neighbors in fk_adj.items()
         }
-        self._active_backends: frozenset[str] = frozenset(
-            b.lower() for b in active_backends
-        )
+        backends_set = {b.lower() for b in active_backends}
+        if code_backend is not None:
+            backends_set.add("code")
+        self._active_backends: frozenset[str] = frozenset(backends_set)
+        self._code_backend: Any | None = code_backend
         self._seed = int(seed)
+
+    def forage_code_symbols(
+        self,
+        query: ProbeQuery,
+        *,
+        max_k: int | None = None,
+    ) -> tuple[Any, ...]:
+        """Read-only code symbol discovery via attached ``CodeAirlockBackend`` (never exposes ``secret_globs``)."""
+        if self._code_backend is None:
+            return ()
+        k = max_k if max_k is not None else query.max_k
+        symbols = self._code_backend.index_symbols()
+        q_exact = {t.lower() for t in query.terms}
+        q_sub = _tokenize_ident(" ".join(query.terms))
+        scored: list[tuple[float, str, Any]] = []
+        for entry in symbols:
+            sym_low = entry.symbol.lower()
+            path_low = entry.path.lower()
+            sig_low = entry.signature.lower()
+            entry_toks = _tokenize_ident(
+                f"{entry.symbol} {entry.path} {entry.signature}"
+            )
+            score = 0.0
+            if sym_low in q_exact or any(sym_low.endswith(f".{t}") for t in q_exact):
+                score += 12.0
+            score += 3.0 * len(entry_toks & q_sub)
+            if any(t in path_low or t in sig_low for t in q_exact):
+                score += 4.0
+            if score > 0.0:
+                scored.append((score, f"{entry.path}:{entry.symbol}", entry))
+        scored.sort(key=lambda row: (-row[0], row[1]))
+        return tuple(row[2] for row in scored[:k])
 
     @property
     def active_backends(self) -> frozenset[str]:

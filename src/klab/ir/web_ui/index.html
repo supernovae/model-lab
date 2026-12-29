@@ -329,6 +329,7 @@
         <div id="outputsTable"></div>
         <div id="stepsTable"></div>
         <div id="waypathAttestationBox"></div>
+        <div id="codePatchCardBox"></div>
         <div id="planApprovalBox"></div>
       </div>
     </section>
@@ -585,6 +586,44 @@ function renderResult(res) {
     `;
   } else {
     attDiv.innerHTML = "";
+  }
+
+  const codeDiv = document.getElementById("codePatchCardBox");
+  const card = res.code_patch_card;
+  if (card) {
+    const passBadge = card.passed
+      ? `<span class="badge badge-ok">WORKTREE VERIFIED · PASS</span>`
+      : `<span class="badge badge-warn">WORKTREE CHECK FAILED · LIVE REPO CLEAN</span>`;
+    const checksHtml = (card.checks || []).map(c => `
+      <div class="kv">
+        <span class="badge ${c.ok ? 'badge-ok' : 'badge-warn'}">${esc(c.check)}: ${c.ok ? 'PASS' : 'FAIL'}</span>
+        <span>${esc(c.summary)}</span>
+        <span>${esc(c.duration_ms)} ms</span>
+      </div>
+    `).join("");
+    const diffHtml = esc(card.unified_diff || "(no diff)");
+    codeDiv.innerHTML = `
+      <div class="attest-card">
+        <div class="attest-head">
+          <span>WORKTREE VERIFICATION CARD · ${esc(String(card.toolchain || "code").toUpperCase())} AIRLOCK</span>
+          <div>${passBadge}</div>
+        </div>
+        <div class="kv">
+          <span>target: <strong>${esc(card.path)}</strong>${card.symbol ? ` (${esc(card.symbol)})` : ""}</span>
+          <span>git_head: <strong>${esc(String(card.git_head || "").slice(0, 12))}</strong></span>
+          <span>blob: <strong>${esc(String(card.before_blob_sha256 || "").slice(0, 10))} → ${esc(String(card.after_blob_sha256 || "").slice(0, 10))}</strong></span>
+          ${card.plan_hash ? `<span>plan_hash: <strong>${esc(String(card.plan_hash).slice(0, 16))}…</strong></span>` : ""}
+        </div>
+        <div class="kv">
+          <span>read_only_globs: <strong>${esc((card.read_only_globs || []).join(", ") || "none")}</strong></span>
+          <span>secret_globs: <strong>${esc((card.secret_globs || []).join(", ") || "none")}</strong></span>
+        </div>
+        ${checksHtml}
+        <pre style="margin-top:6px;padding:8px;border-radius:6px;background:rgba(0,0,0,0.35);overflow-x:auto;font-size:11px;line-height:1.35;">${diffHtml}</pre>
+      </div>
+    `;
+  } else {
+    codeDiv.innerHTML = "";
   }
 
   const planDiv = document.getElementById("planApprovalBox");

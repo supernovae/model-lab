@@ -332,7 +332,7 @@ def test_declarative_packs_materialize_and_enforce_guards(tmp_path: Path) -> Non
     # Run selftest including both declarative packs
     st = run_fabric_selftest(pack_paths=(lab_pack_path, bio_pack_path))
     assert st["passed"] is True
-    assert st["checks_passed"] == 8
+    assert st["checks_passed"] == 9
 
     # Bio pack enforces COLUMN_DIMENSION_MISMATCH, READ_ONLY_TABLE, and exact FTS5 PMID receipts
     bio = load_pack(bio_pack_path)

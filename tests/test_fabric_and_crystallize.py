@@ -84,6 +84,7 @@ def test_klab_backends_entry_point_discovery_and_execution(monkeypatch) -> None:
         "repo",
         "fts",
         "waypath",
+        "code",
         "state",
     }
 

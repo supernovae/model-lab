@@ -29,6 +29,24 @@ from klab.ir.backends import (
     discover_backends,
     is_known_unit,
 )
+from klab.ir.code_airlock import (
+    DEFAULT_CHECKS as _DEFAULT_CODE_CHECKS,
+)
+from klab.ir.code_airlock import (
+    DEFAULT_READ_ONLY_GLOBS as _DEFAULT_CODE_RO_GLOBS,
+)
+from klab.ir.code_airlock import (
+    DEFAULT_SECRET_GLOBS as _DEFAULT_CODE_SECRET_GLOBS,
+)
+from klab.ir.code_airlock import (
+    DEFAULT_TIMEOUT_S as _DEFAULT_CODE_TIMEOUT_S,
+)
+from klab.ir.code_airlock import (
+    CodeAirlockBackend,
+    build_toolchain,
+    discover_toolchains,
+    materialize_seed_git_repo,
+)
 from klab.ir.world import ColumnSpec, SchemaSpec, TableSpec
 
 _PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
@@ -87,14 +105,28 @@ class PackWaypathSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class PackCodeAirlockSpec:
+    """Declarative generic Code Airlock descriptor inside ``knowledge.code_airlock``."""
+
+    toolchain: str = "python"
+    checks: tuple[str, ...] = _DEFAULT_CODE_CHECKS
+    read_only_globs: tuple[str, ...] = _DEFAULT_CODE_RO_GLOBS
+    secret_globs: tuple[str, ...] = _DEFAULT_CODE_SECRET_GLOBS
+    timeout_s: float = _DEFAULT_CODE_TIMEOUT_S
+    repo_root: Path | None = None
+    seed_files: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class KnowledgeGraphSpec:
-    """Graph 1: Knowledge sources (SQLite tables, units, FTS5, Waypath, repo root, or OpenAPI 3.x)."""
+    """Graph 1: Knowledge sources (SQLite tables, units, FTS5, Waypath, code airlock, repo root, or OpenAPI 3.x)."""
 
     schema_id: str
     db_path: Path | None = None
     tables: tuple[PackTableSpec, ...] = ()
     fts: PackFtsSpec | None = None
     waypath: PackWaypathSpec | None = None
+    code_airlock: PackCodeAirlockSpec | None = None
     repo_root: Path | None = None
     world_seed: int = 42
     openapi_spec: Path | None = None
@@ -221,6 +253,25 @@ class KnowledgePack:
                         "snapshot_count": len(self.knowledge.waypath.snapshots),
                     }
                     if self.knowledge.waypath is not None
+                    else None
+                ),
+                "code_airlock": (
+                    {
+                        "toolchain": self.knowledge.code_airlock.toolchain,
+                        "checks": list(self.knowledge.code_airlock.checks),
+                        "read_only_globs": list(
+                            self.knowledge.code_airlock.read_only_globs
+                        ),
+                        "secret_globs": list(self.knowledge.code_airlock.secret_globs),
+                        "timeout_s": self.knowledge.code_airlock.timeout_s,
+                        "repo_root": (
+                            str(self.knowledge.code_airlock.repo_root)
+                            if self.knowledge.code_airlock.repo_root is not None
+                            else None
+                        ),
+                        "seed_file_count": len(self.knowledge.code_airlock.seed_files),
+                    }
+                    if self.knowledge.code_airlock is not None
                     else None
                 ),
                 "repo_root": (
@@ -544,12 +595,79 @@ def load_pack(path: Path | str) -> KnowledgePack:
             snapshots=tuple(parsed_snaps),
         )
 
+    code_airlock_spec: PackCodeAirlockSpec | None = None
+    ca_raw = k_raw.get("code_airlock")
+    if ca_raw is not None:
+        if not isinstance(ca_raw, Mapping):
+            raise TypeError(
+                f"pack {pack_id!r}: knowledge.code_airlock must be a mapping"
+            )
+        allowed_ca_keys = {
+            "toolchain",
+            "checks",
+            "read_only_globs",
+            "secret_globs",
+            "timeout_s",
+            "repo_root",
+            "seed_files",
+        }
+        extra_ca_keys = set(ca_raw.keys()) - allowed_ca_keys
+        if extra_ca_keys:
+            raise ValueError(
+                f"pack {pack_id!r}: unexpected keys under knowledge.code_airlock: {sorted(extra_ca_keys)!r}"
+            )
+        ca_toolchain = str(ca_raw.get("toolchain", "python")).strip()
+        avail_tc = discover_toolchains(include_builtins=True)
+        if ca_toolchain not in avail_tc:
+            raise ValueError(
+                f"pack {pack_id!r}: unknown code_airlock toolchain {ca_toolchain!r}; available: {sorted(avail_tc)}"
+            )
+        raw_checks = ca_raw.get("checks", _DEFAULT_CODE_CHECKS)
+        if isinstance(raw_checks, (str, bytes)) or not isinstance(raw_checks, Sequence):
+            raise TypeError(
+                f"pack {pack_id!r}: knowledge.code_airlock.checks must be a list"
+            )
+        raw_ro = ca_raw.get("read_only_globs", _DEFAULT_CODE_RO_GLOBS)
+        if isinstance(raw_ro, (str, bytes)) or not isinstance(raw_ro, Sequence):
+            raise TypeError(
+                f"pack {pack_id!r}: knowledge.code_airlock.read_only_globs must be a list"
+            )
+        raw_sec = ca_raw.get("secret_globs", _DEFAULT_CODE_SECRET_GLOBS)
+        if isinstance(raw_sec, (str, bytes)) or not isinstance(raw_sec, Sequence):
+            raise TypeError(
+                f"pack {pack_id!r}: knowledge.code_airlock.secret_globs must be a list"
+            )
+        ca_repo_root = _resolve_rel(base_dir, ca_raw.get("repo_root"))
+        raw_seed_files = ca_raw.get("seed_files")
+        parsed_seed_files: list[tuple[str, str]] = []
+        if raw_seed_files is not None:
+            if not isinstance(raw_seed_files, Mapping):
+                raise TypeError(
+                    f"pack {pack_id!r}: knowledge.code_airlock.seed_files must be a mapping of rel_path -> content"
+                )
+            for rel_p, body in sorted(raw_seed_files.items()):
+                parsed_seed_files.append((str(rel_p), str(body)))
+        if ca_repo_root is None and not parsed_seed_files:
+            raise ValueError(
+                f"pack {pack_id!r}: knowledge.code_airlock requires 'repo_root' or non-empty 'seed_files'"
+            )
+        code_airlock_spec = PackCodeAirlockSpec(
+            toolchain=ca_toolchain,
+            checks=tuple(str(c) for c in raw_checks),
+            read_only_globs=tuple(str(g) for g in raw_ro),
+            secret_globs=tuple(str(g) for g in raw_sec),
+            timeout_s=float(ca_raw.get("timeout_s", _DEFAULT_CODE_TIMEOUT_S)),
+            repo_root=ca_repo_root,
+            seed_files=tuple(parsed_seed_files),
+        )
+
     knowledge = KnowledgeGraphSpec(
         schema_id=schema_id,
         db_path=db_path,
         tables=tuple(tables),
         fts=fts_spec,
         waypath=waypath_spec,
+        code_airlock=code_airlock_spec,
         repo_root=repo_root,
         world_seed=world_seed,
         openapi_spec=openapi_spec,
@@ -582,6 +700,10 @@ def load_pack(path: Path | str) -> KnowledgePack:
     if "waypath" in raw_backends and knowledge.waypath is None:
         raise ValueError(
             f"pack {pack_id!r}: capability enables 'waypath' but knowledge.waypath is not declared"
+        )
+    if "code" in raw_backends and knowledge.code_airlock is None:
+        raise ValueError(
+            f"pack {pack_id!r}: capability enables 'code' but knowledge.code_airlock is not declared"
         )
     raw_bparams = c_raw.get("backend_params") or {}
     if not isinstance(raw_bparams, Mapping):
@@ -800,6 +922,29 @@ def resolve_pack_runtime_params(
         wp_cfg.setdefault("min_shingle_containment", wp.min_shingle_containment)
         wp_cfg.setdefault("snapshots", [dict(s) for s in wp.snapshots])
         params["waypath"] = wp_cfg
+    if "code" in pack.capability.backends and pack.knowledge.code_airlock is not None:
+        ca = pack.knowledge.code_airlock
+        code_cfg = dict(params.get("code", {}))
+        if ca.seed_files:
+            base = (
+                Path(sandbox_dir).resolve()
+                if sandbox_dir is not None
+                else (pack.pack_path.parent / ".pack_cache").resolve()
+            )
+            repo_dir = materialize_seed_git_repo(
+                dict(ca.seed_files),
+                base / f"{pack.pack_id}_code_repo",
+                overwrite=reset_db,
+            )
+            code_cfg["repo_root"] = str(repo_dir)
+        elif ca.repo_root is not None:
+            code_cfg.setdefault("repo_root", str(ca.repo_root))
+        code_cfg.setdefault("toolchain", ca.toolchain)
+        code_cfg.setdefault("checks", list(ca.checks))
+        code_cfg.setdefault("read_only_globs", list(ca.read_only_globs))
+        code_cfg.setdefault("secret_globs", list(ca.secret_globs))
+        code_cfg.setdefault("timeout_s", ca.timeout_s)
+        params["code"] = code_cfg
     return db_path, params
 
 
@@ -835,6 +980,37 @@ def validate_pack(path: Path | str) -> dict[str, Any]:
             min_shingle_jaccard=wp.min_shingle_jaccard,
             min_shingle_containment=wp.min_shingle_containment,
         )
+    if pack.knowledge.code_airlock is not None:
+        import tempfile as _tmp
+
+        ca = pack.knowledge.code_airlock
+        build_toolchain(ca.toolchain)
+        if ca.seed_files:
+            with _tmp.TemporaryDirectory(prefix="klab-pack-validate-code-") as td:
+                repo_dir = materialize_seed_git_repo(
+                    dict(ca.seed_files), Path(td) / "repo", overwrite=True
+                )
+                CodeAirlockBackend(
+                    repo_root=repo_dir,
+                    toolchain=ca.toolchain,
+                    checks=ca.checks,
+                    read_only_globs=ca.read_only_globs,
+                    secret_globs=ca.secret_globs,
+                    timeout_s=ca.timeout_s,
+                )
+        elif ca.repo_root is not None:
+            if not ca.repo_root.is_dir():
+                raise FileNotFoundError(
+                    f"pack {pack.pack_id!r}: code_airlock repo_root does not exist: {ca.repo_root}"
+                )
+            CodeAirlockBackend(
+                repo_root=ca.repo_root,
+                toolchain=ca.toolchain,
+                checks=ca.checks,
+                read_only_globs=ca.read_only_globs,
+                secret_globs=ca.secret_globs,
+                timeout_s=ca.timeout_s,
+            )
     for preset in pack.presets:
         if preset.replay_ir is not None:
             parse_ir(preset.replay_ir, IrFormat.SSA)
@@ -849,6 +1025,12 @@ def validate_pack(path: Path | str) -> dict[str, Any]:
             len(pack.knowledge.waypath.snapshots)
             if pack.knowledge.waypath is not None
             else 0
+        ),
+        "has_code_airlock": pack.knowledge.code_airlock is not None,
+        "code_toolchain": (
+            pack.knowledge.code_airlock.toolchain
+            if pack.knowledge.code_airlock is not None
+            else None
         ),
         "has_repo_root": pack.knowledge.repo_root is not None,
         "has_openapi": pack.knowledge.openapi_spec is not None,
@@ -865,6 +1047,7 @@ __all__ = [
     "KnowledgeGraphSpec",
     "KnowledgePack",
     "NeuralGraphSpec",
+    "PackCodeAirlockSpec",
     "PackFtsSpec",
     "PackPresetSpec",
     "PackTableSpec",

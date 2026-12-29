@@ -1135,6 +1135,50 @@ def _build_waypath_backend(params: Mapping[str, Any] | None) -> FabricBackend:
     )
 
 
+def _build_code_airlock_backend(params: Mapping[str, Any] | None) -> FabricBackend:
+    from klab.ir.code_airlock import (
+        DEFAULT_CHECKS,
+        DEFAULT_READ_ONLY_GLOBS,
+        DEFAULT_SECRET_GLOBS,
+        DEFAULT_TIMEOUT_S,
+        CodeAirlockBackend,
+    )
+
+    cfg = dict(params or {})
+    allowed = {
+        "repo_root",
+        "toolchain",
+        "checks",
+        "read_only_globs",
+        "secret_globs",
+        "timeout_s",
+    }
+    extra = set(cfg) - allowed
+    if extra:
+        raise ValueError(
+            f"built-in 'code' backend got unexpected keys {sorted(extra)!r}"
+        )
+    if "repo_root" not in cfg:
+        raise ValueError("built-in 'code' backend requires 'repo_root'")
+    raw_checks = cfg.get("checks", DEFAULT_CHECKS)
+    if isinstance(raw_checks, (str, bytes)) or not isinstance(raw_checks, Sequence):
+        raise TypeError("built-in 'code' backend 'checks' must be a sequence")
+    raw_ro = cfg.get("read_only_globs", DEFAULT_READ_ONLY_GLOBS)
+    if isinstance(raw_ro, (str, bytes)) or not isinstance(raw_ro, Sequence):
+        raise TypeError("built-in 'code' backend 'read_only_globs' must be a sequence")
+    raw_sec = cfg.get("secret_globs", DEFAULT_SECRET_GLOBS)
+    if isinstance(raw_sec, (str, bytes)) or not isinstance(raw_sec, Sequence):
+        raise TypeError("built-in 'code' backend 'secret_globs' must be a sequence")
+    return CodeAirlockBackend(
+        repo_root=str(cfg["repo_root"]),
+        toolchain=str(cfg.get("toolchain", "python")),
+        checks=tuple(str(c) for c in raw_checks),
+        read_only_globs=tuple(str(g) for g in raw_ro),
+        secret_globs=tuple(str(g) for g in raw_sec),
+        timeout_s=float(cfg.get("timeout_s", DEFAULT_TIMEOUT_S)),
+    )
+
+
 def _build_state_backend(params: Mapping[str, Any] | None) -> FabricBackend:
     cfg = dict(params or {})
     extra = set(cfg) - {"handles", "units"}
@@ -1185,6 +1229,20 @@ BUILTIN_BACKENDS: Mapping[str, BackendSpec] = {
             ops=("SEARCH", "GET_DOC", "COUNT"),
             build=_build_waypath_backend,
             description="Generic READ_ONLY messy-web forensics, deduplication, and injection quarantine",
+        ),
+        BackendSpec(
+            name="code",
+            ops=(
+                "FIND_SYMBOL",
+                "GET_SYMBOL",
+                "LIST_TESTS",
+                "RUN_CHECKS",
+                "PROPOSE_REPLACE",
+                "PROPOSE_PATCH",
+            ),
+            mutating_ops=("PROPOSE_REPLACE", "PROPOSE_PATCH"),
+            build=_build_code_airlock_backend,
+            description="Generic code discovery & ephemeral git-worktree verified patch airlock",
         ),
         BackendSpec(
             name="state",
