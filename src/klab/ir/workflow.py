@@ -30,12 +30,18 @@ _RUFF_CODE_RE = re.compile(r"([A-Z]{1,4}\d{3,4})\s+(.+)")
 _SYNTAX_LINE_RE = re.compile(r"(SyntaxError[^;\n]*)")
 
 
-def _sanitize_single_line(raw: str, *, max_len: int = _MAX_DETAIL_CHARS) -> str:
+def _sanitize_single_line(
+    raw: str,
+    *,
+    max_len: int = _MAX_DETAIL_CHARS,
+    escape_parens: bool = True,
+) -> str:
     """Collapse newlines/control chars to single spaces and cap at ``max_len`` chars."""
     text = _CONTROL_WS_RE.sub(" ", str(raw))
     text = _MULTI_WS_RE.sub(" ", text).strip()
-    # Keep parentheses balanced/non-confusing inside feedback CODE(b.op, tgt, detail).
-    text = text.replace(")", "]").replace("(", "[")
+    if escape_parens:
+        # Keep parentheses balanced/non-confusing inside feedback CODE(b.op, tgt, detail).
+        text = text.replace(")", "]").replace("(", "[")
     if len(text) > max_len:
         text = text[: max_len - 3].rstrip() + "..."
     return text or "check failed"
@@ -269,14 +275,16 @@ def export_verified_step_record(
         raise ValueError("schema_header, ingress, and trace_hash must be non-empty")
 
     norm_receipts = tuple(
-        _sanitize_single_line(str(r), max_len=240)
+        _sanitize_single_line(str(r), max_len=240, escape_parens=False)
         for r in receipt_lines
         if str(r).strip()
     )
     if isinstance(feedback, NormalizedStepFeedback):
         fb_line: str | None = feedback.render()
     elif isinstance(feedback, str) and feedback.strip():
-        fb_line = _sanitize_single_line(feedback.strip(), max_len=280)
+        fb_line = _sanitize_single_line(
+            feedback.strip(), max_len=280, escape_parens=False
+        )
     else:
         fb_line = None
 

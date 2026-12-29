@@ -184,16 +184,31 @@ def test_workflow_norm_end_to_end_check_failed_repair_commit_and_export(
     assert direct_fb.render() in tr_jsonl["prompt"]
     assert "PROPOSE_REPLACE" in tr_jsonl["target"]
 
-    # Deterministic record_id across identical calls
+    # Deterministic record_id across identical calls AND parity between
+    # NormalizedStepFeedback object vs rendered string (preserving parens)
     rec2 = export_verified_step_record(
         schema_header=repaired["schema_header"],
         ingress='Replace "1.0 + pct / 100.0" with "1.0 - pct / 100.0" in src/calc.py using code.',
         ir_ssa=repaired["ir_ssa"],
         trace_hash=repaired["trace"]["trace_hash"],
-        feedback=direct_fb,
+        feedback=direct_fb.render(),
         egress_target=repaired["output"],
     )
+    assert rec2.feedback_line == direct_fb.render()
+    assert rec2.feedback_line is not None and "(" in rec2.feedback_line
     assert rec2.record_id == rec.record_id
+
+    # Parenthesized receipt_lines are preserved verbatim (not rewritten to [...])
+    rec_with_receipt = export_verified_step_record(
+        schema_header=repaired["schema_header"],
+        ingress='Replace "1.0 + pct / 100.0" with "1.0 - pct / 100.0" in src/calc.py using code.',
+        ir_ssa=repaired["ir_ssa"],
+        trace_hash=repaired["trace"]["trace_hash"],
+        receipt_lines=("receipt COMMIT(abc123)",),
+        feedback=direct_fb.render(),
+        egress_target=repaired["output"],
+    )
+    assert rec_with_receipt.receipt_lines == ("receipt COMMIT(abc123)",)
 
     # Zero-identity violation on egress_target is rejected loudly
     with pytest.raises(ValueError):
@@ -237,11 +252,18 @@ def test_python_toolchain_resolve_pytest_path_fallback(
     from klab.ir.code_airlock import PythonToolchainAdapter
 
     adapter = PythonToolchainAdapter()
+    fake_base = tmp_path / "base_python"
+    fake_base_bin = fake_base / "bin"
+    fake_base_bin.mkdir(parents=True)
+    real_py = fake_base_bin / "python3.14"
+    real_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    real_py.chmod(0o755)
+
     fake_venv = tmp_path / "alt_venv"
     fake_bin = fake_venv / "bin"
     fake_bin.mkdir(parents=True)
     fake_py = fake_bin / "python"
-    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_py.symlink_to(real_py)
     fake_pytest = fake_bin / "pytest"
     fake_pytest.write_text(f"#!{fake_py}\nprint('ok')\n", encoding="utf-8")
     fake_pytest.chmod(0o755)
@@ -256,6 +278,8 @@ def test_python_toolchain_resolve_pytest_path_fallback(
     assert cmd == [str(fake_pytest)]
     assert fake_pytest in extra_ro
     assert fake_venv in extra_ro
+    assert real_py.resolve() in extra_ro
+    assert fake_base.resolve() in extra_ro
 
     # Missing pytest everywhere returns None (which triggers TOOLCHAIN_UNAVAILABLE)
     monkeypatch.setattr(shutil, "which", lambda name: None)
@@ -302,3 +326,47 @@ def test_fabric_plan_mode_allows_safe_halts_and_rejects_readonly_ok(
             backend_params=backend_params,
             session_path=sess,
         )
+
+
+def test_code_airlock_call_attaches_normalized_feedback_uniformly(
+    tmp_path: Path,
+) -> None:
+    repo = materialize_seed_git_repo(
+        {
+            "src/calc.py": "def apply_pct(x: float) -> float:\n    return x\n",
+            ".env": "SECRET=do_not_expose\n",
+        },
+        tmp_path / "repo",
+    )
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax",),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+
+    with pytest.raises(ExecutionError) as exc_sym:
+        cb.call("GET_SYMBOL", ("src/calc.py", "missing_fn"))
+    assert exc_sym.value.code == "SYMBOL_NOT_FOUND"
+    nf_sym = getattr(exc_sym.value, "normalized_feedback", None)
+    assert isinstance(nf_sym, dict)
+    assert nf_sym["line"].startswith(
+        "feedback SYMBOL_NOT_FOUND(code.GET_SYMBOL, src/calc.py, "
+    )
+
+    with pytest.raises(ExecutionError) as exc_lt:
+        cb.call("LIST_TESTS", (".env",))
+    assert exc_lt.value.code == "SECRET_PATH_DENIED"
+    nf_lt = getattr(exc_lt.value, "normalized_feedback", None)
+    assert isinstance(nf_lt, dict)
+    assert nf_lt["line"].startswith(
+        "feedback SECRET_PATH_DENIED(code.LIST_TESTS, .env, "
+    )
+
+    with pytest.raises(ExecutionError) as exc_rc:
+        cb.call("RUN_CHECKS", ("src/does_not_exist.py",))
+    assert exc_rc.value.code == "FILE_NOT_FOUND"
+    nf_rc = getattr(exc_rc.value, "normalized_feedback", None)
+    assert isinstance(nf_rc, dict)
+    assert nf_rc["line"].startswith(
+        "feedback FILE_NOT_FOUND(code.RUN_CHECKS, src/does_not_exist.py, "
+    )

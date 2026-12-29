@@ -1109,12 +1109,13 @@ class PythonToolchainAdapter:
                 if shebang_parts:
                     interp = Path(shebang_parts[0])
                     if interp.is_absolute() and interp.exists():
-                        extra.append(interp)
-                        if (
-                            interp.parent.name in ("bin", "Scripts")
-                            and interp.parent.parent != interp.parent
-                        ):
-                            extra.append(interp.parent.parent)
+                        for candidate in (interp, interp.resolve()):
+                            extra.append(candidate)
+                            if (
+                                candidate.parent.name in ("bin", "Scripts")
+                                and candidate.parent.parent != candidate.parent
+                            ):
+                                extra.append(candidate.parent.parent)
         except OSError:
             pass
         return ([pytest_bin], tuple(extra))
@@ -1917,6 +1918,13 @@ class CodeAirlockBackend:
             ]
             return "; ".join(lines)
 
+        def _attach_feedback(exc: ExecutionError, target_str: str) -> None:
+            from klab.ir.workflow import normalize_execution_error_feedback
+
+            exc.normalized_feedback = normalize_execution_error_feedback(  # type: ignore[attr-defined]
+                exc, backend=self.name, op=op, target=target_str
+            ).to_dict()
+
         if op == "GET_SYMBOL":
             if len(args) != 2 or not all(isinstance(a, str) for a in args):
                 raise ExecutionError(
@@ -1931,16 +1939,12 @@ class CodeAirlockBackend:
                     read_only_globs=self.read_only_globs,
                     allow_write=False,
                 )
+                src = full_path.read_text(encoding="utf-8")
+                sym = str(args[1]).strip()
+                start_line, end_line = self.adapter.locate_symbol_span(src, sym)
             except ExecutionError as exc:
-                from klab.ir.workflow import normalize_execution_error_feedback
-
-                exc.normalized_feedback = normalize_execution_error_feedback(  # type: ignore[attr-defined]
-                    exc, backend=self.name, op=op, target=str(args[0])
-                ).to_dict()
+                _attach_feedback(exc, str(args[0]))
                 raise
-            src = full_path.read_text(encoding="utf-8")
-            sym = str(args[1]).strip()
-            start_line, end_line = self.adapter.locate_symbol_span(src, sym)
             snippet = "\n".join(src.splitlines()[start_line - 1 : end_line])
             return f"{rel_path}:{start_line}-{end_line}\n{snippet}"
 
@@ -1949,13 +1953,17 @@ class CodeAirlockBackend:
                 raise ExecutionError(
                     "code.LIST_TESTS requires (path: str)", code="INVALID_ARGS"
                 )
-            rel_path, _full = _validate_rel_path(
-                self.repo_root,
-                str(args[0]),
-                secret_globs=self.secret_globs,
-                read_only_globs=self.read_only_globs,
-                allow_write=False,
-            )
+            try:
+                rel_path, _full = _validate_rel_path(
+                    self.repo_root,
+                    str(args[0]),
+                    secret_globs=self.secret_globs,
+                    read_only_globs=self.read_only_globs,
+                    allow_write=False,
+                )
+            except ExecutionError as exc:
+                _attach_feedback(exc, str(args[0]))
+                raise
             tests = self.adapter.discover_tests(
                 self.repo_root, rel_path, visible_files=self.visible_files()
             )
@@ -1970,19 +1978,23 @@ class CodeAirlockBackend:
             if len(args) == 1 and str(args[0]).strip() and str(args[0]).strip() != ".":
                 raw_target = str(args[0]).strip()
                 # Allow either a file or directory inside the repo (never secrets/escapes).
-                rel_t, full_t = _validate_rel_path(
-                    self.repo_root,
-                    raw_target,
-                    secret_globs=self.secret_globs,
-                    read_only_globs=self.read_only_globs,
-                    allow_write=False,
-                    must_exist=False,
-                )
-                if not full_t.exists():
-                    raise ExecutionError(
-                        f"check target {rel_t!r} does not exist in repository",
-                        code="FILE_NOT_FOUND",
+                try:
+                    rel_t, full_t = _validate_rel_path(
+                        self.repo_root,
+                        raw_target,
+                        secret_globs=self.secret_globs,
+                        read_only_globs=self.read_only_globs,
+                        allow_write=False,
+                        must_exist=False,
                     )
+                    if not full_t.exists():
+                        raise ExecutionError(
+                            f"check target {rel_t!r} does not exist in repository",
+                            code="FILE_NOT_FOUND",
+                        )
+                except ExecutionError as exc:
+                    _attach_feedback(exc, raw_target)
+                    raise
                 target_rel = rel_t
             head_sha = _git_head_sha(self.repo_root)
             outcomes = self._run_in_ephemeral_worktree(
