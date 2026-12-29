@@ -182,6 +182,34 @@ def test_transitive_reverse_import_test_discovery_and_cycles(tmp_path: Path) -> 
         allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
     )
     # Transitive chain: core.py -> service.py -> test_service.py (even with core <-> cycle circular import!)
+    # AND tests importing re-exported symbol from app/__init__.py are included without bleeding siblings (#971).
+    repo_reexp = materialize_seed_git_repo(
+        {
+            "src/app/__init__.py": (
+                "from app.core import core_val\nfrom app.sibling import sib_val\n"
+            ),
+            "src/app/core.py": "def core_val() -> int:\n    return 1\n",
+            "src/app/sibling.py": "def sib_val() -> int:\n    return 7\n",
+            "tests/test_core.py": "from app.core import core_val\n\ndef test_c():\n    assert core_val() == 1\n",
+            "tests/test_public_api.py": "from app import core_val\n\ndef test_pub():\n    assert core_val() == 1\n",
+            "tests/test_sibling.py": "from app.sibling import sib_val\n\ndef test_sib():\n    assert sib_val() == 7\n",
+        },
+        tmp_path / "reexp_repo",
+    )
+    cb_reexp = CodeAirlockBackend(
+        repo_root=repo_reexp,
+        checks=("syntax",),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+    core_tests = str(cb_reexp.call("LIST_TESTS", ("src/app/core.py",)))
+    assert "tests/test_core.py" in core_tests
+    assert "tests/test_public_api.py" in core_tests
+    assert "tests/test_sibling.py" not in core_tests
+    assert (
+        str(cb_reexp.call("LIST_TESTS", ("src/app/sibling.py",)))
+        == "tests/test_sibling.py"
+    )
+
     discovered = cb.call("LIST_TESTS", ("src/app/core.py",))
     assert "tests/test_service.py" in str(discovered)
     assert "tests/test_sibling.py" not in str(discovered)
@@ -391,12 +419,53 @@ def test_code_synth_corpus_zero_overlap_and_mechanical_oracle_verification(
         )
         assert hid_ok, f"held-out fixed {ho.task_id} failed hidden oracle: {hid_err}"
 
-    # Verify 0% identifier AND 0% alpha-renamed canonical-AST overlap between training families,
-    # validation archetypes, code-airlock.pack.yaml gold functions, and HELD_OUT_CODE_ORACLE_SUITE!
+    # Verify 0% stdlib shadowing, 0% identifier overlap, and 0% canonical-AST overlap!
+    import sys
+
     from klab.corpus.code_synth_corpus import (
         CODE_AIRLOCK_RESERVED_AST_DIGESTS,
+        _top_level_package,
         canonical_python_ast_digest,
     )
+
+    for sp in (*_all_family_specs(42), *HELD_OUT_CODE_ORACLE_SUITE):
+        assert _top_level_package(sp.module_path) not in sys.stdlib_module_names, (
+            f"stdlib shadow on {sp.task_id}: {sp.module_path}"
+        )
+
+    # Verify ho_10_peak_count runs cleanly through real CodeAirlockBackend + hidden oracle pytest
+    ho10 = HELD_OUT_CODE_ORACLE_SUITE[9]
+    assert ho10.task_id == "ho_10_peak_count"
+    ho10_pkg = Path(ho10.module_path).parent.as_posix()
+    ho10_repo = materialize_seed_git_repo(
+        {
+            f"{ho10_pkg}/__init__.py": "",
+            ho10.module_path: ho10.buggy_body + "\n",
+            ho10.test_path: ho10.visible_test_source + "\n",
+        },
+        tmp_path / "ho10_airlock_repo",
+    )
+    ho10_cb = CodeAirlockBackend(
+        repo_root=ho10_repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+    ho10_good_h = ho10_cb.payload_store.put(ho10.fixed_body)
+    ho10_pass, _ = verify_patch_with_hidden_oracles(
+        ho10_cb,
+        op="PROPOSE_PATCH",
+        args=(ho10.module_path, ho10.symbol, ho10_good_h),
+        hidden_test_files={"tests/test_hidden_peaks.py": ho10.hidden_oracle_source},
+    )
+    assert ho10_pass is True
+    ho10_bad_h = ho10_cb.payload_store.put(ho10.buggy_body)
+    ho10_fail, _ = verify_patch_with_hidden_oracles(
+        ho10_cb,
+        op="PROPOSE_PATCH",
+        args=(ho10.module_path, ho10.symbol, ho10_bad_h),
+        hidden_test_files={"tests/test_hidden_peaks.py": ho10.hidden_oracle_source},
+    )
+    assert ho10_fail is False
 
     held_out_digests = {
         canonical_python_ast_digest(h.fixed_body) for h in HELD_OUT_CODE_ORACLE_SUITE
@@ -535,19 +604,21 @@ def test_in_repo_payload_store_refused_and_helper_files_excluded(
     ) == ("tests/test_core.py",)
     assert len(cb.adapter._rev_graph_cache) == 1
 
-    # Negative literal normalization in canonical_python_ast_digest catches -273.15 vs 0.0
+    # Negative literal + parameter-permutation + BoolOp normalization catches swapped-arg duplicates (#972)
     from klab.corpus.code_synth_corpus import canonical_python_ast_digest
 
-    f_neg = (
-        "def f(a: float, b: float) -> float:\n"
-        "    if a < -273.15 or b < -273.15:\n"
-        '        raise ValueError("bad")\n'
-        "    return round(max(0.0, b - a), 2)\n"
+    f_neg_swapped = (
+        "def margin_celsius(current_c: float, max_c: float) -> float:\n"
+        "    if current_c < -273.15 or max_c < -273.15:\n"
+        '        raise ValueError("below abs zero")\n'
+        "    return round(max(0.0, max_c - current_c), 2)\n"
     )
-    f_zero = (
-        "def g(x: float, y: float) -> float:\n"
-        "    if x < 0.0 or y < 0.0:\n"
+    f_zero_orig = (
+        "def remaining_headroom(limit_val: float, current_val: float) -> float:\n"
+        "    if limit_val < 0.0 or current_val < 0.0:\n"
         '        raise ValueError("neg")\n'
-        "    return round(max(0.0, y - x), 2)\n"
+        "    return round(max(0.0, limit_val - current_val), 2)\n"
     )
-    assert canonical_python_ast_digest(f_neg) == canonical_python_ast_digest(f_zero)
+    assert canonical_python_ast_digest(f_neg_swapped) == canonical_python_ast_digest(
+        f_zero_orig
+    )

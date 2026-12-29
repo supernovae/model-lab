@@ -1346,6 +1346,36 @@ class PythonToolchainAdapter:
             if self._module_name_for_path(rel)
             and PurePosixPath(rel).name == "__init__.py"
         }
+        # Collect top-level symbols defined in target_path so tests importing a
+        # re-exported symbol via package __init__ (e.g. ``from pkg import foo``)
+        # are included cleanly without fanning out to unrelated sibling submodules.
+        init_reexport_targets: set[str] = set()
+        if init_mods:
+            target_fp = repo_root / norm
+            if target_fp.is_file():
+                try:
+                    t_tree = ast.parse(
+                        target_fp.read_text(encoding="utf-8", errors="replace")
+                    )
+                    target_syms: set[str] = set()
+                    for node in t_tree.body:
+                        if isinstance(
+                            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                        ):
+                            target_syms.add(node.name)
+                        elif isinstance(node, ast.Assign):
+                            for tgt in node.targets:
+                                if isinstance(tgt, ast.Name):
+                                    target_syms.add(tgt.id)
+                        elif isinstance(node, ast.AnnAssign) and isinstance(
+                            node.target, ast.Name
+                        ):
+                            target_syms.add(node.target.id)
+                    for imod in init_mods:
+                        for sym in target_syms:
+                            init_reexport_targets.add(f"{imod}.{sym}")
+                except OSError, SyntaxError:
+                    pass
         affected_stems = {
             PurePosixPath(rel).stem
             for rel in affected_files
@@ -1369,7 +1399,9 @@ class PythonToolchainAdapter:
                 matched.append(rel)
                 continue
             imp = file_imports.get(rel, frozenset())
-            if affected_mods and not imp.isdisjoint(affected_mods):
+            if (affected_mods and not imp.isdisjoint(affected_mods)) or (
+                init_reexport_targets and not imp.isdisjoint(init_reexport_targets)
+            ):
                 matched.append(rel)
         if not matched and init_mods:
             for rel in sorted(visible_files):

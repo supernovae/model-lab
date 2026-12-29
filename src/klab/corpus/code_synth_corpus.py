@@ -34,8 +34,10 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import itertools
 import json
 import random
+import sys
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -55,12 +57,12 @@ CODE_AIRLOCK_RESERVED_AST_DIGESTS: frozenset[str] = frozenset(
     {
         "0bde6989edae4835",
         "212769257a27daea",
+        "292fff0eea6c0a5c",
         "2d37251d7a2f7406",
-        "49cab674bbd6e3b8",
+        "508b366492e5dace",
         "66a44de05283dc5a",
+        "67c1dd9f940e5529",
         "8488921af73d95f5",
-        "a5862d6252447bfd",
-        "c669d112f6f8d3fc",
         "fcaf3a85b542f279",
     }
 )
@@ -303,7 +305,7 @@ def _fam_surcharge_markup(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
 
 
 def _fam_headroom_diff(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
-    dirs = ("sys", "infra", "runtime", "hw")
+    dirs = ("sysops", "infra", "runtime", "hw")
     mods = ("breaker", "pool", "buffer", "channel", "valve", "busbar")
     fns = (
         "remaining_headroom",
@@ -422,7 +424,7 @@ def _fam_ratio_float_guard(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
 
 
 def _fam_clamp_bounds(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
-    dirs = ("core", "ctrl", "signal", "limits")
+    dirs = ("core", "ctrl", "waveform", "limits")
     mods = ("bounds", "clip", "guard", "range_cap", "saturate")
     fns = ("clamp_value", "clip_level", "bound_signal", "cap_setting", "saturate_pct")
     d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
@@ -687,7 +689,7 @@ def _fam_arithmetic_mean(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
 
 
 def _fam_weighted_mean(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
-    dirs = ("agg", "score", "signal", "ranking")
+    dirs = ("agg", "score", "waveform", "ranking")
     mods = ("weighted", "blend", "combine", "composite")
     fns = ("weighted_avg", "blended_score", "weighted_metric", "combined_mean")
     d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
@@ -796,7 +798,7 @@ def _fam_dedup_order(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
 
 
 def _fam_filter_threshold(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
-    dirs = ("pipe", "filter", "select", "alerts")
+    dirs = ("pipe", "filter", "selector", "alerts")
     mods = ("thresh", "gate", "screen", "sieve")
     fns = ("above_threshold", "keep_ge", "filter_eligible", "select_passing")
     d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
@@ -898,7 +900,7 @@ def _fam_piecewise_tier(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
 
 
 def _fam_backoff_cap(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
-    dirs = ("net", "sched", "client", "retry")
+    dirs = ("net", "planner", "client", "retry")
     mods = ("delay", "wait", "pace", "throttle")
     fns = ("retry_wait_ms", "compute_delay", "paced_wait", "capped_backoff")
     d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
@@ -991,7 +993,7 @@ def _fam_prefix_sum(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
 
 
 def _fam_top_k_desc(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
-    dirs = ("rank", "select", "order", "heap")
+    dirs = ("rank", "selector", "order", "heap")
     mods = ("topk", "leaders", "highest", "peaks")
     fns = ("top_k_values", "highest_k", "leading_scores", "peak_k")
     d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
@@ -1439,7 +1441,7 @@ def _fam_running_minmax(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
 
 
 def _fam_sliding_window_sum(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
-    dirs = ("win", "stream", "dsp", "signal")
+    dirs = ("win", "stream", "dsp", "waveform")
     mods = ("rolling", "moving", "window_ops", "frames")
     fns = ("window_sums", "rolling_sums", "moving_totals", "frame_sums")
     d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
@@ -2066,7 +2068,7 @@ HELD_OUT_CODE_ORACLE_SUITE: tuple[CodeSynthTaskSpec, ...] = (
     CodeSynthTaskSpec(
         task_id="ho_10_peak_count",
         category="boundary_inequality",
-        module_path="src/signal/peaks.py",
+        module_path="src/extrema/peaks.py",
         test_path="tests/test_peaks.py",
         symbol="peak_count",
         helper_source="",
@@ -2093,23 +2095,23 @@ HELD_OUT_CODE_ORACLE_SUITE: tuple[CodeSynthTaskSpec, ...] = (
             "    return found"
         ),
         visible_test_source=(
-            "from signal.peaks import peak_count\n\n"
+            "from extrema.peaks import peak_count\n\n"
             "def test_peaks_basic() -> None:\n"
             "    assert peak_count([1.0, 4.0, 2.0, 5.0, 5.0, 1.0]) == 1\n"
             "    assert peak_count([1.0, 3.0, 2.0, 6.0, 3.0]) == 2\n"
         ),
         hidden_oracle_source=(
-            "from signal.peaks import peak_count\n\n"
+            "from extrema.peaks import peak_count\n\n"
             "def test_peaks_oracle() -> None:\n"
             "    assert peak_count([2.0, 2.0, 2.0]) == 0\n"
             "    assert peak_count([9.0, 1.0]) == 0\n"
             "    assert peak_count([0.0, 2.0, 1.0, 3.0, 0.0, 4.0, 2.0]) == 3\n"
         ),
         intent_prompts=(
-            "Fix peak_count in src/signal/peaks.py so interior local maxima use strict inequalities < and > rather than <= and >=.",
+            "Fix peak_count in src/extrema/peaks.py so interior local maxima use strict inequalities < and > rather than <= and >=.",
         ),
         repair_feedbacks=(
-            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/signal/peaks.py, pytest: tests/test_peaks.py::test_peaks_basic assert 3 == 1)",
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/extrema/peaks.py, pytest: tests/test_peaks.py::test_peaks_basic assert 3 == 1)",
         ),
     ),
 )
@@ -2150,9 +2152,9 @@ _CANON_KEEP_NAMES: frozenset[str] = frozenset(
 class _CanonicalAstNormalizer(ast.NodeTransformer):
     """Alpha-rename identifiers to v0..vN, strip docstrings/annotations, normalize literals."""
 
-    def __init__(self) -> None:
+    def __init__(self, initial_map: dict[str, str] | None = None) -> None:
         super().__init__()
-        self._var_map: dict[str, str] = {}
+        self._var_map: dict[str, str] = dict(initial_map) if initial_map else {}
 
     def _rename(self, name: str) -> str:
         if name in _CANON_KEEP_NAMES:
@@ -2211,6 +2213,14 @@ class _CanonicalAstNormalizer(ast.NodeTransformer):
             return ast.Constant(value="<NUM>")
         return visited
 
+    def visit_BoolOp(self, node: ast.BoolOp) -> ast.AST:
+        visited = self.generic_visit(node)
+        assert isinstance(visited, ast.BoolOp)
+        visited.values = sorted(
+            visited.values, key=lambda v: ast.dump(v, include_attributes=False)
+        )
+        return visited
+
     def visit_Constant(self, node: ast.Constant) -> ast.AST:
         if isinstance(node.value, bool) or node.value is None:
             return node
@@ -2230,10 +2240,42 @@ def canonical_ast_signature(source: str) -> str:
 
 
 def canonical_python_ast_digest(source: str) -> str:
-    """Return a deterministic 16-hex SHA-256 fingerprint of the alpha-renamed canonical AST."""
-    return hashlib.sha256(canonical_ast_signature(source).encode("utf-8")).hexdigest()[
-        :16
+    """Return a 16-hex SHA-256 canonical AST fingerprint invariant to parameter permutations."""
+    tree = ast.parse(source)
+    fn_nodes = [
+        n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
+    arg_names = [a.arg for a in fn_nodes[0].args.args] if len(fn_nodes) == 1 else []
+    perms = (
+        list(itertools.permutations(arg_names))
+        if 1 < len(arg_names) <= 4
+        else [tuple(arg_names)]
+    )
+    best: str | None = None
+    for perm in perms:
+        t = ast.parse(source)
+        if len(t.body) == 1 and isinstance(
+            t.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            arg_by_name = {a.arg: a for a in t.body[0].args.args}
+            t.body[0].args.args = [arg_by_name[n] for n in perm]
+        init_map = {n: f"v{idx}" for idx, n in enumerate(perm)}
+        norm = _CanonicalAstNormalizer(init_map).visit(t)
+        ast.fix_missing_locations(norm)
+        d = hashlib.sha256(
+            ast.dump(norm, include_attributes=False).encode("utf-8")
+        ).hexdigest()[:16]
+        if best is None or d < best:
+            best = d
+    assert best is not None
+    return best
+
+
+def _top_level_package(module_path: str) -> str:
+    parts = [p for p in module_path.strip().lstrip("/").split("/") if p]
+    if parts and parts[0] == "src":
+        parts = parts[1:]
+    return parts[0].removesuffix(".py") if parts else ""
 
 
 def _all_archetype_specs(seed: int) -> list[tuple[str, list[CodeSynthTaskSpec]]]:
@@ -2286,8 +2328,15 @@ def compile_code_synth_corpus(
     grouped_archetypes = _all_archetype_specs(seed)
     all_specs = [sp for _name, variants in grouped_archetypes for sp in variants]
 
-    # 1. Verify strict 0% identifier AND canonical-AST overlap with code-airlock.pack.yaml
+    # 1. Verify zero stdlib-shadowing package names across all specs & held-out suite,
+    #    and strict 0% identifier AND canonical-AST overlap with code-airlock.pack.yaml
     #    and HELD_OUT_CODE_ORACLE_SUITE!
+    for sp in (*all_specs, *HELD_OUT_CODE_ORACLE_SUITE):
+        pkg_top = _top_level_package(sp.module_path)
+        if pkg_top in sys.stdlib_module_names:
+            raise ValueError(
+                f"module_path {sp.module_path!r} ({sp.task_id}) shadows stdlib module {pkg_top!r}"
+            )
     held_out_syms = {s.symbol for s in HELD_OUT_CODE_ORACLE_SUITE}
     held_out_paths = {s.module_path for s in HELD_OUT_CODE_ORACLE_SUITE}
     held_out_ast_digests = {
