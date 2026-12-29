@@ -269,6 +269,7 @@ class FabricSession:
         self.state_units: dict[str, str | None] = {}
         self.committed_receipts: dict[str, CommittedReceipt] = {}
         self.pending_plans: dict[str, dict[str, Any]] = {}
+        self.last_feedback: dict[str, Any] | None = None
         if self.path is not None and self.path.is_file():
             self._load()
 
@@ -284,12 +285,14 @@ class FabricSession:
             for name, rec in raw.get("committed_receipts", {}).items()
         }
         self.pending_plans = dict(raw.get("pending_plans", {}))
+        raw_fb = raw.get("last_feedback")
+        self.last_feedback = dict(raw_fb) if isinstance(raw_fb, Mapping) else None
 
     def save(self) -> None:
         if self.path is None:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: dict[str, Any] = {
             "format": "klab-fabric-session-v1",
             "state_values": self.state_values,
             "state_units": self.state_units,
@@ -299,6 +302,8 @@ class FabricSession:
             },
             "pending_plans": self.pending_plans,
         }
+        if self.last_feedback is not None:
+            payload["last_feedback"] = self.last_feedback
         serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
         fd, tmp_name = tempfile.mkstemp(
             dir=str(self.path.parent), prefix=f".{self.path.name}.", suffix=".tmp"
@@ -1062,9 +1067,16 @@ def run_fabric_step(
             )
 
         t_exec0 = time.perf_counter()
-        trace = runner.execute(
-            ast, execution_mode=("plan" if mode == "plan" else "run")
-        )
+        try:
+            trace = runner.execute(
+                ast, execution_mode=("plan" if mode == "plan" else "run")
+            )
+        except ExecutionError as exc:
+            err_fb = getattr(exc, "normalized_feedback", None)
+            if isinstance(err_fb, Mapping):
+                session.last_feedback = dict(err_fb)
+                session.save()
+            raise
         stage_timing["exec_ms"] = round((time.perf_counter() - t_exec0) * 1000.0, 4)
 
         # Mandatory deterministic canonical rendering for PLAN_READY write-approval diffs!
@@ -1091,13 +1103,19 @@ def run_fabric_step(
             egress_mode = "deterministic_canonical"
         stage_timing["egress_ms"] = round((time.perf_counter() - t_eg0) * 1000.0, 3)
 
-        if mode == "plan" and trace.status != "PLAN_READY":
+        if mode == "plan" and trace.status not in (
+            "PLAN_READY",
+            "HALT_CLARIFY",
+            "HALT_RESIDUAL",
+            "OUT_OF_SCOPE",
+        ):
             raise ValueError(
-                f"klab fabric plan expects a PROPOSE_WRITE -> PLAN_READY trace, got status={trace.status!r}"
+                f"klab fabric plan expects a PROPOSE_WRITE -> PLAN_READY trace (or safe halt), got status={trace.status!r}"
             )
 
         plan_hash: str | None = None
         if trace.status == "PLAN_READY" and trace.plan_diff is not None:
+            session.last_feedback = None
             planned_etag = (
                 world.last_etag(trace.plan_diff.table, trace.plan_diff.key_val)
                 if active_openapi_spec is not None and hasattr(world, "last_etag")

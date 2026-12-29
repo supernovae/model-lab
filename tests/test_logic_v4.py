@@ -167,6 +167,7 @@ def test_v4_corpus_compile_antishortcut_multitable_and_zero_leakage(
     assert manifest["lexicon_violations"] == 0
     assert manifest["bytelevel_alignment_warnings"] == 0
     from klab.corpus.logic_v4 import (
+        V4_ADDITIVE_CODE_REGIME,
         V4_ADDITIVE_IDIOM_REGIME,
         V4_ADDITIVE_WAYPATH_REGIME,
         V4_ADDITIVE_WAYPOINT_REGIME,
@@ -176,6 +177,7 @@ def test_v4_corpus_compile_antishortcut_multitable_and_zero_leakage(
         V4_ADDITIVE_IDIOM_REGIME,
         V4_ADDITIVE_WAYPOINT_REGIME,
         V4_ADDITIVE_WAYPATH_REGIME,
+        V4_ADDITIVE_CODE_REGIME,
     }
 
     # Anti-shortcut controls: prompt_blind & candidate_blind stay near majority/chance
@@ -460,6 +462,7 @@ def test_v4b_procedural_high_cardinality_and_v3_retention_share() -> None:
 def test_v4_small_skeleton_counts_match_exact_total(tmp_path: Path) -> None:
     """compile_logic_corpus(v4) emits exact base + additive (+15% idiom, +4% waypoint) counts at floor counts (48, 60)."""
     from klab.corpus.logic_v4 import (
+        V4_ADDITIVE_CODE_FRACTION,
         V4_ADDITIVE_IDIOM_FRACTION,
         V4_ADDITIVE_WAYPATH_FRACTION,
         V4_ADDITIVE_WAYPOINT_FRACTION,
@@ -479,6 +482,7 @@ def test_v4_small_skeleton_counts_match_exact_total(tmp_path: Path) -> None:
             + max(1, round(skel * V4_ADDITIVE_IDIOM_FRACTION))
             + max(1, round(skel * V4_ADDITIVE_WAYPOINT_FRACTION))
             + max(1, round(skel * V4_ADDITIVE_WAYPATH_FRACTION))
+            + max(1, round(skel * V4_ADDITIVE_CODE_FRACTION))
         )
         assert manifest["skeletons"] == skel
         assert sum(manifest["regime_counts"].values()) == expected_total
@@ -628,10 +632,15 @@ def test_v4d_state_fts_cooccurrence_column_diversity_and_compact_waymark_mix(
             row["prompt"].split("<|schema|>\n", 1)[1].split("\n<|ingress|>", 1)[0]
         )
         first_tbl = next(
-            ln.strip()
-            for ln in schema_sec.splitlines()
-            if ln.strip() and not ln.strip().startswith("backend ")
+            (
+                ln.strip()
+                for ln in schema_sec.splitlines()
+                if ln.strip() and not ln.strip().startswith("backend ")
+            ),
+            None,
         )
+        if first_tbl is None:
+            continue
         if first_tbl.startswith("table "):
             annotated_cnt += 1
         else:
@@ -1039,6 +1048,8 @@ def test_rung14_v4f_additive_relational_curriculum_zero_leakage(
     assert manifest["lexicon_violations"] == 0
     assert manifest["bytelevel_alignment_warnings"] == 0
     from klab.corpus.logic_v4 import (
+        V4_ADDITIVE_CODE_FRACTION,
+        V4_ADDITIVE_CODE_REGIME,
         V4_ADDITIVE_WAYPATH_FRACTION,
         V4_ADDITIVE_WAYPATH_REGIME,
         V4_ADDITIVE_WAYPOINT_FRACTION,
@@ -1048,15 +1059,18 @@ def test_rung14_v4f_additive_relational_curriculum_zero_leakage(
     expected_add = round(base_sk * V4_ADDITIVE_IDIOM_FRACTION)
     expected_wp = round(base_sk * V4_ADDITIVE_WAYPOINT_FRACTION)
     expected_wpath = round(base_sk * V4_ADDITIVE_WAYPATH_FRACTION)
+    expected_code = round(base_sk * V4_ADDITIVE_CODE_FRACTION)
     assert manifest["regime_counts"][V4_ADDITIVE_IDIOM_REGIME] == expected_add
     assert manifest["regime_counts"][V4_ADDITIVE_WAYPOINT_REGIME] == expected_wp
     assert manifest["regime_counts"][V4_ADDITIVE_WAYPATH_REGIME] == expected_wpath
+    assert manifest["regime_counts"][V4_ADDITIVE_CODE_REGIME] == expected_code
     assert manifest["train_skeletons"] == (
         base_sk
         - manifest["validation_skeletons"]
         + expected_add
         + expected_wp
         + expected_wpath
+        + expected_code
     )
     # Verify explicit multi-table regimes were NOT carved out (each gets full weight share)
     assert manifest["regime_counts"]["v4_multitable_lookup"] == base_sk // 10
@@ -1570,6 +1584,135 @@ def test_rung23_v4i_waymark_bit4_waypath_and_link_headers(tmp_path: Path) -> Non
                     rel = ln_link.rsplit("(", 1)[1].rstrip(")")
                     assert rel in valid_rels, (ln_link, valid_rels)
 
+    wm_ctrl = manifest["waymark_controls"]
+    assert wm_ctrl["prompt_blind_ir_only"]["joint_accuracy"] < 0.65, wm_ctrl
+    assert wm_ctrl["candidate_blind_prompt_only"]["joint_accuracy"] < 0.65, wm_ctrl
+
+
+def test_v4j_code_airlock_corpus_zero_overlap_and_waymark_balance(
+    tmp_path: Path,
+) -> None:
+    """Rung 26 v4j Code-Airlock & 1-step repair additive slice: 0% pack overlap, Rust parity & Waymark balance."""
+    from klab.corpus.logic_compiler import (
+        _compile_one_skeleton,
+        compile_logic_corpus,
+        default_domains,
+    )
+    from klab.corpus.logic_v4 import (
+        V4_ADDITIVE_CODE_REGIME,
+        waymark_negative_for_v4_skeleton,
+    )
+    from klab.corpus.logic_v4_code import v4_code_lexicon_terms
+    from klab.ir import (
+        IrFormat,
+        check_zero_identity_lexicon,
+        lint_ir_bytelevel_alignment,
+        parse_ir,
+        verify_static_provenance,
+    )
+
+    code_pack_forbidden = (
+        "src/pkg/",
+        "pricing.py",
+        "metrics.py",
+        "config.py",
+        "clamp_discount_pct",
+        "apply_discount",
+        "compute_total",
+        "error_rate",
+        "mean_latency_ms",
+        "default_tax_rate",
+        "max_discount_pct",
+        "test_pricing",
+        "test_metrics",
+        "prod_db_password",
+        "signing_token",
+    )
+    for term in v4_code_lexicon_terms():
+        low = term.lower()
+        for bad in code_pack_forbidden:
+            assert bad not in low, (
+                f"code-airlock pack token {bad!r} leaked into {term!r}"
+            )
+        _assert_zero_pack_overlap(term, "v4j_code_lexicon")
+
+    doms = default_domains()
+    seen_branches: set[str] = set()
+    seen_ops: set[str] = set()
+    bit4_o_count = 0
+    scope_zero_count = 0
+    wm_rng = random.Random(2626)
+    for i in range(240):
+        sk = _compile_one_skeleton(
+            skeleton_idx=5000 + i,
+            domain=doms[i % len(doms)],
+            regime=V4_ADDITIVE_CODE_REGIME,  # type: ignore[arg-type]
+            branch_idx=i,
+            seed=26000 + i,
+            split="train",
+            minimal_lookup_fields=True,
+        )
+        seen_branches.add(sk.branch_key)
+        for bad in code_pack_forbidden:
+            assert bad not in sk.prompt.lower(), (bad, sk.prompt)
+            assert bad not in sk.ssa_text.lower(), (bad, sk.ssa_text)
+        ast_ssa = parse_ir(sk.ssa_text, IrFormat.SSA)
+        assert not lint_ir_bytelevel_alignment(ast_ssa, sk.ssa_text)
+        verify_static_provenance(sk.prompt, sk.schema_header, ast_ssa)
+        ign = (
+            sk.trace.halt_residual_span if sk.trace.status == "HALT_RESIDUAL" else None
+        )
+        assert not check_zero_identity_lexicon(sk.egress_target, ignore_quoted_span=ign)
+        for tok in (
+            "FIND_SYMBOL",
+            "GET_SYMBOL",
+            "LIST_TESTS",
+            "RUN_CHECKS",
+            "PROPOSE_REPLACE",
+            "PROPOSE_PATCH",
+            "OUT_OF_SCOPE",
+            "HALT_CLARIFY",
+            "HALT_RESIDUAL",
+        ):
+            if tok in sk.ssa_text:
+                seen_ops.add(tok)
+
+        _, p4, s4, sc4, o4 = waymark_negative_for_v4_skeleton(
+            sk, doms[i % len(doms)], wm_rng, split="train", waymark_gate_bits=4
+        )
+        if (p4, s4, sc4, o4) == (True, True, True, False):
+            bit4_o_count += 1
+        if not sc4:
+            scope_zero_count += 1
+        _, p3, s3, sc3, o3 = waymark_negative_for_v4_skeleton(
+            sk, doms[i % len(doms)], wm_rng, split="train", waymark_gate_bits=3
+        )
+        assert (p3, s3, sc3, o3) != (True, True, True, False)
+
+    assert {
+        "FIND_SYMBOL",
+        "GET_SYMBOL",
+        "LIST_TESTS",
+        "RUN_CHECKS",
+        "PROPOSE_REPLACE",
+        "PROPOSE_PATCH",
+        "OUT_OF_SCOPE",
+        "HALT_CLARIFY",
+        "HALT_RESIDUAL",
+    }.issubset(seen_ops), seen_ops
+    assert any("repair_propose_replace" in b for b in seen_branches)
+    assert any("repair_propose_patch" in b for b in seen_branches)
+    assert bit4_o_count >= 25 and scope_zero_count >= 15
+
+    out_dir = tmp_path / "v4j_smoke"
+    manifest = compile_logic_corpus(
+        output_dir=out_dir,
+        skeletons=384,
+        seed=26,
+        corpus_version="v4",
+        waymark_gate_bits=4,
+    )
+    assert manifest["regime_counts"].get(V4_ADDITIVE_CODE_REGIME, 0) >= 30
     wm_ctrl = manifest["waymark_controls"]
     assert wm_ctrl["prompt_blind_ir_only"]["joint_accuracy"] < 0.65, wm_ctrl
     assert wm_ctrl["candidate_blind_prompt_only"]["joint_accuracy"] < 0.65, wm_ctrl

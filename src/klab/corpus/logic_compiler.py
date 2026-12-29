@@ -1967,6 +1967,7 @@ def _compile_one_skeleton(
         "v4_idiom_unit_grounding",
         "v4_twohop_waypoint_nav",
         "v4_waypath_forensics",
+        "v4_code_airlock",
     ):
         from klab.corpus.logic_v4 import build_v4_fk_link_lines, build_v4_regime
 
@@ -1979,7 +1980,7 @@ def _compile_one_skeleton(
             split=split,
             oov_byte_symbol_fraction=oov_byte_symbol_fraction,
         )
-        if split == "train" and rng.random() < 0.20:
+        if split == "train" and regime != "v4_code_airlock" and rng.random() < 0.20:
             tag_prefix = rng.choice(_TRAIN_TAG_PREFIXES)
             prompt = f"[{tag_prefix}_{rng.randint(10, 99)}] {prompt}"
         elif split == "validation":
@@ -1995,30 +1996,49 @@ def _compile_one_skeleton(
             raise RuntimeError(
                 f"ByteLevel alignment lint failed on skeleton {skeleton_idx}: {align_warnings}"
             )
-        with SqliteMicroWorld(world_schema, world_seed) as world:
-            runner = StepFabricRunner(world=world, registry=registry)
-            schema_header = runner.schema_header()
-            if (
-                split == "train"
-                and len(world_schema.tables) >= 2
-                and rng.random() < 0.50
-            ):
-                link_lines = build_v4_fk_link_lines(
-                    regime=regime,
-                    world_schema=world_schema,
-                    prompt=prompt,
-                    program=prog,
-                    rng=rng,
+        from klab.ir import Call as _IrCall
+
+        has_mutating_call = any(
+            isinstance(op, _IrCall) and registry.is_mutating_op(op.backend, op.op)
+            for op in parsed_ssa.ops
+        )
+        exec_mode = "plan" if has_mutating_call else "run"
+        if world_schema.tables:
+            with SqliteMicroWorld(world_schema, world_seed) as world:
+                runner = StepFabricRunner(world=world, registry=registry)
+                schema_header = runner.schema_header()
+                if (
+                    split == "train"
+                    and len(world_schema.tables) >= 2
+                    and rng.random() < 0.50
+                ):
+                    link_lines = build_v4_fk_link_lines(
+                        regime=regime,
+                        world_schema=world_schema,
+                        prompt=prompt,
+                        program=prog,
+                        rng=rng,
+                    )
+                    if link_lines:
+                        schema_header = schema_header + "\n" + "\n".join(link_lines)
+                verify_static_provenance(prompt, schema_header, parsed_ssa)
+                verify_static_provenance(prompt, schema_header, parsed_sexpr)
+                trace_ssa = runner.execute(parsed_ssa, execution_mode=exec_mode)
+                trace_sexpr = (
+                    trace_ssa
+                    if parsed_sexpr == parsed_ssa
+                    else runner.execute(parsed_sexpr, execution_mode=exec_mode)
                 )
-                if link_lines:
-                    schema_header = schema_header + "\n" + "\n".join(link_lines)
+        else:
+            runner = StepFabricRunner(world=None, registry=registry)
+            schema_header = runner.schema_header()
             verify_static_provenance(prompt, schema_header, parsed_ssa)
             verify_static_provenance(prompt, schema_header, parsed_sexpr)
-            trace_ssa = runner.execute(parsed_ssa)
+            trace_ssa = runner.execute(parsed_ssa, execution_mode=exec_mode)
             trace_sexpr = (
                 trace_ssa
                 if parsed_sexpr == parsed_ssa
-                else runner.execute(parsed_sexpr)
+                else runner.execute(parsed_sexpr, execution_mode=exec_mode)
             )
         if trace_ssa.trace_hash != trace_sexpr.trace_hash:
             raise RuntimeError(
@@ -2630,6 +2650,7 @@ def _waymark_records_for_skeleton(
         "v4_idiom_unit_grounding",
         "v4_twohop_waypoint_nav",
         "v4_waypath_forensics",
+        "v4_code_airlock",
     ):
         from klab.corpus.logic_v4 import (
             waymark_minimal_pairs_for_v4_skeleton,
@@ -3042,6 +3063,8 @@ def compile_logic_corpus(
     # appended AFTER base REGIMES_V4 so explicit multi-table & validation splits stay intact.
     if corpus_version == "v4":
         from klab.corpus.logic_v4 import (
+            V4_ADDITIVE_CODE_FRACTION,
+            V4_ADDITIVE_CODE_REGIME,
             V4_ADDITIVE_IDIOM_FRACTION,
             V4_ADDITIVE_IDIOM_REGIME,
             V4_ADDITIVE_WAYPATH_FRACTION,
@@ -3091,6 +3114,22 @@ def compile_logic_corpus(
                 regime=V4_ADDITIVE_WAYPATH_REGIME,  # type: ignore[arg-type]
                 branch_idx=wpath_i,
                 seed=seed ^ 0x351B8C,
+                split="train",
+                oov_byte_symbol_fraction=oov_byte_symbol_fraction,
+                minimal_lookup_fields=True,
+            )
+            train_items.append((sk, domain))
+            idx += 1
+
+        code_count = max(1, round(skeletons * V4_ADDITIVE_CODE_FRACTION))
+        for code_i in range(code_count):
+            domain = train_domains[code_i % len(train_domains)]
+            sk = _compile_one_skeleton(
+                skeleton_idx=idx,
+                domain=domain,
+                regime=V4_ADDITIVE_CODE_REGIME,  # type: ignore[arg-type]
+                branch_idx=code_i,
+                seed=seed ^ 0x462C7D,
                 split="train",
                 oov_byte_symbol_fraction=oov_byte_symbol_fraction,
                 minimal_lookup_fields=True,

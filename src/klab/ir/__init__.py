@@ -155,6 +155,13 @@ from klab.ir.waypath import (
     sanitize_html_and_quarantine,
     verify_verbatim_citation,
 )
+from klab.ir.workflow import (
+    NormalizedStepFeedback,
+    NormalizedStepRecord,
+    export_verified_step_record,
+    normalize_code_check_feedback,
+    normalize_execution_error_feedback,
+)
 from klab.ir.world import ColumnSpec, SchemaSpec, SqliteMicroWorld, TableSpec
 
 try:
@@ -258,6 +265,8 @@ __all__ = [
     "MacroParamType",
     "MacroStore",
     "NeuralGraphSpec",
+    "NormalizedStepFeedback",
+    "NormalizedStepRecord",
     "Op",
     "OpenApiCatalog",
     "OpenApiHttpAdapter",
@@ -312,6 +321,7 @@ __all__ = [
     "crystallize_from_program",
     "discover_backends",
     "discover_toolchains",
+    "export_verified_step_record",
     "format_egress_input",
     "format_number",
     "format_string",
@@ -326,6 +336,8 @@ __all__ = [
     "materialize_pack_db",
     "materialize_seed_git_repo",
     "native_backend_available",
+    "normalize_code_check_feedback",
+    "normalize_execution_error_feedback",
     "openapi_to_schema_and_edges",
     "openapi_world_identity",
     "parse_ir",

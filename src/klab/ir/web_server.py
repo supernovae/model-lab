@@ -430,6 +430,9 @@ class FabricWebState:
                 err_card = getattr(exc, "code_patch_card", None)
                 if isinstance(err_card, Mapping):
                     err_payload["code_patch_card"] = dict(err_card)
+                err_fb = getattr(exc, "normalized_feedback", None)
+                if isinstance(err_fb, Mapping):
+                    err_payload["normalized_feedback"] = dict(err_fb)
                 return err_payload
 
             total_ms = (time.perf_counter() - t0) * 1000.0

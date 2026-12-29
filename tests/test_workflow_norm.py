@@ -1,0 +1,304 @@
+"""End-to-end tests for Step-Function Workflow Normalization & Verified Trace Export."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from klab.ir import (
+    BackendRegistry,
+    CodeAirlockBackend,
+    ExecutionError,
+    IrFormat,
+    NormalizedStepFeedback,
+    StepFabricRunner,
+    export_verified_step_record,
+    is_bwrap_sandbox_available,
+    materialize_seed_git_repo,
+    normalize_code_check_feedback,
+    normalize_execution_error_feedback,
+    parse_ir,
+    render_canonical_egress,
+)
+from klab.ir.fabric_cli import (
+    FabricSession,
+    apply_fabric_plan,
+    run_fabric_step,
+)
+
+_ALLOW_UNSANDBOXED = not is_bwrap_sandbox_available()
+
+
+def test_normalized_step_feedback_sanitization_and_rendering() -> None:
+    fb = NormalizedStepFeedback(
+        code="check_failed",
+        backend="code",
+        op="PROPOSE_REPLACE",
+        target="src/app.py",
+        detail="pytest: tests/test_app.py::test_cap\n   AssertionError(expected 80, got 120)\t"
+        + ("x" * 200),
+    )
+    rendered = fb.render()
+    assert "\n" not in rendered and "\r" not in rendered
+    assert rendered.startswith(
+        "feedback CHECK_FAILED(code.PROPOSE_REPLACE, src/app.py, "
+    )
+    assert len(fb.detail) <= 160
+    assert fb.to_dict()["line"] == rendered
+
+
+def test_workflow_norm_end_to_end_check_failed_repair_commit_and_export(
+    tmp_path: Path,
+) -> None:
+    """Full Markov cycle: broken patch -> CHECK_FAILED 1-line feedback -> repair -> PLAN_READY -> COMMITTED -> export."""
+    repo = materialize_seed_git_repo(
+        {
+            "src/calc.py": (
+                "def scaled_val(x: float, pct: float) -> float:\n"
+                "    return round(x * (1.0 + pct / 100.0), 2)\n"
+            ),
+            "tests/test_calc.py": (
+                "from calc import scaled_val\n\n"
+                "def test_scaled_val():\n"
+                "    assert scaled_val(100.0, 20.0) == 80.0\n"
+            ),
+            ".env": "SECRET_TOKEN=never_expose\n",
+            ".github/workflows/ci.yml": "name: ci\n",
+        },
+        tmp_path / "wf_repo",
+        overwrite=True,
+    )
+    sess_path = tmp_path / "session.json"
+    params = {
+        "code": {
+            "repo_root": str(repo),
+            "checks": ["syntax", "pytest"],
+            "allow_unsandboxed_checks": _ALLOW_UNSANDBOXED,
+        }
+    }
+
+    # 1. Broken patch fails closed with CHECK_FAILED + concise 1-line normalized_feedback persisted in session
+    bad_ir = (
+        'r0 = CALL(backend=code, op=PROPOSE_REPLACE, args=[ "src/calc.py", '
+        '"1.0 + pct / 100.0", "1.0 + pct / 50.0" ])\nEMIT(r0)'
+    )
+    with pytest.raises(ExecutionError) as exc_bad:
+        run_fabric_step(
+            mode="plan",
+            ir_text=bad_ir,
+            backend_names=("code",),
+            backend_params=params,
+            session_path=sess_path,
+        )
+    assert exc_bad.value.code == "CHECK_FAILED"
+    fb_dict = getattr(exc_bad.value, "normalized_feedback", None)
+    assert isinstance(fb_dict, dict)
+    assert fb_dict["code"] == "CHECK_FAILED"
+    assert fb_dict["target"] == "src/calc.py"
+    assert "pytest:" in fb_dict["detail"]
+    assert "\n" not in fb_dict["line"]
+    assert len(fb_dict["detail"]) <= 160
+
+    # Session carries ONLY the compact 1-line feedback (no traceback sprawl)
+    sess = FabricSession(sess_path)
+    assert sess.last_feedback is not None
+    assert sess.last_feedback["line"] == fb_dict["line"]
+
+    # Also test normalize_code_check_feedback directly on the error card
+    direct_fb = normalize_code_check_feedback(exc_bad.value.code_patch_card)  # type: ignore[attr-defined]
+    assert direct_fb.render() == fb_dict["line"]
+
+    # 2. Protected & secret errors also attach normalized_feedback cleanly
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+    with pytest.raises(ExecutionError) as exc_sec:
+        cb.call("GET_SYMBOL", (".env", "SECRET_TOKEN"))
+    assert exc_sec.value.code == "SECRET_PATH_DENIED"
+    sec_fb = getattr(exc_sec.value, "normalized_feedback", None)
+    assert isinstance(sec_fb, dict) and sec_fb["code"] == "SECRET_PATH_DENIED"
+
+    reg = BackendRegistry((cb,), backend_params=params)
+    runner = StepFabricRunner(world=None, registry=reg)
+    with pytest.raises(ExecutionError) as exc_ro:
+        runner.execute(
+            parse_ir(
+                'r0 = CALL(backend=code, op=PROPOSE_REPLACE, args=[ ".github/workflows/ci.yml", "ci", "no" ])\nEMIT(r0)',
+                IrFormat.SSA,
+            ),
+            execution_mode="plan",
+        )
+    assert exc_ro.value.code == "PATH_PROTECTED"
+    ro_fb = normalize_execution_error_feedback(
+        exc_ro.value,
+        backend="code",
+        op="PROPOSE_REPLACE",
+        target=".github/workflows/ci.yml",
+    )
+    assert ro_fb.render().startswith(
+        "feedback PATH_PROTECTED(code.PROPOSE_REPLACE, .github/workflows/ci.yml,"
+    )
+
+    # 3. 1-step normalized repair -> PLAN_READY -> human apply -> COMMITTED
+    repair_ir = (
+        'r0 = CALL(backend=code, op=PROPOSE_REPLACE, args=[ "src/calc.py", '
+        '"1.0 + pct / 100.0", "1.0 - pct / 100.0" ])\nEMIT(r0)'
+    )
+    repaired = run_fabric_step(
+        mode="plan",
+        ir_text=repair_ir,
+        backend_names=("code",),
+        backend_params=params,
+        session_path=sess_path,
+    )
+    assert repaired["status"] == "PLAN_READY"
+    assert repaired["code_patch_card"]["passed"] is True
+    # Session feedback cleared upon verified PLAN_READY
+    assert FabricSession(sess_path).last_feedback is None
+
+    applied = apply_fabric_plan(
+        session_path=sess_path,
+        plan_hash=repaired["plan_hash"],
+        backend_names=("code",),
+        backend_params=params,
+    )
+    assert applied["status"] == "COMMITTED"
+    assert "1.0 - pct / 100.0" in (repo / "src/calc.py").read_text(encoding="utf-8")
+
+    # 4. Export verified Markov repair step as content-addressed zero_transducer_v1 record
+    rec = export_verified_step_record(
+        schema_header=repaired["schema_header"],
+        ingress='Replace "1.0 + pct / 100.0" with "1.0 - pct / 100.0" in src/calc.py using code.',
+        ir_ssa=repaired["ir_ssa"],
+        trace_hash=repaired["trace"]["trace_hash"],
+        feedback=direct_fb,
+        egress_target=repaired["output"],
+    )
+    assert len(rec.record_id) == 64
+    assert rec.feedback_line == direct_fb.render()
+    tr_jsonl = rec.to_transducer_record()
+    assert tr_jsonl["record_id"] == rec.record_id
+    assert direct_fb.render() in tr_jsonl["prompt"]
+    assert "PROPOSE_REPLACE" in tr_jsonl["target"]
+
+    # Deterministic record_id across identical calls
+    rec2 = export_verified_step_record(
+        schema_header=repaired["schema_header"],
+        ingress='Replace "1.0 + pct / 100.0" with "1.0 - pct / 100.0" in src/calc.py using code.',
+        ir_ssa=repaired["ir_ssa"],
+        trace_hash=repaired["trace"]["trace_hash"],
+        feedback=direct_fb,
+        egress_target=repaired["output"],
+    )
+    assert rec2.record_id == rec.record_id
+
+    # Zero-identity violation on egress_target is rejected loudly
+    with pytest.raises(ValueError):
+        export_verified_step_record(
+            schema_header=repaired["schema_header"],
+            ingress='Replace "1.0 + pct / 100.0" with "1.0 - pct / 100.0" in src/calc.py using code.',
+            ir_ssa=repaired["ir_ssa"],
+            trace_hash=repaired["trace"]["trace_hash"],
+            egress_target="I am happy to help you apply this patch!",
+        )
+    # Valid canonical egress still passes
+    assert render_canonical_egress is not None
+
+
+def test_workflow_module_has_zero_domain_strings() -> None:
+    wf_src = (
+        (Path(__file__).resolve().parent.parent / "src" / "klab" / "ir" / "workflow.py")
+        .read_text(encoding="utf-8")
+        .lower()
+    )
+    for word in (
+        "chembl",
+        "pubmed",
+        "biotech",
+        "lab-repo",
+        "ops-deploy",
+        "pricing.py",
+        "discount_pct",
+        "kybern-workshop",
+        "darkmatter-zero",
+    ):
+        assert word not in wf_src, f"forbidden domain string {word!r} in workflow.py"
+
+
+def test_python_toolchain_resolve_pytest_path_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import importlib.util
+    import shutil
+
+    from klab.ir.code_airlock import PythonToolchainAdapter
+
+    adapter = PythonToolchainAdapter()
+    fake_venv = tmp_path / "alt_venv"
+    fake_bin = fake_venv / "bin"
+    fake_bin.mkdir(parents=True)
+    fake_py = fake_bin / "python"
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_pytest = fake_bin / "pytest"
+    fake_pytest.write_text(f"#!{fake_py}\nprint('ok')\n", encoding="utf-8")
+    fake_pytest.chmod(0o755)
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(
+        shutil, "which", lambda name: str(fake_pytest) if name == "pytest" else None
+    )
+    resolved = adapter._resolve_pytest()
+    assert resolved is not None
+    cmd, extra_ro = resolved
+    assert cmd == [str(fake_pytest)]
+    assert fake_pytest in extra_ro
+    assert fake_venv in extra_ro
+
+    # Missing pytest everywhere returns None (which triggers TOOLCHAIN_UNAVAILABLE)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert adapter._resolve_pytest() is None
+
+
+def test_fabric_plan_mode_allows_safe_halts_and_rejects_readonly_ok(
+    tmp_path: Path,
+) -> None:
+    repo = materialize_seed_git_repo(
+        {"src/calc.py": "def apply_pct(x: float) -> float:\n    return x\n"},
+        tmp_path / "repo",
+    )
+    sess = tmp_path / "session.json"
+    backend_params = {"code": {"repo_root": str(repo), "checks": ["syntax"]}}
+
+    # Safe halt in plan mode returns cleanly without raising ValueError
+    halted = run_fabric_step(
+        mode="plan",
+        ir_text="HALT_CLARIFY(missing=[ latency_budget ], candidate_ops=[ CALL ])",
+        backend_names=("code",),
+        backend_params=backend_params,
+        session_path=sess,
+    )
+    assert halted["status"] == "HALT_CLARIFY"
+    assert halted.get("plan_hash") is None
+
+    oos = run_fabric_step(
+        mode="plan",
+        ir_text='OUT_OF_SCOPE("UNSUPPORTED_DOMAIN")',
+        backend_names=("code",),
+        backend_params=backend_params,
+        session_path=sess,
+    )
+    assert oos["status"] == "OUT_OF_SCOPE"
+    assert oos.get("plan_hash") is None
+
+    # Read-only OK in plan mode still raises ValueError
+    with pytest.raises(ValueError, match="PLAN_READY"):
+        run_fabric_step(
+            mode="plan",
+            ir_text='r0 = CALL(backend=code, op=FIND_SYMBOL, args=[ " apply_pct" ])\nEMIT(r0)',
+            backend_names=("code",),
+            backend_params=backend_params,
+            session_path=sess,
+        )

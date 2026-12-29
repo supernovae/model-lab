@@ -24,6 +24,12 @@ import random
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from klab.corpus.logic_v4_code import (
+    V4_ADDITIVE_CODE_FRACTION,
+    V4_ADDITIVE_CODE_REGIME,
+    build_v4_code_airlock,
+    waymark_negative_for_v4_code,
+)
 from klab.ir import (
     BackendRegistry,
     BoundLiteral,
@@ -3786,6 +3792,15 @@ def build_v4_regime(
             rng=rng,
         )
 
+    if regime == V4_ADDITIVE_CODE_REGIME:
+        if target_split != "train":
+            raise ValueError("v4_code_airlock is strictly train-only")
+        return build_v4_code_airlock(
+            branch_idx=branch_idx,
+            world_seed=world_seed,
+            rng=rng,
+        )
+
     # Helper to pick split-disjoint templates:
     # Train uses procedural 672-table generator (zero (table, key_col) memorization);
     # validation & final stay pinned to the exact Rung 9 static split-disjoint pools.
@@ -4761,6 +4776,8 @@ def _domain_for_v4_skeleton(sk: CompiledSkeleton, fallback: DomainSpec) -> Domai
     """Build a schema-faithful proxy DomainSpec for ``sk`` so v3 negative/pair helpers never emit absent tables."""
     from dataclasses import replace
 
+    if not sk.schema.tables:
+        return fallback
     tmap = sk.schema.table_map()
     if fallback.table.name in tmap:
         return fallback
@@ -4961,6 +4978,12 @@ def waymark_negative_for_v4_skeleton(
     ops = sk.program.ops
     tables = sk.schema.tables
     proxy_dom = _domain_for_v4_skeleton(sk, domain)
+
+    # 0d. Rung 26 Code-Airlock & 1-step repair matched negatives
+    if sk.regime == V4_ADDITIVE_CODE_REGIME:
+        return waymark_negative_for_v4_code(
+            sk, rng, waymark_gate_bits=waymark_gate_bits
+        )
 
     # 0c. Rung 23 Waypath forensics matched negatives (wrong op, wrong backend, false halt, wrong table)
     if sk.regime == V4_ADDITIVE_WAYPATH_REGIME:
@@ -5407,8 +5430,20 @@ def waymark_minimal_pairs_for_v4_skeleton(
     if sk.regime in (
         V4_ADDITIVE_IDIOM_REGIME,
         V4_ADDITIVE_WAYPATH_REGIME,
+        V4_ADDITIVE_CODE_REGIME,
     ) and isinstance(sk.program.ops[0], (HaltClarify, HaltResidual, OutOfScope)):
         return []
+    if sk.regime == V4_ADDITIVE_CODE_REGIME:
+        # Pair executable code plans with a second matched negative + optional dual-modifier floor
+        pairs: list[tuple[str, IrProgram, bool, bool, bool, bool]] = []
+        if waymark_gate_bits == 4 and rng.random() < 0.50:
+            neg_prog, np_ok, ns_ok, nsc_ok, no_ok = waymark_negative_for_v4_code(
+                sk, rng, waymark_gate_bits=waymark_gate_bits
+            )
+            pairs.append((sk.prompt, neg_prog, np_ok, ns_ok, nsc_ok, no_ok))
+        if rng.random() < 0.25:
+            pairs.extend(_v4_dual_modifier_binding_group(sk, rng, split=split))
+        return pairs
     if sk.regime in (
         "v4_multitable_lookup",
         "v4_multitable_units_sci",
@@ -5465,6 +5500,8 @@ def waymark_minimal_pairs_for_v4_skeleton(
 
 __all__ = [
     "REGIMES_V4",
+    "V4_ADDITIVE_CODE_FRACTION",
+    "V4_ADDITIVE_CODE_REGIME",
     "V4_ADDITIVE_IDIOM_FRACTION",
     "V4_ADDITIVE_IDIOM_REGIME",
     "V4_ADDITIVE_WAYPATH_FRACTION",
