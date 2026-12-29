@@ -3377,21 +3377,25 @@ def _collect_source_files(source: Path) -> list[Path]:
     return files
 
 
+def _jsonl_texts(lines):
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        text = obj.get("text") if isinstance(obj, dict) else None
+        if isinstance(text, str) and text.strip():
+            yield text
+
+
 def _iter_file_texts(file_path: Path):
     """Yield raw ``text`` strings from a single JSONL or plain-text file."""
     if file_path.suffix.lower() == ".jsonl":
         with file_path.open("r", encoding="utf-8", errors="ignore") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                text = obj.get("text") if isinstance(obj, dict) else None
-                if isinstance(text, str) and text.strip():
-                    yield text
+            yield from _jsonl_texts(handle)
     else:
         raw = file_path.read_text(encoding="utf-8", errors="ignore").strip()
         if raw:
@@ -3442,38 +3446,95 @@ def _disambiguate_source_keys(source_paths: Sequence[Path]) -> list[str]:
     return keys
 
 
+_JSONL_BATCH_CHARS = 1024 * 1024
+
+
+def _filter_jsonl_batch(
+    lines: list[str], *, min_chars: int, max_chars: int
+) -> list[list[str]]:
+    # Retain empty results so the ordered writer counts rejected documents too.
+    return [
+        _chunk_zero_identity_text(text, min_chars=min_chars, max_chars=max_chars)
+        for text in _jsonl_texts(lines)
+    ]
+
+
+def _filtered_documents(path: Path, min_chars: int, max_chars: int, workers: int):
+    if (
+        workers == 1
+        or path.suffix.lower() != ".jsonl"
+        or path.stat().st_size <= _JSONL_BATCH_CHARS
+    ):
+        for text in _iter_file_texts(path):
+            yield _chunk_zero_identity_text(
+                text, min_chars=min_chars, max_chars=max_chars
+            )
+        return
+
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+    from functools import partial
+
+    from klab.corpus.shards import workers_without_main
+
+    # Read complete lines with the same newline and decoding rules as serial.
+    # Bounded submission lets a short byte budget stop a multi-GB source early.
+    process = partial(_filter_jsonl_batch, min_chars=min_chars, max_chars=max_chars)
+    workers = min(workers, math.ceil(path.stat().st_size / _JSONL_BATCH_CHARS))
+    with (
+        path.open("r", encoding="utf-8", errors="ignore") as handle,
+        workers_without_main(),
+        ProcessPoolExecutor(
+            max_workers=workers, mp_context=multiprocessing.get_context("spawn")
+        ) as pool,
+    ):
+        batches = iter(lambda: handle.readlines(_JSONL_BATCH_CHARS), [])
+        for batch in pool.map(process, batches, buffersize=2 * workers):
+            yield from batch
+
+
 def _filter_files_to_shard(
     args: tuple[tuple[str, ...], str, int, int, int],
+    *,
+    workers: int = 1,
 ) -> tuple[str, int, int, int]:
-    """Worker: stream-filter one or more source files into a temporary JSONL shard."""
+    """Write length-prefixed UTF-8 chunks, preserving embedded line breaks."""
+    from contextlib import closing
+
     file_strs, shard_str, target_bytes, min_chars, max_chars = args
-    shard_path = Path(shard_str)
     seen_local = ChunkHashes()
     kept_bytes = 0
     docs_scanned = 0
     chunks_kept = 0
-    with shard_path.open("w", encoding="utf-8") as out:
-        for file_str in file_strs:
-            file_path = Path(file_str)
-            for raw_text in _iter_file_texts(file_path):
-                docs_scanned += 1
-                for chunk in _chunk_zero_identity_text(
-                    raw_text, min_chars=min_chars, max_chars=max_chars
-                ):
-                    chunk_bytes = chunk.encode("utf-8")
-                    h = _chunk_hash64(chunk_bytes)
-                    if not seen_local.add(h):
-                        continue
-                    out.write(json.dumps({"text": chunk}, ensure_ascii=False) + "\n")
-                    kept_bytes += len(chunk_bytes)
-                    chunks_kept += 1
-                    if kept_bytes >= target_bytes:
-                        break
-                if kept_bytes >= target_bytes:
-                    break
-            if kept_bytes >= target_bytes:
-                break
+    with Path(shard_str).open("wb") as out:
+        for name in file_strs:
+            documents = _filtered_documents(Path(name), min_chars, max_chars, workers)
+            with closing(documents):
+                for chunks in documents:
+                    docs_scanned += 1
+                    for chunk in chunks:
+                        raw = chunk.encode("utf-8")
+                        if not seen_local.add(_chunk_hash64(raw)):
+                            continue
+                        out.write(len(raw).to_bytes(4, "little"))
+                        out.write(raw)
+                        kept_bytes += len(raw)
+                        chunks_kept += 1
+                        if kept_bytes >= target_bytes:
+                            return shard_str, docs_scanned, chunks_kept, kept_bytes
     return shard_str, docs_scanned, chunks_kept, kept_bytes
+
+
+def _read_filtered_chunks(path: Path, max_chars: int):
+    with path.open("rb") as handle:
+        while header := handle.read(4):
+            size = int.from_bytes(header, "little")
+            if len(header) != 4 or not 0 < size <= 4 * max_chars:
+                raise ValueError("invalid lexical shard chunk length")
+            raw = handle.read(size)
+            if len(raw) != size:
+                raise ValueError("truncated lexical shard chunk")
+            yield raw
 
 
 def _chunk_zero_identity_text(
@@ -3543,8 +3604,8 @@ def filter_zero_identity_lexical_corpus(
 ) -> dict[str, Any]:
     """Build a strictly persona-free lexical pretraining corpus from local JSONL/text sources.
 
-    Streams input sources with bounded memory (optional multiprocessing across source
-    files), splits paragraphs into bounded chunks, rejects every chunk failing
+    Streams input with optional multiprocessing across files or ordered batches
+    within a single JSONL file, splits paragraphs into bounded chunks, rejects every chunk failing
     :func:`klab.ir.check_zero_identity_lexicon` or containing ``<|`` / ``|>`` markers,
     deduplicates via 64-bit blake2b hashes (optionally excluding prior pre-chunked
     validation splits via ``exclude_jsonl`` using exact UTF-8 byte matching),
@@ -3650,12 +3711,12 @@ def filter_zero_identity_lexical_corpus(
                 batch_size = 64
                 for start in range(0, len(src_files), batch_size):
                     group = tuple(str(f) for f in src_files[start : start + batch_size])
-                    shard_path = shard_dir / f"s{idx:03d}_j{job_counter:05d}.jsonl"
+                    shard_path = shard_dir / f"s{idx:03d}_j{job_counter:05d}.chunks"
                     job_counter += 1
                     jobs_for_src.append((group, shard_path))
             else:
                 for fpath in src_files:
-                    shard_path = shard_dir / f"s{idx:03d}_j{job_counter:05d}.jsonl"
+                    shard_path = shard_dir / f"s{idx:03d}_j{job_counter:05d}.chunks"
                     job_counter += 1
                     jobs_for_src.append(((str(fpath),), shard_path))
             source_job_specs.append(jobs_for_src)
@@ -3704,7 +3765,8 @@ def filter_zero_identity_lexical_corpus(
                             buf_target,
                             min_chunk_chars,
                             max_chunk_chars,
-                        )
+                        ),
+                        workers=workers,
                     )
                     completed_results[idx][pos] = (shard_path, docs_scanned, kept_bytes)
                     _advance_prefix(idx)
@@ -3789,12 +3851,7 @@ def filter_zero_identity_lexical_corpus(
 
         def _iter_source_shards(shards: list[Path]):
             for sp in shards:
-                if not sp.is_file():
-                    continue
-                with sp.open("r", encoding="utf-8") as fh:
-                    for line in fh:
-                        if line.strip():
-                            yield line
+                yield from _read_filtered_chunks(sp, max_chunk_chars)
 
         active_iters: list[tuple[int, int, Any]] = [
             (idx, per_source_targets[idx], _iter_source_shards(confirmed_shards[idx]))
@@ -3829,8 +3886,7 @@ def filter_zero_identity_lexical_corpus(
                     train_chunks += 1
                     train_bytes += text_len
 
-            def _route_chunk(text: str, line_bytes: bytes) -> None:
-                text_bytes = text.encode("utf-8")
+            def _route_chunk(text_bytes: bytes, line_bytes: bytes) -> None:
                 in_val = _split_bucket(seed, text_bytes) < val_threshold
                 if (
                     in_val
@@ -3872,12 +3928,11 @@ def filter_zero_identity_lexical_corpus(
                     taken_turn = 0
                     while taken_turn < turn_bytes:
                         try:
-                            raw_line = next(it)
+                            text_bytes = next(it)
                         except StopIteration:
                             exhausted.add(idx_pos)
                             break
-                        text = json.loads(raw_line)["text"]
-                        text_bytes = text.encode("utf-8")
+                        text = text_bytes.decode("utf-8")
                         h = _chunk_hash64(text_bytes)
                         if not seen_hashes.add(h):
                             continue
@@ -3886,7 +3941,8 @@ def filter_zero_identity_lexical_corpus(
                             raise ValueError(
                                 "Zero-Identity Lexicon Filter violated in lexical corpus"
                             )
-                        line_bytes = raw_line.encode("utf-8")
+                        line = json.dumps({"text": text}, ensure_ascii=False)
+                        line_bytes = (line + "\n").encode("utf-8")
                         tlen = len(text_bytes)
                         source_stats[src_idx]["chunks_kept"] += 1
                         source_stats[src_idx]["utf8_bytes"] += tlen
@@ -3897,7 +3953,7 @@ def filter_zero_identity_lexical_corpus(
                                 _flush_small_buffer()
                                 flushed_initial = True
                         else:
-                            _route_chunk(text, line_bytes)
+                            _route_chunk(text_bytes, line_bytes)
                         if source_stats[src_idx]["utf8_bytes"] >= src_target:
                             exhausted.add(idx_pos)
                             break

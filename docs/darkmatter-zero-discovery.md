@@ -41,6 +41,15 @@ for enforcing its own network policy.
 | Hybrid DarkMatter & GRMC Configs | `src/klab/config/darkmatter.py`, `src/klab/config/models.py`, `src/klab/config/grmc.py`, `src/klab/ultramem_v2.py` | Native support for `subspace_bus`, `ultramem_v2` fast-weight PKM (`shared_pool_group`, `abstain_gate`), RAM-resident `device` n-gram Engram, `RankMe`, and `SSI` (`evaluation.grmc.enabled: true`). |
 | Sealed Concordance Probes & Multi-Turn Episodes | `src/klab/probes/concordance.py`, `src/klab/probes/episodes.py`, `src/klab/probes/suite.py`, `src/klab/probes/runner.py`, `src/klab/cli/main.py` | `concordance_ir` probe (`SUITE_VERSION = 12`, `--concordance-suite {v1,v2,v3,v4}`, default `v4` in suite battery) measuring `parse_valid_rate`, `counterfactual_exec_acc`, `abstain_f1`, `zero_identity_pass_rate`, and per-slice capability metrics (`v2`: 6 slices; `v3`: 6 multi-backend slices; `v4`: 8 multi-table/`fts`/scientific-unit/dim-trap slices) on counterfactually re-seeded worlds during `klab try`, `klab probe`, and `klab eval --concordance-ir`, plus live air-gapped multi-turn interactive episode evaluation (`klab eval --multiturn-episodes`) reporting episode pass rate alongside standalone and strictly cascaded turn accuracy across `clarify_bind_exec`, `propose_revise_commit_chain`, and `residual_drop_exec`. |
 
+### Filtering a large JSONL file
+
+`klab corpus filter-zero-identity --workers 4` also works with one large
+JSONL input. The reader submits bounded batches of complete lines. Workers
+parse and filter the batches, then the writer deduplicates in source order
+and applies the same byte budget as a serial run. Temporary shards hold
+length-prefixed UTF-8 so embedded newlines survive without an extra JSON
+round trip. The train and validation outputs are still JSONL.
+
 ### Logic corpus splits and replay
 
 The v2 compiler uses ten training domains, three additional validation schemas
