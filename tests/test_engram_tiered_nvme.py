@@ -367,6 +367,66 @@ def test_aligned_direct_file_and_tiered_nvme_store(
         store.close()
 
 
+@pytest.mark.parametrize("filled", [3, 8])
+def test_oversized_fetch_skips_only_equivalent_clock_rotations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filled: int
+) -> None:
+    def exercise(name: str, *, reference: bool):
+        store = TieredNVMeEngramStore(
+            nvme_dir=tmp_path / name,
+            stream_table_sizes=(257,),
+            memory_dim=8,
+            storage_dtype="bf16",
+            hot_cache_gib=(8 * 52 + 33) / (1024**3),
+            io_mode="madvise",
+            init_seed=1337,
+        )
+        try:
+            assert store.max_hot_rows == 8
+            store.fetch_unique_rows(np.arange(filled, dtype=np.int64))
+            store.slot_pinned[0] = True
+            store.pinned_hot_rows = 1
+            store.slot_referenced[1:filled:2] = True
+            store.slot_dirty[1] = True
+            store._evict_cursor = 2 if filled == 8 else 0
+            plan = store._admission_indices_locked
+            assert list(plan([10] * 100)) == list(range(100))
+            assert list(plan(list(range(100)))) == list(range(100))
+            calls = []
+
+            def indices(misses):
+                chosen = range(len(misses)) if reference else plan(misses)
+                for index in chosen:
+                    calls.append(index)
+                    yield index
+
+            monkeypatch.setattr(store, "_admission_indices_locked", indices)
+            result = store.fetch_unique_rows(np.arange(10, 113, dtype=np.int64))
+            if reference:
+                assert len(calls) == 103
+            else:
+                assert len(calls) < 40
+            stats = store.cache_activity_snapshot()
+            assert stats["hot_cache_dirty_evictions"] == stats["writeback_rows"] == 1
+            return (
+                result.tolist(),
+                store.cache_weights.tolist(),
+                store.cache_row_sum_sq.tolist(),
+                store.slot_to_global.tolist(),
+                list(store.global_to_slot.items()),
+                store.slot_referenced.tolist(),
+                store.slot_pinned.tolist(),
+                store.slot_dirty.tolist(),
+                store._evict_cursor,
+                store._next_free_slot,
+                stats,
+            )
+        finally:
+            store.close()
+
+    assert exercise("fast", reference=False) == exercise("clock", reference=True)
+
+
 def test_tiered_nvme_oversubscribed_admission_writes_only_final_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

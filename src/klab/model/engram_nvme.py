@@ -32,11 +32,12 @@ import mmap
 import os
 import threading
 import weakref
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import chain, pairwise
 from pathlib import Path
 from typing import Any, Literal, Self
 
@@ -1174,6 +1175,29 @@ class TieredNVMeEngramStore:
             return candidate
         raise RuntimeError("Zipfian Hot Cache has no evictable slots")
 
+    def _admission_indices_locked(self, misses: list[int]) -> Iterable[int]:
+        """Skip only complete rotations of provisional, unreferenced owners."""
+        n = len(misses)
+        slots = self.max_hot_rows - self.pinned_hot_rows
+        free = self.max_hot_rows - self._next_free_slot
+        prefix = free + 2 * slots
+        if slots <= 0 or n < prefix + 2 * slots:
+            return range(n)
+        # The prefetcher uses np.unique. Fall back for other callers and if
+        # a concurrent fetch installed any of our misses during the cold read.
+        if any(a >= b for a, b in pairwise(misses)) or any(
+            gid in self.global_to_slot for gid in misses
+        ):
+            return range(n)
+
+        # Run the real clock through free slots, second chances and dirty
+        # evictions. In two visits per unpinned slot every prior resident is
+        # gone, since only hits set reference bits. From there each group of
+        # 'slots' claims returns the hand to the same position. Keep a full
+        # final rotation to overwrite every provisional owner plus the remainder.
+        tail = slots + (n - prefix) % slots
+        return chain(range(prefix), range(n - tail, n))
+
     def fetch_unique_rows(
         self, global_ids: np.ndarray, *, pin_memory: bool = False
     ) -> Tensor:
@@ -1214,7 +1238,8 @@ class TieredNVMeEngramStore:
                     # One fetch can wrap the eviction clock and reuse a slot.
                     # Only its final owner may be written by the indexed copy.
                     last_miss_by_slot: dict[int, int] = {}
-                    for i, gid_val in enumerate(miss_gids):
+                    for i in self._admission_indices_locked(miss_gids):
+                        gid_val = miss_gids[i]
                         if gid_val in self.global_to_slot:
                             continue
                         slot = self._allocate_slot_locked(
