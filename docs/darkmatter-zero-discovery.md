@@ -37,6 +37,12 @@ multi-row comparison, two to four calculation hops, underspecified requests,
 residuals and out-of-scope requests. The concordance battery defaults to v4.
 Choose `--concordance-suite v2` to evaluate the six v2 capability slices.
 
+The v3 compiler assigns one eighth of its skeletons to each of eight regimes.
+Three combine SQLite with units, symbolic arithmetic or repository queries.
+The other five cover gated writes, multi-turn state, clarification, residuals
+and out-of-scope requests. ByteLevel alignment failures stop compilation,
+so a completed manifest records `bytelevel_alignment_warnings` as zero.
+
 With lexical replay enabled, only the training split receives replay rows.
 Each source chunk is capped at 400 UTF-8 bytes by default. Its lead-in is
 unsupervised and the rest uses `target_only`. The manifest counts selected
