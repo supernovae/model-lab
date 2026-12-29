@@ -86,12 +86,15 @@ def test_caught_parse_failure_survives_replay_exit(tmp_path, bad_index):
     lines = [b'{"id": 1}\n', b'{"id": 2}\n', b'{"id": 3}\n']
     lines[bad_index] = b'{"id": oops\n'
     path, digest = _write_source(tmp_path, b"".join(lines))
-    with (
-        pytest.raises(ValueError, match="malformed JSON") as exit_error,
-        forward_rows(path, max_record_bytes=None, expected_sha256=digest) as rows,
-    ):
-        with pytest.raises(ValueError, match="malformed JSON") as original:
-            rows.get(3)
-        with pytest.raises(ValueError, match="malformed JSON"):
-            rows.get(3)
-    assert exit_error.value is original.value
+    caught = []
+
+    def replay():
+        with forward_rows(path, max_record_bytes=None, expected_sha256=digest) as rows:
+            for _ in range(2):
+                with pytest.raises(ValueError, match="malformed JSON") as error:
+                    rows.get(3)
+                caught.append(error.value)
+
+    with pytest.raises(ValueError, match="malformed JSON") as exit_error:
+        replay()
+    assert exit_error.value is caught[0] is caught[1]
