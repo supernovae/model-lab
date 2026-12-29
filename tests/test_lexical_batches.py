@@ -67,6 +67,24 @@ def test_small_prefix_avoids_pool_startup(
             text = f"Record {i} " + "thermal energy under constant pressure " * 4
             source.write(json.dumps({"text": text}).encode() + b"\n")
         source.truncate(8 * 1024**2)
+    # Simulate a platform that forbids removing an open file.
+    readers = set()
+    read_chunks = compiler._read_filtered_chunks
+    unlink = Path.unlink
+
+    def tracked_read(shard, limit):
+        readers.add(shard)
+        try:
+            yield from read_chunks(shard, limit)
+        finally:
+            readers.remove(shard)
+
+    def checked_unlink(path, *args, **kwargs):
+        assert path not in readers
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(compiler, "_read_filtered_chunks", tracked_read)
+    monkeypatch.setattr(Path, "unlink", checked_unlink)
     result = compiler.filter_zero_identity_lexical_corpus(
         [path], tmp_path / "out", workers=4, max_bytes=4096
     )

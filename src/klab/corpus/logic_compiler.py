@@ -3674,6 +3674,7 @@ def filter_zero_identity_lexical_corpus(
     tmp_val_path = output_dir / f".lexical_zero_id.validation.jsonl.{pid}.tmp"
     tmp_manifest_path = output_dir / f".manifest.json.{pid}.tmp"
     created_shards: list[Path] = []
+    shard_iters = []
 
     try:
         # Pre-seed dedup set with any explicitly excluded JSONL splits (e.g., Rung 6a val).
@@ -3857,9 +3858,9 @@ def filter_zero_identity_lexical_corpus(
             for sp in shards:
                 yield from _read_filtered_chunks(sp, max_chunk_chars)
 
+        shard_iters = [_iter_source_shards(shards) for shards in confirmed_shards]
         active_iters: list[tuple[int, int, Any]] = [
-            (idx, per_source_targets[idx], _iter_source_shards(confirmed_shards[idx]))
-            for idx in range(len(source_paths))
+            (idx, per_source_targets[idx], it) for idx, it in enumerate(shard_iters)
         ]
 
         train_hasher = hashlib.sha256()
@@ -4021,6 +4022,10 @@ def filter_zero_identity_lexical_corpus(
         os.replace(tmp_manifest_path, manifest_path)
         return manifest
     finally:
+        # A byte cutoff can leave a reader suspended inside an open shard.
+        # Close it before unlinking, including on platforms with mandatory locks.
+        for reader in shard_iters:
+            reader.close()
         for sp in created_shards:
             sp.unlink(missing_ok=True)
         for tmp_p in (tmp_train_path, tmp_val_path, tmp_manifest_path):
