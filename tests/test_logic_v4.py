@@ -1738,3 +1738,16 @@ def test_parallel_compiler_preserves_every_artifact(tmp_path: Path) -> None:
     serial = build(1)
     assert "manifest.json" in serial
     assert build(2) == serial
+
+
+def test_empty_and_single_task_plans_skip_worker_pool() -> None:
+    from unittest.mock import Mock, patch
+
+    from klab.corpus.logic_compiler import _compile_tasks
+
+    task = Mock()
+    with patch("concurrent.futures.ProcessPoolExecutor") as pool:
+        assert list(_compile_tasks([], workers=4)) == []
+        assert list(_compile_tasks([task], workers=4)) == [task.compile.return_value]
+    task.compile.assert_called_once_with()
+    pool.assert_not_called()

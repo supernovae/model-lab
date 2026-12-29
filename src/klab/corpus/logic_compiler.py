@@ -2987,7 +2987,7 @@ class _SkeletonTask:
 
 def _compile_tasks(tasks: list[_SkeletonTask], workers: int):
     """Return results in plan order with bounded work queued to spawned workers."""
-    if workers == 1:
+    if workers == 1 or len(tasks) <= 1:
         for task in tasks:
             yield task.compile()
         return
