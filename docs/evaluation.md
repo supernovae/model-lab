@@ -288,7 +288,22 @@ evaluation:
 
 `eval` then also reports `text`: the documents, their UTF-8 bytes, the targets
 scored, the total loss in nats, `bits_per_byte` (nats ÷ (ln 2 × bytes)) and
-`text_sha256`. The documents are the first ones of the run's prepared
+`text_sha256`. Two ordered arrays retain the evidence for each document.
+`document_nats` gives its total loss and `document_bytes` its UTF-8 byte
+count. The aggregate score divides total loss by total bytes and ln 2,
+so longer documents contribute proportionally more.
+
+Use `klab.evaluation.text_bits.difference_se(text_a, text_b)` in Python
+with the two reports' `text` mappings to compute the paired standard error
+of their bits-per-byte difference. Documents are the paired observations.
+Both scores must use the supported protocol, the same nonempty
+`text_sha256` and matching per-document byte counts. Mismatches and
+incomplete evidence pairs raise `ValueError`. The helper returns `None`
+when a score lacks both evidence arrays or there are fewer than two pairs.
+This uncertainty measures variation across documents within the sample.
+It does not measure variation across training seeds.
+
+The documents are the first ones of the run's prepared
 validation split, cut at each `<eos>` and decoded; Lab's ByteLevel BPE has no
 normalizer, so decoding gives back the source text exactly, and two runs with
 different tokenizers that report the same `text_sha256` scored the same text.
