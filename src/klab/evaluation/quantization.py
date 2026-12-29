@@ -327,9 +327,14 @@ def quantize_run(
     grouped_int8 = scheme["bits"] == 8 and scheme["granularity"] == "group"
     # A BF16 run's stored optimizer masters are FP32. A comparison with
     # its BF16 forward view must round those weights before deriving scales.
-    quantizer_dtype = (
-        torch.bfloat16 if grouped_int8 and precision == "bf16" else torch.float32
+    # A promoted training grid already represents rounded codes and scales.
+    # Casting it through BF16 a second time perturbs both before regrouping.
+    round_master = (
+        grouped_int8
+        and precision == "bf16"
+        and "training_int8_weight_grid" not in loaded.identity
     )
+    quantizer_dtype = torch.bfloat16 if round_master else torch.float32
     tensors = quantize_tensors(loaded.model, scheme, source_dtype=quantizer_dtype)
     identity = loaded.identity
     output.parent.mkdir(parents=True, exist_ok=True)

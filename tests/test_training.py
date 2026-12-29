@@ -1804,6 +1804,22 @@ def test_native_int8_update_resume_and_weights_only_eval(
         assert result["loss"] == pytest.approx(end.validation_loss, abs=1e-6)
         assert loaded.identity["training_int8_weight_grid"] == layout.record()
 
+    from klab.evaluation.quantization import quantize_run, quantize_weight
+
+    root = uninterrupted.logging.root_dir
+    output = tmp_path / "regrouped"
+    report = quantize_run("full", root, output, bits=8, group_size=8)
+    assert report["source"]["projection_storage_dtype"] == "int8"
+    assert report["source"]["quantizer_source_dtype"] == "float32"
+    assert report["heldout"]["settings"]["scoring_precision"] == "bf16"
+    exported = load_run("full", root, backend="cpu", quantized=output)
+    for name in report["modules"]:
+        weight = loaded.model.get_submodule(name).weight
+        expected = quantize_weight(weight, report["scheme"], source_dtype=torch.float32)
+        layer = exported.model.get_submodule(name)
+        assert torch.equal(layer.scale, expected["scale"])
+        assert torch.equal(layer.qweight, expected["qweight"])
+
 
 @pytest.mark.parametrize(
     ("section", "change"),

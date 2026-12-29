@@ -662,9 +662,12 @@ uses the run's scoring precision for activations in both conditions:
 | `8` | int8, codes in [-127, 127] | one per output channel by default, or one per `--group-size` input columns, including a partial final group |
 | `4` | int4, codes in [-7, 7], two per byte | one per `--group-size` input columns (default 128; must divide every projection's input width) |
 
-Grouped INT8 starts from the BF16 forward weight view when the run scores in
-BF16: it rounds the saved weights to BF16 before deriving group scales and
-nearest-even codes. Its receipt names checkpoint projection storage,
+For a BF16 run with floating-point projection weights, grouped INT8 rounds
+the saved weights to the BF16 forward view before deriving group scales and
+nearest-even codes. For an INT8-trained checkpoint, it uses the FP32 values
+decoded from the stored codes and scales. Export computes fresh group maxima,
+so a different grouping or an unused training range can still change the grid.
+The receipt names checkpoint projection storage,
 quantizer input dtype, and held-out scoring precision separately. Per-row
 INT8 and INT4 retain their original quantizer input behavior.
 
