@@ -1719,7 +1719,12 @@ class CodeAirlockBackend:
             except (tarfile.TarError, OSError) as exc:
                 tar_error = exc
             finally:
+                # Drain any trailing tar blocking-factor zero padding so git archive
+                # exits 0 instead of receiving SIGPIPE (-13) when stdout closes.
                 with contextlib.suppress(OSError):
+                    if tar_error is None:
+                        while arch_proc.stdout.read(65536):
+                            pass
                     arch_proc.stdout.close()
             stderr_bytes = arch_proc.stderr.read()
             arch_rc = arch_proc.wait(timeout=30.0)
