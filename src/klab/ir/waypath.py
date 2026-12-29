@@ -4,7 +4,9 @@ Implements 100% deterministic, non-neural web forensics strictly upstream of
 ``[EGRESS]`` and without mutating any downstream SSA IR, ``StepFabricRunner``,
 or ``MacroStore`` contract:
 
-- Canonical URL & SSRF-safe HTTP(S) validation (reusing OpenAPI redirect/URL guards).
+- Canonical URL & SSRF-safe HTTP(S) validation (reusing OpenAPI
+  ``validate_http_base_url`` and refusing HTTP redirects directly on pinned
+  ``http.client`` connections).
 - Deterministic freshness classification (``FRESH`` / ``AGING`` / ``STALE`` / ``UNDATED``)
   against an explicit ``as_of_utc`` timestamp.
 - Deterministic 64-bit SimHash + word 5-gram Jaccard/containment clustering that
@@ -257,9 +259,20 @@ _FRESHNESS_ORDER: dict[str, int] = {
 }
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
+_IPV6_SITE_LOCAL_NET = ipaddress.IPv6Network("fec0::/10")
 _INVISIBLE_CHARS_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u00ad]+")
-_RESIDUAL_HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*(?:\s+[^<>]{0,200})?/?>")
 _IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
+_DEFAULT_SSL_CONTEXT: ssl.SSLContext | None = None
+_SSL_CONTEXT_LOCK = threading.Lock()
+
+
+def _get_default_ssl_context() -> ssl.SSLContext:
+    global _DEFAULT_SSL_CONTEXT
+    if _DEFAULT_SSL_CONTEXT is None:
+        with _SSL_CONTEXT_LOCK:
+            if _DEFAULT_SSL_CONTEXT is None:
+                _DEFAULT_SSL_CONTEXT = ssl.create_default_context()
+    return _DEFAULT_SSL_CONTEXT
 
 
 def extract_registrable_domain(hostname: str) -> str:
@@ -347,6 +360,11 @@ def _check_ip_ssrf(
     ):
         raise ExecutionError(
             f"shared/non-public IPv4 address {hostname!r} ({ip}) blocked by SSRF policy",
+            code="SSRF_BLOCKED",
+        )
+    if isinstance(ip, ipaddress.IPv6Address) and ip in _IPV6_SITE_LOCAL_NET:
+        raise ExecutionError(
+            f"deprecated site-local IPv6 address {hostname!r} ({ip}) blocked by SSRF policy",
             code="SSRF_BLOCKED",
         )
     if (
@@ -504,14 +522,19 @@ class _WaypathHtmlSanitizer(HTMLParser):
     """Stdlib HTMLParser that strips scripts/styles/comments/hidden nodes and inspects them."""
 
     def __init__(self) -> None:
-        # Keep character references escaped during HTML parsing so residual-tag
-        # regex cleanup runs BEFORE html.unescape (preserving escaped text like
-        # ``Vec&lt;String&gt;`` as ``Vec<String>``).
-        super().__init__(convert_charrefs=False)
+        super().__init__(convert_charrefs=True)
         self._stack: list[tuple[str, bool, bool]] = []  # (tag, ignored, hidden)
         self._visible_chunks: list[str] = []
         self._hidden_chunks: list[str] = []
+        self._current_hidden_parts: list[str] = []
         self._comment_chunks: list[str] = []
+
+    def _flush_hidden(self) -> None:
+        if self._current_hidden_parts:
+            seg = "".join(self._current_hidden_parts).strip()
+            if seg:
+                self._hidden_chunks.append(seg)
+            self._current_hidden_parts.clear()
 
     def _is_hidden_attrs(self, attrs: list[tuple[str, str | None]]) -> bool:
         for raw_k, raw_v in attrs:
@@ -537,8 +560,11 @@ class _WaypathHtmlSanitizer(HTMLParser):
         ignored = parent_ignored or (t in _IGNORED_HTML_TAGS)
         hidden = parent_hidden or self._is_hidden_attrs(attrs)
         self._stack.append((t, ignored, hidden))
-        if not ignored and not hidden and t in _BLOCK_HTML_TAGS:
-            self._visible_chunks.append("\n")
+        if not ignored and t in _BLOCK_HTML_TAGS:
+            if hidden:
+                self._current_hidden_parts.append(" ")
+            else:
+                self._visible_chunks.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -546,8 +572,14 @@ class _WaypathHtmlSanitizer(HTMLParser):
             if self._stack[idx][0] == t:
                 _, ignored, hidden = self._stack[idx]
                 del self._stack[idx:]
-                if not ignored and not hidden and t in _BLOCK_HTML_TAGS:
-                    self._visible_chunks.append("\n")
+                still_hidden = self._stack[-1][2] if self._stack else False
+                if hidden and not still_hidden:
+                    self._flush_hidden()
+                elif not ignored and t in _BLOCK_HTML_TAGS:
+                    if still_hidden:
+                        self._current_hidden_parts.append(" ")
+                    else:
+                        self._visible_chunks.append("\n")
                 break
 
     def handle_data(self, data: str) -> None:
@@ -558,19 +590,17 @@ class _WaypathHtmlSanitizer(HTMLParser):
         if ignored:
             return
         if hidden:
-            self._hidden_chunks.append(data)
+            self._current_hidden_parts.append(data)
             return
         self._visible_chunks.append(data)
-
-    def handle_entityref(self, name: str) -> None:
-        self.handle_data(f"&{name};")
-
-    def handle_charref(self, name: str) -> None:
-        self.handle_data(f"&#{name};")
 
     def handle_comment(self, data: str) -> None:
         if data and data.strip():
             self._comment_chunks.append(data)
+
+    def close(self) -> None:
+        super().close()
+        self._flush_hidden()
 
 
 def sanitize_html_and_quarantine(
@@ -593,18 +623,12 @@ def sanitize_html_and_quarantine(
                 reasons.extend(f"html_comment:{h}" for h in hits)
 
         for hidden_seg in parser._hidden_chunks:
-            hits = _detect_injections(html.unescape(hidden_seg))
+            hits = _detect_injections(hidden_seg)
             if hits:
                 injection_count += 1
                 reasons.extend(f"hidden_element:{h}" for h in hits)
 
-        # Strip genuine residual unclosed/malformed HTML tags BEFORE unescaping
-        # HTML entities so escaped code/type text like ``Vec&lt;String&gt;`` survives
-        # intact as ``Vec<String>``.
-        visible_escaped = _RESIDUAL_HTML_TAG_RE.sub(
-            " ", "".join(parser._visible_chunks)
-        )
-        visible_raw = html.unescape(visible_escaped)
+        visible_raw = "".join(parser._visible_chunks)
     else:
         visible_raw = text
 
@@ -1028,7 +1052,7 @@ def fetch_web_snapshot(
             port=port,
             pinned_sockaddrs=pinned_sockaddrs,
             timeout=timeout,
-            context=ssl.create_default_context(),
+            context=_get_default_ssl_context(),
         )
     else:
         conn = _PinnedHTTPConnection(
@@ -1350,7 +1374,7 @@ class WaypathBackend:
     def _cluster_records(
         self, scored_records: Sequence[tuple[WaypathRecord, float]]
     ) -> list[tuple[WaypathRecord, float, str, tuple[str, ...]]]:
-        """Deterministically cluster near-duplicate records via exact banded candidate indexing."""
+        """Deterministically cluster near-duplicate records via SimHash bands and bounded-anchor shingle indexing."""
         n = len(scored_records)
         if n == 0:
             return []
@@ -1385,15 +1409,18 @@ class WaypathBackend:
             else:
                 sha_owner[rec.content_sha256] = i
 
-        # 2. Exact, order-independent candidate generation over unique content digests:
+        # 2. Order-independent candidate generation over unique content digests:
         #    - Deduplicate indexing strictly by exact ``content_sha256`` (identical text
         #      has identical SimHash and shingles), NOT by ``canonical_url``, so two
         #      distinct snapshots sharing a canonical URL both participate in near-dup
         #      matching regardless of snapshot input order.
         #    - Pigeonhole SimHash bands (num_bands = simhash_max_hamming + 1 guarantees
         #      100% recall whenever hamming_distance64(a, b) <= simhash_max_hamming).
-        #    - 5-gram shingle inverted index with a posting-list cap so ultra-common
-        #      boilerplate shingles stay fast and bounded in RAM.
+        #    - 5-gram shingle inverted index: buckets up to ``max_shingle_posting_list``
+        #      run exact all-pairs matching; oversized buckets switch deterministically to
+        #      O(K * m) anchor matching against the top K shortest-shingle-set anchors
+        #      sorted by ``(len(shingles), content_sha256)``, preserving containment
+        #      recall without quadratic boilerplate blowup.
         content_reps = sorted(sha_owner.values())
         if len(content_reps) > 1:
             sim_bands = min(16, max(1, self.simhash_max_hamming + 1))
@@ -1401,7 +1428,6 @@ class WaypathBackend:
             band_mask = (1 << band_width) - 1
             sim_buckets: list[dict[int, list[int]]] = [{} for _ in range(sim_bands)]
             shingle_buckets: dict[tuple[str, ...], list[int]] = {}
-            boilerplate_shingles: set[tuple[str, ...]] = set()
             max_posting = self.max_shingle_posting_list
             for r_idx in content_reps:
                 rec = scored_records[r_idx][0]
@@ -1410,39 +1436,53 @@ class WaypathBackend:
                     key = (sh >> (b_idx * band_width)) & band_mask
                     sim_buckets[b_idx].setdefault(key, []).append(r_idx)
                 for shg in rec.shingles:
-                    if shg in boilerplate_shingles:
-                        continue
-                    postings = shingle_buckets.get(shg)
-                    if postings is None:
-                        shingle_buckets[shg] = [r_idx]
-                    elif len(postings) >= max_posting:
-                        boilerplate_shingles.add(shg)
-                        del shingle_buckets[shg]
-                    else:
-                        postings.append(r_idx)
+                    shingle_buckets.setdefault(shg, []).append(r_idx)
 
             checked_pairs: set[tuple[int, int]] = set()
-            for bucket_map in (*sim_buckets, shingle_buckets):
+
+            def _check_pair(a_idx: int, b_idx: int) -> None:
+                if a_idx == b_idx or find(a_idx) == find(b_idx):
+                    return
+                pair = (a_idx, b_idx) if a_idx < b_idx else (b_idx, a_idx)
+                if pair in checked_pairs:
+                    return
+                checked_pairs.add(pair)
+                if self._are_near_duplicates(
+                    scored_records[a_idx][0], scored_records[b_idx][0]
+                ):
+                    union(a_idx, b_idx)
+
+            for bucket_map in sim_buckets:
                 for members in bucket_map.values():
                     m_len = len(members)
-                    if m_len < 2:
-                        continue
-                    if len({find(m) for m in members}) <= 1:
+                    if m_len < 2 or len({find(m) for m in members}) <= 1:
                         continue
                     for p in range(m_len):
                         a_idx = members[p]
                         for q in range(p + 1, m_len):
-                            b_idx = members[q]
-                            if find(a_idx) == find(b_idx):
-                                continue
-                            pair = (a_idx, b_idx) if a_idx < b_idx else (b_idx, a_idx)
-                            if pair in checked_pairs:
-                                continue
-                            checked_pairs.add(pair)
-                            if self._are_near_duplicates(
-                                scored_records[a_idx][0], scored_records[b_idx][0]
-                            ):
-                                union(a_idx, b_idx)
+                            _check_pair(a_idx, members[q])
+
+            anchor_k = min(16, max_posting)
+            for members in shingle_buckets.values():
+                m_len = len(members)
+                if m_len < 2 or len({find(m) for m in members}) <= 1:
+                    continue
+                if m_len <= max_posting:
+                    for p in range(m_len):
+                        a_idx = members[p]
+                        for q in range(p + 1, m_len):
+                            _check_pair(a_idx, members[q])
+                else:
+                    anchors = sorted(
+                        members,
+                        key=lambda idx: (
+                            len(scored_records[idx][0].shingles),
+                            scored_records[idx][0].content_sha256,
+                        ),
+                    )[:anchor_k]
+                    for a_idx in anchors:
+                        for b_idx in members:
+                            _check_pair(a_idx, b_idx)
 
         groups: dict[int, list[tuple[WaypathRecord, float]]] = {}
         for i, item in enumerate(scored_records):
