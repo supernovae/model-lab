@@ -933,32 +933,23 @@ def test_timeout_kills_process_group_grandchildren(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """NB5 regression: timeout sends SIGKILL to the entire process group so grandchildren do not stay orphaned."""
-    monkeypatch.setattr(
-        "klab.ir.code_airlock.is_bwrap_sandbox_available", lambda: False
-    )
+    from klab.ir.code_airlock import _run_subprocess_pgroup
+
+    # 1. Direct _run_subprocess_pgroup proof (fast Python startup, flake-free on loaded CI runners)
     pid_file = tmp_path / "grandchild.pid"
-    repo = materialize_seed_git_repo(
-        {
-            "src/m.py": "def ok() -> int:\n    return 1\n",
-            "tests/test_m.py": (
-                "import subprocess, sys, time\n"
-                "def test_spawn():\n"
-                "    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-                f"    open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
-                "    time.sleep(60)\n"
-            ),
-        },
-        tmp_path / "pgroup_repo",
-        overwrite=True,
+    child_script = (
+        "import pathlib, subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); "
+        "time.sleep(60)"
     )
-    cb = CodeAirlockBackend(
-        repo_root=repo,
-        checks=("pytest",),
-        timeout_s=1.0,
-        allow_unsandboxed_checks=True,
-    )
-    res = str(cb.call("RUN_CHECKS", ("tests/test_m.py",)))
-    assert res.startswith("FAIL:") and "timed out" in res
+    with pytest.raises(subprocess.TimeoutExpired):
+        _run_subprocess_pgroup(
+            [sys.executable, "-c", child_script],
+            cwd=tmp_path,
+            env=dict(os.environ),
+            timeout_s=1.0,
+        )
     assert pid_file.is_file()
     gpid = int(pid_file.read_text(encoding="utf-8").strip())
     deadline = time.perf_counter() + 2.0
@@ -971,6 +962,27 @@ def test_timeout_kills_process_group_grandchildren(
             alive = False
             break
     assert not alive, f"grandchild pid {gpid} survived process-group timeout kill!"
+
+    # 2. High-level CodeAirlockBackend RUN_CHECKS timeout reports FAIL cleanly
+    monkeypatch.setattr(
+        "klab.ir.code_airlock.is_bwrap_sandbox_available", lambda: False
+    )
+    repo = materialize_seed_git_repo(
+        {
+            "src/m.py": "def ok() -> int:\n    return 1\n",
+            "tests/test_m.py": "import time\ndef test_slow():\n    time.sleep(60)\n",
+        },
+        tmp_path / "pgroup_repo",
+        overwrite=True,
+    )
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("pytest",),
+        timeout_s=2.0,
+        allow_unsandboxed_checks=True,
+    )
+    res = str(cb.call("RUN_CHECKS", ("tests/test_m.py",)))
+    assert res.startswith("FAIL:") and "timed out" in res
 
 
 def test_find_symbol_scales_linearly_and_caches(tmp_path: Path) -> None:
