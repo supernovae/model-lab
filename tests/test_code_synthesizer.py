@@ -389,24 +389,116 @@ def test_code_synth_corpus_zero_overlap_and_mechanical_oracle_verification(
         )
         assert hid_ok, f"held-out fixed {ho.task_id} failed hidden oracle: {hid_err}"
 
-    # Verify 0% overlap between training families and both code-airlock.pack.yaml and held-out suite
+    # Verify 0% identifier AND 0% alpha-renamed canonical-AST overlap between training families,
+    # validation archetypes, code-airlock.pack.yaml gold functions, and HELD_OUT_CODE_ORACLE_SUITE!
+    from klab.corpus.code_synth_corpus import (
+        CODE_AIRLOCK_RESERVED_AST_DIGESTS,
+        canonical_python_ast_digest,
+    )
+
+    held_out_digests = {
+        canonical_python_ast_digest(h.fixed_body) for h in HELD_OUT_CODE_ORACLE_SUITE
+    }
     for sp in _all_family_specs(42):
         assert not (_task_identifiers(sp) & CODE_AIRLOCK_RESERVED_IDENTIFIERS)
         assert sp.symbol not in {h.symbol for h in HELD_OUT_CODE_ORACLE_SUITE}
         assert sp.module_path not in {h.module_path for h in HELD_OUT_CODE_ORACLE_SUITE}
+        d = canonical_python_ast_digest(sp.fixed_body)
+        assert d not in held_out_digests, (
+            f"canonical-AST leak vs held-out on {sp.task_id}"
+        )
+        assert d not in CODE_AIRLOCK_RESERVED_AST_DIGESTS, (
+            f"canonical-AST leak vs code-airlock on {sp.task_id}"
+        )
 
-    # Compile a small verified corpus end-to-end
+    # Compile a small verified corpus end-to-end using default lexical_replay_fraction=0.0
     manifest = compile_code_synth_corpus(
         tmp_path / "code_synth",
         examples=240,
         seed=42,
         validation_fraction=0.1,
-        lexical_replay_fraction=0.0,
     )
     assert manifest["mechanical_oracle_verified"] is True
     assert manifest["lexicon_violations"] == 0
+    assert manifest["canonical_ast_overlap_count"] == 0
+    assert manifest["total_archetypes"] == 26
+    assert not (
+        set(manifest["train_archetypes"]) & set(manifest["validation_archetypes"])
+    )
+    assert manifest["uniqueness"]["unique_train_targets"] > 0
+    assert manifest["uniqueness"]["unique_validation_targets"] > 0
     assert manifest["total_families"] >= 48
     assert manifest["records"]["train"] == 216
     assert manifest["records"]["validation"] == 24
     assert manifest["mode_counts"].get("markov_1step_repair", 0) > 0
     assert manifest["mode_counts"].get("novel_synthesis", 0) > 0
+
+
+def test_hidden_oracle_fails_closed_on_non_test_filenames_and_empty_oracles(
+    tmp_path: Path,
+) -> None:
+    """B2 regression: non-test_* oracle filenames with assert False or 0 collected tests MUST fail closed."""
+    repo = _make_transitive_repo(tmp_path)
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+    good_body = (
+        "def net_amount(base: float, pct: float) -> float:\n"
+        '    """Compute net amount after bounded percentage reduction."""\n'
+        "    if base < 0.0:\n"
+        '        raise ValueError("base must be non-negative")\n'
+        "    p = bound_pct(pct)\n"
+        "    return round(base * (1.0 - p / 100.0), 2)"
+    )
+    handle = cb.payload_store.put(good_body)
+
+    for bad_path, bad_src in (
+        ("tests/check_hidden.py", "def test_always_fails():\n    assert False\n"),
+        ("oracles/check_net.py", "assert False\n"),
+        ("tests/oracle_net.py", "def check_uncollected():\n    assert False\n"),
+        ("tests/empty_oracle.py", "X = 1\n"),
+    ):
+        passed, outcomes = verify_patch_with_hidden_oracles(
+            cb,
+            op="PROPOSE_PATCH",
+            args=("src/mod/calc.py", "net_amount", handle),
+            hidden_test_files={bad_path: bad_src},
+        )
+        assert passed is False, f"hidden oracle {bad_path!r} failed open!"
+        hid = [o for o in outcomes if o.check == "hidden_oracle_pytest"]
+        assert hid and all(not o.ok for o in hid)
+
+
+def test_in_repo_payload_store_refused_and_helper_files_excluded(
+    tmp_path: Path,
+) -> None:
+    repo = materialize_seed_git_repo(
+        {
+            "src/app/__init__.py": "from app.core import core_val\n",
+            "src/app/core.py": "def core_val() -> int:\n    return 1\n",
+            "tests/corpus_fixtures.py": "from app.core import core_val\nVAL = core_val()\n",
+            "tests/test_core.py": "from app.core import core_val\n\ndef test_core():\n    assert core_val() == 1\n",
+        },
+        tmp_path / "perf_repo",
+    )
+    # In-repo payload_store_dir MUST be refused loudly
+    with pytest.raises(ValueError, match="outside repo_root"):
+        CodeAirlockBackend(
+            repo_root=repo,
+            checks=("syntax",),
+            allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+            payload_store_dir=repo / "patches",
+        )
+
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax",),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+    # Non-test helper tests/corpus_fixtures.py MUST NOT be returned as a pytest test file
+    discovered = cb.call("LIST_TESTS", ("src/app/core.py",))
+    assert str(discovered) == "tests/test_core.py"
+    # Second call hits reverse-import graph cache cleanly
+    assert cb.call("LIST_TESTS", ("src/app/core.py",)) == "tests/test_core.py"

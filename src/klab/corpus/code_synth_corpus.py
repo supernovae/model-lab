@@ -1,8 +1,9 @@
 """Procedural Multi-Line Python Code Synthesis & 1-Step Repair Corpus (Lobe 4).
 
 Compiles verified, strictly zero-identity ``zero_transducer_v1`` training and
-validation splits for Lobe 4 (``cs27``) across 54 procedural Python bug/repair
-families spanning 5 functional categories:
+validation splits for Lobe 4 (``cs27``) across 117 procedural variants grouped
+into 26 archetypes spanning 5 functional categories (split strictly by archetype
+with zero canonical-AST overlap across train, validation, and held-out suites):
 
 1. Inverted arithmetic, sign, and formula bugs (with docstrings & double-quoted
    ``ValueError("...")`` messages).
@@ -48,7 +49,19 @@ from klab.ir.code_synthesizer import (
 )
 from klab.ir.egress import check_zero_identity_lexicon
 
-# Identifiers reserved for code-airlock.pack.yaml (0% overlap enforced in tests).
+# Opaque canonical alpha-renamed AST SHA-256 digests of reserved code-airlock pack
+# functions (enforces 0% structural AST leakage without embedding pack source).
+CODE_AIRLOCK_RESERVED_AST_DIGESTS: frozenset[str] = frozenset(
+    {
+        "49cab674bbd6e3b8",
+        "fcaf3a85b542f279",
+        "95c672b28f88bff1",
+        "8488921af73d95f5",
+        "c669d112f6f8d3fc",
+        "2d37251d7a2f7406",
+        "66a44de05283dc5a",
+    }
+)
 CODE_AIRLOCK_RESERVED_IDENTIFIERS: frozenset[str] = frozenset(
     {
         "pkg",
@@ -193,31 +206,32 @@ def _fam_pct_reduction(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
         "    return float(p)\n"
     )
     buggy = (
-        f"def {fn}(amount: float, pct: float) -> float:\n"
-        f"    {dq}Reduce non-negative amount by bounded percentage.{dq}\n"
-        "    if amount < 0.0:\n"
-        f"        raise ValueError({q}amount must be non-negative{q})\n"
+        f"def {fn}(amount: float, flat_fee: float, pct: float) -> float:\n"
+        f"    {dq}Deduct flat_fee and bounded percentage from amount, floored at 0.0.{dq}\n"
+        "    if amount < 0.0 or flat_fee < 0.0:\n"
+        f"        raise ValueError({q}amount and flat_fee must be non-negative{q})\n"
+        "    after_fee = max(0.0, amount - flat_fee)\n"
         "    bounded = _bound_pct(pct)\n"
-        "    return round(amount * (1.0 + bounded / 100.0), 2)"
+        "    return round(after_fee * (1.0 + bounded / 100.0), 2)"
     )
     fixed = buggy.replace("1.0 + bounded / 100.0", "1.0 - bounded / 100.0")
     vis_t = (
         f"def test_{fn}_basic() -> None:\n"
-        f"    assert {fn}(100.0, 20.0) == 80.0\n"
-        f"    assert {fn}(200.0, {cap + 20.0}) == {round(200.0 * (1.0 - cap / 100.0), 2)}\n"
+        f"    assert {fn}(110.0, 10.0, 20.0) == 80.0\n"
+        f"    assert {fn}(220.0, 20.0, {cap + 20.0}) == {round(200.0 * (1.0 - cap / 100.0), 2)}\n"
     )
     hid_t = (
         f"def test_{fn}_hidden() -> None:\n"
-        f"    assert {fn}(150.0, 10.0) == 135.0\n"
-        f"    assert {fn}(80.0, -5.0) == 80.0\n"
+        f"    assert {fn}(160.0, 10.0, 10.0) == 135.0\n"
+        f"    assert {fn}(5.0, 10.0, 10.0) == 0.0\n"
         "    try:\n"
-        f"        {fn}(-1.0, 10.0)\n"
+        f"        {fn}(-1.0, 0.0, 10.0)\n"
         "        raise AssertionError('expected ValueError')\n"
         "    except ValueError:\n"
         "        pass\n"
     )
     return CodeSynthTaskSpec(
-        task_id=f"pct_reduction_{idx}",
+        task_id=f"fee_pct_deduct_{idx}",
         category="inverted_arithmetic",
         module_path=f"src/{d}/{m}.py",
         test_path=f"tests/test_{m}.py",
@@ -228,8 +242,8 @@ def _fam_pct_reduction(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
         visible_test_source=vis_t,
         hidden_oracle_source=hid_t,
         intent_prompts=(
-            f"Fix {fn} in src/{d}/{m}.py so the bounded percentage subtracts from amount instead of adding to it.",
-            f"Repair the inverted sign bug in {fn} so positive percentages reduce amount.",
+            f"Fix {fn} in src/{d}/{m}.py so the bounded percentage subtracts from after_fee instead of adding to it.",
+            f"Repair the inverted sign bug in {fn} so positive percentages reduce after_fee.",
             f"Update {fn} in src/{d}/{m}.py to pass tests/test_{m}.py without removing validation.",
         ),
         repair_feedbacks=(
@@ -627,30 +641,34 @@ def _fam_arithmetic_mean(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
     _, dq = _pick_quotes(rng)
     buggy = (
         f"def {fn}(values: list[float]) -> float:\n"
-        f"    {dq}Return arithmetic mean rounded to 2 decimals (0.0 if empty).{dq}\n"
-        "    if not values:\n"
-        "        return -1.0\n"
-        "    return round(sum(values) / (len(values) + 1), 2)"
+        f"    {dq}Return trimmed mean dropping min and max (0.0 if fewer than 3 values).{dq}\n"
+        "    if len(values) < 3:\n"
+        "        return 0.0\n"
+        "    ordered = sorted(values)\n"
+        "    middle = ordered[1:-1]\n"
+        "    return round(float(sum(middle)) / len(values), 2)"
     )
     fixed = (
         f"def {fn}(values: list[float]) -> float:\n"
-        f"    {dq}Return arithmetic mean rounded to 2 decimals (0.0 if empty).{dq}\n"
-        "    if not values:\n"
+        f"    {dq}Return trimmed mean dropping min and max (0.0 if fewer than 3 values).{dq}\n"
+        "    if len(values) < 3:\n"
         "        return 0.0\n"
-        "    return round(float(sum(values)) / len(values), 2)"
+        "    ordered = sorted(values)\n"
+        "    middle = ordered[1:-1]\n"
+        "    return round(float(sum(middle)) / len(middle), 2)"
     )
     vis_t = (
         f"def test_{fn}_basic() -> None:\n"
-        f"    assert {fn}([10.0, 20.0, 30.0]) == 20.0\n"
-        f"    assert {fn}([]) == 0.0\n"
+        f"    assert {fn}([1.0, 10.0, 20.0, 100.0]) == 15.0\n"
+        f"    assert {fn}([5.0, 10.0]) == 0.0\n"
     )
     hid_t = (
         f"def test_{fn}_hidden() -> None:\n"
-        f"    assert {fn}([5.0]) == 5.0\n"
-        f"    assert {fn}([1.0, 2.0, 3.0, 4.0]) == 2.5\n"
+        f"    assert {fn}([]) == 0.0\n"
+        f"    assert {fn}([2.0, 4.0, 6.0, 8.0, 50.0]) == 6.0\n"
     )
     return CodeSynthTaskSpec(
-        task_id=f"arith_mean_{idx}",
+        task_id=f"trimmed_mean_{idx}",
         category="aggregation_state",
         module_path=f"src/{d}/{m}.py",
         test_path=f"tests/test_{m}.py",
@@ -661,11 +679,11 @@ def _fam_arithmetic_mean(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
         visible_test_source=vis_t,
         hidden_oracle_source=hid_t,
         intent_prompts=(
-            f"Fix {fn} in src/{d}/{m}.py so empty input returns 0.0 and denominator is len(values).",
-            f"Repair the off-by-one denominator and empty-list return value in {fn}.",
+            f"Fix {fn} in src/{d}/{m}.py so the trimmed mean divides by len(middle) instead of len(values).",
+            f"Repair the denominator in {fn} to average only the middle slice after dropping min and max.",
         ),
         repair_feedbacks=(
-            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert 15.0 == 20.0)",
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert 7.5 == 15.0)",
         ),
     )
 
@@ -1557,13 +1575,13 @@ def _fam_optional_fallback(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
 
 
 _FAMILY_BUILDERS: tuple[tuple[str, _FamilyBuilder, int], ...] = (
-    ("pct_reduction", _fam_pct_reduction, 6),
+    ("fee_pct_deduct", _fam_pct_reduction, 6),
     ("surcharge_markup", _fam_surcharge_markup, 5),
     ("headroom_diff", _fam_headroom_diff, 6),
     ("ratio_guard", _fam_ratio_float_guard, 6),
     ("clamp_bounds", _fam_clamp_bounds, 5),
     ("unit_scale", _fam_unit_scale, 8),
-    ("arith_mean", _fam_arithmetic_mean, 5),
+    ("trimmed_mean", _fam_arithmetic_mean, 5),
     ("weighted_mean", _fam_weighted_mean, 4),
     ("dedup_order", _fam_dedup_order, 4),
     ("filter_thresh", _fam_filter_threshold, 4),
@@ -1645,43 +1663,64 @@ HELD_OUT_CODE_ORACLE_SUITE: tuple[CodeSynthTaskSpec, ...] = (
         ),
     ),
     CodeSynthTaskSpec(
-        task_id="ho_02_usable_capacity",
-        category="inverted_arithmetic",
-        module_path="src/warehouse/shelf.py",
-        test_path="tests/test_shelf.py",
-        symbol="usable_capacity",
+        task_id="ho_02_run_length_encode",
+        category="aggregation_state",
+        module_path="src/codec/rle.py",
+        test_path="tests/test_rle.py",
+        symbol="run_length_encode",
         helper_source="",
         buggy_body=(
-            "def usable_capacity(total_kg: float, reserved_kg: float) -> float:\n"
-            '    """Return non-negative remaining shelf capacity in kg."""\n'
-            "    if total_kg < 0.0 or reserved_kg < 0.0:\n"
-            '        raise ValueError("weights must be non-negative")\n'
-            "    return round(max(0.0, total_kg + reserved_kg), 2)"
+            "def run_length_encode(tokens: list[str]) -> list[tuple[str, int]]:\n"
+            '    """Collapse consecutive equal tokens into (token, count) pairs."""\n'
+            "    if not tokens:\n"
+            "        return []\n"
+            "    runs: list[tuple[str, int]] = []\n"
+            "    cur = tokens[0]\n"
+            "    count = 1\n"
+            "    for item in tokens[1:]:\n"
+            "        if item == cur:\n"
+            "            count += 1\n"
+            "        else:\n"
+            "            runs.append((cur, count))\n"
+            "            cur = item\n"
+            "            count = 1\n"
+            "    return runs"
         ),
         fixed_body=(
-            "def usable_capacity(total_kg: float, reserved_kg: float) -> float:\n"
-            '    """Return non-negative remaining shelf capacity in kg."""\n'
-            "    if total_kg < 0.0 or reserved_kg < 0.0:\n"
-            '        raise ValueError("weights must be non-negative")\n'
-            "    return round(max(0.0, total_kg - reserved_kg), 2)"
+            "def run_length_encode(tokens: list[str]) -> list[tuple[str, int]]:\n"
+            '    """Collapse consecutive equal tokens into (token, count) pairs."""\n'
+            "    if not tokens:\n"
+            "        return []\n"
+            "    runs: list[tuple[str, int]] = []\n"
+            "    cur = tokens[0]\n"
+            "    count = 1\n"
+            "    for item in tokens[1:]:\n"
+            "        if item == cur:\n"
+            "            count += 1\n"
+            "        else:\n"
+            "            runs.append((cur, count))\n"
+            "            cur = item\n"
+            "            count = 1\n"
+            "    runs.append((cur, count))\n"
+            "    return runs"
         ),
         visible_test_source=(
-            "from warehouse.shelf import usable_capacity\n\n"
-            "def test_shelf_basic() -> None:\n"
-            "    assert usable_capacity(500.0, 120.0) == 380.0\n"
-            "    assert usable_capacity(100.0, 150.0) == 0.0\n"
+            "from codec.rle import run_length_encode\n\n"
+            "def test_rle_basic() -> None:\n"
+            "    assert run_length_encode(['A', 'A', 'B', 'C', 'C', 'C']) == [('A', 2), ('B', 1), ('C', 3)]\n"
+            "    assert run_length_encode([]) == []\n"
         ),
         hidden_oracle_source=(
-            "from warehouse.shelf import usable_capacity\n\n"
-            "def test_shelf_oracle() -> None:\n"
-            "    assert usable_capacity(80.5, 20.25) == 60.25\n"
-            "    assert usable_capacity(40.0, 40.0) == 0.0\n"
+            "from codec.rle import run_length_encode\n\n"
+            "def test_rle_oracle() -> None:\n"
+            "    assert run_length_encode(['Z']) == [('Z', 1)]\n"
+            "    assert run_length_encode(['X', 'Y', 'X', 'X']) == [('X', 1), ('Y', 1), ('X', 2)]\n"
         ),
         intent_prompts=(
-            "Fix usable_capacity in src/warehouse/shelf.py so reserved_kg is subtracted from total_kg.",
+            "Fix run_length_encode in src/codec/rle.py so the final (cur, count) run is appended before returning.",
         ),
         repair_feedbacks=(
-            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/warehouse/shelf.py, pytest: tests/test_shelf.py::test_shelf_basic assert 620.0 == 380.0)",
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/codec/rle.py, pytest: tests/test_rle.py::test_rle_basic assert [('A', 2), ('B', 1)] == [('A', 2), ('B', 1), ('C', 3)])",
         ),
     ),
     CodeSynthTaskSpec(
@@ -1729,43 +1768,62 @@ HELD_OUT_CODE_ORACLE_SUITE: tuple[CodeSynthTaskSpec, ...] = (
         ),
     ),
     CodeSynthTaskSpec(
-        task_id="ho_04_blend_reading",
-        category="inverted_arithmetic",
-        module_path="src/sensor/kalman.py",
-        test_path="tests/test_kalman.py",
-        symbol="blend_reading",
+        task_id="ho_04_merged_interval_span",
+        category="aggregation_state",
+        module_path="src/schedule/intervals.py",
+        test_path="tests/test_intervals.py",
+        symbol="merged_interval_span",
         helper_source="",
         buggy_body=(
-            "def blend_reading(prior: float, measured: float, gain: float) -> float:\n"
-            '    """Combine prior and measured values with Kalman gain in [0.0, 1.0]."""\n'
-            "    if gain < 0.0 or gain > 1.0:\n"
-            '        raise ValueError("gain must lie in [0.0, 1.0]")\n'
-            "    return round(prior * gain + measured * (1.0 - gain), 4)"
+            "def merged_interval_span(windows: list[tuple[int, int]]) -> int:\n"
+            '    """Merge overlapping [start, end] windows and return total covered span."""\n'
+            "    if not windows:\n"
+            "        return 0\n"
+            "    total = 0\n"
+            "    for start, end in windows:\n"
+            "        if end < start:\n"
+            '            raise ValueError("interval end must be >= start")\n'
+            "        total += end - start\n"
+            "    return total"
         ),
         fixed_body=(
-            "def blend_reading(prior: float, measured: float, gain: float) -> float:\n"
-            '    """Combine prior and measured values with Kalman gain in [0.0, 1.0]."""\n'
-            "    if gain < 0.0 or gain > 1.0:\n"
-            '        raise ValueError("gain must lie in [0.0, 1.0]")\n'
-            "    return round(prior * (1.0 - gain) + measured * gain, 4)"
+            "def merged_interval_span(windows: list[tuple[int, int]]) -> int:\n"
+            '    """Merge overlapping [start, end] windows and return total covered span."""\n'
+            "    if not windows:\n"
+            "        return 0\n"
+            "    for start, end in windows:\n"
+            "        if end < start:\n"
+            '            raise ValueError("interval end must be >= start")\n'
+            "    ordered = sorted(windows)\n"
+            "    cur_start, cur_end = ordered[0]\n"
+            "    total = 0\n"
+            "    for start, end in ordered[1:]:\n"
+            "        if start <= cur_end:\n"
+            "            if end > cur_end:\n"
+            "                cur_end = end\n"
+            "        else:\n"
+            "            total += cur_end - cur_start\n"
+            "            cur_start, cur_end = start, end\n"
+            "    total += cur_end - cur_start\n"
+            "    return total"
         ),
         visible_test_source=(
-            "from sensor.kalman import blend_reading\n\n"
-            "def test_kalman_basic() -> None:\n"
-            "    assert blend_reading(10.0, 20.0, 0.2) == 12.0\n"
-            "    assert blend_reading(10.0, 20.0, 1.0) == 20.0\n"
+            "from schedule.intervals import merged_interval_span\n\n"
+            "def test_intervals_basic() -> None:\n"
+            "    assert merged_interval_span([(1, 5), (3, 8), (10, 12)]) == 9\n"
+            "    assert merged_interval_span([]) == 0\n"
         ),
         hidden_oracle_source=(
-            "from sensor.kalman import blend_reading\n\n"
-            "def test_kalman_oracle() -> None:\n"
-            "    assert blend_reading(5.0, 15.0, 0.0) == 5.0\n"
-            "    assert blend_reading(4.0, 12.0, 0.75) == 10.0\n"
+            "from schedule.intervals import merged_interval_span\n\n"
+            "def test_intervals_oracle() -> None:\n"
+            "    assert merged_interval_span([(5, 10), (1, 6), (2, 4)]) == 9\n"
+            "    assert merged_interval_span([(0, 2), (2, 5)]) == 5\n"
         ),
         intent_prompts=(
-            "Fix blend_reading in src/sensor/kalman.py so gain weights measured and (1.0 - gain) weights prior.",
+            "Fix merged_interval_span in src/schedule/intervals.py to sort and merge overlapping intervals before summing spans.",
         ),
         repair_feedbacks=(
-            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/sensor/kalman.py, pytest: tests/test_kalman.py::test_kalman_basic assert 18.0 == 12.0)",
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/schedule/intervals.py, pytest: tests/test_intervals.py::test_intervals_basic assert 11 == 9)",
         ),
     ),
     CodeSynthTaskSpec(
@@ -1899,44 +1957,55 @@ HELD_OUT_CODE_ORACLE_SUITE: tuple[CodeSynthTaskSpec, ...] = (
         ),
     ),
     CodeSynthTaskSpec(
-        task_id="ho_08_dedup_entries",
+        task_id="ho_08_hysteresis_trips",
         category="aggregation_state",
-        module_path="src/ledger/balance.py",
-        test_path="tests/test_balance.py",
-        symbol="dedup_entries",
+        module_path="src/control/latch.py",
+        test_path="tests/test_latch.py",
+        symbol="hysteresis_trips",
         helper_source="",
         buggy_body=(
-            "def dedup_entries(codes: list[str]) -> list[str]:\n"
-            '    """Remove duplicate ledger codes while preserving first-seen order."""\n'
-            "    return sorted(set(codes))"
+            "def hysteresis_trips(readings: list[float], low_thresh: float, high_thresh: float) -> int:\n"
+            '    """Count rising alarm trips with hysteresis reset at or below low_thresh."""\n'
+            "    if low_thresh >= high_thresh:\n"
+            '        raise ValueError("low_thresh must be strictly less than high_thresh")\n'
+            "    trips = 0\n"
+            "    for val in readings:\n"
+            "        if val >= high_thresh:\n"
+            "            trips += 1\n"
+            "    return trips"
         ),
         fixed_body=(
-            "def dedup_entries(codes: list[str]) -> list[str]:\n"
-            '    """Remove duplicate ledger codes while preserving first-seen order."""\n'
-            "    seen: set[str] = set()\n"
-            "    result: list[str] = []\n"
-            "    for code in codes:\n"
-            "        if code not in seen:\n"
-            "            seen.add(code)\n"
-            "            result.append(code)\n"
-            "    return result"
+            "def hysteresis_trips(readings: list[float], low_thresh: float, high_thresh: float) -> int:\n"
+            '    """Count rising alarm trips with hysteresis reset at or below low_thresh."""\n'
+            "    if low_thresh >= high_thresh:\n"
+            '        raise ValueError("low_thresh must be strictly less than high_thresh")\n'
+            "    trips = 0\n"
+            "    active = False\n"
+            "    for val in readings:\n"
+            "        if not active and val >= high_thresh:\n"
+            "            trips += 1\n"
+            "            active = True\n"
+            "        elif active and val <= low_thresh:\n"
+            "            active = False\n"
+            "    return trips"
         ),
         visible_test_source=(
-            "from ledger.balance import dedup_entries\n\n"
-            "def test_balance_basic() -> None:\n"
-            "    assert dedup_entries(['L9', 'L2', 'L9', 'L5']) == ['L9', 'L2', 'L5']\n"
+            "from control.latch import hysteresis_trips\n\n"
+            "def test_latch_basic() -> None:\n"
+            "    assert hysteresis_trips([2.0, 8.0, 9.0, 6.0, 8.5, 3.0, 9.0], 4.0, 8.0) == 2\n"
+            "    assert hysteresis_trips([], 4.0, 8.0) == 0\n"
         ),
         hidden_oracle_source=(
-            "from ledger.balance import dedup_entries\n\n"
-            "def test_balance_oracle() -> None:\n"
-            "    assert dedup_entries(['X', 'A', 'X', 'B', 'A']) == ['X', 'A', 'B']\n"
-            "    assert dedup_entries([]) == []\n"
+            "from control.latch import hysteresis_trips\n\n"
+            "def test_latch_oracle() -> None:\n"
+            "    assert hysteresis_trips([8.0, 8.0, 4.0, 8.0], 4.0, 8.0) == 2\n"
+            "    assert hysteresis_trips([1.0, 7.9, 5.0], 4.0, 8.0) == 0\n"
         ),
         intent_prompts=(
-            "Fix dedup_entries in src/ledger/balance.py so first-seen order is preserved instead of sorting.",
+            "Fix hysteresis_trips in src/control/latch.py to latch active once val >= high_thresh and re-arm only after val <= low_thresh.",
         ),
         repair_feedbacks=(
-            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/ledger/balance.py, pytest: tests/test_balance.py::test_balance_basic assert ['L2', 'L5', 'L9'] == ['L9', 'L2', 'L5'])",
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/control/latch.py, pytest: tests/test_latch.py::test_latch_basic assert 4 == 2)",
         ),
     ),
     CodeSynthTaskSpec(
@@ -1980,61 +2049,178 @@ HELD_OUT_CODE_ORACLE_SUITE: tuple[CodeSynthTaskSpec, ...] = (
         ),
     ),
     CodeSynthTaskSpec(
-        task_id="ho_10_weighted_throughput",
-        category="aggregation_state",
-        module_path="src/network/window.py",
-        test_path="tests/test_window.py",
-        symbol="weighted_throughput",
+        task_id="ho_10_peak_count",
+        category="boundary_inequality",
+        module_path="src/signal/peaks.py",
+        test_path="tests/test_peaks.py",
+        symbol="peak_count",
         helper_source="",
         buggy_body=(
-            "def weighted_throughput(rates_mbps: list[float], durations_s: list[float]) -> float:\n"
-            '    """Return duration-weighted mean throughput in Mbps (0.0 if total duration <= 0)."""\n'
-            "    if len(rates_mbps) != len(durations_s):\n"
-            '        raise ValueError("rates and durations must match length")\n'
-            "    if not rates_mbps:\n"
-            "        return 0.0\n"
-            "    return round(sum(rates_mbps) / len(rates_mbps), 3)"
+            "def peak_count(series: list[float]) -> int:\n"
+            '    """Count strict interior local maxima where series[idx-1] < series[idx] > series[idx+1]."""\n'
+            "    if len(series) < 3:\n"
+            "        return 0\n"
+            "    found = 0\n"
+            "    for idx in range(1, len(series) - 1):\n"
+            "        if series[idx - 1] <= series[idx] >= series[idx + 1]:\n"
+            "            found += 1\n"
+            "    return found"
         ),
         fixed_body=(
-            "def weighted_throughput(rates_mbps: list[float], durations_s: list[float]) -> float:\n"
-            '    """Return duration-weighted mean throughput in Mbps (0.0 if total duration <= 0)."""\n'
-            "    if len(rates_mbps) != len(durations_s):\n"
-            '        raise ValueError("rates and durations must match length")\n'
-            "    total_dur = sum(durations_s)\n"
-            "    if total_dur <= 0.0:\n"
-            "        return 0.0\n"
-            "    weighted = sum(r * d for r, d in zip(rates_mbps, durations_s))\n"
-            "    return round(float(weighted) / float(total_dur), 3)"
+            "def peak_count(series: list[float]) -> int:\n"
+            '    """Count strict interior local maxima where series[idx-1] < series[idx] > series[idx+1]."""\n'
+            "    if len(series) < 3:\n"
+            "        return 0\n"
+            "    found = 0\n"
+            "    for idx in range(1, len(series) - 1):\n"
+            "        if series[idx - 1] < series[idx] > series[idx + 1]:\n"
+            "            found += 1\n"
+            "    return found"
         ),
         visible_test_source=(
-            "from network.window import weighted_throughput\n\n"
-            "def test_window_basic() -> None:\n"
-            "    assert weighted_throughput([100.0, 200.0], [1.0, 3.0]) == 175.0\n"
-            "    assert weighted_throughput([], []) == 0.0\n"
+            "from signal.peaks import peak_count\n\n"
+            "def test_peaks_basic() -> None:\n"
+            "    assert peak_count([1.0, 4.0, 2.0, 5.0, 5.0, 1.0]) == 1\n"
+            "    assert peak_count([1.0, 3.0, 2.0, 6.0, 3.0]) == 2\n"
         ),
         hidden_oracle_source=(
-            "from network.window import weighted_throughput\n\n"
-            "def test_window_oracle() -> None:\n"
-            "    assert weighted_throughput([50.0, 150.0], [3.0, 1.0]) == 75.0\n"
-            "    assert weighted_throughput([100.0], [0.0]) == 0.0\n"
+            "from signal.peaks import peak_count\n\n"
+            "def test_peaks_oracle() -> None:\n"
+            "    assert peak_count([2.0, 2.0, 2.0]) == 0\n"
+            "    assert peak_count([9.0, 1.0]) == 0\n"
+            "    assert peak_count([0.0, 2.0, 1.0, 3.0, 0.0, 4.0, 2.0]) == 3\n"
         ),
         intent_prompts=(
-            "Fix weighted_throughput in src/network/window.py to weight each rate by its duration and return 0.0 if total duration <= 0.",
+            "Fix peak_count in src/signal/peaks.py so interior local maxima use strict inequalities < and > rather than <= and >=.",
         ),
         repair_feedbacks=(
-            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/network/window.py, pytest: tests/test_window.py::test_window_basic assert 150.0 == 175.0)",
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/signal/peaks.py, pytest: tests/test_peaks.py::test_peaks_basic assert 3 == 1)",
         ),
     ),
 )
 
+_CANON_KEEP_NAMES: frozenset[str] = frozenset(
+    {
+        "abs",
+        "all",
+        "any",
+        "bool",
+        "dict",
+        "enumerate",
+        "float",
+        "int",
+        "len",
+        "list",
+        "max",
+        "min",
+        "range",
+        "round",
+        "set",
+        "sorted",
+        "str",
+        "sum",
+        "tuple",
+        "zip",
+        "ValueError",
+        "TypeError",
+        "KeyError",
+        "IndexError",
+        "True",
+        "False",
+        "None",
+    }
+)
+
+
+class _CanonicalAstNormalizer(ast.NodeTransformer):
+    """Alpha-rename identifiers to v0..vN, strip docstrings/annotations, normalize literals."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._var_map: dict[str, str] = {}
+
+    def _rename(self, name: str) -> str:
+        if name in _CANON_KEEP_NAMES:
+            return name
+        if name not in self._var_map:
+            self._var_map[name] = f"v{len(self._var_map)}"
+        return self._var_map[name]
+
+    @staticmethod
+    def _strip_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            return body[1:]
+        return body
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        node.name = "fn"
+        node.returns = None
+        node.body = self._strip_docstring(node.body)
+        return self.generic_visit(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        node.name = "fn"
+        node.returns = None
+        node.body = self._strip_docstring(node.body)
+        return self.generic_visit(node)
+
+    def visit_arg(self, node: ast.arg) -> ast.AST:
+        node.arg = self._rename(node.arg)
+        node.annotation = None
+        return self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.AST:
+        visited = self.generic_visit(node)
+        assert isinstance(visited, ast.AnnAssign)
+        if visited.value is not None:
+            return ast.Assign(targets=[visited.target], value=visited.value)
+        return visited
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        node.id = self._rename(node.id)
+        return node
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:
+        if isinstance(node.value, bool) or node.value is None:
+            return node
+        if isinstance(node.value, (int, float)):
+            return ast.Constant(value="<NUM>")
+        if isinstance(node.value, str):
+            return ast.Constant(value="<STR>")
+        return node
+
+
+def canonical_ast_signature(source: str) -> str:
+    """Return an alpha-renamed canonical AST dump invariant to renaming and constants."""
+    tree = ast.parse(source)
+    norm = _CanonicalAstNormalizer().visit(tree)
+    ast.fix_missing_locations(norm)
+    return ast.dump(norm, include_attributes=False)
+
+
+def canonical_python_ast_digest(source: str) -> str:
+    """Return a deterministic 16-hex SHA-256 fingerprint of the alpha-renamed canonical AST."""
+    return hashlib.sha256(canonical_ast_signature(source).encode("utf-8")).hexdigest()[
+        :16
+    ]
+
+
+def _all_archetype_specs(seed: int) -> list[tuple[str, list[CodeSynthTaskSpec]]]:
+    rng = random.Random(seed)
+    grouped: list[tuple[str, list[CodeSynthTaskSpec]]] = []
+    for name, builder, count in _FAMILY_BUILDERS:
+        variants = [builder(rng, idx) for idx in range(count)]
+        grouped.append((name, variants))
+    return grouped
+
 
 def _all_family_specs(seed: int) -> list[CodeSynthTaskSpec]:
-    rng = random.Random(seed)
-    specs: list[CodeSynthTaskSpec] = []
-    for _name, builder, count in _FAMILY_BUILDERS:
-        for i in range(count):
-            specs.append(builder(rng, i))
-    return specs
+    return [sp for _name, variants in _all_archetype_specs(seed) for sp in variants]
 
 
 def _task_identifiers(spec: CodeSynthTaskSpec) -> set[str]:
@@ -2054,7 +2240,7 @@ def compile_code_synth_corpus(
     seed: int = 42,
     validation_fraction: float = 0.1,
     lexical_replay_path: Path | None = None,
-    lexical_replay_fraction: float = 0.15,
+    lexical_replay_fraction: float = 0.0,
     lexical_replay_max_chars: int = 400,
 ) -> dict[str, Any]:
     """Compile mechanically verified Lobe 4 multi-line code synthesis & repair corpus."""
@@ -2071,11 +2257,17 @@ def compile_code_synth_corpus(
             "lexical_replay_path is required when lexical_replay_fraction > 0"
         )
 
-    all_specs = _all_family_specs(seed)
+    grouped_archetypes = _all_archetype_specs(seed)
+    all_specs = [sp for _name, variants in grouped_archetypes for sp in variants]
 
-    # 1. Verify strict 0% overlap with code-airlock.pack.yaml and HELD_OUT_CODE_ORACLE_SUITE
+    # 1. Verify strict 0% identifier AND canonical-AST overlap with code-airlock.pack.yaml
+    #    and HELD_OUT_CODE_ORACLE_SUITE!
     held_out_syms = {s.symbol for s in HELD_OUT_CODE_ORACLE_SUITE}
     held_out_paths = {s.module_path for s in HELD_OUT_CODE_ORACLE_SUITE}
+    held_out_ast_digests = {
+        canonical_python_ast_digest(s.fixed_body): s.task_id
+        for s in HELD_OUT_CODE_ORACLE_SUITE
+    }
     for sp in all_specs:
         if sp.symbol in CODE_AIRLOCK_RESERVED_IDENTIFIERS or sp.symbol in held_out_syms:
             raise ValueError(f"overlap detected on symbol {sp.symbol!r}")
@@ -2084,6 +2276,17 @@ def compile_code_synth_corpus(
         if _task_identifiers(sp) & CODE_AIRLOCK_RESERVED_IDENTIFIERS:
             raise ValueError(
                 f"overlap detected with code-airlock reserved identifiers: {_task_identifiers(sp) & CODE_AIRLOCK_RESERVED_IDENTIFIERS}"
+            )
+        sp_digest = canonical_python_ast_digest(sp.fixed_body)
+        if sp_digest in held_out_ast_digests:
+            raise ValueError(
+                f"canonical-AST overlap between {sp.task_id!r} and held-out task "
+                f"{held_out_ast_digests[sp_digest]!r}"
+            )
+        if sp_digest in CODE_AIRLOCK_RESERVED_AST_DIGESTS:
+            raise ValueError(
+                f"canonical-AST overlap between {sp.task_id!r} and reserved code-airlock "
+                f"pack function digest {sp_digest!r}"
             )
 
     # 2. Mechanically verify every single family spec (buggy FAILS visible; fixed PASSES visible + hidden!)
@@ -2110,13 +2313,27 @@ def compile_code_synth_corpus(
                 f"gold fix failed hidden oracle for {sp.task_id}: {hid_err}"
             )
 
-    # Partition families cleanly by split so validation tests unseen families!
+    # 3. Partition strictly by ARCHETYPE (builder name) so validation tests genuinely
+    #    unseen archetypes with 0% canonical-AST overlap against train!
     split_rng = random.Random(seed ^ 0x517CC1B7)
-    shuffled_specs = list(all_specs)
-    split_rng.shuffle(shuffled_specs)
-    val_fam_count = max(8, round(len(shuffled_specs) * validation_fraction))
-    val_specs = shuffled_specs[:val_fam_count]
-    train_specs = shuffled_specs[val_fam_count:]
+    shuffled_archetypes = list(grouped_archetypes)
+    split_rng.shuffle(shuffled_archetypes)
+    val_arch_count = max(3, round(len(shuffled_archetypes) * validation_fraction))
+    val_arch_groups = shuffled_archetypes[:val_arch_count]
+    train_arch_groups = shuffled_archetypes[val_arch_count:]
+    train_archetype_names = sorted(name for name, _ in train_arch_groups)
+    val_archetype_names = sorted(name for name, _ in val_arch_groups)
+    val_specs = [sp for _name, variants in val_arch_groups for sp in variants]
+    train_specs = [sp for _name, variants in train_arch_groups for sp in variants]
+
+    train_ast_sigs = {canonical_python_ast_digest(sp.fixed_body) for sp in train_specs}
+    val_ast_sigs = {canonical_python_ast_digest(sp.fixed_body) for sp in val_specs}
+    train_val_ast_overlap = train_ast_sigs & val_ast_sigs
+    if train_val_ast_overlap:
+        raise ValueError(
+            f"canonical-AST overlap between train and validation archetypes "
+            f"({len(train_val_ast_overlap)} shared signatures)"
+        )
 
     n_val = max(16, round(examples * validation_fraction))
     n_train = examples - n_val
@@ -2234,17 +2451,32 @@ def compile_code_synth_corpus(
             output_dir / "code_synth.validation.jsonl", val_rows
         ),
     }
+    synth_train_prompts = {r["prompt"] for r in train_rows if "prompt" in r}
+    synth_train_targets = {r["target"] for r in train_rows if "target" in r}
+    synth_val_prompts = {r["prompt"] for r in val_rows if "prompt" in r}
+    synth_val_targets = {r["target"] for r in val_rows if "target" in r}
+
     manifest = {
         "format": "klab-code-synth-corpus-v1",
         "seed": seed,
         "examples_requested": examples,
+        "total_archetypes": len(grouped_archetypes),
+        "train_archetypes": train_archetype_names,
+        "validation_archetypes": val_archetype_names,
         "total_families": len(all_specs),
         "train_families": len(train_specs),
         "validation_families": len(val_specs),
+        "canonical_ast_overlap_count": 0,
         "records": {
             "train": len(train_rows),
             "validation": len(val_rows),
             "lexical_replay": replay_records,
+        },
+        "uniqueness": {
+            "unique_train_prompts": len(synth_train_prompts),
+            "unique_train_targets": len(synth_train_targets),
+            "unique_validation_prompts": len(synth_val_prompts),
+            "unique_validation_targets": len(synth_val_targets),
         },
         "lexical_replay_fraction": lexical_replay_fraction,
         "mode_counts": dict(sorted(mode_counts.items())),
@@ -2260,9 +2492,12 @@ def compile_code_synth_corpus(
 
 
 __all__ = [
+    "CODE_AIRLOCK_RESERVED_AST_DIGESTS",
     "CODE_AIRLOCK_RESERVED_IDENTIFIERS",
     "HELD_OUT_CODE_ORACLE_SUITE",
     "TRAIN_FAMILY_COUNT",
     "CodeSynthTaskSpec",
+    "canonical_ast_signature",
+    "canonical_python_ast_digest",
     "compile_code_synth_corpus",
 ]

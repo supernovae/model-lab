@@ -2017,7 +2017,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     command.add_argument("--seed", type=int, default=42)
     command.add_argument("--validation-fraction", type=float, default=0.1)
     command.add_argument("--lexical-replay-path", type=Path, default=None)
-    command.add_argument("--lexical-replay-fraction", type=float, default=0.15)
+    command.add_argument("--lexical-replay-fraction", type=float, default=0.0)
     command.set_defaults(handler=_handle)
     command = sub.add_parser(
         "filter-zero-identity",

@@ -52,6 +52,7 @@ import tarfile
 import tempfile
 import textwrap
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -164,6 +165,12 @@ class PatchPayloadStore:
                     fh.flush()
                     os.fsync(fh.fileno())
                 os.replace(tmp_path, dest)
+                with contextlib.suppress(OSError):
+                    dir_fd = os.open(str(self._store_dir), os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
             except Exception:
                 tmp_path.unlink(missing_ok=True)
                 raise
@@ -957,6 +964,12 @@ class PythonToolchainAdapter:
 
     name: str = "python"
 
+    def __init__(self) -> None:
+        self._rev_graph_cache: dict[
+            tuple[str, str],
+            tuple[dict[str, set[str]], dict[str, frozenset[str]], dict[str, str]],
+        ] = {}
+
     @staticmethod
     def _build_test_lookup(
         repo_root: Path, visible_files: Sequence[str]
@@ -1223,22 +1236,30 @@ class PythonToolchainAdapter:
             return False
         if rp.name in ("__init__.py", "conftest.py"):
             return False
-        return (
-            rp.name.startswith("test_")
-            or rp.name.endswith("_test.py")
-            or "tests" in rp.parts
-        )
+        return rp.name.startswith("test_") or rp.name.endswith("_test.py")
 
     def _build_reverse_import_graph(
         self, repo_root: Path, visible_files: Sequence[str]
     ) -> tuple[dict[str, set[str]], dict[str, frozenset[str]], dict[str, str]]:
-        """Build cycle-safe reverse-import graph across all visible ``.py`` files."""
+        """Build (and stat-cache) cycle-safe reverse-import graph across visible ``.py`` files."""
+        py_files = [rel for rel in sorted(visible_files) if rel.endswith(".py")]
+        hasher = hashlib.sha256()
+        for rel in py_files:
+            fp = repo_root / rel
+            try:
+                st = fp.stat()
+                hasher.update(f"{rel}:{st.st_mtime_ns}:{st.st_size}\n".encode())
+            except OSError:
+                hasher.update(f"{rel}:missing\n".encode())
+        cache_key = (str(repo_root.resolve()), hasher.hexdigest())
+        cached = self._rev_graph_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         reverse_imports: dict[str, set[str]] = {}
         file_imports: dict[str, frozenset[str]] = {}
         mod_to_rel: dict[str, str] = {}
-        for rel in sorted(visible_files):
-            if not rel.endswith(".py"):
-                continue
+        for rel in py_files:
             mod = self._module_name_for_path(rel)
             if mod:
                 mod_to_rel[mod] = rel
@@ -1253,7 +1274,12 @@ class PythonToolchainAdapter:
             file_imports[rel] = imported
             for imp in imported:
                 reverse_imports.setdefault(imp, set()).add(rel)
-        return reverse_imports, file_imports, mod_to_rel
+
+        result = (reverse_imports, file_imports, mod_to_rel)
+        if len(self._rev_graph_cache) >= 8:
+            self._rev_graph_cache.clear()
+        self._rev_graph_cache[cache_key] = result
+        return result
 
     def discover_tests(
         self, repo_root: Path, target_path: str, *, visible_files: Sequence[str]
@@ -1267,29 +1293,41 @@ class PythonToolchainAdapter:
             repo_root, visible_files
         )
 
-        # Cycle-safe BFS over reverse imports starting from target_path.
+        # Cycle-safe, depth-bounded BFS over reverse imports starting from target_path.
+        # Do not fan out transitively *through* package __init__.py re-exports into
+        # unrelated downstream modules (direct package-importing tests still match).
+        max_depth = 3
         affected_files: set[str] = {norm}
-        queue: list[str] = [norm]
+        queue: deque[tuple[str, int]] = deque([(norm, 0)])
         while queue:
-            cur = queue.pop(0)
+            cur, depth = queue.popleft()
+            if depth >= max_depth:
+                continue
             cur_mod = self._module_name_for_path(cur)
-            cur_stem = PurePosixPath(cur).stem
             candidates: set[str] = set()
             if cur_mod:
                 candidates.update(reverse_imports.get(cur_mod, ()))
-            if cur_stem and cur_stem != "__init__":
-                candidates.update(reverse_imports.get(cur_stem, ()))
             for dep_rel in sorted(candidates):
                 if dep_rel not in affected_files:
                     affected_files.add(dep_rel)
-                    # Do not traverse out of test files into other modules.
-                    if not self._is_test_path(dep_rel):
-                        queue.append(dep_rel)
+                    dep_name = PurePosixPath(dep_rel).name
+                    if not self._is_test_path(dep_rel) and dep_name != "__init__.py":
+                        queue.append((dep_rel, depth + 1))
 
         affected_mods = {
             self._module_name_for_path(rel)
             for rel in affected_files
             if self._module_name_for_path(rel)
+            and PurePosixPath(rel).name != "__init__.py"
+        }
+        # Only include package __init__ modules when a test explicitly imports the
+        # package top-level (avoid pulling an entire monorepo via __init__ re-exports
+        # unless target itself IS __init__.py or has zero direct/transitive module hits).
+        init_mods = {
+            self._module_name_for_path(rel)
+            for rel in affected_files
+            if self._module_name_for_path(rel)
+            and PurePosixPath(rel).name == "__init__.py"
         }
         affected_stems = {
             PurePosixPath(rel).stem
@@ -1314,10 +1352,15 @@ class PythonToolchainAdapter:
                 matched.append(rel)
                 continue
             imp = file_imports.get(rel, frozenset())
-            if (affected_mods and not imp.isdisjoint(affected_mods)) or (
-                affected_stems and not imp.isdisjoint(affected_stems)
-            ):
+            if affected_mods and not imp.isdisjoint(affected_mods):
                 matched.append(rel)
+        if not matched and init_mods:
+            for rel in sorted(visible_files):
+                if rel == norm or not self._is_test_path(rel):
+                    continue
+                imp = file_imports.get(rel, frozenset())
+                if not imp.isdisjoint(init_mods):
+                    matched.append(rel)
         return tuple(dict.fromkeys(matched))
 
     def _resolve_ruff(self) -> str | None:
@@ -1376,6 +1419,7 @@ class PythonToolchainAdapter:
         env: Mapping[str, str],
         timeout_s: float,
         sandbox: Literal["bwrap", "none"] = "none",
+        explicit_pytest_target: bool = False,
     ) -> tuple[CheckOutcome, ...]:
         norm_checks = tuple(str(c).strip().lower() for c in checks if str(c).strip())
         for chk in norm_checks:
@@ -1524,7 +1568,9 @@ class PythonToolchainAdapter:
                 ]
                 if target:
                     tp = worktree_root / target
-                    if tp.is_dir() or (
+                    if explicit_pytest_target:
+                        inner_cmd.extend(["-o", "python_files=*.py", target])
+                    elif tp.is_dir() or (
                         tp.is_file()
                         and (
                             tp.name.startswith("test_") or tp.name.endswith("_test.py")
@@ -1557,23 +1603,37 @@ class PythonToolchainAdapter:
                     )
                     dt_ms = (time.perf_counter() - t0) * 1000.0
                     ok = proc.returncode == 0
+                    empty_oracle = False
+                    if explicit_pytest_target:
+                        passed_match = re.search(r"\b(\d+)\s+passed\b", proc.stdout)
+                        if proc.returncode == 5 or (
+                            ok
+                            and (passed_match is None or int(passed_match.group(1)) < 1)
+                        ):
+                            ok = False
+                            empty_oracle = True
                     last_line = ""
                     for ln in reversed(proc.stdout.splitlines()):
                         if ln.strip():
                             last_line = ln.strip()
                             break
+                    if empty_oracle:
+                        summary_str = (
+                            f"HIDDEN_ORACLE_EMPTY: no tests passed in {target}"
+                        )
+                    else:
+                        summary_str = last_line or (
+                            "pytest pass"
+                            if ok
+                            else f"pytest failed (rc={proc.returncode})"
+                        )
                     outcomes.append(
                         CheckOutcome(
                             check="pytest",
                             ok=ok,
                             returncode=int(proc.returncode),
                             duration_ms=dt_ms,
-                            summary=last_line
-                            or (
-                                "pytest pass"
-                                if ok
-                                else f"pytest failed (rc={proc.returncode})"
-                            ),
+                            summary=summary_str,
                             stdout=_truncate_output(proc.stdout.strip()),
                             stderr=_truncate_output(proc.stderr.strip()),
                             target=target or ".",
@@ -1807,6 +1867,14 @@ class CodeAirlockBackend:
             self.payload_store: PatchPayloadStore = payload_store
         else:
             self.payload_store = PatchPayloadStore(store_dir=payload_store_dir)
+        if (
+            self.payload_store.store_dir is not None
+            and self.payload_store.store_dir.resolve().is_relative_to(self.repo_root)
+        ):
+            raise ValueError(
+                "payload_store_dir must be outside repo_root so patch payloads "
+                f"never appear in visible_files(): {self.payload_store.store_dir}"
+            )
         # Ensure repo is a real git repo with HEAD immediately.
         _git_head_sha(self.repo_root)
         self.last_patch_card: CodePatchCard | None = None
@@ -1961,6 +2029,7 @@ class CodeAirlockBackend:
         target: str | None = None,
         checks_override: Sequence[str] | None = None,
         extra_ephemeral_files: Mapping[str, bytes] | None = None,
+        explicit_pytest_target: bool = False,
     ) -> tuple[CheckOutcome, ...]:
         active_checks = (
             tuple(checks_override) if checks_override is not None else self.checks
@@ -2139,6 +2208,7 @@ class CodeAirlockBackend:
                     env=env,
                     timeout_s=self.timeout_s,
                     sandbox=sandbox_mode,
+                    explicit_pytest_target=explicit_pytest_target,
                 )
             return self.adapter.run_checks(
                 wt_resolved,
@@ -2524,8 +2594,14 @@ def verify_patch_with_hidden_oracles(
     oracle_paths: list[str] = []
     for raw_rel, content in sorted(hidden_test_files.items()):
         norm_rel = str(raw_rel).strip().lstrip("/")
-        if not norm_rel.endswith(".py"):
-            raise ValueError(f"hidden oracle file must be a .py file: {raw_rel!r}")
+        if (
+            not norm_rel.endswith(".py")
+            or "\x00" in norm_rel
+            or any(seg in ("", ".", "..", ".git") for seg in norm_rel.split("/"))
+        ):
+            raise ValueError(
+                f"hidden oracle file must be a safe relative .py path: {raw_rel!r}"
+            )
         ephemeral_hidden[norm_rel] = str(content).encode("utf-8")
         oracle_paths.append(norm_rel)
 
@@ -2538,6 +2614,7 @@ def verify_patch_with_hidden_oracles(
             target=oracle_rel,
             checks_override=("pytest",),
             extra_ephemeral_files=ephemeral_hidden,
+            explicit_pytest_target=True,
         )
         for o in raw_out:
             hidden_outcomes.append(
