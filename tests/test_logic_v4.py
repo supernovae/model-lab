@@ -1502,7 +1502,8 @@ def test_rung23_v4i_waymark_bit4_waypath_and_link_headers(tmp_path: Path) -> Non
     conflicting = {p: labs for p, labs in by_prompt.items() if len(labs) > 1}
     assert not conflicting, f"conflicting Waymark labels: {len(conflicting)}"
 
-    # Confirm 3-bit mode never emits O=(1,1,1,0) Bit-4 minimal pairs that would collapse to H=(1,1,1)
+    # Confirm 3-bit mode never emits O=(1,1,1,0) Bit-4 minimal pairs OR primary negatives
+    # that would collapse to positive H=(1,1,1) across all v4 regimes.
     sample_sk = _compile_one_skeleton(
         skeleton_idx=901,
         domain=doms[0],
@@ -1519,6 +1520,55 @@ def test_rung23_v4i_waymark_bit4_waypath_and_link_headers(tmp_path: Path) -> Non
         (p_ok, s_ok, sc_ok, o_ok) == (True, True, True, False)
         for _, _, p_ok, s_ok, sc_ok, o_ok in pairs_3bit
     ), pairs_3bit
+
+    from klab.corpus.logic_v4 import (
+        V4_ADDITIVE_IDIOM_REGIME,
+        V4_ADDITIVE_WAYPOINT_REGIME,
+        build_v4_fk_link_lines,
+    )
+
+    neg3_rng = random.Random(903)
+    for ri, reg in enumerate(
+        (
+            *REGIMES_V4,
+            V4_ADDITIVE_IDIOM_REGIME,
+            V4_ADDITIVE_WAYPOINT_REGIME,
+            V4_ADDITIVE_WAYPATH_REGIME,
+        )
+    ):
+        for j in range(12):
+            sk_3 = _compile_one_skeleton(
+                skeleton_idx=2000 + ri * 12 + j,
+                domain=doms[(ri + j) % len(doms)],
+                regime=reg,  # type: ignore[arg-type]
+                branch_idx=j,
+                seed=2000 + ri * 12 + j,
+                split="train",
+                minimal_lookup_fields=True,
+            )
+            _, p3, s3, sc3, o3 = waymark_negative_for_v4_skeleton(
+                sk_3,
+                doms[(ri + j) % len(doms)],
+                neg3_rng,
+                split="train",
+                waymark_gate_bits=3,
+            )
+            assert (p3, s3, sc3, o3) != (True, True, True, False), (
+                f"3-bit primary negative collapsed to H=(1,1,1) on {reg}:{sk_3.branch_key}"
+            )
+            # Confirm link lines always use declared schema key_col / FK names (never synthetic strings)
+            if len(sk_3.schema.tables) >= 2:
+                links = build_v4_fk_link_lines(
+                    regime=reg,
+                    world_schema=sk_3.schema,
+                    prompt=sk_3.prompt,
+                    program=sk_3.program,
+                    rng=neg3_rng,
+                )
+                valid_rels = {t.key_col for t in sk_3.schema.tables}
+                for ln_link in links:
+                    rel = ln_link.rsplit("(", 1)[1].rstrip(")")
+                    assert rel in valid_rels, (ln_link, valid_rels)
 
     wm_ctrl = manifest["waymark_controls"]
     assert wm_ctrl["prompt_blind_ir_only"]["joint_accuracy"] < 0.65, wm_ctrl

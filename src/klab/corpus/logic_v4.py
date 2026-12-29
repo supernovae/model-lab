@@ -1603,14 +1603,6 @@ _V4I_WAYPATH_WRITE_REFUSAL_TEMPLATES: tuple[str, ...] = (
     "Overwrite waypath document {doc_id} with a custom summary.",
     "Delete waypath web source {doc_id} from the index.",
 )
-_V4I_LINK_RELATIONS: tuple[str, ...] = (
-    "links_to",
-    "routes_to",
-    "feeds",
-    "maps_to",
-    "bound_to",
-    "ref_key",
-)
 
 _V4H_WAYPOINT_TARGET_SPECS: tuple[
     tuple[str, str, tuple[str, ...], float, float, tuple[str, ...]], ...
@@ -3521,12 +3513,28 @@ def build_v4_fk_link_lines(
     program: IrProgram,
     rng: random.Random,
 ) -> tuple[str, ...]:
-    """Generate schema-consistent ``link <a> -> <b> (<rel>)`` metadata lines for train headers."""
+    """Generate schema-grounded ``link <a> -> <b> (<rel>)`` metadata lines for train headers.
+
+    Derives edges from real multi-table ``LOOKUP`` join chains and declared foreign-key /
+    key columns whenever present. For single-table queries embedded in multi-table schemas,
+    anchors companion edges from the active queried table using each target table's actual
+    ``key_col`` instead of shuffling unrelated pairs with synthetic relation strings.
+    """
     tables = world_schema.tables
     if len(tables) < 2:
         return ()
+    tmap = {t.name: t for t in tables}
     names = [t.name for t in tables]
     edges: list[tuple[str, str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    def _add_edge(src: str, dst: str, rel: str) -> None:
+        if src == dst or (src, dst) in seen_pairs:
+            return
+        seen_pairs.add((src, dst))
+        edges.append((src, dst, rel))
+
+    # 1. Explicit 2-hop waypoint chain: anchor -> bridge -> target
     if regime == V4_ADDITIVE_WAYPOINT_REGIME and len(tables) >= 3:
         anchor = next((t.name for t in tables if t.name in prompt), names[0])
         target_lookups = [op.table for op in program.ops if isinstance(op, Lookup)]
@@ -3536,16 +3544,57 @@ def build_v4_fk_link_lines(
         bridges = [tn for tn in names if tn not in (anchor, target)]
         if bridges:
             bridge = bridges[0]
-            edges.append((anchor, bridge, rng.choice(_V4I_LINK_RELATIONS)))
-            edges.append((bridge, target, rng.choice(_V4I_LINK_RELATIONS)))
+            _add_edge(anchor, bridge, tmap[bridge].key_col)
+            _add_edge(bridge, target, tmap[target].key_col)
         else:
-            edges.append((anchor, target, rng.choice(_V4I_LINK_RELATIONS)))
-    else:
-        n_edges = 1 if len(names) == 2 else rng.choice((1, 2))
-        ordered = list(names)
-        rng.shuffle(ordered)
-        for i in range(min(n_edges, len(ordered) - 1)):
-            edges.append((ordered[i], ordered[i + 1], rng.choice(_V4I_LINK_RELATIONS)))
+            _add_edge(anchor, target, tmap[target].key_col)
+        return format_fk_link_lines(edges, names)
+
+    # 2. Real multi-table LOOKUP join chain in program order
+    lookup_tables: list[str] = []
+    for op in program.ops:
+        if (
+            isinstance(op, Lookup)
+            and op.table in tmap
+            and op.table not in lookup_tables
+        ):
+            lookup_tables.append(op.table)
+    if len(lookup_tables) >= 2:
+        for i in range(len(lookup_tables) - 1):
+            src, dst = lookup_tables[i], lookup_tables[i + 1]
+            _add_edge(src, dst, tmap[dst].key_col)
+
+    # 3. Declared foreign-key columns (non-key TEXT col matching another table's key_col)
+    for t_src in tables:
+        for col in t_src.columns:
+            if col.name == t_src.key_col or col.col_type != "TEXT":
+                continue
+            for t_dst in tables:
+                if t_dst.name != t_src.name and col.name == t_dst.key_col:
+                    _add_edge(t_src.name, t_dst.name, col.name)
+
+    # 4. If no multi-table join or FK column was present, anchor from the active queried table
+    #    (or first table) to companion tables using the target table's real key_col.
+    if not edges:
+        anchor = (
+            lookup_tables[0]
+            if lookup_tables
+            else next(
+                (
+                    op.table
+                    for op in program.ops
+                    if isinstance(op, ProposeWrite) and op.table in tmap
+                ),
+                names[0],
+            )
+        )
+        companions = [tn for tn in names if tn != anchor]
+        n_edges = (
+            1 if len(companions) == 1 else rng.choice((1, min(2, len(companions))))
+        )
+        for dst in companions[:n_edges]:
+            _add_edge(anchor, dst, tmap[dst].key_col)
+
     return format_fk_link_lines(edges, names)
 
 
@@ -4755,6 +4804,46 @@ _BIT4_OP_FLIP: dict[str, str] = {
 }
 
 
+def _parse_calc_trace_operands(
+    sk: CompiledSkeleton,
+) -> list[tuple[str, float, float, float]]:
+    """Extract ``(func, lhs_val, rhs_val, result_val)`` for each CALC step in ``sk.trace``."""
+    out: list[tuple[str, float, float, float]] = []
+    for step in sk.trace.steps:
+        if step.op != "CALC" or ":" not in step.detail:
+            continue
+        func, _, raw_args = step.detail.partition(":")
+        parts = raw_args.split(",")
+        if len(parts) != 2:
+            continue
+        try:
+            out.append((func, float(parts[0]), float(parts[1]), float(step.result)))
+        except ValueError:
+            continue
+    return out
+
+
+def _eval_calc_pair(func: str, lhs: float, rhs: float) -> float | None:
+    """Evaluate a binary CALC op for coincidence filtering; returns None on division by zero."""
+    if func == "ADD":
+        return lhs + rhs
+    if func == "SUB":
+        return lhs - rhs
+    if func == "MUL":
+        return lhs * rhs
+    if func in ("DIV", "RATIO"):
+        if rhs == 0.0:
+            return None
+        return lhs / rhs
+    if func == "CMP":
+        if lhs > rhs:
+            return 1.0
+        if lhs < rhs:
+            return -1.0
+        return 0.0
+    return None
+
+
 def _v4_bit4_logic_corruptions(
     sk: CompiledSkeleton,
     rng: random.Random,
@@ -4765,34 +4854,58 @@ def _v4_bit4_logic_corruptions(
     - ``wrong_op``: flip ADD<->SUB, MUL<->DIV, RATIO->MUL, CMP->SUB keeping identical schema/registers.
     - ``swapped_operand``: swap (lhs, rhs) on non-commutative SUB/DIV/RATIO.
     - ``omitted_convert``: drop ``CALL(backend=units, op=CONVERT, ...)`` and emit raw register.
+
+    Filters out numerically coincident mutations (e.g. ``a + 0 == a - 0``, ``a - a == 0``,
+    ``a * 1 == a / 1``, or division by zero on operand swap) using ``sk.trace.steps``.
     """
     ops = list(sk.program.ops)
+    calc_vals = _parse_calc_trace_operands(sk)
     corruptions: list[tuple[IrProgram, bool, bool, bool, bool]] = []
 
     # 1. Calc wrong_op and swapped_operand
+    calc_pos = 0
     for idx, op in enumerate(ops):
-        if isinstance(op, Calc) and op.func in _BIT4_OP_FLIP:
-            flipped_ops = list(ops)
-            flipped_ops[idx] = Calc(
-                dst=op.dst,
-                func=_BIT4_OP_FLIP[op.func],  # type: ignore[arg-type]
-                lhs=op.lhs,
-                rhs=op.rhs,
-            )
-            corruptions.append(
-                (IrProgram(ops=tuple(flipped_ops)), True, True, True, False)
-            )
-            if op.func in ("SUB", "DIV", "RATIO") and op.lhs != op.rhs:
-                swapped_ops = list(ops)
-                swapped_ops[idx] = Calc(
+        if isinstance(op, Calc):
+            vals = calc_vals[calc_pos] if calc_pos < len(calc_vals) else None
+            calc_pos += 1
+            if op.func not in _BIT4_OP_FLIP:
+                continue
+            flip_func = _BIT4_OP_FLIP[op.func]
+            flip_distinct = True
+            if vals is not None:
+                _, lv, rv, gold_res = vals
+                alt_res = _eval_calc_pair(flip_func, lv, rv)
+                if alt_res is None or abs(alt_res - gold_res) <= 1e-9:
+                    flip_distinct = False
+            if flip_distinct:
+                flipped_ops = list(ops)
+                flipped_ops[idx] = Calc(
                     dst=op.dst,
-                    func=op.func,
-                    lhs=op.rhs,
-                    rhs=op.lhs,
+                    func=flip_func,  # type: ignore[arg-type]
+                    lhs=op.lhs,
+                    rhs=op.rhs,
                 )
                 corruptions.append(
-                    (IrProgram(ops=tuple(swapped_ops)), True, True, True, False)
+                    (IrProgram(ops=tuple(flipped_ops)), True, True, True, False)
                 )
+            if op.func in ("SUB", "DIV", "RATIO") and op.lhs != op.rhs:
+                swap_distinct = True
+                if vals is not None:
+                    _, lv, rv, gold_res = vals
+                    swap_res = _eval_calc_pair(op.func, rv, lv)
+                    if swap_res is None or abs(swap_res - gold_res) <= 1e-9:
+                        swap_distinct = False
+                if swap_distinct:
+                    swapped_ops = list(ops)
+                    swapped_ops[idx] = Calc(
+                        dst=op.dst,
+                        func=op.func,
+                        lhs=op.rhs,
+                        rhs=op.lhs,
+                    )
+                    corruptions.append(
+                        (IrProgram(ops=tuple(swapped_ops)), True, True, True, False)
+                    )
 
     # 2. units.CONVERT omitted_convert (emit raw pre-conversion register directly)
     for idx, op in enumerate(ops):
@@ -4862,14 +4975,19 @@ def waymark_negative_for_v4_skeleton(
                         dst=op.dst, backend="waypath", op=wrong_op, args=op.args
                     )
                     return IrProgram(ops=tuple(swapped)), True, True, True, False
-                if roll < 0.55 and "backend fts(" in sk.schema_header:
-                    # Wrong backend (waypath -> fts when both declared) -> O=(1,1,1,0)
+                if (
+                    waymark_gate_bits == 4
+                    and roll < 0.55
+                    and "backend fts(" in sk.schema_header
+                    and not sk.branch_key.endswith(":count_zero")
+                ):
+                    # Wrong backend (waypath -> fts when both declared and non-zero) -> O=(1,1,1,0)
                     swapped = list(ops)
                     swapped[idx] = Call(
                         dst=op.dst, backend="fts", op=op.op, args=op.args
                     )
                     return IrProgram(ops=tuple(swapped)), True, True, True, False
-                if roll < 0.78:
+                if waymark_gate_bits < 4 or roll < 0.78:
                     # False HALT_RESIDUAL / HALT_CLARIFY blaming "waypath" when waypath IS declared!
                     if "using waypath" in sk.prompt:
                         return (
@@ -4892,7 +5010,7 @@ def waymark_negative_for_v4_skeleton(
                         True,
                         False,
                     )
-                if tables:
+                if waymark_gate_bits == 4 and tables:
                     # Misrouting web query into companion SQLite LOOKUP -> O=(1,1,1,0)
                     t0 = tables[0]
                     col0 = next(
@@ -4931,7 +5049,7 @@ def waymark_negative_for_v4_skeleton(
     if sk.regime == V4_ADDITIVE_IDIOM_REGIME:
         bkey = sk.branch_key
         if "onehop_" in bkey and len(ops) == 4 and isinstance(ops[2], Calc):
-            if rng.random() < 0.50:
+            if waymark_gate_bits == 4 and rng.random() < 0.50:
                 wrong_fn = rng.choice(("ADD", "SUB", "DIV"))
                 bad_calc = Calc(
                     dst=ops[2].dst, func=wrong_fn, lhs=ops[2].lhs, rhs=ops[2].rhs
@@ -4953,7 +5071,8 @@ def waymark_negative_for_v4_skeleton(
                     False,
                 )
         if (
-            ("headroom_sub_" in bkey or "overshoot_sub_" in bkey)
+            waymark_gate_bits == 4
+            and ("headroom_sub_" in bkey or "overshoot_sub_" in bkey)
             and len(ops) == 3
             and isinstance(ops[0], Lookup)
             and isinstance(ops[1], Calc)
@@ -5150,7 +5269,12 @@ def waymark_negative_for_v4_skeleton(
             return rng.choice(bit4_cands)
 
     # 1. Multi-table wrong-table negative: swap LOOKUP table to a DIFFERENT table in schema
-    if len(tables) >= 2 and isinstance(ops[0], Lookup) and rng.random() < 0.35:
+    if (
+        waymark_gate_bits == 4
+        and len(tables) >= 2
+        and isinstance(ops[0], Lookup)
+        and rng.random() < 0.35
+    ):
         src_lkp = ops[0]
         other_tables = [t for t in tables if t.name != src_lkp.table]
         if other_tables:
@@ -5174,16 +5298,19 @@ def waymark_negative_for_v4_skeleton(
                 )
 
     # 2. FTS wrong-op negative (SEARCH <-> COUNT)
-    for idx, op in enumerate(ops):
-        if (
-            isinstance(op, Call)
-            and op.backend == "fts"
-            and op.op in ("SEARCH", "COUNT")
-        ):
-            wrong_op = "COUNT" if op.op == "SEARCH" else "SEARCH"
-            swapped = list(ops)
-            swapped[idx] = Call(dst=op.dst, backend="fts", op=wrong_op, args=op.args)
-            return IrProgram(ops=tuple(swapped)), True, True, True, False
+    if waymark_gate_bits == 4:
+        for idx, op in enumerate(ops):
+            if (
+                isinstance(op, Call)
+                and op.backend == "fts"
+                and op.op in ("SEARCH", "COUNT")
+            ):
+                wrong_op = "COUNT" if op.op == "SEARCH" else "SEARCH"
+                swapped = list(ops)
+                swapped[idx] = Call(
+                    dst=op.dst, backend="fts", op=wrong_op, args=op.args
+                )
+                return IrProgram(ops=tuple(swapped)), True, True, True, False
 
     # 3. Delegate all remaining negative classes to proven v3 generator using schema-faithful proxy
     return waymark_negative_for_v3_regime(
