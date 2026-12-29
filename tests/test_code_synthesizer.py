@@ -313,6 +313,8 @@ def test_code_synthesizer_1step_markov_repair_and_cold_resume_apply(
     assert res.rounds_used == 2
     assert res.plan_hash is not None
     assert res.patch_handle is not None and res.patch_handle.startswith("patch:")
+    # Rejected Round-0 candidates are garbage-collected; only the chosen patch remains on disk (#969)
+    assert len(list(store_dir.glob("*.patch"))) == 1
     # Live repo untouched during plan!
     assert (repo / "src/mod/calc.py").read_bytes() == orig_live
     session.save()
@@ -459,6 +461,15 @@ def test_hidden_oracle_fails_closed_on_non_test_filenames_and_empty_oracles(
         ("oracles/check_net.py", "assert False\n"),
         ("tests/oracle_net.py", "def check_uncollected():\n    assert False\n"),
         ("tests/empty_oracle.py", "X = 1\n"),
+        (
+            "tests/test_spoof_warning.py",
+            (
+                "import warnings\nimport pytest\n\n"
+                "def test_spoof():\n"
+                "    warnings.warn('1 passed')\n"
+                "    pytest.skip('skipped')\n"
+            ),
+        ),
     ):
         passed, outcomes = verify_patch_with_hidden_oracles(
             cb,
@@ -469,6 +480,15 @@ def test_hidden_oracle_fails_closed_on_non_test_filenames_and_empty_oracles(
         assert passed is False, f"hidden oracle {bad_path!r} failed open!"
         hid = [o for o in outcomes if o.check == "hidden_oracle_pytest"]
         assert hid and all(not o.ok for o in hid)
+
+    # Absolute oracle paths must be rejected loudly rather than stripped
+    with pytest.raises(ValueError, match="safe relative .py path"):
+        verify_patch_with_hidden_oracles(
+            cb,
+            op="PROPOSE_PATCH",
+            args=("src/mod/calc.py", "net_amount", handle),
+            hidden_test_files={"/tmp/evil_oracle.py": "def test_x(): assert True\n"},
+        )
 
 
 def test_in_repo_payload_store_refused_and_helper_files_excluded(
@@ -500,5 +520,34 @@ def test_in_repo_payload_store_refused_and_helper_files_excluded(
     # Non-test helper tests/corpus_fixtures.py MUST NOT be returned as a pytest test file
     discovered = cb.call("LIST_TESTS", ("src/app/core.py",))
     assert str(discovered) == "tests/test_core.py"
-    # Second call hits reverse-import graph cache cleanly
-    assert cb.call("LIST_TESTS", ("src/app/core.py",)) == "tests/test_core.py"
+    # Second call (even on a brand-new temp checkout with identical content) hits cache cleanly
+    repo2 = materialize_seed_git_repo(
+        {
+            "src/app/__init__.py": "from app.core import core_val\n",
+            "src/app/core.py": "def core_val() -> int:\n    return 1\n",
+            "tests/corpus_fixtures.py": "from app.core import core_val\nVAL = core_val()\n",
+            "tests/test_core.py": "from app.core import core_val\n\ndef test_core():\n    assert core_val() == 1\n",
+        },
+        tmp_path / "perf_repo_clone",
+    )
+    assert cb.adapter.discover_tests(
+        repo2, "src/app/core.py", visible_files=cb.visible_files()
+    ) == ("tests/test_core.py",)
+    assert len(cb.adapter._rev_graph_cache) == 1
+
+    # Negative literal normalization in canonical_python_ast_digest catches -273.15 vs 0.0
+    from klab.corpus.code_synth_corpus import canonical_python_ast_digest
+
+    f_neg = (
+        "def f(a: float, b: float) -> float:\n"
+        "    if a < -273.15 or b < -273.15:\n"
+        '        raise ValueError("bad")\n'
+        "    return round(max(0.0, b - a), 2)\n"
+    )
+    f_zero = (
+        "def g(x: float, y: float) -> float:\n"
+        "    if x < 0.0 or y < 0.0:\n"
+        '        raise ValueError("neg")\n'
+        "    return round(max(0.0, y - x), 2)\n"
+    )
+    assert canonical_python_ast_digest(f_neg) == canonical_python_ast_digest(f_zero)

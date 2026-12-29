@@ -17,6 +17,7 @@ Boundary invariants:
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -288,6 +289,14 @@ def run_code_patch_synthesis(
     schema_header = runner.schema_header()
 
     attempts: list[CodeSynthesisAttempt] = []
+    ephemeral_handles: set[str] = set()
+
+    def _cleanup_unselected(keep_handle: str | None = None) -> None:
+        for h in list(ephemeral_handles):
+            if h != keep_handle:
+                backend.payload_store.discard(h)
+                ephemeral_handles.discard(h)
+
     active_feedback: str | None = (
         initial_feedback_line.strip()
         if isinstance(initial_feedback_line, str) and initial_feedback_line.strip()
@@ -349,7 +358,13 @@ def run_code_patch_synthesis(
                 )
                 continue
 
+            norm_body = body.replace("\r\n", "\n")
+            cand_sha16 = hashlib.sha256(norm_body.encode("utf-8")).hexdigest()[:16]
+            cand_handle = f"patch:{cand_sha16}"
+            existed_before = backend.payload_store.has(cand_handle)
             handle = backend.payload_store.put(body)
+            if not existed_before:
+                ephemeral_handles.add(handle)
             if handle in seen_handles:
                 continue
             seen_handles.add(handle)
@@ -481,6 +496,7 @@ def run_code_patch_synthesis(
                     if ps >= resolved_thresh:
                         survivors.append((pa, ps, cand))
                 if not survivors:
+                    _cleanup_unselected(keep_handle=None)
                     timing["total_ms"] = round(
                         (time.perf_counter() - t_total0) * 1000.0, 3
                     )
@@ -529,6 +545,7 @@ def run_code_patch_synthesis(
                     backend_names=("code",),
                     backend_params=merged_params,
                 )
+            _cleanup_unselected(keep_handle=str(chosen["handle"]))
             timing["total_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 3)
             return CodeSynthesisResult(
                 status="PLAN_READY",
@@ -557,6 +574,7 @@ def run_code_patch_synthesis(
         else:
             break
 
+    _cleanup_unselected(keep_handle=None)
     timing["total_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 3)
     return CodeSynthesisResult(
         status=last_error_code,

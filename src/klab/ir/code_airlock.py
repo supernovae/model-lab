@@ -226,6 +226,17 @@ class PatchPayloadStore:
             return True
         return sha16 in self._mem
 
+    def discard(self, handle: str) -> None:
+        """Remove a rejected/ephemeral payload handle from memory and disk."""
+        m = _PATCH_HANDLE_RE.match(str(handle).strip())
+        if m is None:
+            return
+        sha16 = m.group(1)
+        self._mem.pop(sha16, None)
+        if self._store_dir is not None:
+            with contextlib.suppress(OSError):
+                (self._store_dir / f"{sha16}.patch").unlink(missing_ok=True)
+
 
 _TOOLCHAIN_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _VALID_PYTHON_CHECKS: frozenset[str] = frozenset({"syntax", "ruff", "pytest"})
@@ -966,7 +977,7 @@ class PythonToolchainAdapter:
 
     def __init__(self) -> None:
         self._rev_graph_cache: dict[
-            tuple[str, str],
+            str,
             tuple[dict[str, set[str]], dict[str, frozenset[str]], dict[str, str]],
         ] = {}
 
@@ -1241,17 +1252,30 @@ class PythonToolchainAdapter:
     def _build_reverse_import_graph(
         self, repo_root: Path, visible_files: Sequence[str]
     ) -> tuple[dict[str, set[str]], dict[str, frozenset[str]], dict[str, str]]:
-        """Build (and stat-cache) cycle-safe reverse-import graph across visible ``.py`` files."""
+        """Build (and content-cache) cycle-safe reverse-import graph across visible ``.py`` files.
+
+        Keyed strictly by the content digest of visible ``.py`` files (independent of
+        ``repo_root``) so consecutive ephemeral worktree checks reuse the parsed graph.
+        """
         py_files = [rel for rel in sorted(visible_files) if rel.endswith(".py")]
         hasher = hashlib.sha256()
+        file_sources: list[tuple[str, str]] = []
         for rel in py_files:
             fp = repo_root / rel
-            try:
-                st = fp.stat()
-                hasher.update(f"{rel}:{st.st_mtime_ns}:{st.st_size}\n".encode())
-            except OSError:
+            if not fp.is_file():
                 hasher.update(f"{rel}:missing\n".encode())
-        cache_key = (str(repo_root.resolve()), hasher.hexdigest())
+                continue
+            try:
+                raw = fp.read_bytes()
+            except OSError:
+                hasher.update(f"{rel}:err\n".encode())
+                continue
+            hasher.update(rel.encode("utf-8"))
+            hasher.update(b"\x00")
+            hasher.update(raw)
+            hasher.update(b"\x00")
+            file_sources.append((rel, raw.decode("utf-8", errors="replace")))
+        cache_key = hasher.hexdigest()
         cached = self._rev_graph_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -1259,17 +1283,10 @@ class PythonToolchainAdapter:
         reverse_imports: dict[str, set[str]] = {}
         file_imports: dict[str, frozenset[str]] = {}
         mod_to_rel: dict[str, str] = {}
-        for rel in py_files:
+        for rel, src in file_sources:
             mod = self._module_name_for_path(rel)
             if mod:
                 mod_to_rel[mod] = rel
-            fp = repo_root / rel
-            if not fp.is_file():
-                continue
-            try:
-                src = fp.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
             imported = self._extract_imported_modules(src, rel)
             file_imports[rel] = imported
             for imp in imported:
@@ -1603,20 +1620,22 @@ class PythonToolchainAdapter:
                     )
                     dt_ms = (time.perf_counter() - t0) * 1000.0
                     ok = proc.returncode == 0
+                    last_line = ""
+                    for ln in reversed(proc.stdout.splitlines()):
+                        if ln.strip():
+                            last_line = ln.strip()
+                            break
                     empty_oracle = False
                     if explicit_pytest_target:
-                        passed_match = re.search(r"\b(\d+)\s+passed\b", proc.stdout)
+                        # Parse ONLY pytest's final summary line so warnings or print output
+                        # emitting "1 passed" on a skipped-only oracle cannot spoof a pass.
+                        passed_match = re.search(r"\b(\d+)\s+passed\b", last_line)
                         if proc.returncode == 5 or (
                             ok
                             and (passed_match is None or int(passed_match.group(1)) < 1)
                         ):
                             ok = False
                             empty_oracle = True
-                    last_line = ""
-                    for ln in reversed(proc.stdout.splitlines()):
-                        if ln.strip():
-                            last_line = ln.strip()
-                            break
                     if empty_oracle:
                         summary_str = (
                             f"HIDDEN_ORACLE_EMPTY: no tests passed in {target}"
@@ -2593,17 +2612,19 @@ def verify_patch_with_hidden_oracles(
     ephemeral_hidden: dict[str, bytes] = {}
     oracle_paths: list[str] = []
     for raw_rel, content in sorted(hidden_test_files.items()):
-        norm_rel = str(raw_rel).strip().lstrip("/")
+        raw_str = str(raw_rel).strip()
         if (
-            not norm_rel.endswith(".py")
-            or "\x00" in norm_rel
-            or any(seg in ("", ".", "..", ".git") for seg in norm_rel.split("/"))
+            not raw_str
+            or raw_str.startswith(("/", "\\"))
+            or not raw_str.endswith(".py")
+            or "\x00" in raw_str
+            or any(seg in ("", ".", "..", ".git") for seg in raw_str.split("/"))
         ):
             raise ValueError(
                 f"hidden oracle file must be a safe relative .py path: {raw_rel!r}"
             )
-        ephemeral_hidden[norm_rel] = str(content).encode("utf-8")
-        oracle_paths.append(norm_rel)
+        ephemeral_hidden[raw_str] = str(content).encode("utf-8")
+        oracle_paths.append(raw_str)
 
     hidden_outcomes: list[CheckOutcome] = []
     for oracle_rel in oracle_paths:

@@ -49,17 +49,19 @@ from klab.ir.code_synthesizer import (
 )
 from klab.ir.egress import check_zero_identity_lexicon
 
-# Opaque canonical alpha-renamed AST SHA-256 digests of reserved code-airlock pack
-# functions (enforces 0% structural AST leakage without embedding pack source).
+# Opaque canonical alpha-renamed AST SHA-256 digests of reserved pack functions
+# (seed + fixed variants; enforces 0% structural AST leakage without pack source).
 CODE_AIRLOCK_RESERVED_AST_DIGESTS: frozenset[str] = frozenset(
     {
-        "49cab674bbd6e3b8",
-        "fcaf3a85b542f279",
-        "95c672b28f88bff1",
-        "8488921af73d95f5",
-        "c669d112f6f8d3fc",
+        "0bde6989edae4835",
+        "212769257a27daea",
         "2d37251d7a2f7406",
+        "49cab674bbd6e3b8",
         "66a44de05283dc5a",
+        "8488921af73d95f5",
+        "a5862d6252447bfd",
+        "c669d112f6f8d3fc",
+        "fcaf3a85b542f279",
     }
 )
 CODE_AIRLOCK_RESERVED_IDENTIFIERS: frozenset[str] = frozenset(
@@ -162,7 +164,7 @@ def _verify_python_body_against_tests(
 
 
 # ---------------------------------------------------------------------------
-# 54 Disjoint Procedural Problem Family Builders (Training + Validation)
+# 26 Disjoint Procedural Archetype Builders (117 Variants, Training + Validation)
 # ---------------------------------------------------------------------------
 
 _FamilyBuilder = Callable[[random.Random, int], CodeSynthTaskSpec]
@@ -199,11 +201,7 @@ def _fam_pct_reduction(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
     helper = (
         f"MAX_CAP: float = {cap}\n\n"
         "def _bound_pct(p: float) -> float:\n"
-        "    if p < 0.0:\n"
-        "        return 0.0\n"
-        "    if p > MAX_CAP:\n"
-        "        return MAX_CAP\n"
-        "    return float(p)\n"
+        "    return min(max(0.0, float(p)), MAX_CAP)\n"
     )
     buggy = (
         f"def {fn}(amount: float, flat_fee: float, pct: float) -> float:\n"
@@ -2009,43 +2007,60 @@ HELD_OUT_CODE_ORACLE_SUITE: tuple[CodeSynthTaskSpec, ...] = (
         ),
     ),
     CodeSynthTaskSpec(
-        task_id="ho_09_margin_celsius",
-        category="inverted_arithmetic",
-        module_path="src/thermal/coolant.py",
-        test_path="tests/test_coolant.py",
-        symbol="margin_celsius",
+        task_id="ho_09_balanced_brackets",
+        category="aggregation_state",
+        module_path="src/parser/brackets.py",
+        test_path="tests/test_brackets.py",
+        symbol="balanced_brackets",
         helper_source="",
         buggy_body=(
-            "def margin_celsius(current_c: float, max_c: float) -> float:\n"
-            '    """Return non-negative thermal margin below max_c."""\n'
-            "    if current_c < -273.15 or max_c < -273.15:\n"
-            '        raise ValueError("temperature below absolute zero")\n'
-            "    return round(max(0.0, current_c - max_c), 2)"
+            "def balanced_brackets(expr: str) -> bool:\n"
+            '    """Return True iff (), [], and {} brackets in expr are properly nested."""\n'
+            "    pairs = {')': '(', ']': '[', '}': '{'}\n"
+            "    stack: list[str] = []\n"
+            "    for ch in expr:\n"
+            "        if ch in '([{':\n"
+            "            stack.append(ch)\n"
+            "        elif ch in pairs:\n"
+            "            if not stack:\n"
+            "                return False\n"
+            "            stack.pop()\n"
+            "    return True"
         ),
         fixed_body=(
-            "def margin_celsius(current_c: float, max_c: float) -> float:\n"
-            '    """Return non-negative thermal margin below max_c."""\n'
-            "    if current_c < -273.15 or max_c < -273.15:\n"
-            '        raise ValueError("temperature below absolute zero")\n'
-            "    return round(max(0.0, max_c - current_c), 2)"
+            "def balanced_brackets(expr: str) -> bool:\n"
+            '    """Return True iff (), [], and {} brackets in expr are properly nested."""\n'
+            "    pairs = {')': '(', ']': '[', '}': '{'}\n"
+            "    stack: list[str] = []\n"
+            "    for ch in expr:\n"
+            "        if ch in '([{':\n"
+            "            stack.append(ch)\n"
+            "        elif ch in pairs:\n"
+            "            if not stack or stack[-1] != pairs[ch]:\n"
+            "                return False\n"
+            "            stack.pop()\n"
+            "    return not stack"
         ),
         visible_test_source=(
-            "from thermal.coolant import margin_celsius\n\n"
-            "def test_coolant_basic() -> None:\n"
-            "    assert margin_celsius(68.5, 85.0) == 16.5\n"
-            "    assert margin_celsius(92.0, 85.0) == 0.0\n"
+            "from parser.brackets import balanced_brackets\n\n"
+            "def test_brackets_basic() -> None:\n"
+            "    assert balanced_brackets('([a + b] * {c})') is True\n"
+            "    assert balanced_brackets('([)]') is False\n"
+            "    assert balanced_brackets('(((') is False\n"
         ),
         hidden_oracle_source=(
-            "from thermal.coolant import margin_celsius\n\n"
-            "def test_coolant_oracle() -> None:\n"
-            "    assert margin_celsius(85.0, 85.0) == 0.0\n"
-            "    assert margin_celsius(-10.0, 20.0) == 30.0\n"
+            "from parser.brackets import balanced_brackets\n\n"
+            "def test_brackets_oracle() -> None:\n"
+            "    assert balanced_brackets('') is True\n"
+            "    assert balanced_brackets('{[()]}') is True\n"
+            "    assert balanced_brackets(']') is False\n"
+            "    assert balanced_brackets('{[}') is False\n"
         ),
         intent_prompts=(
-            "Fix margin_celsius in src/thermal/coolant.py so it computes max_c - current_c clamped at 0.0.",
+            "Fix balanced_brackets in src/parser/brackets.py to verify the top of stack matches pairs[ch] and return not stack.",
         ),
         repair_feedbacks=(
-            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/thermal/coolant.py, pytest: tests/test_coolant.py::test_coolant_basic assert 0.0 == 16.5)",
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/parser/brackets.py, pytest: tests/test_brackets.py::test_brackets_basic assert True is False)",
         ),
     ),
     CodeSynthTaskSpec(
@@ -2185,6 +2200,17 @@ class _CanonicalAstNormalizer(ast.NodeTransformer):
         node.id = self._rename(node.id)
         return node
 
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
+        visited = self.generic_visit(node)
+        assert isinstance(visited, ast.UnaryOp)
+        if (
+            isinstance(visited.op, (ast.USub, ast.UAdd))
+            and isinstance(visited.operand, ast.Constant)
+            and visited.operand.value == "<NUM>"
+        ):
+            return ast.Constant(value="<NUM>")
+        return visited
+
     def visit_Constant(self, node: ast.Constant) -> ast.AST:
         if isinstance(node.value, bool) or node.value is None:
             return node
@@ -2288,6 +2314,15 @@ def compile_code_synth_corpus(
                 f"canonical-AST overlap between {sp.task_id!r} and reserved code-airlock "
                 f"pack function digest {sp_digest!r}"
             )
+        if sp.helper_source.strip():
+            for hnode in ast.parse(sp.helper_source).body:
+                if isinstance(hnode, ast.FunctionDef):
+                    hdig = canonical_python_ast_digest(ast.unparse(hnode))
+                    if hdig in CODE_AIRLOCK_RESERVED_AST_DIGESTS:
+                        raise ValueError(
+                            f"canonical-AST overlap between helper {hnode.name!r} in "
+                            f"{sp.task_id!r} and reserved pack digest {hdig!r}"
+                        )
 
     # 2. Mechanically verify every single family spec (buggy FAILS visible; fixed PASSES visible + hidden!)
     for sp in all_specs:
