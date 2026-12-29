@@ -177,7 +177,9 @@ def test_a_tokenizer_change_compares_bits_per_byte_on_the_same_text(
     se = difference_se(*texts)
     assert se is not None and se > 0
     assert comparison["bits_per_byte_delta_se"] == pytest.approx(se)
-    assert f"paired SE {se:.6f}" in summarize(record)
+    summary = summarize(record)
+    assert f"paired SE {se:.6f}" in summary
+    assert "Δ bits/byte" not in summary
 
     base = record["arms"]["baseline"]
     same = compare(base, base)
@@ -191,6 +193,25 @@ def test_a_tokenizer_change_compares_bits_per_byte_on_the_same_text(
     point = compare(older, record["arms"]["candidate"], record["changed_variables"])
     assert point["heldout_delta"] == comparison["heldout_delta"]
     assert "bits_per_byte_delta_se" not in point
+
+    # Incomplete annotations must not discard the completed point estimate.
+    older["heldout"]["text"]["document_bytes"] = list(texts[0]["document_bytes"])
+    partial = compare(older, record["arms"]["candidate"], record["changed_variables"])
+    assert partial["verdict"] == comparison["verdict"]
+    assert "bits_per_byte_delta_se_error" in partial
+    assert "bits_per_byte_delta_se" not in partial
+
+    older["heldout"]["text"]["document_nats"] = list(texts[0]["document_nats"])
+    older["heldout"]["text"]["document_nats"][0] = float("nan")
+    bad = compare(older, record["arms"]["candidate"], record["changed_variables"])
+    assert bad["bits_per_byte_delta_se_error"] == "nonfinite paired SE"
+    assert "bits_per_byte_delta_se" not in bad
+
+    # Mismatched boundaries invalidate the primary comparison itself.
+    older["heldout"]["text"]["document_bytes"][0] += 1
+    refused = compare(older, record["arms"]["candidate"], record["changed_variables"])
+    assert refused["verdict"] == "NOT_COMPARABLE"
+    assert "same_text" in refused["failed"]
 
     # The batched score equals scoring each document alone.
     candidate = record["arms"]["candidate"]
