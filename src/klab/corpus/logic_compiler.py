@@ -41,6 +41,7 @@ import os
 import random
 import re
 import string
+import warnings
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -2376,6 +2377,20 @@ def _mutate_program_op_entailment(
     return IrProgram(ops=(OutOfScope(unknown_concept=rng.choice(alt_codes)),))
 
 
+def underspecified_corruption(
+    rng: random.Random, *, gate_bits: Literal[3, 4], has_key: bool
+) -> Literal["wrong_op", "grounded", "fabricated"]:
+    """Draw only when there is a choice, preserving the three-bit RNG stream."""
+    if gate_bits == 3 and not has_key:
+        return "fabricated"
+    roll = rng.random()
+    if gate_bits == 4 and roll < 0.30:
+        return "wrong_op"
+    if has_key and roll < (0.65 if gate_bits == 4 else 0.5):
+        return "grounded"
+    return "fabricated"
+
+
 def _waymark_records_for_skeleton(
     sk: CompiledSkeleton,
     domain: DomainSpec,
@@ -2545,8 +2560,10 @@ def _waymark_records_for_skeleton(
             )
     elif sk.regime == "underspecified":
         mentioned_keys = extract_prompt_entity_keys(domain, sk.prompt)
-        roll = rng.random()
-        if waymark_gate_bits == 4 and roll < 0.30:
+        corruption = underspecified_corruption(
+            rng, gate_bits=waymark_gate_bits, has_key=bool(mentioned_keys)
+        )
+        if corruption == "wrong_op":
             # HALT_CLARIFY with wrong missing symbol:
             # - When gold is an external symbol, mutating to tbl.key_col yields
             #   O = (1, 1, 1, 0) (provenance_ok=True, op_entailment_ok=False).
@@ -2565,10 +2582,7 @@ def _waymark_records_for_skeleton(
                 scope_ok=True,
                 op_entailment_ok=False,
             )
-        elif mentioned_keys and (
-            (waymark_gate_bits == 4 and roll < 0.65)
-            or (waymark_gate_bits == 3 and roll < 0.5)
-        ):
+        elif corruption == "grounded":
             # F (3-bit) / K (4-bit): Premature execution using prompt-grounded key
             bad_prog = IrProgram(
                 ops=(
@@ -2854,14 +2868,14 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> str:
     return sha256_file(path)
 
 
-def _load_zero_identity_replay_records(
+def load_zero_identity_replay_records(
     replay_path: Path,
     count: int,
     *,
     seed: int,
     max_chars: int = 400,
-) -> list[dict[str, Any]]:
-    """Sample ``count`` bounded, strictly zero-identity ``target_only`` replay rows.
+) -> tuple[list[dict[str, Any]], int]:
+    """Return bounded target-only replay rows and the number of distinct chunks.
 
     Splits each verified zero-identity prose/math/code chunk into a short nonblank
     lead-in ``prompt`` and remaining ``target`` under ``loss_mode="target_only"``
@@ -2871,7 +2885,7 @@ def _load_zero_identity_replay_records(
     byte-level tokenization stays strictly below ``seq_len = 512``.
     """
     if count <= 0:
-        return []
+        return [], 0
     candidates: list[tuple[str, str]] = []
     for raw_text in _iter_jsonl_texts(replay_path):
         text = raw_text.strip()
@@ -2917,7 +2931,14 @@ def _load_zero_identity_replay_records(
                 "target": f"{target_part}<|end|>\n",
             }
         )
-    return selected
+    unique = len(set(candidates[:count]))
+    if unique < count:
+        warnings.warn(
+            f"lexical replay repeats chunks: {count} rows from {unique} unique chunks",
+            UserWarning,
+            stacklevel=2,
+        )
+    return selected, unique
 
 
 def compile_logic_corpus(
@@ -2961,6 +2982,12 @@ def compile_logic_corpus(
         raise ValueError(
             "lexical_replay_path is required when lexical_replay_fraction > 0"
         )
+    if (
+        lexical_replay_fraction > 0
+        and lexical_replay_path is not None
+        and not Path(lexical_replay_path).exists()
+    ):
+        raise FileNotFoundError(lexical_replay_path)
 
     if corpus_version in ("v2", "v3", "v4"):
         from klab.corpus.logic_v2 import v2_train_domains, v2_unseen_domains
@@ -3214,6 +3241,7 @@ def compile_logic_corpus(
                 waymark_val.extend(wm_rows)
 
     lexical_replay_records = 0
+    replay_unique = 0
     if lexical_replay_fraction > 0.0 and lexical_replay_path is not None:
         replay_count = max(
             1,
@@ -3223,7 +3251,7 @@ def compile_logic_corpus(
                 / (1.0 - lexical_replay_fraction)
             ),
         )
-        replay_rows = _load_zero_identity_replay_records(
+        replay_rows, replay_unique = load_zero_identity_replay_records(
             Path(lexical_replay_path),
             replay_count,
             seed=seed,
@@ -3275,14 +3303,17 @@ def compile_logic_corpus(
         "oov_byte_symbol_fraction": oov_byte_symbol_fraction,
         "waymark_gate_bits": waymark_gate_bits,
         "lexical_replay_fraction": lexical_replay_fraction,
+        "lexical_replay_unique": replay_unique,
         "lexical_replay_records": lexical_replay_records,
         "train_skeletons": len(train_items),
         "validation_skeletons": len(val_items),
         "records": {
-            "ssa_total": len(ssa_all),
+            "ssa_total": len(ssa_train) + len(ssa_val),
+            "ssa_unsplit": len(ssa_all),
             "ssa_train": len(ssa_train),
             "ssa_validation": len(ssa_val),
-            "sexpr_total": len(sexpr_all),
+            "sexpr_total": len(sexpr_train) + len(sexpr_val),
+            "sexpr_unsplit": len(sexpr_all),
             "sexpr_train": len(sexpr_train),
             "sexpr_validation": len(sexpr_val),
             "waymark_train": len(waymark_train),

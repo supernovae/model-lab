@@ -627,6 +627,8 @@ def _transducer_v2_document(
         raise _error(path, line_number, "transducer prompt must be a nonblank string")
     if not isinstance(target, str) or not target.strip():
         raise _error(path, line_number, "transducer target must be a nonblank string")
+    # Explicit full-text records can supervise the prompt. Compiler-generated
+    # lexical replay always uses target_only and leaves its lead-in unscored.
     if loss_mode in {"target_only", "all_tokens"}:
         if "decision_target" in record or "decision_weight" in record:
             raise _error(

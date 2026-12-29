@@ -1999,7 +1999,10 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         "--lexical-replay-path",
         type=Path,
         default=None,
-        help="Optional verified zero-identity JSONL file for train-only all_tokens lexical replay",
+        help=(
+            "Train-only target_only lexical replay from verified zero-identity JSONL "
+            "(unsupervised lead-in, up to 400 UTF-8 bytes per source chunk)"
+        ),
     )
     command.add_argument(
         "--lexical-replay-fraction",

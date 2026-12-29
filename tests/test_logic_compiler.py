@@ -531,20 +531,27 @@ def test_waymark_4bit_op_entailment_and_lexical_replay(tmp_path: Path) -> None:
     )
 
     out_dir = tmp_path / "logic-2b"
-    manifest = compile_logic_corpus(
-        out_dir,
-        skeletons=200,
-        seed=42,
-        oov_byte_symbol_fraction=0.15,
-        waymark_gate_bits=4,
-        lexical_replay_path=replay_file,
-        lexical_replay_fraction=0.10,
-    )
+    with pytest.warns(UserWarning, match="lexical replay repeats chunks"):
+        manifest = compile_logic_corpus(
+            out_dir,
+            skeletons=200,
+            seed=42,
+            oov_byte_symbol_fraction=0.15,
+            waymark_gate_bits=4,
+            lexical_replay_path=replay_file,
+            lexical_replay_fraction=0.10,
+        )
     assert manifest["parse_errors"] == 0
     assert manifest["lexicon_violations"] == 0
     assert manifest["waymark_gate_bits"] == 4
     assert manifest["lexical_replay_fraction"] == 0.10
-    assert manifest["lexical_replay_records"] > 0
+    assert manifest["lexical_replay_records"] > manifest["lexical_replay_unique"] == 2
+    counts = manifest["records"]
+    for fmt in ("ssa", "sexpr"):
+        assert counts[f"{fmt}_unsplit"] == 400
+        assert counts[f"{fmt}_total"] == (
+            counts[f"{fmt}_train"] + counts[f"{fmt}_validation"]
+        )
 
     # Verify 4-bit Waymark targets use 16 states (A..P) and include O=(1,1,1,0) op-entailment negatives.
     gate_tpl = resolve_chat_template("waymark_gate_v1")
@@ -1083,3 +1090,28 @@ def test_rung7b_dual_modifier_binding_disjoint_and_decision_label_smoothing(
     assert float(loss_over.item()) > float(loss_opt.item())
     # Adding Brier increases loss strictly above pure smoothed CE (and stays finite)
     assert float(loss_with_brier.item()) > float(loss_opt.item())
+
+
+def test_missing_lexical_replay_fails_before_generation(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="missing.jsonl"):
+        compile_logic_corpus(
+            tmp_path / "out",
+            lexical_replay_path=tmp_path / "missing.jsonl",
+            lexical_replay_fraction=0.1,
+        )
+
+
+def test_underspecified_rng_draws_only_for_available_choices() -> None:
+    import random
+
+    from klab.corpus.logic_compiler import underspecified_corruption
+
+    for bits, has_key in ((3, False), (3, True), (4, False), (4, True)):
+        rng = random.Random(42)
+        reference = random.Random(42)
+        result = underspecified_corruption(rng, gate_bits=bits, has_key=has_key)
+        if bits == 3 and not has_key:
+            assert result == "fabricated"
+        else:
+            reference.random()
+        assert rng.getstate() == reference.getstate()
