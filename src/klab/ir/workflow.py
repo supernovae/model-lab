@@ -260,13 +260,23 @@ def export_verified_step_record(
     feedback: NormalizedStepFeedback | str | None = None,
     egress_prompt: str | None = None,
     egress_target: str | None = None,
+    hidden_oracle_passed: bool | None = None,
 ) -> NormalizedStepRecord:
     """Validate and export a verified Markov step into a content-addressed training record.
 
     Enforces Rust ``crates/klab-ir`` parsing, ``lint_ir_bytelevel_alignment``,
     ``verify_static_provenance``, and Zero-Identity lexicon checks on egress.
+    When ``hidden_oracle_passed`` is explicitly ``False``, refuses certification
+    (raising ``ExecutionError(code="HIDDEN_ORACLE_FAILED")``) so reward-hacked
+    patches passing only visible tests never enter training data.
     """
     from klab.ir import parse_ir, serialize_ir, verify_static_provenance
+
+    if hidden_oracle_passed is False:
+        raise ExecutionError(
+            "refusing to export verified step record: hidden oracle verification failed",
+            code="HIDDEN_ORACLE_FAILED",
+        )
 
     schema_clean = str(schema_header).strip()
     ingress_clean = str(ingress).strip()

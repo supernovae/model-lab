@@ -1,0 +1,589 @@
+"""Conditional Lobe 4 Code Patch Synthesizer runner over serialized UTF-8 boundaries.
+
+Orchestrates Lobe 4 strictly on demand for multi-line ``PROPOSE_PATCH`` synthesis
+and 1-step ``NormalizedStepFeedback`` Markov repair while remaining 100% dormant
+(0 FLOPs) on all non-patch requests.
+
+Boundary invariants:
+- Zero hidden states, KV caches, or generator logprobs are shared across lobes.
+- Multi-line code payloads flow out-of-band via content-addressed
+  ``PatchPayloadStore`` (``patch:<sha16>``), eliminating flat-SSA double-quote
+  escaping while preserving untouched ``crates/klab-ir`` and ``StepFabricRunner``.
+- Every candidate passes Rust static verification, ephemeral ``git worktree``
+  checks (``syntax``, ``ruff``, transitive ``pytest`` under ``bwrap``), and
+  optional calibrated Waymark gating before returning ``PLAN_READY``.
+- Zero domain-vertical strings live in this module.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from klab.ir.ast import (
+    ExecutionError,
+    IrFormat,
+    ProvenanceError,
+    SyntaxReject,
+    VerifiedTrace,
+)
+from klab.ir.backends import BackendRegistry, StepFabricRunner
+from klab.ir.calibration import WaymarkCalibration, discover_waymark_calibration
+from klab.ir.code_airlock import (
+    PATCH_FENCE_CLOSE,
+    PATCH_FENCE_OPEN,
+    CodeAirlockBackend,
+    extract_fenced_patch_body,
+)
+from klab.ir.workflow import NormalizedStepFeedback
+
+CODE_CONTEXT_OPEN: str = "<|code_context|>"
+_MAX_TEST_EXCERPT_CHARS: int = 1600
+
+CandidateGenerator = Callable[[str, int, int], Sequence[str]]
+
+
+def format_code_synth_prompt(
+    *,
+    path: str,
+    symbol: str,
+    symbol_source: str,
+    test_excerpt: str = "",
+    feedback_line: str | None = None,
+    user_prompt: str,
+) -> str:
+    """Format strictly serialized UTF-8 input for Lobe 4 multi-line patch synthesis.
+
+    Uses ``<|ingress|> ... <|ir|>`` framing so Lobe 4 reuses ``zero_transducer_v1``
+    tokenization, ``CPLMPointerHead`` copying, and ``PointerKVCache`` batched
+    decode natively without modifying the tokenizer.
+    """
+    lines: list[str] = [
+        CODE_CONTEXT_OPEN,
+        f"path: {path.strip()}",
+        f"symbol: {symbol.strip()}",
+        "source:",
+        symbol_source.replace("\r\n", "\n").rstrip(),
+    ]
+    if test_excerpt.strip():
+        lines.append("tests:")
+        lines.append(test_excerpt.replace("\r\n", "\n").strip())
+    if feedback_line is not None and feedback_line.strip():
+        lines.append(feedback_line.strip())
+    lines.append("<|ingress|>")
+    lines.append(user_prompt.strip())
+    lines.append("<|ir|>")
+    return "\n".join(lines) + "\n"
+
+
+def format_code_synth_target(raw_body: str) -> str:
+    """Wrap a raw multi-line symbol body in ``<|patch|>...<|/patch|>`` fences."""
+    clean = raw_body.replace("\r\n", "\n").strip("\n")
+    return f"{PATCH_FENCE_OPEN}\n{clean}\n{PATCH_FENCE_CLOSE}"
+
+
+def _read_bounded_test_excerpt(
+    backend: CodeAirlockBackend,
+    target_path: str,
+    *,
+    max_chars: int = _MAX_TEST_EXCERPT_CHARS,
+) -> tuple[tuple[str, ...], str]:
+    """Read bounded excerpts of visible discovered tests (never hidden oracles or secrets)."""
+    raw_tests = str(backend.call("LIST_TESTS", (target_path,))).strip()
+    if not raw_tests or raw_tests == "NO_TESTS":
+        return (), ""
+    test_paths = tuple(p.strip() for p in raw_tests.split(",") if p.strip())
+    visible = set(backend.visible_files())
+    chunks: list[str] = []
+    used = 0
+    for rel in test_paths:
+        if rel not in visible:
+            continue
+        fp = backend.repo_root / rel
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        try:
+            txt = fp.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        header = f"# {rel}\n"
+        budget = max_chars - used - len(header)
+        if budget <= 40:
+            break
+        excerpt = txt[:budget].rstrip()
+        chunks.append(header + excerpt)
+        used += len(header) + len(excerpt) + 2
+    return test_paths, "\n\n".join(chunks)
+
+
+def _generate_lobe4_candidates(
+    loaded: Any,
+    prompt: str,
+    *,
+    rerank_k: int,
+    max_new_tokens: int,
+    temperature: float,
+    top_p: float,
+    seed: int,
+) -> list[str]:
+    """Generate ``rerank_k`` candidate completions from Lobe 4 via ``PointerKVCache``."""
+    from klab.probes.concordance import _generate_candidates_batched, _greedy_generate
+
+    if rerank_k <= 1:
+        return [_greedy_generate(loaded, prompt, max_new_tokens=max_new_tokens)]
+    sample_seeds = [seed + idx for idx in range(1, rerank_k)]
+    return _generate_candidates_batched(
+        loaded,
+        prompt,
+        max_new_tokens=max_new_tokens,
+        sample_seeds=sample_seeds,
+        temperature=temperature,
+        top_p=top_p,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CodeSynthesisAttempt:
+    """Audit record for one candidate evaluated inside the ephemeral airlock."""
+
+    round_index: int
+    candidate_index: int
+    status: str
+    error_code: str | None
+    patch_handle: str | None
+    ir_ssa: str | None
+    feedback_line: str | None
+    p_structural: float | None = None
+    p_accept: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CodeSynthesisResult:
+    """Outcome of conditional Lobe 4 multi-line patch synthesis."""
+
+    status: str
+    path: str
+    symbol: str
+    rounds_used: int
+    patch_handle: str | None
+    patch_body: str | None
+    ir_ssa: str | None
+    trace: VerifiedTrace | None
+    code_patch_card: dict[str, Any] | None
+    feedback_line: str | None
+    plan_hash: str | None
+    p_structural: float | None
+    p_accept: float | None
+    gate_exhausted: bool
+    attempts: tuple[CodeSynthesisAttempt, ...]
+    timing_ms: dict[str, float]
+
+
+def run_code_patch_synthesis(
+    *,
+    backend: CodeAirlockBackend,
+    path: str,
+    symbol: str,
+    user_prompt: str,
+    loaded: Any | None = None,
+    candidate_generator: CandidateGenerator | None = None,
+    waymark_loaded: Any | None = None,
+    waymark_calibration: WaymarkCalibration | Path | None = None,
+    waymark_veto_threshold: float | None = None,
+    waymark_temperature: float | None = None,
+    rerank_k: int = 4,
+    max_repair_rounds: int = 1,
+    max_new_tokens: int = 256,
+    temperature: float = 0.5,
+    top_p: float = 0.9,
+    seed: int = 42,
+    initial_feedback_line: str | None = None,
+    session: Any | None = None,
+    backend_params: Mapping[str, Mapping[str, Any]] | None = None,
+) -> CodeSynthesisResult:
+    """Run bounded Lobe 4 multi-line ``PROPOSE_PATCH`` synthesis behind the airlock.
+
+    1. Reads live symbol body (``GET_SYMBOL``) and bounded discovered tests
+       (``LIST_TESTS``) — never touching secrets or hidden oracles.
+    2. Generates ``K`` fenced ``<|patch|>...<|/patch|>`` candidates.
+    3. Stores each extracted raw body in ``backend.payload_store`` -> ``patch:<sha16>``,
+       compiles ``PROPOSE_PATCH`` SSA, checks Rust ``crates/klab-ir`` syntax +
+       static provenance, and executes ephemeral ``git worktree`` verification.
+    4. Scores worktree-passing candidates through calibrated Waymark (when supplied),
+       failing closed with ``GATE_EXHAUSTED`` if none meet ``veto_threshold``.
+    5. If all ``K`` candidates hit ``CHECK_FAILED``, runs at most ``max_repair_rounds``
+       bounded Markov repair round(s) conditioned strictly on the 1-line
+       ``NormalizedStepFeedback`` (zero chat history replay).
+    """
+    from klab.ir import parse_ir, verify_static_provenance
+    from klab.probes.concordance import score_waymark_candidates
+
+    if loaded is None and candidate_generator is None:
+        raise ValueError("provide either loaded (Lobe 4 model) or candidate_generator")
+    if max_repair_rounds < 0 or max_repair_rounds > 3:
+        raise ValueError(
+            f"max_repair_rounds must be in [0, 3], got {max_repair_rounds}"
+        )
+    if rerank_k < 1:
+        raise ValueError(f"rerank_k must be >= 1, got {rerank_k}")
+
+    t_total0 = time.perf_counter()
+    timing: dict[str, float] = {
+        "context_ms": 0.0,
+        "synth_ms": 0.0,
+        "airlock_ms": 0.0,
+        "waymark_ms": 0.0,
+        "total_ms": 0.0,
+    }
+
+    # Resolve Waymark calibration cleanly (mirroring fabric_cli.py).
+    resolved_temp = 1.0
+    resolved_thresh = 0.05
+    resolved_bits = 4
+    if waymark_loaded is not None:
+        cal_obj: WaymarkCalibration | None = None
+        if isinstance(waymark_calibration, WaymarkCalibration):
+            cal_obj = waymark_calibration
+        elif waymark_calibration is not None:
+            cal_obj = WaymarkCalibration.load(Path(waymark_calibration))
+        else:
+            cal_obj = discover_waymark_calibration(waymark_loaded)
+        if cal_obj is not None:
+            cal_obj.verify_against_loaded(waymark_loaded)
+            resolved_temp = float(cal_obj.temperature)
+            resolved_thresh = float(cal_obj.veto_threshold)
+            resolved_bits = int(cal_obj.gate_bits)
+        if waymark_temperature is not None:
+            resolved_temp = float(waymark_temperature)
+        if waymark_veto_threshold is not None:
+            resolved_thresh = float(waymark_veto_threshold)
+
+    t_ctx0 = time.perf_counter()
+    raw_sym = str(backend.call("GET_SYMBOL", (path, symbol)))
+    # Strip leading "rel_path:start-end\n" header returned by GET_SYMBOL.
+    sym_source = raw_sym.split("\n", 1)[1] if "\n" in raw_sym else raw_sym
+    _test_paths, test_excerpt = _read_bounded_test_excerpt(backend, path)
+    timing["context_ms"] = round((time.perf_counter() - t_ctx0) * 1000.0, 3)
+
+    code_params: dict[str, Any] = {
+        "repo_root": str(backend.repo_root),
+        "toolchain": backend.adapter.name,
+        "checks": list(backend.checks),
+        "read_only_globs": list(backend.read_only_globs),
+        "secret_globs": list(backend.secret_globs),
+        "timeout_s": backend.timeout_s,
+        "allow_unsandboxed_checks": backend.allow_unsandboxed_checks,
+    }
+    if backend.payload_store.store_dir is not None:
+        code_params["payload_store_dir"] = str(backend.payload_store.store_dir)
+    merged_params: dict[str, dict[str, Any]] = {
+        str(k): dict(v) for k, v in (backend_params or {}).items()
+    }
+    merged_params.setdefault("code", code_params)
+    registry = BackendRegistry((backend,), backend_params=merged_params)
+    runner = StepFabricRunner(world=None, registry=registry)
+    schema_header = runner.schema_header()
+
+    attempts: list[CodeSynthesisAttempt] = []
+    active_feedback: str | None = (
+        initial_feedback_line.strip()
+        if isinstance(initial_feedback_line, str) and initial_feedback_line.strip()
+        else None
+    )
+    last_error_code = "CHECK_FAILED"
+    rounds_used = 0
+
+    for round_idx in range(max_repair_rounds + 1):
+        rounds_used = round_idx + 1
+        synth_prompt = format_code_synth_prompt(
+            path=path,
+            symbol=symbol,
+            symbol_source=sym_source,
+            test_excerpt=test_excerpt,
+            feedback_line=active_feedback,
+            user_prompt=user_prompt,
+        )
+
+        t_gen0 = time.perf_counter()
+        if candidate_generator is not None:
+            raw_candidates = list(
+                candidate_generator(synth_prompt, rerank_k, round_idx)
+            )
+        else:
+            raw_candidates = _generate_lobe4_candidates(
+                loaded,
+                synth_prompt,
+                rerank_k=rerank_k,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                seed=seed + round_idx * 97,
+            )
+        timing["synth_ms"] = round(
+            timing["synth_ms"] + (time.perf_counter() - t_gen0) * 1000.0, 3
+        )
+
+        passing: list[dict[str, Any]] = []
+        round_feedback: str | None = None
+        seen_handles: set[str] = set()
+
+        t_air0 = time.perf_counter()
+        for c_idx, raw_cand in enumerate(raw_candidates):
+            try:
+                body = extract_fenced_patch_body(raw_cand)
+            except ExecutionError as exc:
+                last_error_code = exc.code
+                attempts.append(
+                    CodeSynthesisAttempt(
+                        round_index=round_idx,
+                        candidate_index=c_idx,
+                        status=exc.code,
+                        error_code=exc.code,
+                        patch_handle=None,
+                        ir_ssa=None,
+                        feedback_line=None,
+                    )
+                )
+                continue
+
+            handle = backend.payload_store.put(body)
+            if handle in seen_handles:
+                continue
+            seen_handles.add(handle)
+
+            ir_ssa = (
+                f"r0 = CALL(backend=code, op=PROPOSE_PATCH, "
+                f'args=[ " {path.strip()}", " {symbol.strip()}", " {handle}" ])\n'
+                "EMIT(r0)"
+            )
+            try:
+                ast = parse_ir(ir_ssa, IrFormat.SSA)
+                grounded_ingress = (
+                    f"{user_prompt.strip()} {path.strip()} {symbol.strip()} {handle}"
+                )
+                verify_static_provenance(grounded_ingress, schema_header, ast)
+                trace = runner.execute(ast, execution_mode="plan")
+            except ExecutionError as exc:
+                last_error_code = exc.code
+                nf = getattr(exc, "normalized_feedback", None)
+                fb_str: str | None = None
+                if isinstance(nf, NormalizedStepFeedback):
+                    fb_str = nf.render()
+                elif isinstance(nf, dict) and nf.get("line"):
+                    fb_str = str(nf["line"])
+                if round_feedback is None and fb_str is not None:
+                    round_feedback = fb_str
+                attempts.append(
+                    CodeSynthesisAttempt(
+                        round_index=round_idx,
+                        candidate_index=c_idx,
+                        status=exc.code,
+                        error_code=exc.code,
+                        patch_handle=handle,
+                        ir_ssa=ir_ssa,
+                        feedback_line=fb_str,
+                    )
+                )
+                continue
+            except (SyntaxReject, ProvenanceError, ValueError) as exc:
+                last_error_code = type(exc).__name__
+                attempts.append(
+                    CodeSynthesisAttempt(
+                        round_index=round_idx,
+                        candidate_index=c_idx,
+                        status=type(exc).__name__,
+                        error_code=type(exc).__name__,
+                        patch_handle=handle,
+                        ir_ssa=ir_ssa,
+                        feedback_line=None,
+                    )
+                )
+                continue
+
+            if trace.status == "PLAN_READY":
+                card_dict = (
+                    backend.last_patch_card.to_dict()
+                    if backend.last_patch_card is not None
+                    else None
+                )
+                passing.append(
+                    {
+                        "candidate_index": c_idx,
+                        "handle": handle,
+                        "body": body,
+                        "ir_ssa": ir_ssa,
+                        "trace": trace,
+                        "card": card_dict,
+                    }
+                )
+            else:
+                attempts.append(
+                    CodeSynthesisAttempt(
+                        round_index=round_idx,
+                        candidate_index=c_idx,
+                        status=trace.status,
+                        error_code=None,
+                        patch_handle=handle,
+                        ir_ssa=ir_ssa,
+                        feedback_line=None,
+                    )
+                )
+        timing["airlock_ms"] = round(
+            timing["airlock_ms"] + (time.perf_counter() - t_air0) * 1000.0, 3
+        )
+
+        if passing:
+            chosen = passing[0]
+            chosen_p_struct: float | None = None
+            chosen_p_acc: float | None = None
+            if waymark_loaded is not None:
+                t_wm0 = time.perf_counter()
+                wm_prompts = [
+                    (
+                        f"<|schema|>\n{schema_header}\n"
+                        f"<|ingress|>\nPatch symbol {symbol.strip()} in {path.strip()} "
+                        f"using code ({user_prompt.strip()}): {cand['handle']}\n"
+                        f"<|ir|>\n{cand['ir_ssa']}\n<|gate|>"
+                    )
+                    for cand in passing
+                ]
+                scores = score_waymark_candidates(
+                    waymark_loaded,
+                    wm_prompts,
+                    gate_bits=resolved_bits,
+                    temperature=resolved_temp,
+                )
+                timing["waymark_ms"] = round(
+                    timing["waymark_ms"] + (time.perf_counter() - t_wm0) * 1000.0, 3
+                )
+                survivors: list[tuple[float, float, dict[str, Any]]] = []
+                for cand, sc in zip(passing, scores, strict=True):
+                    ps = float(sc["p_structural"])
+                    pa = float(sc["p_accept"])
+                    attempts.append(
+                        CodeSynthesisAttempt(
+                            round_index=round_idx,
+                            candidate_index=int(cand["candidate_index"]),
+                            status="PLAN_READY"
+                            if ps >= resolved_thresh
+                            else "WAYMARK_VETO",
+                            error_code=None,
+                            patch_handle=str(cand["handle"]),
+                            ir_ssa=str(cand["ir_ssa"]),
+                            feedback_line=None,
+                            p_structural=ps,
+                            p_accept=pa,
+                        )
+                    )
+                    if ps >= resolved_thresh:
+                        survivors.append((pa, ps, cand))
+                if not survivors:
+                    timing["total_ms"] = round(
+                        (time.perf_counter() - t_total0) * 1000.0, 3
+                    )
+                    return CodeSynthesisResult(
+                        status="GATE_EXHAUSTED",
+                        path=path,
+                        symbol=symbol,
+                        rounds_used=rounds_used,
+                        patch_handle=None,
+                        patch_body=None,
+                        ir_ssa=None,
+                        trace=None,
+                        code_patch_card=None,
+                        feedback_line=active_feedback,
+                        plan_hash=None,
+                        p_structural=max(float(s["p_structural"]) for s in scores),
+                        p_accept=max(float(s["p_accept"]) for s in scores),
+                        gate_exhausted=True,
+                        attempts=tuple(attempts),
+                        timing_ms=timing,
+                    )
+                survivors.sort(key=lambda t: (t[0], t[1]), reverse=True)
+                chosen_p_acc, chosen_p_struct, chosen = survivors[0]
+            else:
+                attempts.append(
+                    CodeSynthesisAttempt(
+                        round_index=round_idx,
+                        candidate_index=int(chosen["candidate_index"]),
+                        status="PLAN_READY",
+                        error_code=None,
+                        patch_handle=str(chosen["handle"]),
+                        ir_ssa=str(chosen["ir_ssa"]),
+                        feedback_line=None,
+                    )
+                )
+
+            plan_hash: str | None = None
+            if session is not None and chosen["trace"].plan_diff is not None:
+                session.last_feedback = None
+                plan_hash = session.record_plan(
+                    chosen["trace"],
+                    ir_ssa=str(chosen["ir_ssa"]),
+                    db_path=None,
+                    schema_domain=None,
+                    world_seed=chosen["trace"].world_seed,
+                    backend_names=("code",),
+                    backend_params=merged_params,
+                )
+            timing["total_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 3)
+            return CodeSynthesisResult(
+                status="PLAN_READY",
+                path=path,
+                symbol=symbol,
+                rounds_used=rounds_used,
+                patch_handle=str(chosen["handle"]),
+                patch_body=str(chosen["body"]),
+                ir_ssa=str(chosen["ir_ssa"]),
+                trace=chosen["trace"],
+                code_patch_card=chosen["card"],
+                feedback_line=active_feedback,
+                plan_hash=plan_hash,
+                p_structural=chosen_p_struct,
+                p_accept=chosen_p_acc,
+                gate_exhausted=False,
+                attempts=tuple(attempts),
+                timing_ms=timing,
+            )
+
+        # No passing candidate this round: advance to bounded repair if feedback exists.
+        if round_feedback is not None:
+            active_feedback = round_feedback
+            if session is not None:
+                session.last_feedback = {"line": round_feedback}
+        else:
+            break
+
+    timing["total_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 3)
+    return CodeSynthesisResult(
+        status=last_error_code,
+        path=path,
+        symbol=symbol,
+        rounds_used=rounds_used,
+        patch_handle=None,
+        patch_body=None,
+        ir_ssa=None,
+        trace=None,
+        code_patch_card=None,
+        feedback_line=active_feedback,
+        plan_hash=None,
+        p_structural=None,
+        p_accept=None,
+        gate_exhausted=False,
+        attempts=tuple(attempts),
+        timing_ms=timing,
+    )
+
+
+__all__ = [
+    "CODE_CONTEXT_OPEN",
+    "CandidateGenerator",
+    "CodeSynthesisAttempt",
+    "CodeSynthesisResult",
+    "format_code_synth_prompt",
+    "format_code_synth_target",
+    "run_code_patch_synthesis",
+]

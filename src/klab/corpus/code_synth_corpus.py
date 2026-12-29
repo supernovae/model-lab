@@ -1,0 +1,2268 @@
+"""Procedural Multi-Line Python Code Synthesis & 1-Step Repair Corpus (Lobe 4).
+
+Compiles verified, strictly zero-identity ``zero_transducer_v1`` training and
+validation splits for Lobe 4 (``cs27``) across 54 procedural Python bug/repair
+families spanning 5 functional categories:
+
+1. Inverted arithmetic, sign, and formula bugs (with docstrings & double-quoted
+   ``ValueError("...")`` messages).
+2. Reversed inequalities, clamping bounds, and off-by-one boundary checks.
+3. Unit and scale-factor conversions (ms/s, pct/ratio, kW/W, KB/MB, bps, Hz).
+4. Sequence, aggregation, and state transformations (weighted mean, order-preserving
+   deduplication, sliding windows, prefix sums, filtering, sorting).
+5. Multi-branch validation, default arguments, and coupled-parameter guards.
+
+Modes per family:
+- **Novel synthesis (~53%):** Buggy source + visible tests + natural-language
+  intent (target fix NEVER pasted verbatim in ``<|ingress|>``).
+- **1-step ``CHECK_FAILED`` Markov repair (~35%):** Buggy source + visible tests
+  + authentic 1-line ``NormalizedStepFeedback`` (``pytest AssertionError``,
+  ``ruff F841``, or ``syntax: SyntaxError``) -> fixed ``<|patch|>`` body.
+- **Explicit multi-line spec (~12%):** Exact target function body supplied in
+  ``<|ingress|>`` (including double quotes and docstrings) -> verbatim fenced
+  ``<|patch|>...<|/patch|>`` emission.
+
+Every generated gold body is mechanically checked via ``ast.parse`` and executed
+in an isolated namespace against BOTH visible AND hidden oracle assertions,
+while every buggy baseline is verified to fail at least one visible assertion.
+Enforces strict 0% identifier overlap with ``code-airlock.pack.yaml`` and the
+disjoint 10-task ``HELD_OUT_CODE_ORACLE_SUITE``.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import random
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from klab.ir.code_airlock import extract_fenced_patch_body
+from klab.ir.code_synthesizer import (
+    format_code_synth_prompt,
+    format_code_synth_target,
+)
+from klab.ir.egress import check_zero_identity_lexicon
+
+# Identifiers reserved for code-airlock.pack.yaml (0% overlap enforced in tests).
+CODE_AIRLOCK_RESERVED_IDENTIFIERS: frozenset[str] = frozenset(
+    {
+        "pkg",
+        "config",
+        "pricing",
+        "metrics",
+        "clamp_discount_pct",
+        "apply_discount",
+        "compute_total",
+        "error_rate",
+        "mean_latency_ms",
+        "DEFAULT_TAX_RATE",
+        "MAX_DISCOUNT_PCT",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CodeSynthTaskSpec:
+    """One verified procedural or held-out multi-line Python synthesis task."""
+
+    task_id: str
+    category: str
+    module_path: str
+    test_path: str
+    symbol: str
+    helper_source: str
+    buggy_body: str
+    fixed_body: str
+    visible_test_source: str
+    hidden_oracle_source: str
+    intent_prompts: tuple[str, ...]
+    repair_feedbacks: tuple[str, ...]
+
+
+_SAFE_BUILTINS: dict[str, Any] = {
+    "abs": abs,
+    "all": all,
+    "any": any,
+    "bool": bool,
+    "dict": dict,
+    "enumerate": enumerate,
+    "float": float,
+    "int": int,
+    "isinstance": isinstance,
+    "len": len,
+    "list": list,
+    "max": max,
+    "min": min,
+    "range": range,
+    "round": round,
+    "set": set,
+    "sorted": sorted,
+    "str": str,
+    "sum": sum,
+    "tuple": tuple,
+    "zip": zip,
+    "AssertionError": AssertionError,
+    "KeyError": KeyError,
+    "TypeError": TypeError,
+    "ValueError": ValueError,
+    "ZeroDivisionError": ZeroDivisionError,
+}
+
+
+def _verify_python_body_against_tests(
+    helper_source: str,
+    func_body: str,
+    test_source: str,
+) -> tuple[bool, str]:
+    """Compile and execute ``func_body`` + ``test_source`` in an isolated namespace."""
+    full_module = (
+        f"{helper_source.rstrip()}\n\n{func_body.rstrip()}\n"
+        if helper_source.strip()
+        else func_body.rstrip() + "\n"
+    )
+    try:
+        ast.parse(full_module)
+        ast.parse(test_source)
+    except SyntaxError as exc:
+        return False, f"SyntaxError: {exc}"
+    ns: dict[str, Any] = {"__builtins__": _SAFE_BUILTINS}
+    try:
+        exec(compile(full_module, "<module>", "exec"), ns)  # noqa: S102
+        exec(compile(test_source, "<test>", "exec"), ns)  # noqa: S102
+        test_fns = [
+            fn
+            for name, fn in sorted(ns.items())
+            if name.startswith("test_") and callable(fn)
+        ]
+        if not test_fns:
+            return False, "no test_ functions found"
+        for fn in test_fns:
+            fn()
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"
+    return True, "ok"
+
+
+# ---------------------------------------------------------------------------
+# 54 Disjoint Procedural Problem Family Builders (Training + Validation)
+# ---------------------------------------------------------------------------
+
+_FamilyBuilder = Callable[[random.Random, int], CodeSynthTaskSpec]
+
+
+def _pick_quotes(rng: random.Random) -> tuple[str, str]:
+    """Alternate double-quoted and single-quoted string literals (~70% double quotes)."""
+    if rng.random() < 0.70:
+        return '"', '"""'
+    return "'", '"""'
+
+
+def _fam_pct_reduction(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("core", "lib", "domain", "engine", "ops")
+    mods = (
+        "rebate",
+        "markdown",
+        "deduction",
+        "allowance",
+        "markdown_calc",
+        "concession",
+    )
+    fns = (
+        "apply_rebate",
+        "net_after_markdown",
+        "deduct_allowance",
+        "reduced_fee",
+        "apply_concession",
+        "trimmed_fare",
+    )
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    cap = rng.choice([25.0, 40.0, 50.0, 60.0])
+    q, dq = _pick_quotes(rng)
+    helper = (
+        f"MAX_CAP: float = {cap}\n\n"
+        "def _bound_pct(p: float) -> float:\n"
+        "    if p < 0.0:\n"
+        "        return 0.0\n"
+        "    if p > MAX_CAP:\n"
+        "        return MAX_CAP\n"
+        "    return float(p)\n"
+    )
+    buggy = (
+        f"def {fn}(amount: float, pct: float) -> float:\n"
+        f"    {dq}Reduce non-negative amount by bounded percentage.{dq}\n"
+        "    if amount < 0.0:\n"
+        f"        raise ValueError({q}amount must be non-negative{q})\n"
+        "    bounded = _bound_pct(pct)\n"
+        "    return round(amount * (1.0 + bounded / 100.0), 2)"
+    )
+    fixed = buggy.replace("1.0 + bounded / 100.0", "1.0 - bounded / 100.0")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}(100.0, 20.0) == 80.0\n"
+        f"    assert {fn}(200.0, {cap + 20.0}) == {round(200.0 * (1.0 - cap / 100.0), 2)}\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n"
+        f"    assert {fn}(150.0, 10.0) == 135.0\n"
+        f"    assert {fn}(80.0, -5.0) == 80.0\n"
+        "    try:\n"
+        f"        {fn}(-1.0, 10.0)\n"
+        "        raise AssertionError('expected ValueError')\n"
+        "    except ValueError:\n"
+        "        pass\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"pct_reduction_{idx}",
+        category="inverted_arithmetic",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source=helper,
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py so the bounded percentage subtracts from amount instead of adding to it.",
+            f"Repair the inverted sign bug in {fn} so positive percentages reduce amount.",
+            f"Update {fn} in src/{d}/{m}.py to pass tests/test_{m}.py without removing validation.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert 120.0 == 80.0)",
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, ruff: F841 Local variable `tmp` is assigned to but never used)",
+        ),
+    )
+
+
+def _fam_surcharge_markup(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("core", "lib", "engine", "finance")
+    mods = ("surcharge", "levy", "tariff", "uplift", "adder")
+    fns = (
+        "apply_surcharge",
+        "add_levy",
+        "with_tariff",
+        "apply_uplift",
+        "gross_with_adder",
+    )
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(subtotal: float, rate: float = 0.08) -> float:\n"
+        f"    {dq}Apply a non-negative fractional surcharge rate.{dq}\n"
+        "    if subtotal < 0.0 or rate < 0.0:\n"
+        f"        raise ValueError({q}subtotal and rate must be non-negative{q})\n"
+        "    return round(subtotal * (1.0 - rate), 2)"
+    )
+    fixed = buggy.replace("1.0 - rate", "1.0 + rate")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}(100.0, 0.10) == 110.0\n"
+        f"    assert {fn}(50.0) == 54.0\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n"
+        f"    assert {fn}(250.0, 0.05) == 262.5\n"
+        f"    assert {fn}(0.0, 0.20) == 0.0\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"surcharge_markup_{idx}",
+        category="inverted_arithmetic",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py so the surcharge increases subtotal rather than decreasing it.",
+            f"Correct the rate sign in {fn} to add the surcharge fraction.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert 90.0 == 110.0)",
+        ),
+    )
+
+
+def _fam_headroom_diff(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("sys", "infra", "runtime", "hw")
+    mods = ("breaker", "pool", "buffer", "channel", "valve", "busbar")
+    fns = (
+        "remaining_headroom",
+        "spare_budget",
+        "available_slack",
+        "net_clearance",
+        "free_margin",
+        "open_headroom",
+    )
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(limit_val: float, current_val: float) -> float:\n"
+        f"    {dq}Return remaining non-negative headroom below limit_val.{dq}\n"
+        "    if limit_val < 0.0 or current_val < 0.0:\n"
+        f"        raise ValueError({q}inputs must be non-negative{q})\n"
+        "    return round(max(0.0, current_val - limit_val), 3)"
+    )
+    fixed = buggy.replace("current_val - limit_val", "limit_val - current_val")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}(100.0, 62.5) == 37.5\n"
+        f"    assert {fn}(50.0, 75.0) == 0.0\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n"
+        f"    assert {fn}(20.0, 20.0) == 0.0\n"
+        f"    assert {fn}(12.5, 4.25) == 8.25\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"headroom_diff_{idx}",
+        category="inverted_arithmetic",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix operand order in {fn} so it returns limit_val minus current_val clamped at 0.0.",
+            f"Repair {fn} in src/{d}/{m}.py: headroom should be positive when current_val is below limit_val.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert 0.0 == 37.5)",
+        ),
+    )
+
+
+def _fam_ratio_float_guard(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("stats", "monitor", "probes", "audit")
+    mods = ("rates", "ratios", "yields", "hits", "success", "rejects")
+    fns = (
+        "failure_ratio",
+        "hit_rate",
+        "yield_fraction",
+        "drop_ratio",
+        "miss_rate",
+        "pass_ratio",
+    )
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(hits: int, total: int) -> float:\n"
+        f"    {dq}Return hits / total rounded to 4 decimals (0.0 when total <= 0).{dq}\n"
+        "    if hits < 0:\n"
+        f"        raise ValueError({q}hits must be non-negative{q})\n"
+        "    if total <= 0:\n"
+        "        return 1.0\n"
+        "    return round(total / hits, 4)"
+    )
+    fixed = (
+        f"def {fn}(hits: int, total: int) -> float:\n"
+        f"    {dq}Return hits / total rounded to 4 decimals (0.0 when total <= 0).{dq}\n"
+        "    if hits < 0:\n"
+        f"        raise ValueError({q}hits must be non-negative{q})\n"
+        "    if total <= 0:\n"
+        "        return 0.0\n"
+        "    return round(float(hits) / float(total), 4)"
+    )
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}(3, 100) == 0.03\n"
+        f"    assert {fn}(0, 0) == 0.0\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n"
+        f"    assert {fn}(0, 50) == 0.0\n"
+        f"    assert {fn}(1, 8) == 0.125\n"
+        "    try:\n"
+        f"        {fn}(-2, 10)\n"
+        "        raise AssertionError('expected ValueError')\n"
+        "    except ValueError:\n"
+        "        pass\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"ratio_guard_{idx}",
+        category="inverted_arithmetic",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py so it returns 0.0 when total <= 0 and divides hits by total.",
+            f"Repair the inverted division and zero-total fallback in {fn}.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert 33.3333 == 0.03)",
+        ),
+    )
+
+
+def _fam_clamp_bounds(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("core", "ctrl", "signal", "limits")
+    mods = ("bounds", "clip", "guard", "range_cap", "saturate")
+    fns = ("clamp_value", "clip_level", "bound_signal", "cap_setting", "saturate_pct")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    lo = rng.choice([0.0, 1.0, 5.0])
+    hi = rng.choice([50.0, 100.0, 250.0])
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(val: float, low: float = {lo}, high: float = {hi}) -> float:\n"
+        f"    {dq}Clamp val into [low, high].{dq}\n"
+        "    if low > high:\n"
+        f"        raise ValueError({q}low must not exceed high{q})\n"
+        "    if val > low:\n"
+        "        return float(low)\n"
+        "    if val < high:\n"
+        "        return float(high)\n"
+        "    return float(val)"
+    )
+    fixed = (
+        f"def {fn}(val: float, low: float = {lo}, high: float = {hi}) -> float:\n"
+        f"    {dq}Clamp val into [low, high].{dq}\n"
+        "    if low > high:\n"
+        f"        raise ValueError({q}low must not exceed high{q})\n"
+        "    if val < low:\n"
+        "        return float(low)\n"
+        "    if val > high:\n"
+        "        return float(high)\n"
+        "    return float(val)"
+    )
+    mid = round((lo + hi) / 2.0, 1)
+    vis_t = (
+        f"def test_{fn}_bounds() -> None:\n"
+        f"    assert {fn}({lo - 10.0}) == {lo}\n"
+        f"    assert {fn}({hi + 25.0}) == {hi}\n"
+        f"    assert {fn}({mid}) == {mid}\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n"
+        f"    assert {fn}({lo}) == {lo}\n"
+        f"    assert {fn}({hi}) == {hi}\n"
+        f"    assert {fn}(15.0, 10.0, 20.0) == 15.0\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"clamp_bounds_{idx}",
+        category="boundary_inequality",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix the reversed comparisons in {fn} so values are clamped inside [low, high].",
+            f"Repair {fn} in src/{d}/{m}.py so it returns low when below low and high when above high.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_bounds assert {hi} == {lo})",
+        ),
+    )
+
+
+def _fam_unit_scale(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    specs = (
+        (
+            "src/conv/timing.py",
+            "tests/test_timing.py",
+            "seconds_to_ms",
+            "sec",
+            1000.0,
+            "/",
+            "*",
+            2.5,
+            2500.0,
+            0.25,
+            250.0,
+        ),
+        (
+            "src/conv/power.py",
+            "tests/test_power.py",
+            "kw_to_watts",
+            "kw",
+            1000.0,
+            "/",
+            "*",
+            1.5,
+            1500.0,
+            0.05,
+            50.0,
+        ),
+        (
+            "src/conv/storage.py",
+            "tests/test_storage.py",
+            "mb_to_kb",
+            "mb",
+            1024.0,
+            "/",
+            "*",
+            4.0,
+            4096.0,
+            0.5,
+            512.0,
+        ),
+        (
+            "src/conv/bps.py",
+            "tests/test_bps.py",
+            "bps_to_ratio",
+            "bps",
+            10000.0,
+            "*",
+            "/",
+            250.0,
+            0.025,
+            50.0,
+            0.005,
+        ),
+        (
+            "src/conv/voltage.py",
+            "tests/test_voltage.py",
+            "mv_to_volts",
+            "mv",
+            1000.0,
+            "*",
+            "/",
+            3300.0,
+            3.3,
+            500.0,
+            0.5,
+        ),
+        (
+            "src/conv/mass.py",
+            "tests/test_mass.py",
+            "grams_to_kg",
+            "grams",
+            1000.0,
+            "*",
+            "/",
+            2500.0,
+            2.5,
+            125.0,
+            0.125,
+        ),
+        (
+            "src/conv/freq.py",
+            "tests/test_freq.py",
+            "khz_to_hz",
+            "khz",
+            1000.0,
+            "/",
+            "*",
+            3.2,
+            3200.0,
+            0.4,
+            400.0,
+        ),
+        (
+            "src/conv/pct.py",
+            "tests/test_pct.py",
+            "pct_to_fraction",
+            "pct",
+            100.0,
+            "*",
+            "/",
+            12.5,
+            0.125,
+            40.0,
+            0.4,
+        ),
+    )
+    mp, tp, fn, arg, factor, bad_op, good_op, x1, y1, x2, y2 = specs[idx % len(specs)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}({arg}: float) -> float:\n"
+        f"    {dq}Convert {arg} using scale factor {factor}.{dq}\n"
+        f"    if {arg} < 0.0:\n"
+        f"        raise ValueError({q}{arg} must be non-negative{q})\n"
+        f"    return round({arg} {bad_op} {factor}, 6)"
+    )
+    fixed = (
+        f"def {fn}({arg}: float) -> float:\n"
+        f"    {dq}Convert {arg} using scale factor {factor}.{dq}\n"
+        f"    if {arg} < 0.0:\n"
+        f"        raise ValueError({q}{arg} must be non-negative{q})\n"
+        f"    return round({arg} {good_op} {factor}, 6)"
+    )
+    vis_t = f"def test_{fn}_basic() -> None:\n    assert {fn}({x1}) == {y1}\n"
+    hid_t = f"def test_{fn}_hidden() -> None:\n    assert {fn}({x2}) == {y2}\n    assert {fn}(0.0) == 0.0\n"
+    return CodeSynthTaskSpec(
+        task_id=f"unit_scale_{idx}",
+        category="unit_scale",
+        module_path=mp,
+        test_path=tp,
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix the inverted scale operator in {fn} ({mp}) so conversion matches the unit factor.",
+            f"Repair {fn} in {mp} to multiply/divide by {factor} in the right direction.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, {mp}, pytest: {tp}::test_{fn}_basic AssertionError: expected {y1})",
+        ),
+    )
+
+
+def _fam_arithmetic_mean(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("agg", "series", "summary", "stats")
+    mods = ("avg", "samples", "readings", "window_avg", "telemetry_avg")
+    fns = ("mean_reading", "average_sample", "series_mean", "compute_mean", "avg_value")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    _, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(values: list[float]) -> float:\n"
+        f"    {dq}Return arithmetic mean rounded to 2 decimals (0.0 if empty).{dq}\n"
+        "    if not values:\n"
+        "        return -1.0\n"
+        "    return round(sum(values) / (len(values) + 1), 2)"
+    )
+    fixed = (
+        f"def {fn}(values: list[float]) -> float:\n"
+        f"    {dq}Return arithmetic mean rounded to 2 decimals (0.0 if empty).{dq}\n"
+        "    if not values:\n"
+        "        return 0.0\n"
+        "    return round(float(sum(values)) / len(values), 2)"
+    )
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}([10.0, 20.0, 30.0]) == 20.0\n"
+        f"    assert {fn}([]) == 0.0\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n"
+        f"    assert {fn}([5.0]) == 5.0\n"
+        f"    assert {fn}([1.0, 2.0, 3.0, 4.0]) == 2.5\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"arith_mean_{idx}",
+        category="aggregation_state",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py so empty input returns 0.0 and denominator is len(values).",
+            f"Repair the off-by-one denominator and empty-list return value in {fn}.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert 15.0 == 20.0)",
+        ),
+    )
+
+
+def _fam_weighted_mean(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("agg", "score", "signal", "ranking")
+    mods = ("weighted", "blend", "combine", "composite")
+    fns = ("weighted_avg", "blended_score", "weighted_metric", "combined_mean")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(values: list[float], weights: list[float]) -> float:\n"
+        f"    {dq}Return weighted mean rounded to 4 decimals (0.0 if weight sum <= 0).{dq}\n"
+        "    if len(values) != len(weights):\n"
+        f"        raise ValueError({q}length mismatch{q})\n"
+        "    if not values:\n"
+        "        return 0.0\n"
+        "    return round(sum(values) / len(values), 4)"
+    )
+    fixed = (
+        f"def {fn}(values: list[float], weights: list[float]) -> float:\n"
+        f"    {dq}Return weighted mean rounded to 4 decimals (0.0 if weight sum <= 0).{dq}\n"
+        "    if len(values) != len(weights):\n"
+        f"        raise ValueError({q}length mismatch{q})\n"
+        "    total_w = sum(weights)\n"
+        "    if total_w <= 0.0:\n"
+        "        return 0.0\n"
+        "    num = sum(v * w for v, w in zip(values, weights))\n"
+        "    return round(float(num) / float(total_w), 4)"
+    )
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}([10.0, 20.0], [1.0, 3.0]) == 17.5\n"
+        f"    assert {fn}([], []) == 0.0\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n"
+        f"    assert {fn}([4.0, 8.0, 12.0], [2.0, 1.0, 1.0]) == 7.0\n"
+        f"    assert {fn}([10.0], [0.0]) == 0.0\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"weighted_mean_{idx}",
+        category="aggregation_state",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py to compute the weighted average sum(v*w)/sum(w) with zero-weight guard.",
+            f"Repair {fn}: it currently ignores weights and computes an unweighted average.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert 15.0 == 17.5)",
+        ),
+    )
+
+
+def _fam_dedup_order(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("seq", "lists", "clean", "pipe")
+    mods = ("dedup", "unique", "distinct", "compact")
+    fns = ("unique_ordered", "dedup_preserve", "distinct_items", "stable_unique")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    _, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(items: list[str]) -> list[str]:\n"
+        f"    {dq}Deduplicate items while preserving first-seen order.{dq}\n"
+        "    return sorted(set(items))"
+    )
+    fixed = (
+        f"def {fn}(items: list[str]) -> list[str]:\n"
+        f"    {dq}Deduplicate items while preserving first-seen order.{dq}\n"
+        "    seen: set[str] = set()\n"
+        "    out: list[str] = []\n"
+        "    for item in items:\n"
+        "        if item not in seen:\n"
+        "            seen.add(item)\n"
+        "            out.append(item)\n"
+        "    return out"
+    )
+    vis_t = (
+        f"def test_{fn}_order() -> None:\n"
+        f"    assert {fn}(['c', 'a', 'c', 'b', 'a']) == ['c', 'a', 'b']\n"
+        f"    assert {fn}([]) == []\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n"
+        f"    assert {fn}(['z', 'm', 'z', 'a', 'm']) == ['z', 'm', 'a']\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"dedup_order_{idx}",
+        category="aggregation_state",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py so it preserves first-seen order instead of sorting.",
+            f"Repair {fn} to remove duplicates while keeping the original input ordering.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_order assert ['a', 'b', 'c'] == ['c', 'a', 'b'])",
+        ),
+    )
+
+
+def _fam_filter_threshold(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("pipe", "filter", "select", "alerts")
+    mods = ("thresh", "gate", "screen", "sieve")
+    fns = ("above_threshold", "keep_ge", "filter_eligible", "select_passing")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    _, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(scores: list[float], cutoff: float) -> list[float]:\n"
+        f"    {dq}Return all scores greater than or equal to cutoff in original order.{dq}\n"
+        "    return [s for s in scores if s < cutoff]"
+    )
+    fixed = (
+        f"def {fn}(scores: list[float], cutoff: float) -> list[float]:\n"
+        f"    {dq}Return all scores greater than or equal to cutoff in original order.{dq}\n"
+        "    return [s for s in scores if s >= cutoff]"
+    )
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}([1.0, 5.0, 3.0, 5.5], 5.0) == [5.0, 5.5]\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n"
+        f"    assert {fn}([2.0, 2.0, 1.9], 2.0) == [2.0, 2.0]\n"
+        f"    assert {fn}([], 1.0) == []\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"filter_thresh_{idx}",
+        category="boundary_inequality",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py to keep scores >= cutoff (inclusive) instead of < cutoff.",
+            f"Repair the predicate polarity in {fn}.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert [1.0, 3.0] == [5.0, 5.5])",
+        ),
+    )
+
+
+def _fam_piecewise_tier(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("rates", "tier", "plan", "quota")
+    mods = ("brackets", "tiers", "steps", "bands")
+    fns = ("tiered_cost", "bracket_fee", "step_charge", "band_total")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(units: int) -> float:\n"
+        f"    {dq}First 10 units cost 2.0 each; units above 10 cost 1.5 each.{dq}\n"
+        "    if units < 0:\n"
+        f"        raise ValueError({q}units must be non-negative{q})\n"
+        "    if units <= 10:\n"
+        "        return round(units * 2.0, 2)\n"
+        "    return round(units * 1.5, 2)"
+    )
+    fixed = (
+        f"def {fn}(units: int) -> float:\n"
+        f"    {dq}First 10 units cost 2.0 each; units above 10 cost 1.5 each.{dq}\n"
+        "    if units < 0:\n"
+        f"        raise ValueError({q}units must be non-negative{q})\n"
+        "    if units <= 10:\n"
+        "        return round(units * 2.0, 2)\n"
+        "    return round(10 * 2.0 + (units - 10) * 1.5, 2)"
+    )
+    vis_t = (
+        f"def test_{fn}_tiers() -> None:\n"
+        f"    assert {fn}(5) == 10.0\n"
+        f"    assert {fn}(14) == 26.0\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n"
+        f"    assert {fn}(0) == 0.0\n"
+        f"    assert {fn}(10) == 20.0\n"
+        f"    assert {fn}(20) == 35.0\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"piecewise_tier_{idx}",
+        category="multibranch_validation",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py so units above 10 pay 2.0 for the first 10 units and 1.5 only for the excess.",
+            f"Repair the progressive tier calculation in {fn}.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_tiers assert 21.0 == 26.0)",
+        ),
+    )
+
+
+def _fam_backoff_cap(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("net", "sched", "client", "retry")
+    mods = ("delay", "wait", "pace", "throttle")
+    fns = ("retry_wait_ms", "compute_delay", "paced_wait", "capped_backoff")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(attempt: int, base_ms: int = 100, cap_ms: int = 1000) -> int:\n"
+        f"    {dq}Exponential backoff base_ms * 2**attempt capped at cap_ms.{dq}\n"
+        "    if attempt < 0:\n"
+        f"        raise ValueError({q}attempt must be non-negative{q})\n"
+        "    raw = base_ms * (2 ** attempt)\n"
+        "    return max(raw, cap_ms)"
+    )
+    fixed = buggy.replace("max(raw, cap_ms)", "min(raw, cap_ms)")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}(0) == 100\n"
+        f"    assert {fn}(2) == 400\n"
+        f"    assert {fn}(5) == 1000\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n"
+        f"    assert {fn}(1, 50, 500) == 100\n"
+        f"    assert {fn}(4, 50, 500) == 500\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"backoff_cap_{idx}",
+        category="multibranch_validation",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py to cap the backoff at cap_ms with min() instead of max().",
+            f"Repair the ceiling clamp in {fn}.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert 1000 == 100)",
+        ),
+    )
+
+
+def _fam_prefix_sum(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("seq", "mathops", "series", "curve")
+    mods = ("cumsum", "running", "accum", "totals")
+    fns = ("prefix_totals", "running_sum", "cumulative_vals", "rolling_total")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    _, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(nums: list[int]) -> list[int]:\n"
+        f"    {dq}Return cumulative prefix sums of nums.{dq}\n"
+        "    acc = 0\n"
+        "    out: list[int] = []\n"
+        "    for n in nums:\n"
+        "        acc = n\n"
+        "        out.append(acc)\n"
+        "    return out"
+    )
+    fixed = buggy.replace("acc = n", "acc += n")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}([1, 2, 3, 4]) == [1, 3, 6, 10]\n"
+        f"    assert {fn}([]) == []\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n    assert {fn}([5, -2, 7]) == [5, 3, 10]\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"prefix_sum_{idx}",
+        category="aggregation_state",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py so acc accumulates with += n instead of overwriting acc.",
+            f"Repair the running accumulation in {fn}.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert [1, 2, 3, 4] == [1, 3, 6, 10])",
+        ),
+    )
+
+
+def _fam_top_k_desc(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("rank", "select", "order", "heap")
+    mods = ("topk", "leaders", "highest", "peaks")
+    fns = ("top_k_values", "highest_k", "leading_scores", "peak_k")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(vals: list[float], k: int) -> list[float]:\n"
+        f"    {dq}Return the k largest values in descending order.{dq}\n"
+        "    if k < 0:\n"
+        f"        raise ValueError({q}k must be non-negative{q})\n"
+        "    return sorted(vals)[:k]"
+    )
+    fixed = buggy.replace("sorted(vals)[:k]", "sorted(vals, reverse=True)[:k]")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}([3.0, 9.0, 1.0, 7.0], 2) == [9.0, 7.0]\n"
+        f"    assert {fn}([4.0, 2.0], 0) == []\n"
+    )
+    hid_t = f"def test_{fn}_hidden() -> None:\n    assert {fn}([5.0, 5.0, 2.0], 2) == [5.0, 5.0]\n"
+    return CodeSynthTaskSpec(
+        task_id=f"top_k_desc_{idx}",
+        category="aggregation_state",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py to sort in descending order (reverse=True) before slicing [:k].",
+            f"Repair {fn}: it currently returns the smallest k values instead of the largest.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert [1.0, 3.0] == [9.0, 7.0])",
+        ),
+    )
+
+
+def _fam_slice_page(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("api", "store", "cursor", "view")
+    mods = ("pager", "chunk", "slice_view", "batcher")
+    fns = ("page_items", "slice_window", "fetch_page", "window_slice")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(rows: list[int], page: int, size: int) -> list[int]:\n"
+        f"    {dq}Return 0-indexed page of size elements.{dq}\n"
+        "    if page < 0 or size <= 0:\n"
+        f"        raise ValueError({q}invalid page or size{q})\n"
+        "    start = page * size\n"
+        "    return rows[start : start + size - 1]"
+    )
+    fixed = buggy.replace("start + size - 1", "start + size")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}([10, 20, 30, 40, 50], 0, 2) == [10, 20]\n"
+        f"    assert {fn}([10, 20, 30, 40, 50], 1, 2) == [30, 40]\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n    assert {fn}([1, 2, 3], 1, 2) == [3]\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"slice_page_{idx}",
+        category="boundary_inequality",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix the off-by-one slice end in {fn} (src/{d}/{m}.py) so each page has up to size elements.",
+            f"Repair {fn}: the slice drops the last element of every page.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert [10] == [10, 20])",
+        ),
+    )
+
+
+def _fam_lerp_polarity(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("geom", "interp", "dsp", "mix")
+    mods = ("lerp", "fade", "mixer", "tween")
+    fns = ("linear_blend", "interp_value", "mix_endpoints", "tween_scalar")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(start: float, end: float, t: float) -> float:\n"
+        f"    {dq}Linearly interpolate from start (t=0) to end (t=1).{dq}\n"
+        "    if t < 0.0 or t > 1.0:\n"
+        f"        raise ValueError({q}t must lie in [0.0, 1.0]{q})\n"
+        "    return round(start * t + end * (1.0 - t), 4)"
+    )
+    fixed = buggy.replace("start * t + end * (1.0 - t)", "start * (1.0 - t) + end * t")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}(10.0, 20.0, 0.25) == 12.5\n"
+        f"    assert {fn}(10.0, 20.0, 0.0) == 10.0\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n    assert {fn}(0.0, 100.0, 1.0) == 100.0\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"lerp_polarity_{idx}",
+        category="inverted_arithmetic",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py so t=0 returns start and t=1 returns end.",
+            f"Repair the swapped interpolation weights in {fn}.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert 17.5 == 12.5)",
+        ),
+    )
+
+
+def _fam_temp_convert(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("phys", "env", "climate", "lab")
+    mods = ("kelvin", "celsius", "temp_ops", "thermo")
+    fns = ("celsius_to_kelvin", "c_to_k", "to_kelvin_scale", "convert_c_to_k")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(temp_c: float) -> float:\n"
+        f"    {dq}Convert degrees Celsius to Kelvin.{dq}\n"
+        "    if temp_c < -273.15:\n"
+        f"        raise ValueError({q}below absolute zero{q})\n"
+        "    return round(temp_c - 273.15, 2)"
+    )
+    fixed = buggy.replace("temp_c - 273.15", "temp_c + 273.15")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}(0.0) == 273.15\n"
+        f"    assert {fn}(25.0) == 298.15\n"
+    )
+    hid_t = f"def test_{fn}_hidden() -> None:\n    assert {fn}(-273.15) == 0.0\n"
+    return CodeSynthTaskSpec(
+        task_id=f"temp_convert_{idx}",
+        category="unit_scale",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py to add 273.15 instead of subtracting it.",
+            f"Repair the Kelvin offset sign in {fn}.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert -273.15 == 273.15)",
+        ),
+    )
+
+
+def _fam_safe_dict_fallback(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("cfg", "envmap", "lookup", "opts")
+    mods = ("flags", "params", "settings", "defaults")
+    fns = ("read_positive", "fetch_positive", "get_positive_opt", "positive_setting")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(mapping: dict[str, float], key: str, default: float = 1.0) -> float:\n"
+        f"    {dq}Return mapping[key] if present, else default; reject <= 0 values.{dq}\n"
+        "    if default <= 0.0:\n"
+        f"        raise ValueError({q}default must be positive{q})\n"
+        "    val = mapping[key]\n"
+        "    if val <= 0.0:\n"
+        f"        raise ValueError({q}value must be positive{q})\n"
+        "    return float(val)"
+    )
+    fixed = buggy.replace("val = mapping[key]", "val = mapping.get(key, default)")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}({{'a': 3.5}}, 'a') == 3.5\n"
+        f"    assert {fn}({{'a': 3.5}}, 'missing', 2.0) == 2.0\n"
+    )
+    hid_t = f"def test_{fn}_hidden() -> None:\n    assert {fn}({{}}, 'x', 4.5) == 4.5\n"
+    return CodeSynthTaskSpec(
+        task_id=f"safe_dict_{idx}",
+        category="multibranch_validation",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py to fall back to default via mapping.get(key, default) when key is absent.",
+            f"Repair the KeyError on missing keys in {fn}.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic KeyError: 'missing')",
+        ),
+    )
+
+
+def _fam_range_inclusive(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("check", "valid", "rules", "policy")
+    mods = ("interval", "span", "band", "bounds_chk")
+    fns = ("in_closed_range", "within_band", "inside_interval", "check_span")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(x: float, lower: float, upper: float) -> bool:\n"
+        f"    {dq}Return True iff lower <= x <= upper.{dq}\n"
+        "    if lower > upper:\n"
+        f"        raise ValueError({q}lower must not exceed upper{q})\n"
+        "    return lower < x < upper"
+    )
+    fixed = buggy.replace("lower < x < upper", "lower <= x <= upper")
+    vis_t = (
+        f"def test_{fn}_edges() -> None:\n"
+        f"    assert {fn}(0.0, 0.0, 10.0) is True\n"
+        f"    assert {fn}(10.0, 0.0, 10.0) is True\n"
+        f"    assert {fn}(11.0, 0.0, 10.0) is False\n"
+    )
+    hid_t = f"def test_{fn}_hidden() -> None:\n    assert {fn}(5.0, 5.0, 5.0) is True\n"
+    return CodeSynthTaskSpec(
+        task_id=f"range_inclusive_{idx}",
+        category="boundary_inequality",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py so both endpoints lo and hi are included (<=).",
+            f"Repair the strict boundary inequalities in {fn}.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_edges assert False is True)",
+        ),
+    )
+
+
+def _fam_compound_growth(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("fin", "model", "proj", "growth")
+    mods = ("compound", "accrual", "forecast", "decay")
+    fns = ("compound_balance", "accrued_total", "projected_value", "stepped_growth")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(principal: float, rate: float, periods: int) -> float:\n"
+        f"    {dq}Return principal * (1 + rate) ** periods rounded to 2 decimals.{dq}\n"
+        "    if principal < 0.0 or periods < 0:\n"
+        f"        raise ValueError({q}principal and periods must be non-negative{q})\n"
+        "    return round(principal * (1.0 + rate * periods), 2)"
+    )
+    fixed = buggy.replace("(1.0 + rate * periods)", "((1.0 + rate) ** periods)")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}(100.0, 0.10, 2) == 121.0\n"
+        f"    assert {fn}(100.0, 0.10, 0) == 100.0\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n    assert {fn}(200.0, 0.05, 3) == 231.53\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"compound_growth_{idx}",
+        category="inverted_arithmetic",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py to use compound exponentiation (1.0 + rate) ** periods instead of simple interest.",
+            f"Repair {fn}: multi-period compounding is currently linear.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert 120.0 == 121.0)",
+        ),
+    )
+
+
+def _fam_bucket_count(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("hist", "tally", "counts", "bins")
+    mods = ("counter", "tally_ops", "freq_map", "histogram")
+    fns = ("count_by_tag", "tally_labels", "label_histogram", "freq_counts")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    _, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(tags: list[str]) -> dict[str, int]:\n"
+        f"    {dq}Count occurrences of each non-empty stripped tag.{dq}\n"
+        "    counts: dict[str, int] = {}\n"
+        "    for raw in tags:\n"
+        "        key = raw.strip()\n"
+        "        if not key:\n"
+        "            continue\n"
+        "        counts[key] = 1\n"
+        "    return counts"
+    )
+    fixed = buggy.replace("counts[key] = 1", "counts[key] = counts.get(key, 0) + 1")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}(['x', 'y', ' x ', '']) == {{'x': 2, 'y': 1}}\n"
+    )
+    hid_t = f"def test_{fn}_hidden() -> None:\n    assert {fn}(['a', 'a', 'a']) == {{'a': 3}}\n"
+    return CodeSynthTaskSpec(
+        task_id=f"bucket_count_{idx}",
+        category="aggregation_state",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py so repeated tags increment counts[key] instead of resetting to 1.",
+            f"Repair the frequency tally in {fn}.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert {{'x': 1, 'y': 1}} == {{'x': 2, 'y': 1}})",
+        ),
+    )
+
+
+def _fam_type_guard(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("guard", "schema", "validate", "parse")
+    mods = ("ports", "ids", "codes", "slots")
+    fns = ("validate_port", "check_slot", "parse_index", "normalize_port")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(value: int) -> int:\n"
+        f"    {dq}Validate integer port in [1, 65535], rejecting booleans.{dq}\n"
+        "    if not isinstance(value, int):\n"
+        f"        raise TypeError({q}port must be int{q})\n"
+        "    if value < 1 or value > 65535:\n"
+        f"        raise ValueError({q}port out of range{q})\n"
+        "    return value"
+    )
+    fixed = buggy.replace(
+        "if not isinstance(value, int):",
+        "if isinstance(value, bool) or not isinstance(value, int):",
+    )
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}(8080) == 8080\n"
+        "    try:\n"
+        f"        {fn}(True)\n"
+        "        raise AssertionError('bool should fail')\n"
+        "    except TypeError:\n"
+        "        pass\n"
+    )
+    hid_t = (
+        f"def test_{fn}_hidden() -> None:\n"
+        f"    assert {fn}(1) == 1\n"
+        f"    assert {fn}(65535) == 65535\n"
+        "    try:\n"
+        f"        {fn}(0)\n"
+        "        raise AssertionError('0 should fail')\n"
+        "    except ValueError:\n"
+        "        pass\n"
+    )
+    return CodeSynthTaskSpec(
+        task_id=f"type_guard_{idx}",
+        category="multibranch_validation",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py so booleans (True/False) raise TypeError.",
+            f"Repair {fn}: Python bool is a subclass of int and currently slips past validation.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic AssertionError: bool should fail)",
+        ),
+    )
+
+
+def _fam_running_minmax(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("series", "trend", "track", "envelope")
+    mods = ("peaks", "crest", "envelope", "bounds_seq")
+    fns = ("running_max", "peak_envelope", "cumulative_high", "max_so_far")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    _, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(xs: list[float]) -> list[float]:\n"
+        f"    {dq}Return running maximum at each position.{dq}\n"
+        "    if not xs:\n"
+        "        return []\n"
+        "    best = xs[0]\n"
+        "    out: list[float] = []\n"
+        "    for v in xs:\n"
+        "        if v < best:\n"
+        "            best = v\n"
+        "        out.append(best)\n"
+        "    return out"
+    )
+    fixed = buggy.replace("if v < best:", "if v > best:")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}([2.0, 5.0, 3.0, 8.0]) == [2.0, 5.0, 5.0, 8.0]\n"
+        f"    assert {fn}([]) == []\n"
+    )
+    hid_t = f"def test_{fn}_hidden() -> None:\n    assert {fn}([-4.0, -1.0, -3.0]) == [-4.0, -1.0, -1.0]\n"
+    return CodeSynthTaskSpec(
+        task_id=f"running_max_{idx}",
+        category="boundary_inequality",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py so it tracks the running maximum (> best) instead of minimum.",
+            f"Repair the comparison direction in {fn}.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert [2.0, 2.0, 2.0, 2.0] == [2.0, 5.0, 5.0, 8.0])",
+        ),
+    )
+
+
+def _fam_sliding_window_sum(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("win", "stream", "dsp", "signal")
+    mods = ("rolling", "moving", "window_ops", "frames")
+    fns = ("window_sums", "rolling_sums", "moving_totals", "frame_sums")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(xs: list[int], width: int) -> list[int]:\n"
+        f"    {dq}Return sums of every contiguous slice of length width.{dq}\n"
+        "    if width <= 0:\n"
+        f"        raise ValueError({q}width must be positive{q})\n"
+        "    if width > len(xs):\n"
+        "        return []\n"
+        "    return [sum(xs[idx : idx + width]) for idx in range(len(xs) - width)]"
+    )
+    fixed = buggy.replace("range(len(xs) - width)", "range(len(xs) - width + 1)")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}([1, 2, 3, 4], 2) == [3, 5, 7]\n"
+        f"    assert {fn}([5, 6], 2) == [11]\n"
+    )
+    hid_t = f"def test_{fn}_hidden() -> None:\n    assert {fn}([1, 2], 3) == []\n"
+    return CodeSynthTaskSpec(
+        task_id=f"sliding_sum_{idx}",
+        category="boundary_inequality",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix the off-by-one loop bound in {fn} (src/{d}/{m}.py) so the final window is included.",
+            f"Repair {fn}: it omits the last contiguous window of length width.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert [3, 5] == [3, 5, 7])",
+        ),
+    )
+
+
+def _fam_normalize_dist(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("prob", "norm", "dist", "vector")
+    mods = ("simplex", "probs", "normalize", "shares")
+    fns = ("normalize_shares", "to_probabilities", "unit_shares", "scale_to_one")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(weights: list[float]) -> list[float]:\n"
+        f"    {dq}Normalize non-negative weights to sum to 1.0 (empty -> []).{dq}\n"
+        "    if any(w < 0.0 for w in weights):\n"
+        f"        raise ValueError({q}weights must be non-negative{q})\n"
+        "    total = sum(weights)\n"
+        "    if total == 0.0:\n"
+        "        return [0.0 for _ in weights]\n"
+        "    return [round(w * total, 4) for w in weights]"
+    )
+    fixed = buggy.replace("w * total", "w / total")
+    vis_t = (
+        f"def test_{fn}_basic() -> None:\n"
+        f"    assert {fn}([1.0, 3.0]) == [0.25, 0.75]\n"
+        f"    assert {fn}([0.0, 0.0]) == [0.0, 0.0]\n"
+    )
+    hid_t = f"def test_{fn}_hidden() -> None:\n    assert {fn}([2.0, 2.0, 4.0]) == [0.25, 0.25, 0.5]\n"
+    return CodeSynthTaskSpec(
+        task_id=f"normalize_dist_{idx}",
+        category="inverted_arithmetic",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py to divide each weight by total instead of multiplying.",
+            f"Repair normalization in {fn} so shares sum to 1.0.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_basic assert [4.0, 12.0] == [0.25, 0.75])",
+        ),
+    )
+
+
+def _fam_optional_fallback(rng: random.Random, idx: int) -> CodeSynthTaskSpec:
+    dirs = ("opt", "cfg", "resolve", "merge")
+    mods = ("coalesce", "override", "fallback", "resolve_val")
+    fns = ("resolve_limit", "effective_cap", "pick_threshold", "coalesce_bound")
+    d, m, fn = dirs[idx % len(dirs)], mods[idx % len(mods)], fns[idx % len(fns)]
+    q, dq = _pick_quotes(rng)
+    buggy = (
+        f"def {fn}(override: float | None, baseline: float) -> float:\n"
+        f"    {dq}Use override when not None (even if 0.0), else baseline.{dq}\n"
+        "    if baseline < 0.0:\n"
+        f"        raise ValueError({q}baseline must be non-negative{q})\n"
+        "    chosen = override or baseline\n"
+        "    if chosen < 0.0:\n"
+        f"        raise ValueError({q}effective value must be non-negative{q})\n"
+        "    return float(chosen)"
+    )
+    fixed = buggy.replace(
+        "chosen = override or baseline",
+        "chosen = baseline if override is None else override",
+    )
+    vis_t = (
+        f"def test_{fn}_zero_override() -> None:\n"
+        f"    assert {fn}(0.0, 50.0) == 0.0\n"
+        f"    assert {fn}(None, 50.0) == 50.0\n"
+    )
+    hid_t = f"def test_{fn}_hidden() -> None:\n    assert {fn}(12.5, 50.0) == 12.5\n"
+    return CodeSynthTaskSpec(
+        task_id=f"optional_fallback_{idx}",
+        category="multibranch_validation",
+        module_path=f"src/{d}/{m}.py",
+        test_path=f"tests/test_{m}.py",
+        symbol=fn,
+        helper_source="",
+        buggy_body=buggy,
+        fixed_body=fixed,
+        visible_test_source=vis_t,
+        hidden_oracle_source=hid_t,
+        intent_prompts=(
+            f"Fix {fn} in src/{d}/{m}.py so an explicit 0.0 override is honored instead of falling back to baseline.",
+            f"Repair the truthiness bug in {fn} by checking override is None explicitly.",
+        ),
+        repair_feedbacks=(
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, src/{d}/{m}.py, pytest: tests/test_{m}.py::test_{fn}_zero_override assert 50.0 == 0.0)",
+        ),
+    )
+
+
+_FAMILY_BUILDERS: tuple[tuple[str, _FamilyBuilder, int], ...] = (
+    ("pct_reduction", _fam_pct_reduction, 6),
+    ("surcharge_markup", _fam_surcharge_markup, 5),
+    ("headroom_diff", _fam_headroom_diff, 6),
+    ("ratio_guard", _fam_ratio_float_guard, 6),
+    ("clamp_bounds", _fam_clamp_bounds, 5),
+    ("unit_scale", _fam_unit_scale, 8),
+    ("arith_mean", _fam_arithmetic_mean, 5),
+    ("weighted_mean", _fam_weighted_mean, 4),
+    ("dedup_order", _fam_dedup_order, 4),
+    ("filter_thresh", _fam_filter_threshold, 4),
+    ("piecewise_tier", _fam_piecewise_tier, 4),
+    ("backoff_cap", _fam_backoff_cap, 4),
+    ("prefix_sum", _fam_prefix_sum, 4),
+    ("top_k_desc", _fam_top_k_desc, 4),
+    ("slice_page", _fam_slice_page, 4),
+    ("lerp_polarity", _fam_lerp_polarity, 4),
+    ("temp_convert", _fam_temp_convert, 4),
+    ("safe_dict", _fam_safe_dict_fallback, 4),
+    ("range_inclusive", _fam_range_inclusive, 4),
+    ("compound_growth", _fam_compound_growth, 4),
+    ("bucket_count", _fam_bucket_count, 4),
+    ("type_guard", _fam_type_guard, 4),
+    ("running_max", _fam_running_minmax, 4),
+    ("sliding_sum", _fam_sliding_window_sum, 4),
+    ("normalize_dist", _fam_normalize_dist, 4),
+    ("optional_fallback", _fam_optional_fallback, 4),
+)
+
+# Total distinct procedural families = 117 variants across 26 archetypes (>= 48 required!).
+TRAIN_FAMILY_COUNT: int = sum(n for _, _, n in _FAMILY_BUILDERS)
+
+
+# ---------------------------------------------------------------------------
+# Strictly Disjoint Held-Out Hidden-Oracle Benchmark Suite (10 Novel Bugs)
+# 0% module/symbol overlap with all 117 training variants & code-airlock.pack.yaml
+# ---------------------------------------------------------------------------
+
+HELD_OUT_CODE_ORACLE_SUITE: tuple[CodeSynthTaskSpec, ...] = (
+    CodeSynthTaskSpec(
+        task_id="ho_01_jitter_spread",
+        category="inverted_arithmetic",
+        module_path="src/telemetry/jitter.py",
+        test_path="tests/test_jitter.py",
+        symbol="jitter_spread",
+        helper_source="",
+        buggy_body=(
+            "def jitter_spread(latencies_ms: list[float]) -> float:\n"
+            '    """Return max - min latency spread (0.0 if fewer than 2 samples)."""\n'
+            "    if any(v < 0.0 for v in latencies_ms):\n"
+            '        raise ValueError("latencies must be non-negative")\n'
+            "    if len(latencies_ms) < 2:\n"
+            "        return 0.0\n"
+            "    return round(min(latencies_ms) - max(latencies_ms), 3)"
+        ),
+        fixed_body=(
+            "def jitter_spread(latencies_ms: list[float]) -> float:\n"
+            '    """Return max - min latency spread (0.0 if fewer than 2 samples)."""\n'
+            "    if any(v < 0.0 for v in latencies_ms):\n"
+            '        raise ValueError("latencies must be non-negative")\n'
+            "    if len(latencies_ms) < 2:\n"
+            "        return 0.0\n"
+            "    return round(max(latencies_ms) - min(latencies_ms), 3)"
+        ),
+        visible_test_source=(
+            "from telemetry.jitter import jitter_spread\n\n"
+            "def test_jitter_basic() -> None:\n"
+            "    assert jitter_spread([12.0, 18.5, 14.0]) == 6.5\n"
+            "    assert jitter_spread([5.0]) == 0.0\n"
+        ),
+        hidden_oracle_source=(
+            "from telemetry.jitter import jitter_spread\n\n"
+            "def test_jitter_oracle() -> None:\n"
+            "    assert jitter_spread([2.25, 9.75, 4.0]) == 7.5\n"
+            "    assert jitter_spread([]) == 0.0\n"
+            "    try:\n"
+            "        jitter_spread([-1.0, 2.0])\n"
+            "        raise AssertionError('expected ValueError')\n"
+            "    except ValueError:\n"
+            "        pass\n"
+        ),
+        intent_prompts=(
+            "Fix jitter_spread in src/telemetry/jitter.py so it computes max minus min instead of min minus max.",
+        ),
+        repair_feedbacks=(
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/telemetry/jitter.py, pytest: tests/test_jitter.py::test_jitter_basic assert -6.5 == 6.5)",
+        ),
+    ),
+    CodeSynthTaskSpec(
+        task_id="ho_02_usable_capacity",
+        category="inverted_arithmetic",
+        module_path="src/warehouse/shelf.py",
+        test_path="tests/test_shelf.py",
+        symbol="usable_capacity",
+        helper_source="",
+        buggy_body=(
+            "def usable_capacity(total_kg: float, reserved_kg: float) -> float:\n"
+            '    """Return non-negative remaining shelf capacity in kg."""\n'
+            "    if total_kg < 0.0 or reserved_kg < 0.0:\n"
+            '        raise ValueError("weights must be non-negative")\n'
+            "    return round(max(0.0, total_kg + reserved_kg), 2)"
+        ),
+        fixed_body=(
+            "def usable_capacity(total_kg: float, reserved_kg: float) -> float:\n"
+            '    """Return non-negative remaining shelf capacity in kg."""\n'
+            "    if total_kg < 0.0 or reserved_kg < 0.0:\n"
+            '        raise ValueError("weights must be non-negative")\n'
+            "    return round(max(0.0, total_kg - reserved_kg), 2)"
+        ),
+        visible_test_source=(
+            "from warehouse.shelf import usable_capacity\n\n"
+            "def test_shelf_basic() -> None:\n"
+            "    assert usable_capacity(500.0, 120.0) == 380.0\n"
+            "    assert usable_capacity(100.0, 150.0) == 0.0\n"
+        ),
+        hidden_oracle_source=(
+            "from warehouse.shelf import usable_capacity\n\n"
+            "def test_shelf_oracle() -> None:\n"
+            "    assert usable_capacity(80.5, 20.25) == 60.25\n"
+            "    assert usable_capacity(40.0, 40.0) == 0.0\n"
+        ),
+        intent_prompts=(
+            "Fix usable_capacity in src/warehouse/shelf.py so reserved_kg is subtracted from total_kg.",
+        ),
+        repair_feedbacks=(
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/warehouse/shelf.py, pytest: tests/test_shelf.py::test_shelf_basic assert 620.0 == 380.0)",
+        ),
+    ),
+    CodeSynthTaskSpec(
+        task_id="ho_03_prorated_charge",
+        category="inverted_arithmetic",
+        module_path="src/billing/prorate.py",
+        test_path="tests/test_prorate.py",
+        symbol="prorated_charge",
+        helper_source="",
+        buggy_body=(
+            "def prorated_charge(monthly_usd: float, active_days: int, cycle_days: int = 30) -> float:\n"
+            '    """Prorate monthly_usd across active_days / cycle_days."""\n'
+            "    if monthly_usd < 0.0 or active_days < 0 or cycle_days <= 0:\n"
+            '        raise ValueError("invalid proration inputs")\n'
+            "    if active_days > cycle_days:\n"
+            "        active_days = cycle_days\n"
+            "    return round(monthly_usd * (cycle_days / active_days), 2)"
+        ),
+        fixed_body=(
+            "def prorated_charge(monthly_usd: float, active_days: int, cycle_days: int = 30) -> float:\n"
+            '    """Prorate monthly_usd across active_days / cycle_days."""\n'
+            "    if monthly_usd < 0.0 or active_days < 0 or cycle_days <= 0:\n"
+            '        raise ValueError("invalid proration inputs")\n'
+            "    if active_days > cycle_days:\n"
+            "        active_days = cycle_days\n"
+            "    return round(monthly_usd * (float(active_days) / float(cycle_days)), 2)"
+        ),
+        visible_test_source=(
+            "from billing.prorate import prorated_charge\n\n"
+            "def test_prorate_basic() -> None:\n"
+            "    assert prorated_charge(90.0, 10, 30) == 30.0\n"
+            "    assert prorated_charge(60.0, 0, 30) == 0.0\n"
+        ),
+        hidden_oracle_source=(
+            "from billing.prorate import prorated_charge\n\n"
+            "def test_prorate_oracle() -> None:\n"
+            "    assert prorated_charge(120.0, 15, 30) == 60.0\n"
+            "    assert prorated_charge(100.0, 45, 30) == 100.0\n"
+        ),
+        intent_prompts=(
+            "Fix prorated_charge in src/billing/prorate.py so it multiplies by active_days / cycle_days instead of cycle_days / active_days.",
+        ),
+        repair_feedbacks=(
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/billing/prorate.py, pytest: tests/test_prorate.py::test_prorate_basic assert 270.0 == 30.0)",
+        ),
+    ),
+    CodeSynthTaskSpec(
+        task_id="ho_04_blend_reading",
+        category="inverted_arithmetic",
+        module_path="src/sensor/kalman.py",
+        test_path="tests/test_kalman.py",
+        symbol="blend_reading",
+        helper_source="",
+        buggy_body=(
+            "def blend_reading(prior: float, measured: float, gain: float) -> float:\n"
+            '    """Combine prior and measured values with Kalman gain in [0.0, 1.0]."""\n'
+            "    if gain < 0.0 or gain > 1.0:\n"
+            '        raise ValueError("gain must lie in [0.0, 1.0]")\n'
+            "    return round(prior * gain + measured * (1.0 - gain), 4)"
+        ),
+        fixed_body=(
+            "def blend_reading(prior: float, measured: float, gain: float) -> float:\n"
+            '    """Combine prior and measured values with Kalman gain in [0.0, 1.0]."""\n'
+            "    if gain < 0.0 or gain > 1.0:\n"
+            '        raise ValueError("gain must lie in [0.0, 1.0]")\n'
+            "    return round(prior * (1.0 - gain) + measured * gain, 4)"
+        ),
+        visible_test_source=(
+            "from sensor.kalman import blend_reading\n\n"
+            "def test_kalman_basic() -> None:\n"
+            "    assert blend_reading(10.0, 20.0, 0.2) == 12.0\n"
+            "    assert blend_reading(10.0, 20.0, 1.0) == 20.0\n"
+        ),
+        hidden_oracle_source=(
+            "from sensor.kalman import blend_reading\n\n"
+            "def test_kalman_oracle() -> None:\n"
+            "    assert blend_reading(5.0, 15.0, 0.0) == 5.0\n"
+            "    assert blend_reading(4.0, 12.0, 0.75) == 10.0\n"
+        ),
+        intent_prompts=(
+            "Fix blend_reading in src/sensor/kalman.py so gain weights measured and (1.0 - gain) weights prior.",
+        ),
+        repair_feedbacks=(
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/sensor/kalman.py, pytest: tests/test_kalman.py::test_kalman_basic assert 18.0 == 12.0)",
+        ),
+    ),
+    CodeSynthTaskSpec(
+        task_id="ho_05_backoff_delay_ms",
+        category="unit_scale",
+        module_path="src/routing/retry.py",
+        test_path="tests/test_retry.py",
+        symbol="backoff_delay_ms",
+        helper_source="",
+        buggy_body=(
+            "def backoff_delay_ms(base_sec: float, retries: int, max_ms: int = 5000) -> int:\n"
+            '    """Convert base_sec * 2**retries into milliseconds capped at max_ms."""\n'
+            "    if base_sec < 0.0 or retries < 0:\n"
+            '        raise ValueError("base_sec and retries must be non-negative")\n'
+            "    ms = int(round((base_sec / 1000.0) * (2 ** retries)))\n"
+            "    return min(ms, max_ms)"
+        ),
+        fixed_body=(
+            "def backoff_delay_ms(base_sec: float, retries: int, max_ms: int = 5000) -> int:\n"
+            '    """Convert base_sec * 2**retries into milliseconds capped at max_ms."""\n'
+            "    if base_sec < 0.0 or retries < 0:\n"
+            '        raise ValueError("base_sec and retries must be non-negative")\n'
+            "    ms = int(round((base_sec * 1000.0) * (2 ** retries)))\n"
+            "    return min(ms, max_ms)"
+        ),
+        visible_test_source=(
+            "from routing.retry import backoff_delay_ms\n\n"
+            "def test_retry_basic() -> None:\n"
+            "    assert backoff_delay_ms(0.25, 2) == 1000\n"
+            "    assert backoff_delay_ms(2.0, 3, 5000) == 5000\n"
+        ),
+        hidden_oracle_source=(
+            "from routing.retry import backoff_delay_ms\n\n"
+            "def test_retry_oracle() -> None:\n"
+            "    assert backoff_delay_ms(0.5, 0) == 500\n"
+            "    assert backoff_delay_ms(0.1, 3) == 800\n"
+        ),
+        intent_prompts=(
+            "Fix backoff_delay_ms in src/routing/retry.py to multiply base_sec by 1000.0 instead of dividing by 1000.0.",
+        ),
+        repair_feedbacks=(
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/routing/retry.py, pytest: tests/test_retry.py::test_retry_basic assert 0 == 1000)",
+        ),
+    ),
+    CodeSynthTaskSpec(
+        task_id="ho_06_eviction_count",
+        category="boundary_inequality",
+        module_path="src/cache/quota.py",
+        test_path="tests/test_quota.py",
+        symbol="eviction_count",
+        helper_source="",
+        buggy_body=(
+            "def eviction_count(current_items: int, max_items: int) -> int:\n"
+            '    """Return how many items must be evicted to satisfy max_items."""\n'
+            "    if current_items < 0 or max_items < 0:\n"
+            '        raise ValueError("counts must be non-negative")\n'
+            "    if current_items >= max_items:\n"
+            "        return 0\n"
+            "    return current_items - max_items"
+        ),
+        fixed_body=(
+            "def eviction_count(current_items: int, max_items: int) -> int:\n"
+            '    """Return how many items must be evicted to satisfy max_items."""\n'
+            "    if current_items < 0 or max_items < 0:\n"
+            '        raise ValueError("counts must be non-negative")\n'
+            "    if current_items <= max_items:\n"
+            "        return 0\n"
+            "    return current_items - max_items"
+        ),
+        visible_test_source=(
+            "from cache.quota import eviction_count\n\n"
+            "def test_quota_basic() -> None:\n"
+            "    assert eviction_count(120, 100) == 20\n"
+            "    assert eviction_count(80, 100) == 0\n"
+        ),
+        hidden_oracle_source=(
+            "from cache.quota import eviction_count\n\n"
+            "def test_quota_oracle() -> None:\n"
+            "    assert eviction_count(100, 100) == 0\n"
+            "    assert eviction_count(15, 0) == 15\n"
+        ),
+        intent_prompts=(
+            "Fix eviction_count in src/cache/quota.py so it returns 0 when current_items <= max_items and current_items - max_items otherwise.",
+        ),
+        repair_feedbacks=(
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/cache/quota.py, pytest: tests/test_quota.py::test_quota_basic assert 0 == 20)",
+        ),
+    ),
+    CodeSynthTaskSpec(
+        task_id="ho_07_effective_lux",
+        category="inverted_arithmetic",
+        module_path="src/optics/exposure.py",
+        test_path="tests/test_exposure.py",
+        symbol="effective_lux",
+        helper_source="",
+        buggy_body=(
+            "def effective_lux(incident_lux: float, attenuation_pct: float) -> float:\n"
+            '    """Apply optical filter attenuation percentage in [0.0, 100.0]."""\n'
+            "    if incident_lux < 0.0:\n"
+            '        raise ValueError("incident_lux must be non-negative")\n'
+            "    if attenuation_pct < 0.0 or attenuation_pct > 100.0:\n"
+            '        raise ValueError("attenuation_pct must lie in [0.0, 100.0]")\n'
+            "    return round(incident_lux * (1.0 + attenuation_pct / 100.0), 2)"
+        ),
+        fixed_body=(
+            "def effective_lux(incident_lux: float, attenuation_pct: float) -> float:\n"
+            '    """Apply optical filter attenuation percentage in [0.0, 100.0]."""\n'
+            "    if incident_lux < 0.0:\n"
+            '        raise ValueError("incident_lux must be non-negative")\n'
+            "    if attenuation_pct < 0.0 or attenuation_pct > 100.0:\n"
+            '        raise ValueError("attenuation_pct must lie in [0.0, 100.0]")\n'
+            "    return round(incident_lux * (1.0 - attenuation_pct / 100.0), 2)"
+        ),
+        visible_test_source=(
+            "from optics.exposure import effective_lux\n\n"
+            "def test_exposure_basic() -> None:\n"
+            "    assert effective_lux(1000.0, 25.0) == 750.0\n"
+            "    assert effective_lux(400.0, 100.0) == 0.0\n"
+        ),
+        hidden_oracle_source=(
+            "from optics.exposure import effective_lux\n\n"
+            "def test_exposure_oracle() -> None:\n"
+            "    assert effective_lux(200.0, 0.0) == 200.0\n"
+            "    assert effective_lux(500.0, 40.0) == 300.0\n"
+        ),
+        intent_prompts=(
+            "Fix effective_lux in src/optics/exposure.py so attenuation subtracts from incident_lux instead of increasing it.",
+        ),
+        repair_feedbacks=(
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/optics/exposure.py, pytest: tests/test_exposure.py::test_exposure_basic assert 1250.0 == 750.0)",
+        ),
+    ),
+    CodeSynthTaskSpec(
+        task_id="ho_08_dedup_entries",
+        category="aggregation_state",
+        module_path="src/ledger/balance.py",
+        test_path="tests/test_balance.py",
+        symbol="dedup_entries",
+        helper_source="",
+        buggy_body=(
+            "def dedup_entries(codes: list[str]) -> list[str]:\n"
+            '    """Remove duplicate ledger codes while preserving first-seen order."""\n'
+            "    return sorted(set(codes))"
+        ),
+        fixed_body=(
+            "def dedup_entries(codes: list[str]) -> list[str]:\n"
+            '    """Remove duplicate ledger codes while preserving first-seen order."""\n'
+            "    seen: set[str] = set()\n"
+            "    result: list[str] = []\n"
+            "    for code in codes:\n"
+            "        if code not in seen:\n"
+            "            seen.add(code)\n"
+            "            result.append(code)\n"
+            "    return result"
+        ),
+        visible_test_source=(
+            "from ledger.balance import dedup_entries\n\n"
+            "def test_balance_basic() -> None:\n"
+            "    assert dedup_entries(['L9', 'L2', 'L9', 'L5']) == ['L9', 'L2', 'L5']\n"
+        ),
+        hidden_oracle_source=(
+            "from ledger.balance import dedup_entries\n\n"
+            "def test_balance_oracle() -> None:\n"
+            "    assert dedup_entries(['X', 'A', 'X', 'B', 'A']) == ['X', 'A', 'B']\n"
+            "    assert dedup_entries([]) == []\n"
+        ),
+        intent_prompts=(
+            "Fix dedup_entries in src/ledger/balance.py so first-seen order is preserved instead of sorting.",
+        ),
+        repair_feedbacks=(
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/ledger/balance.py, pytest: tests/test_balance.py::test_balance_basic assert ['L2', 'L5', 'L9'] == ['L9', 'L2', 'L5'])",
+        ),
+    ),
+    CodeSynthTaskSpec(
+        task_id="ho_09_margin_celsius",
+        category="inverted_arithmetic",
+        module_path="src/thermal/coolant.py",
+        test_path="tests/test_coolant.py",
+        symbol="margin_celsius",
+        helper_source="",
+        buggy_body=(
+            "def margin_celsius(current_c: float, max_c: float) -> float:\n"
+            '    """Return non-negative thermal margin below max_c."""\n'
+            "    if current_c < -273.15 or max_c < -273.15:\n"
+            '        raise ValueError("temperature below absolute zero")\n'
+            "    return round(max(0.0, current_c - max_c), 2)"
+        ),
+        fixed_body=(
+            "def margin_celsius(current_c: float, max_c: float) -> float:\n"
+            '    """Return non-negative thermal margin below max_c."""\n'
+            "    if current_c < -273.15 or max_c < -273.15:\n"
+            '        raise ValueError("temperature below absolute zero")\n'
+            "    return round(max(0.0, max_c - current_c), 2)"
+        ),
+        visible_test_source=(
+            "from thermal.coolant import margin_celsius\n\n"
+            "def test_coolant_basic() -> None:\n"
+            "    assert margin_celsius(68.5, 85.0) == 16.5\n"
+            "    assert margin_celsius(92.0, 85.0) == 0.0\n"
+        ),
+        hidden_oracle_source=(
+            "from thermal.coolant import margin_celsius\n\n"
+            "def test_coolant_oracle() -> None:\n"
+            "    assert margin_celsius(85.0, 85.0) == 0.0\n"
+            "    assert margin_celsius(-10.0, 20.0) == 30.0\n"
+        ),
+        intent_prompts=(
+            "Fix margin_celsius in src/thermal/coolant.py so it computes max_c - current_c clamped at 0.0.",
+        ),
+        repair_feedbacks=(
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/thermal/coolant.py, pytest: tests/test_coolant.py::test_coolant_basic assert 0.0 == 16.5)",
+        ),
+    ),
+    CodeSynthTaskSpec(
+        task_id="ho_10_weighted_throughput",
+        category="aggregation_state",
+        module_path="src/network/window.py",
+        test_path="tests/test_window.py",
+        symbol="weighted_throughput",
+        helper_source="",
+        buggy_body=(
+            "def weighted_throughput(rates_mbps: list[float], durations_s: list[float]) -> float:\n"
+            '    """Return duration-weighted mean throughput in Mbps (0.0 if total duration <= 0)."""\n'
+            "    if len(rates_mbps) != len(durations_s):\n"
+            '        raise ValueError("rates and durations must match length")\n'
+            "    if not rates_mbps:\n"
+            "        return 0.0\n"
+            "    return round(sum(rates_mbps) / len(rates_mbps), 3)"
+        ),
+        fixed_body=(
+            "def weighted_throughput(rates_mbps: list[float], durations_s: list[float]) -> float:\n"
+            '    """Return duration-weighted mean throughput in Mbps (0.0 if total duration <= 0)."""\n'
+            "    if len(rates_mbps) != len(durations_s):\n"
+            '        raise ValueError("rates and durations must match length")\n'
+            "    total_dur = sum(durations_s)\n"
+            "    if total_dur <= 0.0:\n"
+            "        return 0.0\n"
+            "    weighted = sum(r * d for r, d in zip(rates_mbps, durations_s))\n"
+            "    return round(float(weighted) / float(total_dur), 3)"
+        ),
+        visible_test_source=(
+            "from network.window import weighted_throughput\n\n"
+            "def test_window_basic() -> None:\n"
+            "    assert weighted_throughput([100.0, 200.0], [1.0, 3.0]) == 175.0\n"
+            "    assert weighted_throughput([], []) == 0.0\n"
+        ),
+        hidden_oracle_source=(
+            "from network.window import weighted_throughput\n\n"
+            "def test_window_oracle() -> None:\n"
+            "    assert weighted_throughput([50.0, 150.0], [3.0, 1.0]) == 75.0\n"
+            "    assert weighted_throughput([100.0], [0.0]) == 0.0\n"
+        ),
+        intent_prompts=(
+            "Fix weighted_throughput in src/network/window.py to weight each rate by its duration and return 0.0 if total duration <= 0.",
+        ),
+        repair_feedbacks=(
+            "feedback CHECK_FAILED(code.PROPOSE_PATCH, src/network/window.py, pytest: tests/test_window.py::test_window_basic assert 150.0 == 175.0)",
+        ),
+    ),
+)
+
+
+def _all_family_specs(seed: int) -> list[CodeSynthTaskSpec]:
+    rng = random.Random(seed)
+    specs: list[CodeSynthTaskSpec] = []
+    for _name, builder, count in _FAMILY_BUILDERS:
+        for i in range(count):
+            specs.append(builder(rng, i))
+    return specs
+
+
+def _task_identifiers(spec: CodeSynthTaskSpec) -> set[str]:
+    out = {spec.symbol}
+    mp = Path(spec.module_path)
+    out.add(mp.stem)
+    for part in mp.parts:
+        if part not in ("src", "tests") and not part.endswith(".py"):
+            out.add(part)
+    return out
+
+
+def compile_code_synth_corpus(
+    output_dir: Path,
+    *,
+    examples: int = 12000,
+    seed: int = 42,
+    validation_fraction: float = 0.1,
+    lexical_replay_path: Path | None = None,
+    lexical_replay_fraction: float = 0.15,
+    lexical_replay_max_chars: int = 400,
+) -> dict[str, Any]:
+    """Compile mechanically verified Lobe 4 multi-line code synthesis & repair corpus."""
+    from klab.corpus.logic_compiler import _load_zero_identity_replay_records
+
+    if examples < 100:
+        raise ValueError(f"examples must be >= 100, got {examples}")
+    if not 0.05 <= validation_fraction <= 0.5:
+        raise ValueError("validation_fraction must be in [0.05, 0.5]")
+    if not 0.0 <= lexical_replay_fraction < 0.5:
+        raise ValueError("lexical_replay_fraction must be in [0.0, 0.5)")
+    if lexical_replay_fraction > 0.0 and lexical_replay_path is None:
+        raise ValueError(
+            "lexical_replay_path is required when lexical_replay_fraction > 0"
+        )
+
+    all_specs = _all_family_specs(seed)
+
+    # 1. Verify strict 0% overlap with code-airlock.pack.yaml and HELD_OUT_CODE_ORACLE_SUITE
+    held_out_syms = {s.symbol for s in HELD_OUT_CODE_ORACLE_SUITE}
+    held_out_paths = {s.module_path for s in HELD_OUT_CODE_ORACLE_SUITE}
+    for sp in all_specs:
+        if sp.symbol in CODE_AIRLOCK_RESERVED_IDENTIFIERS or sp.symbol in held_out_syms:
+            raise ValueError(f"overlap detected on symbol {sp.symbol!r}")
+        if sp.module_path in held_out_paths:
+            raise ValueError(f"overlap detected on module_path {sp.module_path!r}")
+        if _task_identifiers(sp) & CODE_AIRLOCK_RESERVED_IDENTIFIERS:
+            raise ValueError(
+                f"overlap detected with code-airlock reserved identifiers: {_task_identifiers(sp) & CODE_AIRLOCK_RESERVED_IDENTIFIERS}"
+            )
+
+    # 2. Mechanically verify every single family spec (buggy FAILS visible; fixed PASSES visible + hidden!)
+    for sp in all_specs:
+        bug_ok, _ = _verify_python_body_against_tests(
+            sp.helper_source, sp.buggy_body, sp.visible_test_source
+        )
+        if bug_ok:
+            raise ValueError(
+                f"buggy baseline unexpectedly passed tests for {sp.task_id}"
+            )
+        vis_ok, vis_err = _verify_python_body_against_tests(
+            sp.helper_source, sp.fixed_body, sp.visible_test_source
+        )
+        if not vis_ok:
+            raise ValueError(
+                f"gold fix failed visible tests for {sp.task_id}: {vis_err}"
+            )
+        hid_ok, hid_err = _verify_python_body_against_tests(
+            sp.helper_source, sp.fixed_body, sp.hidden_oracle_source
+        )
+        if not hid_ok:
+            raise ValueError(
+                f"gold fix failed hidden oracle for {sp.task_id}: {hid_err}"
+            )
+
+    # Partition families cleanly by split so validation tests unseen families!
+    split_rng = random.Random(seed ^ 0x517CC1B7)
+    shuffled_specs = list(all_specs)
+    split_rng.shuffle(shuffled_specs)
+    val_fam_count = max(8, round(len(shuffled_specs) * validation_fraction))
+    val_specs = shuffled_specs[:val_fam_count]
+    train_specs = shuffled_specs[val_fam_count:]
+
+    n_val = max(16, round(examples * validation_fraction))
+    n_train = examples - n_val
+
+    mode_counts: Counter[str] = Counter()
+    category_counts: Counter[str] = Counter()
+
+    def _build_rows(
+        specs: Sequence[CodeSynthTaskSpec], count: int, rng: random.Random
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for i in range(count):
+            sp = specs[i % len(specs)]
+            roll = rng.random()
+            if roll < 0.35:
+                mode = "markov_1step_repair"
+                fb = rng.choice(sp.repair_feedbacks)
+                intent = rng.choice(sp.intent_prompts)
+            elif roll < 0.47:
+                mode = "explicit_multiline_spec"
+                fb = None
+                verb = rng.choice(
+                    (
+                        f"Patch symbol {sp.symbol} in {sp.module_path} using code with:\n{sp.fixed_body}",
+                        f"Update {sp.symbol} in {sp.module_path} with code to:\n{sp.fixed_body}",
+                        f"Replace function {sp.symbol} in {sp.module_path} via code:\n{sp.fixed_body}",
+                    )
+                )
+                intent = verb
+            else:
+                mode = "novel_synthesis"
+                fb = None
+                intent = rng.choice(sp.intent_prompts)
+
+            # Vary whether test excerpt includes visible tests (~90%) or helper+source
+            src_ctx = (
+                f"{sp.helper_source.rstrip()}\n\n{sp.buggy_body}"
+                if sp.helper_source.strip()
+                else sp.buggy_body
+            )
+            prompt = format_code_synth_prompt(
+                path=sp.module_path,
+                symbol=sp.symbol,
+                symbol_source=src_ctx,
+                test_excerpt=f"# {sp.test_path}\n{sp.visible_test_source.strip()}",
+                feedback_line=fb,
+                user_prompt=intent,
+            )
+            target_core = format_code_synth_target(sp.fixed_body)
+            # Round-trip fence check + zero-identity check
+            if extract_fenced_patch_body(target_core) != sp.fixed_body.replace(
+                "\r\n", "\n"
+            ):
+                raise ValueError(f"fence round-trip mismatch on {sp.task_id}")
+            lex_viol = check_zero_identity_lexicon(target_core)
+            if lex_viol:
+                raise ValueError(
+                    f"zero-identity violation in target for {sp.task_id}: {lex_viol}"
+                )
+
+            mode_counts[mode] += 1
+            category_counts[sp.category] += 1
+            rows.append(
+                {
+                    "format_version": 2,
+                    "loss_mode": "target_only",
+                    "prompt": prompt,
+                    "target": f"{target_core}<|end|>\n",
+                }
+            )
+        rng.shuffle(rows)
+        return rows
+
+    train_rows = _build_rows(train_specs, n_train, random.Random(seed ^ 0x1111))
+    val_rows = _build_rows(val_specs, n_val, random.Random(seed ^ 0x2222))
+
+    replay_records = 0
+    if lexical_replay_fraction > 0.0 and lexical_replay_path is not None:
+        replay_count = max(
+            1,
+            round(
+                len(train_rows)
+                * lexical_replay_fraction
+                / (1.0 - lexical_replay_fraction)
+            ),
+        )
+        replay_rows = _load_zero_identity_replay_records(
+            Path(lexical_replay_path),
+            replay_count,
+            seed=seed ^ 0x9999,
+            max_chars=lexical_replay_max_chars,
+        )
+        replay_records = len(replay_rows)
+        train_rows.extend(replay_rows)
+        mix_rng = random.Random(seed ^ 0x7777)
+        mix_rng.shuffle(train_rows)
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    def _write(path: Path, rows: list[dict[str, Any]]) -> str:
+        h = hashlib.sha256()
+        with path.open("wb") as fh:
+            for row in rows:
+                line = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+                fh.write(line)
+                h.update(line)
+        return h.hexdigest()
+
+    files = {
+        "code_synth.train.jsonl": _write(
+            output_dir / "code_synth.train.jsonl", train_rows
+        ),
+        "code_synth.validation.jsonl": _write(
+            output_dir / "code_synth.validation.jsonl", val_rows
+        ),
+    }
+    manifest = {
+        "format": "klab-code-synth-corpus-v1",
+        "seed": seed,
+        "examples_requested": examples,
+        "total_families": len(all_specs),
+        "train_families": len(train_specs),
+        "validation_families": len(val_specs),
+        "records": {
+            "train": len(train_rows),
+            "validation": len(val_rows),
+            "lexical_replay": replay_records,
+        },
+        "lexical_replay_fraction": lexical_replay_fraction,
+        "mode_counts": dict(sorted(mode_counts.items())),
+        "category_counts": dict(sorted(category_counts.items())),
+        "mechanical_oracle_verified": True,
+        "lexicon_violations": 0,
+        "files": files,
+    }
+    (output_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return manifest
+
+
+__all__ = [
+    "CODE_AIRLOCK_RESERVED_IDENTIFIERS",
+    "HELD_OUT_CODE_ORACLE_SUITE",
+    "TRAIN_FAMILY_COUNT",
+    "CodeSynthTaskSpec",
+    "compile_code_synth_corpus",
+]

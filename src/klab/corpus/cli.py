@@ -247,6 +247,19 @@ def _run(args: argparse.Namespace) -> None:
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return
+    if command == "compile-code-synth":
+        from klab.corpus.code_synth_corpus import compile_code_synth_corpus
+
+        manifest = compile_code_synth_corpus(
+            args.output,
+            examples=args.examples,
+            seed=args.seed,
+            validation_fraction=args.validation_fraction,
+            lexical_replay_path=args.lexical_replay_path,
+            lexical_replay_fraction=args.lexical_replay_fraction,
+        )
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return
     if command == "filter-zero-identity":
         from klab.corpus.logic_compiler import filter_zero_identity_lexical_corpus
 
@@ -1994,6 +2007,17 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         default=0.0,
         help="Fraction of train records drawn from --lexical-replay-path (default 0.0)",
     )
+    command.set_defaults(handler=_handle)
+    command = sub.add_parser(
+        "compile-code-synth",
+        help="Compile mechanically verified multi-line code synthesis and 1-step repair corpus for Lobe 4",
+    )
+    command.add_argument("--output", type=Path, required=True)
+    command.add_argument("--examples", type=int, default=12000)
+    command.add_argument("--seed", type=int, default=42)
+    command.add_argument("--validation-fraction", type=float, default=0.1)
+    command.add_argument("--lexical-replay-path", type=Path, default=None)
+    command.add_argument("--lexical-replay-fraction", type=float, default=0.15)
     command.set_defaults(handler=_handle)
     command = sub.add_parser(
         "filter-zero-identity",
