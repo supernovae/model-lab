@@ -1,7 +1,7 @@
 """Domain-agnostic Step-Function Workflow Normalization & Verified Trace Export.
 
 Normalizes multi-step execution errors into concise, single-line Markov feedback
-lines (``feedback <CODE>(<backend>.<op>, <target>, <1-line detail <= 160 chars>)``)
+lines (``feedback <CODE>(<backend>.<op>, <target>, <1-line detail <= 200 chars>)``)
 and exports verified single-step transitions into content-addressed, Rust-checked,
 ByteLevel-aligned ``zero_transducer_v1`` training records without raw chat logs
 or multi-line traceback sprawl.
@@ -25,7 +25,7 @@ _MAX_DETAIL_CHARS = 200
 _CONTROL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _MULTI_WS_RE = re.compile(r"\s+")
 _PYTEST_FAILED_RE = re.compile(r"^FAILED\s+(\S+)(?:\s+-\s+(.+))?$")
-_PYTEST_ASSERT_RE = re.compile(r"^E\s+(assert\s+.+)$")
+_PYTEST_ASSERT_RE = re.compile(r"^E\s+(?:AssertionError:\s+)?(assert\s+.+)$")
 _PYTEST_EXC_RE = re.compile(r"^E\s+([A-Za-z_][A-Za-z0-9_.]*(?::\s*.*)?)$")
 _RUFF_CODE_RE = re.compile(r"([A-Z]{1,4}\d{3,4})\s+(.+)")
 _SYNTAX_LINE_RE = re.compile(r"(SyntaxError[^;\n]*)")
@@ -124,13 +124,22 @@ def _extract_pytest_reason(stdout: str, stderr: str, summary: str) -> str:
     if failed_tail:
         if failed_tail.startswith(("AssertionError", "assert ")):
             # Pytest's FAILED summary line truncates long assertions with "...";
-            # prefer the untruncated `E   assert ...` line from --tb=short when available.
+            # prefer the untruncated `E   assert ...` (or `E   AssertionError: assert ...`)
+            # line from --tb=short when available.
             if assert_delta:
                 reason = assert_delta
+            elif exc_line.startswith("AssertionError: "):
+                reason = exc_line[len("AssertionError: ") :].strip()
             elif failed_tail.startswith("AssertionError: assert "):
                 reason = failed_tail[len("AssertionError: ") :].strip()
             else:
                 reason = exc_line or failed_tail
+        elif (
+            failed_tail.endswith("...")
+            and exc_line
+            and (not exc_line.endswith("...") or len(exc_line) > len(failed_tail))
+        ):
+            reason = exc_line
         else:
             reason = failed_tail
     if not reason:

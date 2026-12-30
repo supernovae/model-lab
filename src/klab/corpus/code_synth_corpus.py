@@ -1,38 +1,41 @@
-"""Procedural Multi-Line Python Code Synthesis & 1-Step Repair Corpus (Lobe 4).
+"""Procedural Multi-Line Python Code Synthesis & Bounded Markov Repair Corpus (Lobe 4).
 
 Compiles verified, strictly zero-identity ``zero_transducer_v1`` training and
-validation splits for Lobe 4 (``cs27``) across 117 procedural variants grouped
-into 26 archetypes spanning 5 functional categories (split strictly by archetype
-with zero canonical-AST overlap across train, validation, and held-out suites):
+validation splits for Lobe 4 across 377 procedural gold variants grouped into
+78 archetypes spanning 12 functional categories (split strictly by archetype
+with zero canonical-AST overlap across emitted train, validation, held-out,
+and reserved pack bodies):
 
-1. Inverted arithmetic, sign, and formula bugs (with docstrings & double-quoted
-   ``ValueError("...")`` messages).
-2. Reversed inequalities, clamping bounds, and off-by-one boundary checks.
-3. Unit and scale-factor conversions (ms/s, pct/ratio, kW/W, KB/MB, bps, Hz).
-4. Sequence, aggregation, and state transformations (weighted mean, order-preserving
-   deduplication, sliding windows, prefix sums, filtering, sorting).
-5. Multi-branch validation, default arguments, and coupled-parameter guards.
+1. Core arithmetic, boundary, unit-scale, sequence/aggregation, and multi-branch
+   validation families (26 archetypes, 117 variants).
+2. Deep algorithmic families from ``code_synth_algos`` (52 archetypes, 260 variants):
+   stateful loops, stack/queue parsers, interval schedules, mapping/graph algorithms,
+   multi-term numeric formulas, cache/rate-limiter state machines, and class/helper
+   patches.
 
-Modes per family:
-- **Novel synthesis (~53%):** Buggy source + visible tests + natural-language
-  intent (target fix NEVER pasted verbatim in ``<|ingress|>``).
-- **1-step ``CHECK_FAILED`` Markov repair (~35%):** Buggy source + visible tests
-  + authentic 1-line ``NormalizedStepFeedback`` (``pytest AssertionError``,
-  ``ruff F841``, or ``syntax: SyntaxError``) -> fixed ``<|patch|>`` body.
-- **Explicit multi-line spec (~12%):** Exact target function body supplied in
-  ``<|ingress|>`` (including double quotes and docstrings) -> verbatim fenced
-  ``<|patch|>...<|/patch|>`` emission.
+Row modes per split:
+- **Round-0 baseline delta (~45%):** Buggy source + visible tests + 1-line
+  ``NormalizedStepFeedback`` assertion delta + truthful prompt -> fixed ``<|patch|>``.
+- **Bounded Markov repair with failed attempt (~33%):** Buggy source + visible
+  tests + prior ``failed_attempt:`` (verified failing AST mutant, verified
+  function-body ``ruff F841``, or verified ``SyntaxError``) + matching 1-line
+  feedback -> fixed ``<|patch|>``.
+- **Novel synthesis (~14%):** Buggy source + visible tests + truthful prompt
+  (no feedback line, target fix never pasted) -> fixed ``<|patch|>``.
+- **Explicit multi-line spec (~8%):** Exact target body supplied in ``<|ingress|>``
+  -> verbatim fenced ``<|patch|>...<|/patch|>`` emission.
 
 Every generated gold body is mechanically checked via ``ast.parse`` and executed
 in an isolated namespace against BOTH visible AND hidden oracle assertions,
-while every buggy baseline is verified to fail at least one visible assertion.
-Enforces strict 0% identifier overlap with ``code-airlock.pack.yaml`` and the
-disjoint 10-task ``HELD_OUT_CODE_ORACLE_SUITE``.
+while every buggy baseline and retained AST mutant is verified to fail at least
+one visible assertion. Enforces strict 0% identifier and canonical-AST overlap
+with ``code-airlock.pack.yaml`` and the frozen 10-task ``HELD_OUT_CODE_ORACLE_SUITE``.
 """
 
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import itertools
 import json
@@ -174,7 +177,8 @@ def _verify_python_body_against_tests(
 
 
 # ---------------------------------------------------------------------------
-# 26 Disjoint Procedural Archetype Builders (117 Variants, Training + Validation)
+# 26 Core Procedural Archetype Builders (117 Core Variants; 78 Archetypes /
+# 377 Variants Total with ALGORITHMIC_ARCHETYPE_BUILDERS)
 # ---------------------------------------------------------------------------
 
 _FamilyBuilder = Callable[[random.Random, int], CodeSynthTaskSpec]
@@ -1612,13 +1616,13 @@ _FAMILY_BUILDERS: tuple[tuple[str, _FamilyBuilder, int], ...] = (
     *ALGORITHMIC_ARCHETYPE_BUILDERS,
 )
 
-# Total distinct procedural families = 325 variants across 78 archetypes (>= 64 required!).
+# Total distinct procedural families = 377 variants across 78 archetypes (>= 64 required!).
 TRAIN_FAMILY_COUNT: int = sum(n for _, _, n in _FAMILY_BUILDERS)
 
 
 # ---------------------------------------------------------------------------
 # Strictly Disjoint Held-Out Hidden-Oracle Benchmark Suite (10 Novel Bugs)
-# 0% module/symbol overlap with all 117 training variants & code-airlock.pack.yaml
+# 0% module/symbol/AST overlap with all 377 training/val variants & code-airlock.pack.yaml
 # ---------------------------------------------------------------------------
 
 HELD_OUT_CODE_ORACLE_SUITE: tuple[CodeSynthTaskSpec, ...] = (
@@ -2248,6 +2252,7 @@ def canonical_ast_signature(source: str) -> str:
     return ast.dump(norm, include_attributes=False)
 
 
+@functools.lru_cache(maxsize=8192)
 def canonical_python_ast_digest(source: str) -> str:
     """Return a 16-hex SHA-256 canonical AST fingerprint invariant to parameter permutations."""
     tree = ast.parse(source)
@@ -2422,24 +2427,42 @@ def compile_code_synth_corpus(
 
     train_ast_sigs = {canonical_python_ast_digest(sp.fixed_body) for sp in train_specs}
     val_ast_sigs = {canonical_python_ast_digest(sp.fixed_body) for sp in val_specs}
-    train_val_ast_overlap = train_ast_sigs & val_ast_sigs
+    train_base_sigs = train_ast_sigs | {
+        canonical_python_ast_digest(sp.buggy_body) for sp in train_specs
+    }
+    val_base_sigs = val_ast_sigs | {
+        canonical_python_ast_digest(sp.buggy_body) for sp in val_specs
+    }
+    global_forbidden_sigs = (
+        set(held_out_ast_digests) | CODE_AIRLOCK_RESERVED_AST_DIGESTS
+    )
+    train_val_ast_overlap = train_base_sigs & val_base_sigs
     if train_val_ast_overlap:
         raise ValueError(
             f"canonical-AST overlap between train and validation archetypes "
             f"({len(train_val_ast_overlap)} shared signatures)"
         )
+    if (train_base_sigs | val_base_sigs) & global_forbidden_sigs:
+        raise ValueError(
+            "canonical-AST overlap between baseline/gold bodies and held-out/reserved suites"
+        )
 
     # 4. Mechanical AST-Mutation Bug Factory:
     #    Generate deterministic single- & double-point AST mutants per gold variant,
-    #    mechanically execute each against visible tests, and retain verified failing
-    #    mutants with their exact runtime 1-line NormalizedStepFeedback assertion delta!
-    #    Track the original hand-written `sp.buggy_body` separately from AST mutants so
-    #    bug-specific `sp.intent_prompts` are NEVER paired with an unrelated AST mutant!
+    #    mechanically execute each against visible tests, drop ANY mutant whose
+    #    canonical-AST digest overlaps the opposite split, held-out suite, or reserved
+    #    pack functions, and retain verified failing mutants with their exact runtime
+    #    1-line NormalizedStepFeedback assertion delta.
     mut_rng = random.Random(seed ^ 0x4D555441)
     verified_baseline: dict[str, tuple[str, str]] = {}
     verified_ast_mutants: dict[str, list[tuple[str, str]]] = {}
-    total_verified_mutants = 0
-    for sp in all_specs:
+    total_verified_ast_mutants = 0
+    train_mutant_sigs: set[str] = set()
+    val_mutant_sigs: set[str] = set()
+    train_ids = {sp.task_id for sp in train_specs}
+
+    for sp in (*train_specs, *val_specs):
+        is_train = sp.task_id in train_ids
         base_norm = sp.buggy_body.strip()
         ok_b, _raw_b, fb_b = verify_body_with_assertion_delta(
             sp.helper_source,
@@ -2458,6 +2481,11 @@ def compile_code_synth_corpus(
             )
             verified_baseline[sp.task_id] = (base_norm, fb_fallback)
 
+        forbidden_for_split = (
+            global_forbidden_sigs | val_base_sigs | val_mutant_sigs
+            if is_train
+            else global_forbidden_sigs | train_base_sigs | train_mutant_sigs
+        )
         mut_pool: list[tuple[str, str]] = []
         seen_bodies: set[str] = {base_norm}
         for cand_body in generate_ast_mutants(
@@ -2467,17 +2495,24 @@ def compile_code_synth_corpus(
             if not norm_b or norm_b in seen_bodies:
                 continue
             seen_bodies.add(norm_b)
-            ok, _raw, fb_line = verify_body_with_assertion_delta(
+            cand_dig = canonical_python_ast_digest(norm_b)
+            if cand_dig in forbidden_for_split:
+                continue
+            ok, raw_err, fb_line = verify_body_with_assertion_delta(
                 sp.helper_source,
                 norm_b,
                 sp.visible_test_source,
                 module_path=sp.module_path,
                 test_path=sp.test_path,
             )
-            if not ok and fb_line:
+            if not ok and fb_line and "loop iteration limit exceeded" not in raw_err:
                 mut_pool.append((norm_b, fb_line))
+                if is_train:
+                    train_mutant_sigs.add(cand_dig)
+                else:
+                    val_mutant_sigs.add(cand_dig)
         verified_ast_mutants[sp.task_id] = mut_pool
-        total_verified_mutants += 1 + len(mut_pool)
+        total_verified_ast_mutants += len(mut_pool)
 
     def _neutral_intent(sp: CodeSynthTaskSpec, rng: random.Random) -> str:
         return rng.choice(
@@ -2490,35 +2525,92 @@ def compile_code_synth_corpus(
         )
 
     def _make_lint_or_syntax_attempt(
-        sp: CodeSynthTaskSpec, rng: random.Random
+        sp: CodeSynthTaskSpec,
+        rng: random.Random,
+        forbidden_sigs: set[str],
     ) -> tuple[str, str]:
-        """Build a realistic ruff (F841) or syntax failed attempt + exact 1-line feedback."""
+        """Build a verified ruff (F841) or SyntaxError failed attempt + exact 1-line feedback."""
         lines = sp.fixed_body.rstrip().splitlines()
-        if rng.random() < 0.55 and len(lines) >= 2:
-            # Inject an unused local variable into the body -> exact ruff F841 feedback
-            insert_at = 2 if (len(lines) >= 3 and '"""' in lines[1]) else 1
-            body_with_unused = "\n".join(
-                [*lines[:insert_at], "    unused_tmp = 0", *lines[insert_at:]]
-            )
+        if rng.random() < 0.55:
+            # Locate an actual FunctionDef/AsyncFunctionDef body via AST so class-only
+            # patches receive a real local variable inside a method (triggering F841),
+            # never a class attribute.
+            try:
+                tree = ast.parse(sp.fixed_body)
+                func_nodes = [
+                    n
+                    for n in ast.walk(tree)
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.body
+                ]
+            except SyntaxError:
+                func_nodes = []
+            if func_nodes:
+                fn_node = func_nodes[0]
+                first_stmt = fn_node.body[0]
+                is_doc = (
+                    isinstance(first_stmt, ast.Expr)
+                    and isinstance(first_stmt.value, ast.Constant)
+                    and isinstance(first_stmt.value.value, str)
+                )
+                target_stmt = (
+                    fn_node.body[1]
+                    if (is_doc and len(fn_node.body) > 1)
+                    else first_stmt
+                )
+                insert_line = max(1, int(target_stmt.lineno) - 1)
+                indent = " " * max(4, int(target_stmt.col_offset))
+                body_with_unused = "\n".join(
+                    [
+                        *lines[:insert_line],
+                        f"{indent}unused_tmp = 0",
+                        *lines[insert_line:],
+                    ]
+                )
+                try:
+                    ast.parse(body_with_unused)
+                    if (
+                        canonical_python_ast_digest(body_with_unused)
+                        not in forbidden_sigs
+                    ):
+                        fb = (
+                            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, {sp.module_path}, "
+                            "ruff: F841 Local variable `unused_tmp` is assigned to but never used)"
+                        )
+                        return body_with_unused, fb
+                except SyntaxError:
+                    pass
+
+        # Guaranteed SyntaxError verified via ast.parse (never editing inside a string literal).
+        candidate_syntax: str | None = None
+        for idx in range(len(lines) - 1, 0, -1):
+            ln = lines[idx]
+            if ")" in ln:
+                pos = ln.rfind(")")
+                trial = "\n".join(
+                    [*lines[:idx], ln[:pos] + ln[pos + 1 :], *lines[idx + 1 :]]
+                )
+                try:
+                    ast.parse(trial)
+                except SyntaxError:
+                    candidate_syntax = trial
+                    break
+        if candidate_syntax is None:
+            # Append an unclosed parenthesis on a guaranteed code line
+            bad_lines = list(lines)
+            bad_lines[-1] = bad_lines[-1] + " ("
+            candidate_syntax = "\n".join(bad_lines)
+        try:
+            ast.parse(candidate_syntax)
+        except SyntaxError as exc:
+            err_msg = exc.msg or "'(' was never closed"
             fb = (
                 f"feedback CHECK_FAILED(code.PROPOSE_PATCH, {sp.module_path}, "
-                "ruff: F841 Local variable `unused_tmp` is assigned to but never used)"
+                f"syntax: {sp.module_path}: {err_msg})"
             )
-            return body_with_unused, fb
-        # Realistic syntax error (unclosed parenthesis on last return/line)
-        bad_lines = list(lines)
-        for idx in range(len(bad_lines) - 1, 0, -1):
-            if ")" in bad_lines[idx]:
-                pos = bad_lines[idx].rfind(")")
-                bad_lines[idx] = bad_lines[idx][:pos] + bad_lines[idx][pos + 1 :]
-                break
-        else:
-            bad_lines[-1] = bad_lines[-1] + "("
-        fb = (
-            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, {sp.module_path}, "
-            f"syntax: {sp.module_path}: '(' was never closed)"
+            return candidate_syntax, fb
+        raise ValueError(
+            f"failed to synthesize invalid syntax attempt for {sp.task_id}"
         )
-        return "\n".join(bad_lines), fb
 
     n_val = max(16, round(examples * validation_fraction))
     n_train = examples - n_val
@@ -2527,9 +2619,14 @@ def compile_code_synth_corpus(
     category_counts: Counter[str] = Counter()
 
     def _build_rows(
-        specs: Sequence[CodeSynthTaskSpec], count: int, rng: random.Random
-    ) -> list[dict[str, Any]]:
+        specs: Sequence[CodeSynthTaskSpec],
+        count: int,
+        rng: random.Random,
+        forbidden_sigs: set[str],
+    ) -> tuple[list[dict[str, Any]], set[str]]:
         rows: list[dict[str, Any]] = []
+        emitted_sigs: set[str] = set()
+        checked_src: set[str] = set()
         for i in range(count):
             sp = specs[i % len(specs)]
             orig_buggy, orig_delta = verified_baseline[sp.task_id]
@@ -2558,8 +2655,9 @@ def compile_code_synth_corpus(
                 mode = "markov_repair_with_attempt"
                 sub_roll = rng.random()
                 if sub_roll < 0.30:
-                    # Realistic ruff F841 / syntax repair attempt (preserves Tier 4 lint/syntax recovery!)
-                    failed_attempt, fb = _make_lint_or_syntax_attempt(sp, rng)
+                    failed_attempt, fb = _make_lint_or_syntax_attempt(
+                        sp, rng, forbidden_sigs
+                    )
                 else:
                     all_alts = [
                         m
@@ -2589,6 +2687,20 @@ def compile_code_synth_corpus(
                         f"Replace function {sp.symbol} in {sp.module_path} via code:\n{sp.fixed_body}",
                     )
                 )
+
+            # Record canonical-AST digests of every parseable body emitted in this row
+            if sp.fixed_body not in checked_src:
+                checked_src.add(sp.fixed_body)
+                emitted_sigs.add(canonical_python_ast_digest(sp.fixed_body))
+            if base_buggy not in checked_src:
+                checked_src.add(base_buggy)
+                emitted_sigs.add(canonical_python_ast_digest(base_buggy))
+            if failed_attempt is not None and failed_attempt not in checked_src:
+                checked_src.add(failed_attempt)
+                try:
+                    emitted_sigs.add(canonical_python_ast_digest(failed_attempt))
+                except SyntaxError:
+                    pass
 
             src_ctx = (
                 f"{sp.helper_source.rstrip()}\n\n{base_buggy}"
@@ -2626,10 +2738,30 @@ def compile_code_synth_corpus(
                 }
             )
         rng.shuffle(rows)
-        return rows
+        return rows, emitted_sigs
 
-    train_rows = _build_rows(train_specs, n_train, random.Random(seed ^ 0x1111))
-    val_rows = _build_rows(val_specs, n_val, random.Random(seed ^ 0x2222))
+    train_forbidden = global_forbidden_sigs | val_base_sigs | val_mutant_sigs
+    val_forbidden = global_forbidden_sigs | train_base_sigs | train_mutant_sigs
+    train_rows, emitted_train_sigs = _build_rows(
+        train_specs, n_train, random.Random(seed ^ 0x1111), train_forbidden
+    )
+    val_rows, emitted_val_sigs = _build_rows(
+        val_specs,
+        n_val,
+        random.Random(seed ^ 0x2222),
+        val_forbidden | emitted_train_sigs,
+    )
+
+    # Audit canonical-AST overlap across EVERY emitted gold, source, and parseable failed_attempt
+    emitted_overlap = (
+        (emitted_train_sigs & emitted_val_sigs)
+        | (emitted_train_sigs & global_forbidden_sigs)
+        | (emitted_val_sigs & global_forbidden_sigs)
+    )
+    if emitted_overlap:
+        raise ValueError(
+            f"emitted canonical-AST leakage detected ({len(emitted_overlap)} overlapping signatures)"
+        )
 
     replay_records = 0
     replay_unique = 0
@@ -2688,8 +2820,9 @@ def compile_code_synth_corpus(
         "total_families": len(all_specs),
         "train_families": len(train_specs),
         "validation_families": len(val_specs),
-        "verified_ast_mutants_total": total_verified_mutants,
-        "canonical_ast_overlap_count": 0,
+        "verified_baselines_total": len(verified_baseline),
+        "verified_ast_mutants_total": total_verified_ast_mutants,
+        "canonical_ast_overlap_count": len(emitted_overlap),
         "records": {
             "train": len(train_rows),
             "validation": len(val_rows),

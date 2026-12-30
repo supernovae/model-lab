@@ -827,3 +827,162 @@ def test_rung29_algo_factory_breadth_and_zero_ast_overlap(tmp_path: Path) -> Non
         assert chk.startswith("PASS:"), (
             f"gold fix failed airlock checks on {sp.task_id}: {chk}"
         )
+
+
+def test_rung29_pr995_mutant_leakage_repair_labels_and_ruff_config(
+    tmp_path: Path,
+) -> None:
+    """Regressions for #995: zero emitted AST leakage across seeds, valid synthetic repair labels,
+    metadata-only pyproject.toml Ruff isolation, and default max_repair_rounds=1."""
+    import ast as py_ast
+    import inspect
+    import json
+
+    from klab.corpus.code_synth_corpus import (
+        CODE_AIRLOCK_RESERVED_AST_DIGESTS,
+        HELD_OUT_CODE_ORACLE_SUITE,
+        canonical_python_ast_digest,
+        compile_code_synth_corpus,
+    )
+    from klab.ir.code_synthesizer import extract_fenced_patch_body
+
+    # P2: default max_repair_rounds is 1 (callers can still pass 2 or 3 explicitly)
+    sig = inspect.signature(run_code_patch_synthesis)
+    assert sig.parameters["max_repair_rounds"].default == 1
+
+    held_out_digests = {
+        canonical_python_ast_digest(h.fixed_body) for h in HELD_OUT_CODE_ORACLE_SUITE
+    }
+    forbidden_digests = held_out_digests | CODE_AIRLOCK_RESERVED_AST_DIGESTS
+
+    # B1 + NB1 + NB2: Check both seed=42 and seed=2902 (the exact seeds flagged on #995)
+    for seed in (42, 2902):
+        out_dir = tmp_path / f"corpus_s{seed}"
+        manifest = compile_code_synth_corpus(out_dir, examples=600, seed=seed)
+        assert manifest["canonical_ast_overlap_count"] == 0
+        assert manifest["verified_baselines_total"] == manifest["total_families"]
+        assert manifest["verified_ast_mutants_total"] >= 1000
+        assert manifest["verified_ast_mutants_total"] < 1800
+
+        split_digests: dict[str, set[str]] = {"train": set(), "validation": set()}
+        for split in ("train", "validation"):
+            rows = [
+                json.loads(line)
+                for line in (out_dir / f"code_synth.{split}.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+                if line.strip()
+            ]
+            for row in rows:
+                gold = extract_fenced_patch_body(row["target"])
+                assert gold is not None
+                split_digests[split].add(canonical_python_ast_digest(gold))
+
+                prompt = row["prompt"]
+                # Extract source: block (ends at tests:, failed_attempt:, feedback, or <|ingress|>)
+                if "\nsource:\n" in prompt:
+                    after_src = prompt.split("\nsource:\n", 1)[1]
+                    for marker in (
+                        "\ntests:\n",
+                        "\nfailed_attempt:\n",
+                        "\nfeedback ",
+                        "\n<|ingress|>",
+                    ):
+                        after_src = after_src.split(marker, 1)[0]
+                    src_body = after_src.strip()
+                    if src_body and src_body != "# new symbol":
+                        src_tree = py_ast.parse(src_body)
+                        for node in src_tree.body:
+                            if isinstance(
+                                node,
+                                (
+                                    py_ast.FunctionDef,
+                                    py_ast.AsyncFunctionDef,
+                                    py_ast.ClassDef,
+                                ),
+                            ):
+                                split_digests[split].add(
+                                    canonical_python_ast_digest(py_ast.unparse(node))
+                                )
+
+                # Extract failed_attempt: block and verify synthetic lint/syntax labels
+                if "\nfailed_attempt:\n" in prompt:
+                    after_fa = prompt.split("\nfailed_attempt:\n", 1)[1]
+                    fa_body, rest = after_fa.split("\nfeedback ", 1)
+                    fa_body = fa_body.strip()
+                    fb_line = rest.splitlines()[0]
+                    if "ruff: F841" in fb_line:
+                        tree = py_ast.parse(fa_body)
+                        # unused_tmp = 0 MUST be inside a function/method body, never class level
+                        func_nodes = [
+                            n
+                            for n in py_ast.walk(tree)
+                            if isinstance(
+                                n, (py_ast.FunctionDef, py_ast.AsyncFunctionDef)
+                            )
+                        ]
+                        assert any(
+                            "unused_tmp = 0" in py_ast.unparse(fn) for fn in func_nodes
+                        ), (
+                            f"F841 unused_tmp not inside function on seed={seed}: {fa_body}"
+                        )
+                        for cls in [
+                            n for n in tree.body if isinstance(n, py_ast.ClassDef)
+                        ]:
+                            for stmt in cls.body:
+                                assert not (
+                                    isinstance(stmt, py_ast.Assign)
+                                    and any(
+                                        isinstance(t, py_ast.Name)
+                                        and t.id == "unused_tmp"
+                                        for t in stmt.targets
+                                    )
+                                ), (
+                                    f"F841 unused_tmp placed at class level on seed={seed}"
+                                )
+                        split_digests[split].add(canonical_python_ast_digest(fa_body))
+                    elif "syntax:" in fb_line:
+                        with pytest.raises(SyntaxError):
+                            py_ast.parse(fa_body)
+                    else:
+                        try:
+                            split_digests[split].add(
+                                canonical_python_ast_digest(fa_body)
+                            )
+                        except SyntaxError:
+                            pass
+
+        assert not (split_digests["train"] & split_digests["validation"]), (
+            f"train/val canonical-AST leakage on seed={seed}"
+        )
+        assert not (
+            (split_digests["train"] | split_digests["validation"]) & forbidden_digests
+        ), f"held-out/reserved canonical-AST leakage on seed={seed}"
+
+    # NB4: Metadata-only pyproject.toml (no [tool.ruff]) still enforces isolated core Ruff (E4,E7,E9,F)
+    meta_repo = materialize_seed_git_repo(
+        {
+            "pyproject.toml": ('[project]\nname = "demo-meta"\nversion = "0.1.0"\n'),
+            "src/clamp.py": (
+                "def cap_val(a: int, b: int) -> int:\n"
+                "    if a > b:\n"
+                "        a = b\n"
+                "    return a\n"
+            ),
+            "tests/test_clamp.py": (
+                "from clamp import cap_val\n\n"
+                "def test_cap_val() -> None:\n"
+                "    assert cap_val(9, 4) == 4\n"
+            ),
+        },
+        tmp_path / "meta_pyproject_repo",
+    )
+    cb_meta = CodeAirlockBackend(
+        repo_root=meta_repo,
+        checks=("syntax", "ruff", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+    chk_meta = str(cb_meta.call("RUN_CHECKS", ("src/clamp.py",)))
+    assert chk_meta.startswith("PASS:"), (
+        f"metadata-only pyproject.toml unexpectedly broke Ruff check: {chk_meta}"
+    )

@@ -1544,10 +1544,24 @@ class PythonToolchainAdapter:
                         code="TOOLCHAIN_UNAVAILABLE",
                     )
                 inner_cmd = [ruff_bin, "check", "--no-cache"]
-                has_ruff_cfg = any(
-                    (worktree_root / cfg_name).is_file()
-                    for cfg_name in ("pyproject.toml", "ruff.toml", ".ruff.toml")
-                )
+                has_ruff_cfg = (worktree_root / "ruff.toml").is_file() or (
+                    worktree_root / ".ruff.toml"
+                ).is_file()
+                if not has_ruff_cfg:
+                    pyproject_fp = worktree_root / "pyproject.toml"
+                    if pyproject_fp.is_file():
+                        try:
+                            import tomllib
+
+                            pp_data = tomllib.loads(
+                                pyproject_fp.read_text(encoding="utf-8")
+                            )
+                            tool_tbl = pp_data.get("tool")
+                            has_ruff_cfg = (
+                                isinstance(tool_tbl, dict) and "ruff" in tool_tbl
+                            )
+                        except Exception:  # noqa: BLE001
+                            has_ruff_cfg = False
                 if not has_ruff_cfg:
                     # Without a repo-declared Ruff config, enforce Ruff's standard core
                     # error/pyflakes rules (E4, E7, E9, F) so host Ruff version upgrades

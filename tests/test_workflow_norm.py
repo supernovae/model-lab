@@ -85,6 +85,30 @@ def test_extract_pytest_assertion_delta_and_baseline_feedback(tmp_path: Path) ->
         == "pytest: tests/test_seq.py::test_empty IndexError: list index out of range"
     )
 
+    # 3b. E   AssertionError: assert ... preferred over truncated FAILED summary
+    tb_assert_exc = (
+        "tests/test_math.py:8: in test_abs\n"
+        "    assert abs_val(-7.0) == 7.0\n"
+        "E       AssertionError: assert -7.0 == 7.0\n"
+        "FAILED tests/test_math.py::test_abs - AssertionError: assert -7...\n"
+    )
+    assert (
+        _extract_pytest_reason(tb_assert_exc, "", "")
+        == "pytest: tests/test_math.py::test_abs assert -7.0 == 7.0"
+    )
+
+    # 3c. Full E   ZeroDivisionError preferred over truncated FAILED summary ending in ...
+    tb_trunc_exc = (
+        "tests/test_math.py:12: in test_div\n"
+        "    return a / b\n"
+        "E       ZeroDivisionError: division by zero\n"
+        "FAILED tests/test_math.py::test_div - ZeroDivisionError: div...\n"
+    )
+    assert (
+        _extract_pytest_reason(tb_trunc_exc, "", "")
+        == "pytest: tests/test_math.py::test_div ZeroDivisionError: division by zero"
+    )
+
     # 4. Live CodeAirlockBackend.baseline_check_feedback emits concrete assert delta
     repo = materialize_seed_git_repo(
         {

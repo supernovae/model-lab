@@ -1,18 +1,20 @@
-"""Deep Algorithmic Archetypes (46 New Families) & Mechanical AST-Mutation Bug Factory.
+"""Deep Algorithmic Archetypes (52 New Families) & Mechanical AST-Mutation Bug Factory.
 
-Extends ``klab.corpus.code_synth_corpus`` from 26 -> 72 strictly archetype-disjoint
-procedural Python families across 7 computational patterns:
-  1. Stateful loop & sequence algorithms (8)
+Extends ``klab.corpus.code_synth_corpus`` from 26 -> 78 strictly archetype-disjoint
+procedural Python families (377 gold variants total across 12 categories) across
+7 computational patterns:
+  1. Stateful loop & sequence algorithms (10)
   2. Stack, queue & parser algorithms (7)
   3. Interval, schedule & timeline algorithms (6)
-  4. Mapping, graph & grouping algorithms (7)
-  5. Numeric, financial & scientific multi-term formulas (7)
+  4. Mapping, graph & grouping algorithms (8)
+  5. Numeric, financial & scientific multi-term formulas (10)
   6. Cache, rate-limiter & state-machine algorithms (6)
   7. Multi-function & class-method patches (5)
 
 Also provides:
 - ``generate_ast_mutants(...)``: deterministic single- and double-point Python AST
-  mutation generator for authentic multi-bug diversity per gold function.
+  mutation generator (zero-copy in-place mutate/unparse/restore) for authentic
+  multi-bug diversity per gold function.
 - ``verify_body_with_assertion_delta(...)``: fast in-process AST-rewriting test
   evaluator returning concrete ``pytest: <test_path>::<test_fn> assert <actual> == <expected>``
   (or exact exception) 1-line feedback matching ``NormalizedStepFeedback``.
@@ -24,7 +26,6 @@ Contains zero domain-vertical strings and enforces 0% overlap with
 from __future__ import annotations
 
 import ast
-import copy
 import random
 from collections.abc import Callable
 from typing import Any
@@ -58,6 +59,7 @@ _SAFE_BUILTINS: dict[str, Any] = {
     "AssertionError": AssertionError,
     "IndexError": IndexError,
     "KeyError": KeyError,
+    "RuntimeError": RuntimeError,
     "TypeError": TypeError,
     "ValueError": ValueError,
     "ZeroDivisionError": ZeroDivisionError,
@@ -131,6 +133,22 @@ def _klab_assert_cmp(lhs: Any, op_sym: str, rhs: Any) -> None:
         raise AssertionError(f"assert {lhs!r} {op_sym} {rhs!r}")
 
 
+class _LoopGuardRewriter(ast.NodeTransformer):
+    """Instrument ``while`` loops with a deterministic iteration cap to prevent mutant hangs."""
+
+    def visit_While(self, node: ast.While) -> ast.AST:
+        self.generic_visit(node)
+        tick = ast.Expr(
+            value=ast.Call(
+                func=ast.Name(id="__klab_loop_tick__", ctx=ast.Load()),
+                args=[],
+                keywords=[],
+            )
+        )
+        node.body = [tick, *node.body]
+        return node
+
+
 def verify_body_with_assertion_delta(
     helper_source: str,
     func_body: str,
@@ -138,6 +156,7 @@ def verify_body_with_assertion_delta(
     *,
     module_path: str = "src/mod.py",
     test_path: str = "tests/test_mod.py",
+    max_loop_iters: int = 20_000,
 ) -> tuple[bool, str, str | None]:
     """Execute ``func_body`` against ``test_source`` and capture 1-line assertion delta.
 
@@ -161,13 +180,23 @@ def verify_body_with_assertion_delta(
         )
         return False, f"SyntaxError: {exc}", fb.render()
 
+    mod_tree = _LoopGuardRewriter().visit(mod_tree)
+    ast.fix_missing_locations(mod_tree)
     rewritten_test = _AssertDeltaRewriter().visit(test_tree)
     ast.fix_missing_locations(rewritten_test)
+
+    loop_budget = [max_loop_iters]
+
+    def _klab_loop_tick() -> None:
+        loop_budget[0] -= 1
+        if loop_budget[0] <= 0:
+            raise RuntimeError("loop iteration limit exceeded")
 
     ns: dict[str, Any] = {
         "__builtins__": _SAFE_BUILTINS,
         "__name__": "__klab_synth__",
         "__klab_assert_cmp__": _klab_assert_cmp,
+        "__klab_loop_tick__": _klab_loop_tick,
     }
     try:
         exec(compile(mod_tree, "<module>", "exec"), ns)  # noqa: S102
@@ -244,10 +273,13 @@ _BOOLOP_SWAPS: dict[type[ast.boolop], type[ast.boolop]] = {
 }
 
 
-def _collect_single_point_mutants(tree: ast.AST) -> list[ast.AST]:
-    """Return AST trees each differing from ``tree`` by one realistic bug mutation."""
-    mutants: list[ast.AST] = []
-    # Index all nodes by preorder index for safe deep-copy targeting
+def _collect_single_point_mutant_sources(tree: ast.AST) -> list[str]:
+    """Return source strings each differing from ``tree`` by one realistic bug mutation.
+
+    Mutates nodes in place, unparses immediately, and restores the original attribute
+    inside ``finally`` to avoid per-site ``copy.deepcopy`` overhead.
+    """
+    mutants: list[str] = []
     orig_nodes = list(ast.walk(tree))
     # Skip docstring constants so docstrings stay intact
     docstring_ids: set[int] = set()
@@ -261,71 +293,83 @@ def _collect_single_point_mutants(tree: ast.AST) -> list[ast.AST]:
         ):
             docstring_ids.add(id(n.body[0].value))
 
-    def _clone_and_locate(target_idx: int) -> tuple[ast.AST, ast.AST]:
-        cloned = copy.deepcopy(tree)
-        cloned_nodes = list(ast.walk(cloned))
-        return cloned, cloned_nodes[target_idx]
+    def _emit() -> None:
+        try:
+            mutants.append(ast.unparse(tree).strip())
+        except Exception:  # noqa: BLE001
+            return
 
-    for idx, node in enumerate(orig_nodes):
+    for node in orig_nodes:
         if isinstance(node, ast.BinOp):
-            for rep_cls in _BINOP_SWAPS.get(type(node.op), ()):
-                cloned, target = _clone_and_locate(idx)
-                assert isinstance(target, ast.BinOp)
-                target.op = rep_cls()
-                mutants.append(cloned)
+            orig_op = node.op
+            for rep_cls in _BINOP_SWAPS.get(type(orig_op), ()):
+                node.op = rep_cls()
+                try:
+                    _emit()
+                finally:
+                    node.op = orig_op
         elif isinstance(node, ast.AugAssign):
-            for rep_cls in _BINOP_SWAPS.get(type(node.op), ()):
+            orig_op = node.op
+            for rep_cls in _BINOP_SWAPS.get(type(orig_op), ()):
                 if rep_cls in (ast.Add, ast.Sub):
-                    cloned, target = _clone_and_locate(idx)
-                    assert isinstance(target, ast.AugAssign)
-                    target.op = rep_cls()
-                    mutants.append(cloned)
+                    node.op = rep_cls()
+                    try:
+                        _emit()
+                    finally:
+                        node.op = orig_op
         elif isinstance(node, ast.Compare):
-            for op_i, op in enumerate(node.ops):
-                for rep_cls in _CMPOP_SWAPS.get(type(op), ()):
-                    cloned, target = _clone_and_locate(idx)
-                    assert isinstance(target, ast.Compare)
-                    target.ops[op_i] = rep_cls()
-                    mutants.append(cloned)
+            for op_i, orig_cmp in enumerate(node.ops):
+                for rep_cls in _CMPOP_SWAPS.get(type(orig_cmp), ()):
+                    node.ops[op_i] = rep_cls()
+                    try:
+                        _emit()
+                    finally:
+                        node.ops[op_i] = orig_cmp
         elif isinstance(node, ast.BoolOp):
-            rep_b = _BOOLOP_SWAPS.get(type(node.op))
+            orig_bool = node.op
+            rep_b = _BOOLOP_SWAPS.get(type(orig_bool))
             if rep_b is not None:
-                cloned, target = _clone_and_locate(idx)
-                assert isinstance(target, ast.BoolOp)
-                target.op = rep_b()
-                mutants.append(cloned)
+                node.op = rep_b()
+                try:
+                    _emit()
+                finally:
+                    node.op = orig_bool
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in ("min", "max"):
-                cloned, target = _clone_and_locate(idx)
-                assert isinstance(target, ast.Call) and isinstance(
-                    target.func, ast.Name
-                )
-                target.func.id = "max" if node.func.id == "min" else "min"
-                mutants.append(cloned)
+                orig_id = node.func.id
+                node.func.id = "max" if orig_id == "min" else "min"
+                try:
+                    _emit()
+                finally:
+                    node.func.id = orig_id
             elif node.func.id == "range" and len(node.args) in (1, 2):
-                # Off-by-one on range end argument
-                cloned, target = _clone_and_locate(idx)
-                assert isinstance(target, ast.Call)
-                end_pos = len(target.args) - 1
-                target.args[end_pos] = ast.BinOp(
-                    left=target.args[end_pos],
+                end_pos = len(node.args) - 1
+                orig_arg = node.args[end_pos]
+                node.args[end_pos] = ast.BinOp(
+                    left=orig_arg,
                     op=ast.Sub(),
                     right=ast.Constant(value=1),
                 )
-                mutants.append(cloned)
+                try:
+                    _emit()
+                finally:
+                    node.args[end_pos] = orig_arg
         elif isinstance(node, ast.Constant) and id(node) not in docstring_ids:
             if isinstance(node.value, bool):
-                cloned, target = _clone_and_locate(idx)
-                assert isinstance(target, ast.Constant)
-                target.value = not node.value
-                mutants.append(cloned)
+                orig_val = node.value
+                node.value = not orig_val
+                try:
+                    _emit()
+                finally:
+                    node.value = orig_val
             elif isinstance(node.value, int) and node.value in (0, 1, 2):
-                cloned, target = _clone_and_locate(idx)
-                assert isinstance(target, ast.Constant)
-                target.value = 1 if node.value == 0 else node.value - 1
-                mutants.append(cloned)
+                orig_val = node.value
+                node.value = 1 if orig_val == 0 else orig_val - 1
+                try:
+                    _emit()
+                finally:
+                    node.value = orig_val
         elif isinstance(node, ast.FunctionDef):
-            # Omitting an early guard `if ...: return ...` / `raise ...`
             for stmt_i, stmt in enumerate(node.body):
                 if (
                     isinstance(stmt, ast.If)
@@ -333,10 +377,11 @@ def _collect_single_point_mutants(tree: ast.AST) -> list[ast.AST]:
                     and len(stmt.body) == 1
                     and isinstance(stmt.body[0], (ast.Return, ast.Raise))
                 ):
-                    cloned, target = _clone_and_locate(idx)
-                    assert isinstance(target, ast.FunctionDef)
-                    target.body[stmt_i] = ast.Pass()
-                    mutants.append(cloned)
+                    node.body[stmt_i] = ast.Pass()
+                    try:
+                        _emit()
+                    finally:
+                        node.body[stmt_i] = stmt
     return mutants
 
 
@@ -350,20 +395,18 @@ def generate_ast_mutants(
     """Generate deterministic single- and double-point AST-mutated buggy variants."""
     tree = ast.parse(gold_source)
     gold_norm = ast.unparse(tree).strip()
-    singles = _collect_single_point_mutants(tree)
+    singles = _collect_single_point_mutant_sources(tree)
     rng.shuffle(singles)
 
     out: list[str] = []
     seen: set[str] = {gold_norm}
 
-    def _try_add(candidate_tree: ast.AST) -> bool:
+    def _try_add(src: str) -> bool:
+        if not src or src in seen:
+            return False
         try:
-            ast.fix_missing_locations(candidate_tree)
-            src = ast.unparse(candidate_tree).strip()
             ast.parse(src)
         except Exception:  # noqa: BLE001
-            return False
-        if src in seen:
             return False
         seen.add(src)
         out.append(src)
@@ -372,18 +415,18 @@ def generate_ast_mutants(
     single_cap = max(
         1, max_mutants - (2 if include_double_point and max_mutants >= 4 else 0)
     )
-    chosen_single_trees: list[ast.AST] = []
+    chosen_singles: list[str] = []
     for st in singles:
         if len(out) >= single_cap:
             break
         if _try_add(st):
-            chosen_single_trees.append(st)
+            chosen_singles.append(st)
 
-    if include_double_point and len(out) < max_mutants and chosen_single_trees:
-        for base_t in chosen_single_trees[:3]:
+    if include_double_point and len(out) < max_mutants and chosen_singles:
+        for base_src in chosen_singles[:3]:
             if len(out) >= max_mutants:
                 break
-            sub = _collect_single_point_mutants(base_t)
+            sub = _collect_single_point_mutant_sources(ast.parse(base_src))
             if not sub:
                 continue
             rng.shuffle(sub)

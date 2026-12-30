@@ -139,12 +139,13 @@ gating. Three options exist when designing a Waymark gate:
   `PythonToolchainAdapter` runs `pytest -q --tb=short`, and `_extract_pytest_reason()`
   extracts untruncated `assert <actual> == <expected>` deltas (capped at 200 chars,
   preserving Python tuple/call parentheses) alongside concrete runtime exceptions.
-  When a target repository has no Ruff config (`pyproject.toml`, `ruff.toml`, `.ruff.toml`),
-  `PythonToolchainAdapter` enforces Ruff's core error/pyflakes rule set
-  (`--isolated --select E4,E7,E9,F`) while still honoring repo-declared configs when present.
-- **Bounded 2-Round Markov Repair (`src/klab/ir/code_synthesizer.py`):**
-  `run_code_patch_synthesis(...)` defaults to `max_repair_rounds=2` and
-  `include_baseline_feedback=False` (opt-in `True` via `CodeAirlockBackend.baseline_check_feedback()`),
+  When a target repository has no Ruff config (`ruff.toml`, `.ruff.toml`, or a
+  `[tool.ruff]` table in `pyproject.toml`), `PythonToolchainAdapter` enforces Ruff's
+  core error/pyflakes rule set (`--isolated --select E4,E7,E9,F`) while still honoring
+  repo-declared configs when present.
+- **Bounded Markov Repair (`src/klab/ir/code_synthesizer.py`):**
+  `run_code_patch_synthesis(...)` defaults to `max_repair_rounds=1` (configurable up to `3`)
+  and `include_baseline_feedback=False` (opt-in `True` via `CodeAirlockBackend.baseline_check_feedback()`),
   injecting strictly the latest `failed_attempt:` body plus the 1-line `NormalizedStepFeedback`
   delta on repair rounds without accumulating chat history, and discarding rejected
   `PatchPayloadStore` handles between rounds.
@@ -152,5 +153,6 @@ gating. Three options exist when designing a Waymark gate:
   Expands procedural code synthesis to 78 archetypes (`68` train / `10` unseen validation,
   `377` gold variants) with deterministic single- and double-point AST mutations verified
   in-process for failing assertion deltas, neutral truthful prompts on AST mutants,
-  and strict `0%` alpha-renamed/param-permutation-invariant canonical-AST overlap against
-  frozen `HELD_OUT_CODE_ORACLE_SUITE` and `code-airlock.pack.yaml`.
+  and strict `0%` alpha-renamed/param-permutation-invariant canonical-AST overlap across
+  all emitted `gold`, `source`, and parseable `failed_attempt` bodies against opposite splits,
+  frozen `HELD_OUT_CODE_ORACLE_SUITE`, and `code-airlock.pack.yaml`.

@@ -205,7 +205,7 @@ def run_code_patch_synthesis(
     waymark_veto_threshold: float | None = None,
     waymark_temperature: float | None = None,
     rerank_k: int = 4,
-    max_repair_rounds: int = 2,
+    max_repair_rounds: int = 1,
     include_baseline_feedback: bool = False,
     max_new_tokens: int = 256,
     temperature: float = 0.5,
