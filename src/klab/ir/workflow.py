@@ -21,10 +21,11 @@ from klab.ir.ast import ExecutionError, HaltResidual, IrFormat
 from klab.ir.egress import require_zero_identity
 from klab.ir.parser import lint_ir_bytelevel_alignment
 
-_MAX_DETAIL_CHARS = 160
+_MAX_DETAIL_CHARS = 200
 _CONTROL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _MULTI_WS_RE = re.compile(r"\s+")
 _PYTEST_FAILED_RE = re.compile(r"^FAILED\s+(\S+)(?:\s+-\s+(.+))?$")
+_PYTEST_ASSERT_RE = re.compile(r"^E\s+(assert\s+.+)$")
 _PYTEST_EXC_RE = re.compile(r"^E\s+([A-Za-z_][A-Za-z0-9_.]*(?::\s*.*)?)$")
 _RUFF_CODE_RE = re.compile(r"([A-Z]{1,4}\d{3,4})\s+(.+)")
 _SYNTAX_LINE_RE = re.compile(r"(SyntaxError[^;\n]*)")
@@ -64,12 +65,16 @@ class NormalizedStepFeedback:
         object.__setattr__(
             self,
             "target",
-            _sanitize_single_line(str(self.target).strip() or ".", max_len=120),
+            _sanitize_single_line(
+                str(self.target).strip() or ".", max_len=120, escape_parens=False
+            ),
         )
         object.__setattr__(
             self,
             "detail",
-            _sanitize_single_line(self.detail, max_len=_MAX_DETAIL_CHARS),
+            _sanitize_single_line(
+                self.detail, max_len=_MAX_DETAIL_CHARS, escape_parens=False
+            ),
         )
 
     def render(self) -> str:
@@ -89,28 +94,54 @@ class NormalizedStepFeedback:
 
 
 def _extract_pytest_reason(stdout: str, stderr: str, summary: str) -> str:
+    """Extract concise 1-line pytest assertion delta (``assert actual == expected``) or exception."""
     combined = f"{stdout}\n{stderr}"
     failed_test = ""
-    failed_exc = ""
+    failed_tail = ""
+    assert_delta = ""
+    exc_line = ""
     for raw_ln in combined.splitlines():
         ln = raw_ln.strip()
         if not ln:
+            continue
+        m_assert = _PYTEST_ASSERT_RE.match(ln)
+        if m_assert and not assert_delta:
+            assert_delta = m_assert.group(1).strip()
+            continue
+        m_exc = _PYTEST_EXC_RE.match(ln)
+        if m_exc and not exc_line:
+            cand_exc = m_exc.group(1).strip()
+            if cand_exc != "AssertionError":
+                exc_line = cand_exc
             continue
         m_fail = _PYTEST_FAILED_RE.match(ln)
         if m_fail and not failed_test:
             failed_test = m_fail.group(1)
             if m_fail.group(2):
-                failed_exc = m_fail.group(2).strip()
-                break
-        m_exc = _PYTEST_EXC_RE.match(ln)
-        if m_exc and not failed_exc:
-            failed_exc = m_exc.group(1).strip()
-    if failed_test and failed_exc:
-        return f"pytest: {failed_test} {failed_exc}"
+                failed_tail = m_fail.group(2).strip()
+
+    reason = ""
+    if failed_tail:
+        if failed_tail.startswith(("AssertionError", "assert ")):
+            # Pytest's FAILED summary line truncates long assertions with "...";
+            # prefer the untruncated `E   assert ...` line from --tb=short when available.
+            if assert_delta:
+                reason = assert_delta
+            elif failed_tail.startswith("AssertionError: assert "):
+                reason = failed_tail[len("AssertionError: ") :].strip()
+            else:
+                reason = exc_line or failed_tail
+        else:
+            reason = failed_tail
+    if not reason:
+        reason = assert_delta or exc_line
+
+    if failed_test and reason:
+        return f"pytest: {failed_test} {reason}"
     if failed_test:
         return f"pytest: {failed_test} failed"
-    if failed_exc:
-        return f"pytest: {failed_exc}"
+    if reason:
+        return f"pytest: {reason}"
     return f"pytest: {summary or 'failed'}"
 
 

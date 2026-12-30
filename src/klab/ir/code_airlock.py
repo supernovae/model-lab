@@ -1544,6 +1544,15 @@ class PythonToolchainAdapter:
                         code="TOOLCHAIN_UNAVAILABLE",
                     )
                 inner_cmd = [ruff_bin, "check", "--no-cache"]
+                has_ruff_cfg = any(
+                    (worktree_root / cfg_name).is_file()
+                    for cfg_name in ("pyproject.toml", "ruff.toml", ".ruff.toml")
+                )
+                if not has_ruff_cfg:
+                    # Without a repo-declared Ruff config, enforce Ruff's standard core
+                    # error/pyflakes rules (E4, E7, E9, F) so host Ruff version upgrades
+                    # cannot reject valid code on optional style/refactor suggestions.
+                    inner_cmd.extend(["--isolated", "--select", "E4,E7,E9,F"])
                 if target:
                     inner_cmd.append(target)
                 else:
@@ -1611,6 +1620,7 @@ class PythonToolchainAdapter:
                 inner_cmd = [
                     *pytest_prefix,
                     "-q",
+                    "--tb=short",
                     "-o",
                     f"cache_dir={cachedir_str}",
                     f"--basetemp={basetemp_str}",
@@ -2409,6 +2419,44 @@ class CodeAirlockBackend:
             return f"{status}: " + "; ".join(parts)
 
         raise ExecutionError(f"unsupported code op {op!r}", code="UNKNOWN_OP")
+
+    def baseline_check_feedback(
+        self,
+        target: str,
+        *,
+        op: str = "PROPOSE_PATCH",
+    ) -> Any | None:
+        """Run a read-only ephemeral check on ``target`` and return 1-line feedback if failing.
+
+        Returns ``None`` when all configured checks already pass on the current
+        repository state; never mutates the live repository or exposes secrets.
+        """
+        from klab.ir.workflow import normalize_code_check_feedback
+
+        rel_t, full_t = _validate_rel_path(
+            self.repo_root,
+            str(target).strip(),
+            secret_globs=self.secret_globs,
+            read_only_globs=self.read_only_globs,
+            allow_write=False,
+            must_exist=False,
+        )
+        if not full_t.exists():
+            raise ExecutionError(
+                f"check target {rel_t!r} does not exist in repository",
+                code="FILE_NOT_FOUND",
+            )
+        head_sha = _git_head_sha(self.repo_root)
+        outcomes = self._run_in_ephemeral_worktree(head_sha=head_sha, target=rel_t)
+        if all(o.ok for o in outcomes):
+            return None
+        return normalize_code_check_feedback(
+            {
+                "op": op,
+                "path": rel_t,
+                "checks": [o.to_dict() for o in outcomes],
+            }
+        )
 
     def propose(self, op: str, args: tuple[int | float | str, ...]) -> dict[str, Any]:
         """Dry-run stage and verify a code edit strictly inside an ephemeral git worktree."""

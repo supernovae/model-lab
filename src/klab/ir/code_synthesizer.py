@@ -43,6 +43,7 @@ from klab.ir.workflow import NormalizedStepFeedback
 
 CODE_CONTEXT_OPEN: str = "<|code_context|>"
 _MAX_TEST_EXCERPT_CHARS: int = 1600
+_MAX_FAILED_ATTEMPT_CHARS: int = 1200
 
 CandidateGenerator = Callable[[str, int, int], Sequence[str]]
 
@@ -54,6 +55,7 @@ def format_code_synth_prompt(
     symbol_source: str,
     test_excerpt: str = "",
     feedback_line: str | None = None,
+    failed_attempt: str | None = None,
     user_prompt: str,
 ) -> str:
     """Format strictly serialized UTF-8 input for Lobe 4 multi-line patch synthesis.
@@ -62,16 +64,22 @@ def format_code_synth_prompt(
     tokenization, ``CPLMPointerHead`` copying, and ``PointerKVCache`` batched
     decode natively without modifying the tokenizer.
     """
+    clean_source = symbol_source.replace("\r\n", "\n").rstrip()
     lines: list[str] = [
         CODE_CONTEXT_OPEN,
         f"path: {path.strip()}",
         f"symbol: {symbol.strip()}",
         "source:",
-        symbol_source.replace("\r\n", "\n").rstrip(),
+        clean_source,
     ]
     if test_excerpt.strip():
         lines.append("tests:")
         lines.append(test_excerpt.replace("\r\n", "\n").strip())
+    if failed_attempt is not None:
+        clean_attempt = failed_attempt.replace("\r\n", "\n").strip()
+        if clean_attempt and clean_attempt != clean_source.strip():
+            lines.append("failed_attempt:")
+            lines.append(clean_attempt[:_MAX_FAILED_ATTEMPT_CHARS].rstrip())
     if feedback_line is not None and feedback_line.strip():
         lines.append(feedback_line.strip())
     lines.append("<|ingress|>")
@@ -181,6 +189,7 @@ class CodeSynthesisResult:
     gate_exhausted: bool
     attempts: tuple[CodeSynthesisAttempt, ...]
     timing_ms: dict[str, float]
+    round_index: int | None = None
 
 
 def run_code_patch_synthesis(
@@ -196,7 +205,8 @@ def run_code_patch_synthesis(
     waymark_veto_threshold: float | None = None,
     waymark_temperature: float | None = None,
     rerank_k: int = 4,
-    max_repair_rounds: int = 1,
+    max_repair_rounds: int = 2,
+    include_baseline_feedback: bool = False,
     max_new_tokens: int = 256,
     temperature: float = 0.5,
     top_p: float = 0.9,
@@ -302,6 +312,16 @@ def run_code_patch_synthesis(
         if isinstance(initial_feedback_line, str) and initial_feedback_line.strip()
         else None
     )
+    if active_feedback is None and include_baseline_feedback:
+        t_base0 = time.perf_counter()
+        baseline_fb = backend.baseline_check_feedback(path, op="PROPOSE_PATCH")
+        timing["context_ms"] = round(
+            timing["context_ms"] + (time.perf_counter() - t_base0) * 1000.0, 3
+        )
+        if baseline_fb is not None:
+            active_feedback = baseline_fb.render()
+
+    active_failed_attempt: str | None = None
     last_error_code = "CHECK_FAILED"
     rounds_used = 0
 
@@ -313,6 +333,7 @@ def run_code_patch_synthesis(
             symbol_source=sym_source,
             test_excerpt=test_excerpt,
             feedback_line=active_feedback,
+            failed_attempt=active_failed_attempt,
             user_prompt=user_prompt,
         )
 
@@ -337,6 +358,7 @@ def run_code_patch_synthesis(
 
         passing: list[dict[str, Any]] = []
         round_feedback: str | None = None
+        round_failed_body: str | None = None
         seen_handles: set[str] = set()
 
         t_air0 = time.perf_counter()
@@ -391,6 +413,7 @@ def run_code_patch_synthesis(
                     fb_str = str(nf["line"])
                 if round_feedback is None and fb_str is not None:
                     round_feedback = fb_str
+                    round_failed_body = body
                 attempts.append(
                     CodeSynthesisAttempt(
                         round_index=round_idx,
@@ -517,6 +540,7 @@ def run_code_patch_synthesis(
                         gate_exhausted=True,
                         attempts=tuple(attempts),
                         timing_ms=timing,
+                        round_index=None,
                     )
                 survivors.sort(key=lambda t: (t[0], t[1]), reverse=True)
                 chosen_p_acc, chosen_p_struct, chosen = survivors[0]
@@ -564,11 +588,15 @@ def run_code_patch_synthesis(
                 gate_exhausted=False,
                 attempts=tuple(attempts),
                 timing_ms=timing,
+                round_index=round_idx,
             )
 
-        # No passing candidate this round: advance to bounded repair if feedback exists.
+        # No passing candidate this round: discard rejected payloads and advance
+        # strictly Markov (only the latest 1-line assertion delta + concise failed body).
+        _cleanup_unselected(keep_handle=None)
         if round_feedback is not None:
             active_feedback = round_feedback
+            active_failed_attempt = round_failed_body
             if session is not None:
                 session.last_feedback = {"line": round_feedback}
         else:
@@ -593,6 +621,7 @@ def run_code_patch_synthesis(
         gate_exhausted=False,
         attempts=tuple(attempts),
         timing_ms=timing,
+        round_index=None,
     )
 
 

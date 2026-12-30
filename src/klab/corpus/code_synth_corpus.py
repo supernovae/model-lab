@@ -44,6 +44,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from klab.corpus.code_synth_algos import (
+    ALGORITHMIC_ARCHETYPE_BUILDERS,
+    generate_ast_mutants,
+    verify_body_with_assertion_delta,
+)
 from klab.ir.code_airlock import extract_fenced_patch_body
 from klab.ir.code_synthesizer import (
     format_code_synth_prompt,
@@ -115,6 +120,7 @@ _SAFE_BUILTINS: dict[str, Any] = {
     "list": list,
     "max": max,
     "min": min,
+    "object": object,
     "range": range,
     "round": round,
     "set": set,
@@ -123,7 +129,9 @@ _SAFE_BUILTINS: dict[str, Any] = {
     "sum": sum,
     "tuple": tuple,
     "zip": zip,
+    "__build_class__": __build_class__,
     "AssertionError": AssertionError,
+    "IndexError": IndexError,
     "KeyError": KeyError,
     "TypeError": TypeError,
     "ValueError": ValueError,
@@ -147,7 +155,7 @@ def _verify_python_body_against_tests(
         ast.parse(test_source)
     except SyntaxError as exc:
         return False, f"SyntaxError: {exc}"
-    ns: dict[str, Any] = {"__builtins__": _SAFE_BUILTINS}
+    ns: dict[str, Any] = {"__builtins__": _SAFE_BUILTINS, "__name__": "__klab_synth__"}
     try:
         exec(compile(full_module, "<module>", "exec"), ns)  # noqa: S102
         exec(compile(test_source, "<test>", "exec"), ns)  # noqa: S102
@@ -1601,9 +1609,10 @@ _FAMILY_BUILDERS: tuple[tuple[str, _FamilyBuilder, int], ...] = (
     ("sliding_sum", _fam_sliding_window_sum, 4),
     ("normalize_dist", _fam_normalize_dist, 4),
     ("optional_fallback", _fam_optional_fallback, 4),
+    *ALGORITHMIC_ARCHETYPE_BUILDERS,
 )
 
-# Total distinct procedural families = 117 variants across 26 archetypes (>= 48 required!).
+# Total distinct procedural families = 325 variants across 78 archetypes (>= 64 required!).
 TRAIN_FAMILY_COUNT: int = sum(n for _, _, n in _FAMILY_BUILDERS)
 
 
@@ -2400,7 +2409,10 @@ def compile_code_synth_corpus(
     split_rng = random.Random(seed ^ 0x517CC1B7)
     shuffled_archetypes = list(grouped_archetypes)
     split_rng.shuffle(shuffled_archetypes)
-    val_arch_count = max(3, round(len(shuffled_archetypes) * validation_fraction))
+    min_val_archs = 10 if len(shuffled_archetypes) >= 40 else 3
+    val_arch_count = max(
+        min_val_archs, round(len(shuffled_archetypes) * validation_fraction)
+    )
     val_arch_groups = shuffled_archetypes[:val_arch_count]
     train_arch_groups = shuffled_archetypes[val_arch_count:]
     train_archetype_names = sorted(name for name, _ in train_arch_groups)
@@ -2417,6 +2429,97 @@ def compile_code_synth_corpus(
             f"({len(train_val_ast_overlap)} shared signatures)"
         )
 
+    # 4. Mechanical AST-Mutation Bug Factory:
+    #    Generate deterministic single- & double-point AST mutants per gold variant,
+    #    mechanically execute each against visible tests, and retain verified failing
+    #    mutants with their exact runtime 1-line NormalizedStepFeedback assertion delta!
+    #    Track the original hand-written `sp.buggy_body` separately from AST mutants so
+    #    bug-specific `sp.intent_prompts` are NEVER paired with an unrelated AST mutant!
+    mut_rng = random.Random(seed ^ 0x4D555441)
+    verified_baseline: dict[str, tuple[str, str]] = {}
+    verified_ast_mutants: dict[str, list[tuple[str, str]]] = {}
+    total_verified_mutants = 0
+    for sp in all_specs:
+        base_norm = sp.buggy_body.strip()
+        ok_b, _raw_b, fb_b = verify_body_with_assertion_delta(
+            sp.helper_source,
+            base_norm,
+            sp.visible_test_source,
+            module_path=sp.module_path,
+            test_path=sp.test_path,
+        )
+        if not ok_b and fb_b:
+            verified_baseline[sp.task_id] = (base_norm, fb_b)
+        else:
+            fb_fallback = (
+                sp.repair_feedbacks[0]
+                if sp.repair_feedbacks
+                else f"feedback CHECK_FAILED(code.PROPOSE_PATCH, {sp.module_path}, pytest: {sp.test_path} AssertionError)"
+            )
+            verified_baseline[sp.task_id] = (base_norm, fb_fallback)
+
+        mut_pool: list[tuple[str, str]] = []
+        seen_bodies: set[str] = {base_norm}
+        for cand_body in generate_ast_mutants(
+            sp.fixed_body, rng=mut_rng, max_mutants=6
+        ):
+            norm_b = cand_body.strip()
+            if not norm_b or norm_b in seen_bodies:
+                continue
+            seen_bodies.add(norm_b)
+            ok, _raw, fb_line = verify_body_with_assertion_delta(
+                sp.helper_source,
+                norm_b,
+                sp.visible_test_source,
+                module_path=sp.module_path,
+                test_path=sp.test_path,
+            )
+            if not ok and fb_line:
+                mut_pool.append((norm_b, fb_line))
+        verified_ast_mutants[sp.task_id] = mut_pool
+        total_verified_mutants += 1 + len(mut_pool)
+
+    def _neutral_intent(sp: CodeSynthTaskSpec, rng: random.Random) -> str:
+        return rng.choice(
+            (
+                f"Fix {sp.symbol} in {sp.module_path} so it satisfies its docstring and passes all tests.",
+                f"Repair the failing logic in {sp.symbol} ({sp.module_path}) based on the tests and feedback.",
+                f"Update {sp.symbol} in {sp.module_path} so all visible tests pass while keeping input validation.",
+                f"Debug {sp.symbol} in {sp.module_path} to match the expected behavior in its docstring and tests.",
+            )
+        )
+
+    def _make_lint_or_syntax_attempt(
+        sp: CodeSynthTaskSpec, rng: random.Random
+    ) -> tuple[str, str]:
+        """Build a realistic ruff (F841) or syntax failed attempt + exact 1-line feedback."""
+        lines = sp.fixed_body.rstrip().splitlines()
+        if rng.random() < 0.55 and len(lines) >= 2:
+            # Inject an unused local variable into the body -> exact ruff F841 feedback
+            insert_at = 2 if (len(lines) >= 3 and '"""' in lines[1]) else 1
+            body_with_unused = "\n".join(
+                [*lines[:insert_at], "    unused_tmp = 0", *lines[insert_at:]]
+            )
+            fb = (
+                f"feedback CHECK_FAILED(code.PROPOSE_PATCH, {sp.module_path}, "
+                "ruff: F841 Local variable `unused_tmp` is assigned to but never used)"
+            )
+            return body_with_unused, fb
+        # Realistic syntax error (unclosed parenthesis on last return/line)
+        bad_lines = list(lines)
+        for idx in range(len(bad_lines) - 1, 0, -1):
+            if ")" in bad_lines[idx]:
+                pos = bad_lines[idx].rfind(")")
+                bad_lines[idx] = bad_lines[idx][:pos] + bad_lines[idx][pos + 1 :]
+                break
+        else:
+            bad_lines[-1] = bad_lines[-1] + "("
+        fb = (
+            f"feedback CHECK_FAILED(code.PROPOSE_PATCH, {sp.module_path}, "
+            f"syntax: {sp.module_path}: '(' was never closed)"
+        )
+        return "\n".join(bad_lines), fb
+
     n_val = max(16, round(examples * validation_fraction))
     n_train = examples - n_val
 
@@ -2429,32 +2532,68 @@ def compile_code_synth_corpus(
         rows: list[dict[str, Any]] = []
         for i in range(count):
             sp = specs[i % len(specs)]
+            orig_buggy, orig_delta = verified_baseline[sp.task_id]
+            ast_pool = verified_ast_mutants[sp.task_id]
+
+            # 50% natural spec buggy_body (paired with truthful bug-specific sp.intent_prompts);
+            # 50% verified AST mutant (paired STRICTLY with neutral truthful intent — NEVER
+            # contradicting the mutant's actual bug!).
+            use_ast_mutant = bool(ast_pool) and (rng.random() < 0.50)
+            if use_ast_mutant:
+                base_buggy, base_delta = ast_pool[
+                    (i // max(1, len(specs))) % len(ast_pool)
+                ]
+                truthful_intent = _neutral_intent(sp, rng)
+            else:
+                base_buggy, base_delta = orig_buggy, orig_delta
+                truthful_intent = rng.choice(sp.intent_prompts)
+
             roll = rng.random()
-            if roll < 0.35:
-                mode = "markov_1step_repair"
-                fb = rng.choice(sp.repair_feedbacks)
-                intent = rng.choice(sp.intent_prompts)
-            elif roll < 0.47:
+            failed_attempt: str | None = None
+            if roll < 0.45:
+                mode = "round0_baseline_delta"
+                fb: str | None = base_delta
+                intent = truthful_intent
+            elif roll < 0.78:
+                mode = "markov_repair_with_attempt"
+                sub_roll = rng.random()
+                if sub_roll < 0.30:
+                    # Realistic ruff F841 / syntax repair attempt (preserves Tier 4 lint/syntax recovery!)
+                    failed_attempt, fb = _make_lint_or_syntax_attempt(sp, rng)
+                else:
+                    all_alts = [
+                        m
+                        for m in [(orig_buggy, orig_delta), *ast_pool]
+                        if m[0] != base_buggy
+                    ]
+                    if all_alts:
+                        failed_attempt, fb = rng.choice(all_alts)
+                    else:
+                        fb = (
+                            rng.choice(sp.repair_feedbacks)
+                            if sp.repair_feedbacks
+                            else base_delta
+                        )
+                intent = truthful_intent
+            elif roll < 0.92:
+                mode = "novel_synthesis"
+                fb = None
+                intent = truthful_intent
+            else:
                 mode = "explicit_multiline_spec"
                 fb = None
-                verb = rng.choice(
+                intent = rng.choice(
                     (
                         f"Patch symbol {sp.symbol} in {sp.module_path} using code with:\n{sp.fixed_body}",
                         f"Update {sp.symbol} in {sp.module_path} with code to:\n{sp.fixed_body}",
                         f"Replace function {sp.symbol} in {sp.module_path} via code:\n{sp.fixed_body}",
                     )
                 )
-                intent = verb
-            else:
-                mode = "novel_synthesis"
-                fb = None
-                intent = rng.choice(sp.intent_prompts)
 
-            # Vary whether test excerpt includes visible tests (~90%) or helper+source
             src_ctx = (
-                f"{sp.helper_source.rstrip()}\n\n{sp.buggy_body}"
+                f"{sp.helper_source.rstrip()}\n\n{base_buggy}"
                 if sp.helper_source.strip()
-                else sp.buggy_body
+                else base_buggy
             )
             prompt = format_code_synth_prompt(
                 path=sp.module_path,
@@ -2462,10 +2601,10 @@ def compile_code_synth_corpus(
                 symbol_source=src_ctx,
                 test_excerpt=f"# {sp.test_path}\n{sp.visible_test_source.strip()}",
                 feedback_line=fb,
+                failed_attempt=failed_attempt,
                 user_prompt=intent,
             )
             target_core = format_code_synth_target(sp.fixed_body)
-            # Round-trip fence check + zero-identity check
             if extract_fenced_patch_body(target_core) != sp.fixed_body.replace(
                 "\r\n", "\n"
             ):
@@ -2549,6 +2688,7 @@ def compile_code_synth_corpus(
         "total_families": len(all_specs),
         "train_families": len(train_specs),
         "validation_families": len(val_specs),
+        "verified_ast_mutants_total": total_verified_mutants,
         "canonical_ast_overlap_count": 0,
         "records": {
             "train": len(train_rows),
@@ -2584,4 +2724,6 @@ __all__ = [
     "canonical_ast_signature",
     "canonical_python_ast_digest",
     "compile_code_synth_corpus",
+    "generate_ast_mutants",
+    "verify_body_with_assertion_delta",
 ]

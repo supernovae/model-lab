@@ -44,8 +44,73 @@ def test_normalized_step_feedback_sanitization_and_rendering() -> None:
     assert rendered.startswith(
         "feedback CHECK_FAILED(code.PROPOSE_REPLACE, src/app.py, "
     )
-    assert len(fb.detail) <= 160
+    assert len(fb.detail) <= 200
     assert fb.to_dict()["line"] == rendered
+
+
+def test_extract_pytest_assertion_delta_and_baseline_feedback(tmp_path: Path) -> None:
+    from klab.ir.workflow import _extract_pytest_reason
+
+    # 1. --tb=short output with concrete assert delta and bare FAILED ... - AssertionError
+    tb_short = (
+        "______________________________ test_runs _______________________________\n"
+        "tests/test_rle.py:5: in test_runs\n"
+        "    assert rle([1, 1, 2]) == [(1, 2), (2, 1)]\n"
+        "E       assert [(1, 1), (2, 1)] == [(1, 2), (2, 1)]\n"
+        "E         At index 0 diff: (1, 1) != (1, 2)\n"
+        "FAILED tests/test_rle.py::test_runs - AssertionError\n"
+    )
+    reason = _extract_pytest_reason(tb_short, "", "1 failed")
+    assert (
+        reason
+        == "pytest: tests/test_rle.py::test_runs assert [(1, 1), (2, 1)] == [(1, 2), (2, 1)]"
+    )
+
+    # 2. Inline AssertionError: assert ... on FAILED summary line strips redundant prefix
+    tb_inline = (
+        "FAILED tests/test_rle.py::test_runs - AssertionError: assert 120.0 == 80.0\n"
+    )
+    assert (
+        _extract_pytest_reason(tb_inline, "", "")
+        == "pytest: tests/test_rle.py::test_runs assert 120.0 == 80.0"
+    )
+
+    # 3. Runtime exception preserved with type and message
+    tb_exc = (
+        "E       IndexError: list index out of range\n"
+        "FAILED tests/test_seq.py::test_empty - IndexError: list index out of range\n"
+    )
+    assert (
+        _extract_pytest_reason(tb_exc, "", "")
+        == "pytest: tests/test_seq.py::test_empty IndexError: list index out of range"
+    )
+
+    # 4. Live CodeAirlockBackend.baseline_check_feedback emits concrete assert delta
+    repo = materialize_seed_git_repo(
+        {
+            "src/rle.py": (
+                "def encode_runs(seq: list[int]) -> list[tuple[int, int]]:\n"
+                "    return [(x, 1) for x in seq]\n"
+            ),
+            "tests/test_rle.py": (
+                "from rle import encode_runs\n\n"
+                "def test_runs() -> None:\n"
+                "    assert encode_runs([1, 1, 2]) == [(1, 2), (2, 1)]\n"
+            ),
+        },
+        tmp_path / "delta_repo",
+    )
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+    fb = cb.baseline_check_feedback("src/rle.py")
+    assert fb is not None
+    rendered = fb.render()
+    assert "\n" not in rendered
+    assert "assert [(1, 1), (1, 1), (2, 1)] == [(1, 2), (2, 1)]" in rendered
+    assert len(fb.detail) <= 200
 
 
 def test_workflow_norm_end_to_end_check_failed_repair_commit_and_export(
@@ -98,7 +163,7 @@ def test_workflow_norm_end_to_end_check_failed_repair_commit_and_export(
     assert fb_dict["target"] == "src/calc.py"
     assert "pytest:" in fb_dict["detail"]
     assert "\n" not in fb_dict["line"]
-    assert len(fb_dict["detail"]) <= 160
+    assert len(fb_dict["detail"]) <= 200
 
     # Session carries ONLY the compact 1-line feedback (no traceback sprawl)
     sess = FabricSession(sess_path)
