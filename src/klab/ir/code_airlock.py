@@ -1636,6 +1636,8 @@ class PythonToolchainAdapter:
                     "-q",
                     "--tb=short",
                     "-o",
+                    "verbosity_assertions=2",
+                    "-o",
                     f"cache_dir={cachedir_str}",
                     f"--basetemp={basetemp_str}",
                 ]

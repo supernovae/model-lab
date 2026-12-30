@@ -148,6 +148,33 @@ def test_extract_pytest_assertion_delta_and_baseline_feedback(tmp_path: Path) ->
     assert "assert [(1, 1), (1, 1), (2, 1)] == [(1, 2), (2, 1)]" in rendered
     assert len(fb.detail) <= 200
 
+    # 5. Live CodeAirlockBackend disables pytest's collection middle-truncation (#999)
+    coll_repo = materialize_seed_git_repo(
+        {
+            "src/idx.py": (
+                "def build_idx() -> dict[str, list[int]]:\n"
+                "    return {'alpha': [0, 1], 'beta': [1, 2], 'gamma': [0, 2], 'delta': [2]}\n"
+            ),
+            "tests/test_idx.py": (
+                "from idx import build_idx\n\n"
+                "def test_idx() -> None:\n"
+                "    assert build_idx() == {'alpha': [0, 1], 'beta': [1], 'gamma': [0, 2], 'delta': [2]}\n"
+            ),
+        },
+        tmp_path / "coll_delta_repo",
+    )
+    coll_cb = CodeAirlockBackend(
+        repo_root=coll_repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+    coll_fb = coll_cb.baseline_check_feedback("src/idx.py")
+    assert coll_fb is not None
+    assert (
+        "assert {'alpha': [0, 1], 'beta': [1, 2], 'gamma': [0, 2], 'delta': [2]} == "
+        "{'alpha': [0, 1], 'beta': [1], 'gamma': [0, 2], 'delta': [2]}"
+    ) in coll_fb.detail
+
 
 def test_workflow_norm_end_to_end_check_failed_repair_commit_and_export(
     tmp_path: Path,
