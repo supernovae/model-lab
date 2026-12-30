@@ -122,10 +122,13 @@ def _extract_pytest_reason(stdout: str, stderr: str, summary: str) -> str:
 
     reason = ""
     if failed_tail:
-        if failed_tail.startswith(("AssertionError", "assert ")):
-            # Pytest's FAILED summary line truncates long assertions with "...";
-            # prefer the untruncated `E   assert ...` (or `E   AssertionError: assert ...`)
-            # line from --tb=short when available.
+        if failed_tail.startswith(("AssertionError", "assert ")) or (
+            failed_tail.endswith("...") and bool(assert_delta)
+        ):
+            # Pytest's FAILED summary line truncates long assertions (even inside
+            # "AssertionError", e.g. "Asserti..."); prefer the untruncated
+            # `E   assert ...` (or `E   AssertionError: assert ...`) line from
+            # --tb=short whenever available.
             if assert_delta:
                 reason = assert_delta
             elif exc_line.startswith("AssertionError: "):

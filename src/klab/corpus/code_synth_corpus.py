@@ -2244,11 +2244,75 @@ class _CanonicalAstNormalizer(ast.NodeTransformer):
         return node
 
 
+class _CanonicalAstStructuralPrep(ast.NodeTransformer):
+    """Single-pass structural canonicalizer (docstrings, annotations, literals) that
+    records renamable ``arg``/``Name`` nodes and ``BoolOp`` nodes for zero-reparse
+    permutation fingerprinting."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.renamables: list[tuple[ast.arg | ast.Name, str]] = []
+        self.boolops: list[ast.BoolOp] = []
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        node.name = "fn"
+        node.returns = None
+        node.body = _CanonicalAstNormalizer._strip_docstring(node.body)
+        return self.generic_visit(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        node.name = "fn"
+        node.returns = None
+        node.body = _CanonicalAstNormalizer._strip_docstring(node.body)
+        return self.generic_visit(node)
+
+    def visit_arg(self, node: ast.arg) -> ast.AST:
+        node.annotation = None
+        self.renamables.append((node, node.arg))
+        return self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.AST:
+        visited = self.generic_visit(node)
+        assert isinstance(visited, ast.AnnAssign)
+        if visited.value is not None:
+            return ast.Assign(targets=[visited.target], value=visited.value)
+        return visited
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        self.renamables.append((node, node.id))
+        return node
+
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
+        visited = self.generic_visit(node)
+        assert isinstance(visited, ast.UnaryOp)
+        if (
+            isinstance(visited.op, (ast.USub, ast.UAdd))
+            and isinstance(visited.operand, ast.Constant)
+            and visited.operand.value == "<NUM>"
+        ):
+            return ast.Constant(value="<NUM>")
+        return visited
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> ast.AST:
+        visited = self.generic_visit(node)
+        assert isinstance(visited, ast.BoolOp)
+        self.boolops.append(visited)
+        return visited
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:
+        if isinstance(node.value, bool) or node.value is None:
+            return node
+        if isinstance(node.value, (int, float)):
+            return ast.Constant(value="<NUM>")
+        if isinstance(node.value, str):
+            return ast.Constant(value="<STR>")
+        return node
+
+
 def canonical_ast_signature(source: str) -> str:
     """Return an alpha-renamed canonical AST dump invariant to renaming and constants."""
     tree = ast.parse(source)
     norm = _CanonicalAstNormalizer().visit(tree)
-    ast.fix_missing_locations(norm)
     return ast.dump(norm, include_attributes=False)
 
 
@@ -2260,24 +2324,136 @@ def canonical_python_ast_digest(source: str) -> str:
         n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
     arg_names = [a.arg for a in fn_nodes[0].args.args] if len(fn_nodes) == 1 else []
-    perms = (
-        list(itertools.permutations(arg_names))
-        if 1 < len(arg_names) <= 4
-        else [tuple(arg_names)]
+    n_args = len(arg_names)
+    can_permute = 1 < n_args <= 4
+
+    prep = _CanonicalAstStructuralPrep()
+    tree = prep.visit(tree)
+
+    if not can_permute:
+        var_map: dict[str, str] = {n: f"v{idx}" for idx, n in enumerate(arg_names)}
+        for node, orig in prep.renamables:
+            if orig in _CANON_KEEP_NAMES:
+                renamed = orig
+            else:
+                renamed = var_map.get(orig)
+                if renamed is None:
+                    renamed = f"v{len(var_map)}"
+                    var_map[orig] = renamed
+            if isinstance(node, ast.arg):
+                node.arg = renamed
+            else:
+                node.id = renamed
+        for bop in prep.boolops:
+            bop.values = sorted(
+                bop.values, key=lambda v: ast.dump(v, include_attributes=False)
+            )
+        return hashlib.sha256(
+            ast.dump(tree, include_attributes=False).encode("utf-8")
+        ).hexdigest()[:16]
+
+    # Single-parse permutation search: pre-assign all non-parameter locals once
+    # (their encounter order and v{n_args}.. numbering are invariant across arg
+    # permutations because initial_map always seeds all n_args parameter keys).
+    arg_index = {n: idx for idx, n in enumerate(arg_names)}
+    local_map: dict[str, str] = {}
+    next_local = n_args
+    param_nodes: list[tuple[ast.arg | ast.Name, int]] = []
+    single_fn = len(tree.body) == 1 and isinstance(
+        tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
     )
-    best: str | None = None
-    for perm in perms:
-        t = ast.parse(source)
-        if len(t.body) == 1 and isinstance(
-            t.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
+    fn_args_set = {id(a) for a in tree.body[0].args.args} if single_fn else set()
+
+    for node, orig in prep.renamables:
+        if orig in _CANON_KEEP_NAMES:
+            renamed = orig
+        elif orig in arg_index:
+            param_nodes.append((node, arg_index[orig]))
+            continue
+        else:
+            renamed = local_map.get(orig)
+            if renamed is None:
+                renamed = f"v{next_local}"
+                next_local += 1
+                local_map[orig] = renamed
+        if isinstance(node, ast.arg):
+            node.arg = renamed
+        else:
+            node.id = renamed
+
+    # Fast template path when there are no BoolOps, a single top-level FunctionDef,
+    # and no parameter name collides with _CANON_KEEP_NAMES: dump the AST ONCE with
+    # ASCII sentinel markers and substitute per permutation in microseconds.
+    if (
+        not prep.boolops
+        and single_fn
+        and not (set(arg_names) & _CANON_KEEP_NAMES)
+        and "__KLAB_PARAM_" not in source
+    ):
+        assert isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef))
+        for idx, arg_node in enumerate(tree.body[0].args.args):
+            arg_node.arg = f"v{idx}"
+        for node, p_idx in param_nodes:
+            if id(node) in fn_args_set:
+                continue
+            sentinel = f"__KLAB_PARAM_{p_idx}__"
+            if isinstance(node, ast.arg):
+                node.arg = sentinel
+            else:
+                node.id = sentinel
+        dumped = ast.dump(tree, include_attributes=False)
+        pieces = dumped.split("__KLAB_PARAM_")
+        # pieces[0] is the prefix before the first marker; each subsequent piece starts
+        # with "<idx>__" followed by the next literal chunk.
+        chunk_lits = [pieces[0]]
+        slot_indices: list[int] = []
+        for tail in pieces[1:]:
+            idx_str, lit = tail.split("__", 1)
+            slot_indices.append(int(idx_str))
+            chunk_lits.append(lit)
+        best: str | None = None
+        for perm in itertools.permutations(range(n_args)):
+            inv = [""] * n_args
+            for pos, orig_idx in enumerate(perm):
+                inv[orig_idx] = f"v{pos}"
+            out_parts = [chunk_lits[0]]
+            for s_idx, lit in zip(slot_indices, chunk_lits[1:], strict=True):
+                out_parts.append(inv[s_idx])
+                out_parts.append(lit)
+            d = hashlib.sha256("".join(out_parts).encode("utf-8")).hexdigest()[:16]
+            if best is None or d < best:
+                best = d
+        assert best is not None
+        return best
+
+    # General single-parse in-place path (functions with BoolOps or multi-stmt body)
+    orig_arg_objs = (
+        list(tree.body[0].args.args)
+        if single_fn
+        and isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef))
+        else []
+    )
+    best = None
+    for perm in itertools.permutations(range(n_args)):
+        if single_fn and isinstance(
+            tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
         ):
-            arg_by_name = {a.arg: a for a in t.body[0].args.args}
-            t.body[0].args.args = [arg_by_name[n] for n in perm]
-        init_map = {n: f"v{idx}" for idx, n in enumerate(perm)}
-        norm = _CanonicalAstNormalizer(init_map).visit(t)
-        ast.fix_missing_locations(norm)
+            tree.body[0].args.args = [orig_arg_objs[i] for i in perm]
+        inv = [""] * n_args
+        for pos, orig_idx in enumerate(perm):
+            inv[orig_idx] = f"v{pos}"
+        for node, p_idx in param_nodes:
+            renamed = inv[p_idx]
+            if isinstance(node, ast.arg):
+                node.arg = renamed
+            else:
+                node.id = renamed
+        for bop in prep.boolops:
+            bop.values = sorted(
+                bop.values, key=lambda v: ast.dump(v, include_attributes=False)
+            )
         d = hashlib.sha256(
-            ast.dump(norm, include_attributes=False).encode("utf-8")
+            ast.dump(tree, include_attributes=False).encode("utf-8")
         ).hexdigest()[:16]
         if best is None or d < best:
             best = d

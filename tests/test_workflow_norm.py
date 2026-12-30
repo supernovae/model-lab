@@ -109,6 +109,18 @@ def test_extract_pytest_assertion_delta_and_baseline_feedback(tmp_path: Path) ->
         == "pytest: tests/test_math.py::test_div ZeroDivisionError: division by zero"
     )
 
+    # 3d. Truncated AssertionError token ("Asserti...") still uses full E assert delta (#998)
+    tb_trunc_asserti = (
+        "tests/test_long_name_module.py:18: in test_very_long_case_name\n"
+        "    assert compute(1, 2) == [1, 3]\n"
+        "E       assert [1, 2] == [1, 3]\n"
+        "FAILED tests/test_long_name_module.py::test_very_long_case_name - Asserti...\n"
+    )
+    assert (
+        _extract_pytest_reason(tb_trunc_asserti, "", "")
+        == "pytest: tests/test_long_name_module.py::test_very_long_case_name assert [1, 2] == [1, 3]"
+    )
+
     # 4. Live CodeAirlockBackend.baseline_check_feedback emits concrete assert delta
     repo = materialize_seed_git_repo(
         {
