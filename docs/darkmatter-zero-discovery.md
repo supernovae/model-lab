@@ -155,4 +155,10 @@ gating. Three options exist when designing a Waymark gate:
   in-process for failing assertion deltas, neutral truthful prompts on AST mutants,
   and strict `0%` alpha-renamed/param-permutation-invariant canonical-AST overlap across
   all emitted `gold`, `source`, and parseable `failed_attempt` bodies against opposite splits,
-  frozen `HELD_OUT_CODE_ORACLE_SUITE`, and `code-airlock.pack.yaml`.
+  frozen `HELD_OUT_CODE_ORACLE_SUITE`, and `code-airlock.pack.yaml`. Supports
+  `--core-family-weight` to balance the 26 core families against the 52 algorithmic archetypes.
+- **Real-World Python Bug-Fix Extractor (`src/klab/corpus/real_bugfix_corpus.py`, `klab corpus compile-real-bugfix`):**
+  Extracts single-function AST-valid, logic-changing, zero-identity Python bug-fix pairs
+  from commit-diff JSONLs into Lobe 4 `zero_transducer_v1` format (`seq_len: 1024`),
+  with strict `0%` canonical-AST and identifier refusal against `HELD_OUT_CODE_ORACLE_SUITE`,
+  `code-airlock.pack.yaml`, and cross-split leakage, plus optional `--blend-code-synth` mixing.

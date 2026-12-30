@@ -39,6 +39,7 @@ import functools
 import hashlib
 import itertools
 import json
+import math
 import random
 import sys
 from collections import Counter
@@ -1616,6 +1617,13 @@ _FAMILY_BUILDERS: tuple[tuple[str, _FamilyBuilder, int], ...] = (
     *ALGORITHMIC_ARCHETYPE_BUILDERS,
 )
 
+_ALGO_ARCHETYPE_NAMES: frozenset[str] = frozenset(
+    name for name, _, _ in ALGORITHMIC_ARCHETYPE_BUILDERS
+)
+_CORE_ARCHETYPE_NAMES: frozenset[str] = frozenset(
+    name for name, _, _ in _FAMILY_BUILDERS if name not in _ALGO_ARCHETYPE_NAMES
+)
+
 # Total distinct procedural families = 377 variants across 78 archetypes (>= 64 required!).
 TRAIN_FAMILY_COUNT: int = sum(n for _, _, n in _FAMILY_BUILDERS)
 
@@ -2500,6 +2508,7 @@ def compile_code_synth_corpus(
     lexical_replay_path: Path | None = None,
     lexical_replay_fraction: float = 0.0,
     lexical_replay_max_chars: int = 400,
+    core_family_weight: float = 1.0,
 ) -> dict[str, Any]:
     """Compile mechanically verified Lobe 4 multi-line code synthesis & repair corpus."""
     from klab.corpus.logic_compiler import (
@@ -2511,6 +2520,15 @@ def compile_code_synth_corpus(
         raise ValueError(f"examples must be >= 100, got {examples}")
     if not 0.05 <= validation_fraction <= 0.5:
         raise ValueError("validation_fraction must be in [0.05, 0.5]")
+    if not (
+        isinstance(core_family_weight, (int, float))
+        and not isinstance(core_family_weight, bool)
+        and math.isfinite(float(core_family_weight))
+        and float(core_family_weight) > 0.0
+    ):
+        raise ValueError(
+            f"core_family_weight must be a finite positive number, got {core_family_weight!r}"
+        )
     validate_lexical_replay(lexical_replay_path, lexical_replay_fraction)
 
     grouped_archetypes = _all_archetype_specs(seed)
@@ -2600,6 +2618,12 @@ def compile_code_synth_corpus(
     val_archetype_names = sorted(name for name, _ in val_arch_groups)
     val_specs = [sp for _name, variants in val_arch_groups for sp in variants]
     train_specs = [sp for _name, variants in train_arch_groups for sp in variants]
+    train_core_ids = {
+        sp.task_id
+        for name, variants in train_arch_groups
+        if name in _CORE_ARCHETYPE_NAMES
+        for sp in variants
+    }
 
     train_ast_sigs = {canonical_python_ast_digest(sp.fixed_body) for sp in train_specs}
     val_ast_sigs = {canonical_python_ast_digest(sp.fixed_body) for sp in val_specs}
@@ -2799,12 +2823,21 @@ def compile_code_synth_corpus(
         count: int,
         rng: random.Random,
         forbidden_sigs: set[str],
+        *,
+        core_ids: set[str] | None = None,
+        core_weight: float = 1.0,
     ) -> tuple[list[dict[str, Any]], set[str]]:
         rows: list[dict[str, Any]] = []
         emitted_sigs: set[str] = set()
         checked_src: set[str] = set()
-        for i in range(count):
-            sp = specs[i % len(specs)]
+        if core_ids and core_weight != 1.0:
+            weights = [
+                float(core_weight) if sp.task_id in core_ids else 1.0 for sp in specs
+            ]
+            chosen_specs = rng.choices(list(specs), weights=weights, k=count)
+        else:
+            chosen_specs = [specs[i % len(specs)] for i in range(count)]
+        for i, sp in enumerate(chosen_specs):
             orig_buggy, orig_delta = verified_baseline[sp.task_id]
             ast_pool = verified_ast_mutants[sp.task_id]
 
@@ -2919,7 +2952,12 @@ def compile_code_synth_corpus(
     train_forbidden = global_forbidden_sigs | val_base_sigs | val_mutant_sigs
     val_forbidden = global_forbidden_sigs | train_base_sigs | train_mutant_sigs
     train_rows, emitted_train_sigs = _build_rows(
-        train_specs, n_train, random.Random(seed ^ 0x1111), train_forbidden
+        train_specs,
+        n_train,
+        random.Random(seed ^ 0x1111),
+        train_forbidden,
+        core_ids=train_core_ids,
+        core_weight=float(core_family_weight),
     )
     val_rows, emitted_val_sigs = _build_rows(
         val_specs,
@@ -2998,6 +3036,7 @@ def compile_code_synth_corpus(
         "validation_families": len(val_specs),
         "verified_baselines_total": len(verified_baseline),
         "verified_ast_mutants_total": total_verified_ast_mutants,
+        "core_family_weight": float(core_family_weight),
         "canonical_ast_overlap_count": len(emitted_overlap),
         "records": {
             "train": len(train_rows),

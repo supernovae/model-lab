@@ -258,6 +258,25 @@ def _run(args: argparse.Namespace) -> None:
             validation_fraction=args.validation_fraction,
             lexical_replay_path=args.lexical_replay_path,
             lexical_replay_fraction=args.lexical_replay_fraction,
+            core_family_weight=args.core_family_weight,
+        )
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return
+    if command == "compile-real-bugfix":
+        from klab.corpus.real_bugfix_corpus import compile_real_bugfix_corpus
+
+        manifest = compile_real_bugfix_corpus(
+            args.sources,
+            args.output,
+            seed=args.seed,
+            validation_fraction=args.validation_fraction,
+            tokenizer_path=args.tokenizer,
+            max_tokens=args.max_tokens,
+            max_pairs=args.max_pairs,
+            blend_code_synth_dir=args.blend_code_synth,
+            real_fraction=args.real_fraction,
+            lexical_replay_path=args.lexical_replay_path,
+            lexical_replay_fraction=args.lexical_replay_fraction,
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return
@@ -2032,6 +2051,33 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
             "(unsupervised lead-in, up to 400 UTF-8 bytes per source chunk)"
         ),
     )
+    command.add_argument("--lexical-replay-fraction", type=float, default=0.0)
+    command.add_argument(
+        "--core-family-weight",
+        type=float,
+        default=1.0,
+        help="Sampling weight multiplier for the 26 core families vs algorithmic archetypes (default 1.0)",
+    )
+    command.set_defaults(handler=_handle)
+    command = sub.add_parser(
+        "compile-real-bugfix",
+        help="Extract verified real-world single-function Python bug-fix pairs for Lobe 4 (standalone or blended)",
+    )
+    command.add_argument("--sources", type=Path, nargs="+", required=True)
+    command.add_argument("--output", type=Path, required=True)
+    command.add_argument("--seed", type=int, default=42)
+    command.add_argument("--validation-fraction", type=float, default=0.1)
+    command.add_argument("--tokenizer", type=Path, default=None)
+    command.add_argument("--max-tokens", type=int, default=1000)
+    command.add_argument("--max-pairs", type=int, default=None)
+    command.add_argument(
+        "--blend-code-synth",
+        type=Path,
+        default=None,
+        help="Optional compiled code_synth directory to blend with extracted real bug-fix pairs",
+    )
+    command.add_argument("--real-fraction", type=float, default=0.5)
+    command.add_argument("--lexical-replay-path", type=Path, default=None)
     command.add_argument("--lexical-replay-fraction", type=float, default=0.0)
     command.set_defaults(handler=_handle)
     command = sub.add_parser(
