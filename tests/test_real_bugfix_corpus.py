@@ -30,9 +30,12 @@ def _write_jsonl(path: Path, rows: list[dict[str, object]]) -> Path:
 
 def _make_clean_commit(idx: int) -> dict[str, object]:
     """Build distinct synthetic commit rows with unique canonical AST structures."""
+    pad = "\n".join(f"    pad_{k} = {k + 1}" for k in range(idx // 3))
+    pad_block = f"{pad}\n" if pad else ""
     if idx % 3 == 0:
         old_body = (
             f"def compute_metric_{idx}(vals: list[float], bias: float) -> float:\n"
+            f"{pad_block}"
             f"    acc = bias\n"
             f"    for x in vals:\n"
             f"        acc += x * {idx + 1}\n"
@@ -40,6 +43,7 @@ def _make_clean_commit(idx: int) -> dict[str, object]:
         )
         new_body = (
             f"def compute_metric_{idx}(vals: list[float], bias: float) -> float:\n"
+            f"{pad_block}"
             f"    if not vals:\n"
             f"        return bias\n"
             f"    acc = bias\n"
@@ -50,6 +54,7 @@ def _make_clean_commit(idx: int) -> dict[str, object]:
     elif idx % 3 == 1:
         old_body = (
             f"def filter_records_{idx}(items: list[int], low: int, high: int) -> list[int]:\n"
+            f"{pad_block}"
             f"    out = []\n"
             f"    for v in items:\n"
             f"        if v > low and v < high:\n"
@@ -58,6 +63,7 @@ def _make_clean_commit(idx: int) -> dict[str, object]:
         )
         new_body = (
             f"def filter_records_{idx}(items: list[int], low: int, high: int) -> list[int]:\n"
+            f"{pad_block}"
             f"    out = []\n"
             f"    for v in items:\n"
             f"        if low <= v <= high:\n"
@@ -67,6 +73,7 @@ def _make_clean_commit(idx: int) -> dict[str, object]:
     else:
         old_body = (
             f"def merge_counts_{idx}(left: dict[str, int], right: dict[str, int]) -> dict[str, int]:\n"
+            f"{pad_block}"
             f"    merged = dict(left)\n"
             f"    for k, v in right.items():\n"
             f"        merged[k] = v\n"
@@ -74,6 +81,7 @@ def _make_clean_commit(idx: int) -> dict[str, object]:
         )
         new_body = (
             f"def merge_counts_{idx}(left: dict[str, int], right: dict[str, int]) -> dict[str, int]:\n"
+            f"{pad_block}"
             f"    merged = dict(left)\n"
             f"    for k, v in right.items():\n"
             f"        merged[k] = merged.get(k, 0) + v + {idx}\n"
@@ -283,3 +291,117 @@ def test_real_bugfix_missing_source_and_bad_weight_fail_loudly(tmp_path: Path) -
         compile_code_synth_corpus(
             tmp_path / "bad_w", examples=120, core_family_weight=0.0
         )
+    # Item 4: max_tokens without tokenizer_path must fail loudly rather than silently ignore
+    dummy = _write_jsonl(tmp_path / "dummy.jsonl", [_make_clean_commit(0)])
+    with pytest.raises(ValueError, match="tokenizer_path"):
+        extract_real_python_bugfix_pairs([dummy], max_tokens=50)
+
+
+def test_pr1000_review_regressions_dedupe_outside_edit_subsample_and_quotas(
+    tmp_path: Path,
+) -> None:
+    """Regressions for PR #1000 review notes:
+    1) --real-fraction subsamples when pool > target and logs measured fraction + max_real_repeat_count,
+    2) vendored copies under different paths deduplicate by (buggy_ast_digest, fixed_ast_digest),
+    3) edits touching imports/constants/classes outside the function are rejected,
+    4) stratified core_family_weight retains 100% of train specs when count >= len(train_specs)."""
+    # Build 15 structurally distinct pairs (using distinct AST shapes) + 10 vendored dupes
+    # + 2 commits that modify imports/classes outside the changed function.
+    rows: list[dict[str, object]] = []
+    for i in range(15):
+        extra_stmts = "\n".join(f"    acc += {k + 1}" for k in range(i))
+        old_b = (
+            f"def distinct_fn_{i}(x: int, y: int) -> int:\n"
+            f"    acc = x - y\n"
+            f"{extra_stmts}\n"
+            f"    return acc\n"
+        )
+        new_b = (
+            f"def distinct_fn_{i}(x: int, y: int) -> int:\n"
+            f"    acc = x + y\n"
+            f"{extra_stmts}\n"
+            f"    return acc\n"
+        )
+        rows.append(
+            {
+                "old_file": f"pkg/mod_{i}.py",
+                "new_file": f"pkg/mod_{i}.py",
+                "subject": f"Fix arithmetic operator in distinct_fn_{i}",
+                "old_contents": old_b,
+                "new_contents": new_b,
+            }
+        )
+    # 10 vendored copies of row 0 under different paths -> MUST dedupe to 1!
+    for v in range(10):
+        dup = dict(rows[0])
+        dup["old_file"] = f"vendor/copy_{v}/mod_0.py"
+        dup["new_file"] = f"vendor/copy_{v}/mod_0.py"
+        rows.append(dup)
+    # Commit that ALSO adds an import + module constant -> MUST be rejected!
+    rows.append(
+        {
+            "old_file": "pkg/ext_dep.py",
+            "new_file": "pkg/ext_dep.py",
+            "subject": "Use bisect and LIMIT constant inside lookup_slot",
+            "old_contents": (
+                "def lookup_slot(arr: list[int], val: int) -> int:\n"
+                "    return len(arr) + val\n"
+            ),
+            "new_contents": (
+                "import bisect\n"
+                "LIMIT = 100\n\n"
+                "def lookup_slot(arr: list[int], val: int) -> int:\n"
+                "    return min(LIMIT, bisect.bisect_left(arr, val))\n"
+            ),
+        }
+    )
+    # Commit that ALSO edits a class method -> MUST be rejected!
+    rows.append(
+        {
+            "old_file": "pkg/with_cls.py",
+            "new_file": "pkg/with_cls.py",
+            "subject": "Update helper function and Box class method together",
+            "old_contents": (
+                "class Box:\n"
+                "    def val(self) -> int:\n"
+                "        return 1\n\n"
+                "def scale_box(n: int) -> int:\n"
+                "    return n * 2\n"
+            ),
+            "new_contents": (
+                "class Box:\n"
+                "    def val(self) -> int:\n"
+                "        return 2\n\n"
+                "def scale_box(n: int) -> int:\n"
+                "    return n * 3\n"
+            ),
+        }
+    )
+
+    src = _write_jsonl(tmp_path / "review_cases.jsonl", rows)
+    pairs, stats = extract_real_python_bugfix_pairs([src])
+    assert len(pairs) == 15
+    assert stats["skipped_duplicate_pair"] == 10
+    assert stats["skipped_not_single_function"] == 2
+
+    # Subsampling test: 108 synth rows + 13 real train pairs at real_fraction=0.05 -> target=6 < 13!
+    synth_dir = tmp_path / "synth_small"
+    compile_code_synth_corpus(synth_dir, examples=120, seed=42, validation_fraction=0.1)
+    blend_low = compile_real_bugfix_corpus(
+        [src],
+        tmp_path / "blend_low",
+        seed=42,
+        validation_fraction=0.15,
+        blend_code_synth_dir=synth_dir,
+        real_fraction=0.05,
+    )
+    assert blend_low["requested_real_fraction"] == 0.05
+    assert abs(blend_low["real_fraction"] - 0.05) < 0.015
+    assert blend_low["max_real_repeat_count"] == 1
+
+    # Stratified core_family_weight keeps 100% of train targets present at examples=1200, weight=3.0
+    w3_dir = tmp_path / "synth_w3"
+    m_w3 = compile_code_synth_corpus(
+        w3_dir, examples=1200, seed=42, core_family_weight=3.0
+    )
+    assert m_w3["uniqueness"]["unique_train_targets"] == m_w3["train_families"]

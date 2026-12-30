@@ -76,14 +76,16 @@ class RealBugfixPair:
     fixed_ast_digest: str
 
 
-def _extract_top_level_functions(source: str) -> dict[str, tuple[str, str]]:
-    """Parse ``source`` and return ``{name: (source_segment, body_ast_dump)}``."""
+def _extract_top_level_functions_and_rest(
+    source: str,
+) -> tuple[dict[str, tuple[str, str]], ast.Module | None]:
+    """Parse ``source`` and return ``({name: (segment, body_dump)}, parsed_module)``."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
         try:
             tree = ast.parse(source)
         except SyntaxError, ValueError, TypeError:
-            return {}
+            return {}, None
     lines = source.splitlines()
     out: dict[str, tuple[str, str]] = {}
     for node in tree.body:
@@ -104,14 +106,27 @@ def _extract_top_level_functions(source: str) -> dict[str, tuple[str, str]]:
             body_nodes = body_nodes[1:]
         if not body_nodes:
             continue
-        # Normalize function name & docstring out so formatting/comment/docstring-only
-        # commits have identical dumps and are filtered out.
+        # Normalize docstring out so formatting/comment/docstring-only commits
+        # have identical dumps and are filtered out.
         dump = ast.dump(
             ast.Module(body=body_nodes, type_ignores=[]),
             include_attributes=False,
         )
         out[node.name] = (seg, dump)
-    return out
+    return out, tree
+
+
+def _module_ast_without_function(tree: ast.Module, func_name: str) -> str:
+    """Return canonical AST dump of ``tree`` excluding the named top-level function."""
+    rest = [
+        n
+        for n in tree.body
+        if not (
+            isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and n.name == func_name
+        )
+    ]
+    return ast.dump(ast.Module(body=rest, type_ignores=[]), include_attributes=False)
 
 
 def _normalize_module_path(raw_path: str) -> str:
@@ -162,7 +177,7 @@ def extract_real_python_bugfix_pairs(
     sources: Sequence[Path],
     *,
     tokenizer_path: Path | None = None,
-    max_tokens: int = 1000,
+    max_tokens: int | None = None,
     min_chars: int = 40,
     max_chars: int = 1200,
     max_pairs: int | None = None,
@@ -171,6 +186,14 @@ def extract_real_python_bugfix_pairs(
     """Extract verified single-function Python bug-fix pairs from commit-diff JSONLs."""
     if not sources:
         raise ValueError("at least one source JSONL path is required")
+    if max_tokens is not None and tokenizer_path is None:
+        raise ValueError(
+            "max_tokens requires tokenizer_path so token limits are never silently ignored"
+        )
+    if max_tokens is not None and max_tokens <= 0:
+        raise ValueError(f"max_tokens must be positive, got {max_tokens}")
+    if max_pairs is not None and max_pairs <= 0:
+        raise ValueError(f"max_pairs must be positive, got {max_pairs}")
     resolved_sources: list[Path] = []
     for src in sources:
         p = Path(src)
@@ -185,6 +208,7 @@ def extract_real_python_bugfix_pairs(
             resolved_sources.append(p)
 
     tokenizer = None
+    effective_max_tokens = max_tokens if max_tokens is not None else 1000
     if tokenizer_path is not None:
         from tokenizers import Tokenizer
 
@@ -213,7 +237,7 @@ def extract_real_python_bugfix_pairs(
         "retained_pairs": 0,
     }
     pairs: list[RealBugfixPair] = []
-    seen_pair_ids: set[str] = set()
+    seen_ast_pairs: set[tuple[str, str]] = set()
 
     for src_path in resolved_sources:
         with src_path.open("r", encoding="utf-8") as fin:
@@ -257,9 +281,14 @@ def extract_real_python_bugfix_pairs(
                     stats["skipped_metadata_or_subject"] += 1
                     continue
 
-                old_funcs = _extract_top_level_functions(old_c)
-                new_funcs = _extract_top_level_functions(new_c)
-                if not old_funcs or not new_funcs:
+                old_funcs, old_tree = _extract_top_level_functions_and_rest(old_c)
+                new_funcs, new_tree = _extract_top_level_functions_and_rest(new_c)
+                if (
+                    not old_funcs
+                    or not new_funcs
+                    or old_tree is None
+                    or new_tree is None
+                ):
                     stats["skipped_parse_error"] += 1
                     continue
 
@@ -268,8 +297,14 @@ def extract_real_python_bugfix_pairs(
                     for name in sorted(set(old_funcs) & set(new_funcs))
                     if old_funcs[name][0] != new_funcs[name][0]
                 ]
-                # Require exactly one changed function and no added/removed top-level functions
-                if len(changed_names) != 1 or set(old_funcs) != set(new_funcs):
+                # Require strictly one changed top-level function AND zero edits outside
+                # that function (no changed classes, methods, imports, or module globals).
+                if (
+                    len(changed_names) != 1
+                    or set(old_funcs) != set(new_funcs)
+                    or _module_ast_without_function(old_tree, changed_names[0])
+                    != _module_ast_without_function(new_tree, changed_names[0])
+                ):
                     stats["skipped_not_single_function"] += 1
                     continue
 
@@ -313,13 +348,15 @@ def extract_real_python_bugfix_pairs(
                     stats["skipped_forbidden_overlap"] += 1
                     continue
 
-                pair_id = hashlib.sha256(
-                    f"{fpath}\x00{fname}\x00{old_seg}\x00{new_seg}".encode()
-                ).hexdigest()[:16]
-                if pair_id in seen_pair_ids:
+                # Deduplicate vendored/forked copies by canonical AST transition
+                ast_pair_key = (d_old, d_new)
+                if ast_pair_key in seen_ast_pairs:
                     stats["skipped_duplicate_pair"] += 1
                     continue
 
+                pair_id = hashlib.sha256(
+                    f"{d_old}\x00{d_new}\x00{fname}".encode()
+                ).hexdigest()[:16]
                 cand = RealBugfixPair(
                     pair_id=pair_id,
                     module_path=fpath,
@@ -333,11 +370,11 @@ def extract_real_python_bugfix_pairs(
                 rec = _format_bugfix_record(cand)
                 if tokenizer is not None:
                     n_tok = len(tokenizer.encode(rec["prompt"] + rec["target"]).ids)
-                    if n_tok > max_tokens:
+                    if n_tok > effective_max_tokens:
                         stats["skipped_token_budget"] += 1
                         continue
 
-                seen_pair_ids.add(pair_id)
+                seen_ast_pairs.add(ast_pair_key)
                 pairs.append(cand)
         if max_pairs is not None and len(pairs) >= max_pairs:
             break
@@ -418,7 +455,7 @@ def compile_real_bugfix_corpus(
     seed: int = 42,
     validation_fraction: float = 0.1,
     tokenizer_path: Path | None = None,
-    max_tokens: int = 1000,
+    max_tokens: int | None = None,
     min_chars: int = 40,
     max_chars: int = 1200,
     max_pairs: int | None = None,
@@ -521,25 +558,39 @@ def compile_real_bugfix_corpus(
     real_train_rows = [_format_bugfix_record(p) for p in train_pairs]
     real_val_rows = [_format_bugfix_record(p) for p in val_pairs]
 
+    max_real_repeat_count = 1
     if blend_code_synth_dir is not None:
-        # Separate synthetic code_synth rows from any pre-existing lexical replay rows
+        # Strip any pre-existing lexical replay rows from the synthetic corpus so the
+        # blended output controls its exact replay share via --lexical-replay-path /
+        # --lexical-replay-fraction without double-counting replay.
         synth_only_train = [
             r
             for r in synth_train_rows
             if "<|code_context|>" in str(r.get("prompt", ""))
         ]
         target_real_train = max(
-            len(real_train_rows),
+            1,
             round(len(synth_only_train) * real_fraction / (1.0 - real_fraction)),
         )
-        sampled_real_train = [
-            real_train_rows[i % len(real_train_rows)] for i in range(target_real_train)
-        ]
+        shuffled_real = list(real_train_rows)
+        rng.shuffle(shuffled_real)
+        if target_real_train <= len(shuffled_real):
+            sampled_real_train = shuffled_real[:target_real_train]
+            max_real_repeat_count = 1
+        else:
+            sampled_real_train = [
+                shuffled_real[i % len(shuffled_real)] for i in range(target_real_train)
+            ]
+            max_real_repeat_count = math.ceil(target_real_train / len(shuffled_real))
+        measured_real_fraction = len(sampled_real_train) / (
+            len(synth_only_train) + len(sampled_real_train)
+        )
         final_train_rows = list(synth_only_train) + sampled_real_train
         final_val_rows = list(synth_val_rows) + list(real_val_rows)
         rng.shuffle(final_train_rows)
         rng.shuffle(final_val_rows)
     else:
+        measured_real_fraction = 1.0
         final_train_rows = list(real_train_rows)
         final_val_rows = list(real_val_rows)
         rng.shuffle(final_train_rows)
@@ -608,7 +659,11 @@ def compile_real_bugfix_corpus(
         ),
         "canonical_ast_overlap_count": len(overlap),
         "lexicon_violations": 0,
-        "real_fraction": real_fraction if blend_code_synth_dir is not None else 1.0,
+        "requested_real_fraction": (
+            real_fraction if blend_code_synth_dir is not None else 1.0
+        ),
+        "real_fraction": round(measured_real_fraction, 6),
+        "max_real_repeat_count": max_real_repeat_count,
         "lexical_replay_records": replay_records,
         "lexical_replay_unique_chunks": replay_unique,
         "records": {

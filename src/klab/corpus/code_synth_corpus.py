@@ -2831,10 +2831,46 @@ def compile_code_synth_corpus(
         emitted_sigs: set[str] = set()
         checked_src: set[str] = set()
         if core_ids and core_weight != 1.0:
-            weights = [
+            # Deterministic stratified quota allocation (largest-remainder method) so
+            # every train spec stays represented when count >= len(specs) while
+            # matching the requested core-vs-algorithmic weight ratio closely.
+            raw_weights = [
                 float(core_weight) if sp.task_id in core_ids else 1.0 for sp in specs
             ]
-            chosen_specs = rng.choices(list(specs), weights=weights, k=count)
+            total_w = sum(raw_weights)
+            n_specs = len(specs)
+            if count >= n_specs:
+                base_quotas = [1] * n_specs
+                rem_budget = count - n_specs
+                if rem_budget > 0:
+                    exact = [rem_budget * (w / total_w) for w in raw_weights]
+                    extra = [math.floor(x) for x in exact]
+                    leftover = rem_budget - sum(extra)
+                    order = sorted(
+                        range(n_specs),
+                        key=lambda idx: (exact[idx] - extra[idx], -idx),
+                        reverse=True,
+                    )
+                    for idx in order[:leftover]:
+                        extra[idx] += 1
+                    quotas = [b + e for b, e in zip(base_quotas, extra, strict=True)]
+                else:
+                    quotas = base_quotas
+            else:
+                exact = [count * (w / total_w) for w in raw_weights]
+                quotas = [math.floor(x) for x in exact]
+                leftover = count - sum(quotas)
+                order = sorted(
+                    range(n_specs),
+                    key=lambda idx: (exact[idx] - quotas[idx], -idx),
+                    reverse=True,
+                )
+                for idx in order[:leftover]:
+                    quotas[idx] += 1
+            chosen_specs = [
+                sp for sp, q in zip(specs, quotas, strict=True) for _ in range(q)
+            ]
+            rng.shuffle(chosen_specs)
         else:
             chosen_specs = [specs[i % len(specs)] for i in range(count)]
         for i, sp in enumerate(chosen_specs):

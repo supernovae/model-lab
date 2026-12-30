@@ -2068,13 +2068,22 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     command.add_argument("--seed", type=int, default=42)
     command.add_argument("--validation-fraction", type=float, default=0.1)
     command.add_argument("--tokenizer", type=Path, default=None)
-    command.add_argument("--max-tokens", type=int, default=1000)
+    command.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Optional maximum total token budget per row (requires --tokenizer; default 1000 when --tokenizer is provided)",
+    )
     command.add_argument("--max-pairs", type=int, default=None)
     command.add_argument(
         "--blend-code-synth",
         type=Path,
         default=None,
-        help="Optional compiled code_synth directory to blend with extracted real bug-fix pairs",
+        help=(
+            "Optional compiled code_synth directory to blend with extracted real bug-fix pairs "
+            "(strips any prior lexical replay rows from the synthetic input; supply "
+            "--lexical-replay-path / --lexical-replay-fraction to control the blended replay share)"
+        ),
     )
     command.add_argument("--real-fraction", type=float, default=0.5)
     command.add_argument("--lexical-replay-path", type=Path, default=None)
