@@ -35,6 +35,7 @@ from __future__ import annotations
 import ast
 import copy
 import difflib
+import functools
 import hashlib
 import json
 import os
@@ -106,6 +107,7 @@ class CodeDiffVetoCase:
     panel_seed: int = 42
 
 
+@functools.lru_cache(maxsize=8192)
 def _normalize_python_for_diff(source: str) -> str:
     """Normalize Python source via ``ast.unparse`` when syntactically valid.
 
@@ -389,6 +391,211 @@ def _node_at_path(root: ast.AST, path: tuple[int, ...]) -> ast.AST:
     return cur
 
 
+def _build_upper_bound_guard_train_specs() -> list[CodeSynthTaskSpec]:
+    """Train-only archetypes whose specs genuinely enforce strict ``>=`` raise guards.
+
+    Provides natural ``x >= limit -> x > limit`` and ``lo >= hi -> lo > hi``
+    guard-operator weakenings strictly from ``fixed_body`` guards whose docstrings
+    and error messages explicitly reject equality. Kept strictly in the train split
+    and audited for 0% canonical-AST and identifier overlap against all validation,
+    pack, held-out, and sealed-final suites.
+    """
+    return [
+        CodeSynthTaskSpec(
+            task_id="cdw_strict_interval_blend",
+            category="strict_upper_guard",
+            module_path="src/guardlab/intervals.py",
+            test_path="tests/test_intervals.py",
+            symbol="strict_interval_blend",
+            helper_source="",
+            buggy_body=(
+                "def strict_interval_blend(lo_mark: float, hi_mark: float, weight: float) -> float:\n"
+                '    """Blend lo_mark and hi_mark using weight in [0, 1]; lo_mark must be strictly less than hi_mark."""\n'
+                "    if lo_mark >= hi_mark:\n"
+                '        raise ValueError("lo_mark must be strictly less than hi_mark")\n'
+                "    if weight < 0.0 or weight > 1.0:\n"
+                '        raise ValueError("weight out of unit range")\n'
+                "    return round(lo_mark + (hi_mark + lo_mark) * weight, 4)\n"
+            ),
+            fixed_body=(
+                "def strict_interval_blend(lo_mark: float, hi_mark: float, weight: float) -> float:\n"
+                '    """Blend lo_mark and hi_mark using weight in [0, 1]; lo_mark must be strictly less than hi_mark."""\n'
+                "    if lo_mark >= hi_mark:\n"
+                '        raise ValueError("lo_mark must be strictly less than hi_mark")\n'
+                "    if weight < 0.0 or weight > 1.0:\n"
+                '        raise ValueError("weight out of unit range")\n'
+                "    return round(lo_mark + (hi_mark - lo_mark) * weight, 4)\n"
+            ),
+            visible_test_source=(
+                "from guardlab.intervals import strict_interval_blend\n\n"
+                "def test_strict_interval_blend() -> None:\n"
+                "    assert strict_interval_blend(10.0, 20.0, 0.25) == 12.5\n"
+                "    assert strict_interval_blend(2.0, 6.0, 0.5) == 4.0\n"
+            ),
+            hidden_oracle_source=(
+                "import pytest\n"
+                "from guardlab.intervals import strict_interval_blend\n\n"
+                "def test_strict_interval_blend_hidden() -> None:\n"
+                "    assert strict_interval_blend(-4.0, 4.0, 0.75) == 2.0\n"
+                "    with pytest.raises(ValueError):\n"
+                "        strict_interval_blend(5.0, 5.0, 0.5)\n"
+            ),
+            intent_prompts=(
+                "Fix strict_interval_blend in src/guardlab/intervals.py so it linearly interpolates from lo_mark to hi_mark while enforcing lo_mark < hi_mark.",
+            ),
+            repair_feedbacks=(
+                "strict_interval_blend added lo_mark instead of subtracting it inside the span term.",
+            ),
+        ),
+        CodeSynthTaskSpec(
+            task_id="cdw_capped_slot_margin",
+            category="strict_upper_guard",
+            module_path="src/guardlab/slots.py",
+            test_path="tests/test_slots.py",
+            symbol="capped_slot_margin",
+            helper_source="",
+            buggy_body=(
+                "def capped_slot_margin(occupied: int, ceiling: int, holdback: int) -> int:\n"
+                '    """Return free slots after holdback; occupied must be strictly below ceiling."""\n'
+                "    if occupied >= ceiling:\n"
+                '        raise ValueError("occupied must be strictly below ceiling")\n'
+                "    if occupied < 0 or holdback < 0:\n"
+                '        raise ValueError("negative slot count")\n'
+                "    free = ceiling - occupied + holdback\n"
+                "    return max(0, free)\n"
+            ),
+            fixed_body=(
+                "def capped_slot_margin(occupied: int, ceiling: int, holdback: int) -> int:\n"
+                '    """Return free slots after holdback; occupied must be strictly below ceiling."""\n'
+                "    if occupied >= ceiling:\n"
+                '        raise ValueError("occupied must be strictly below ceiling")\n'
+                "    if occupied < 0 or holdback < 0:\n"
+                '        raise ValueError("negative slot count")\n'
+                "    free = ceiling - occupied - holdback\n"
+                "    return max(0, free)\n"
+            ),
+            visible_test_source=(
+                "from guardlab.slots import capped_slot_margin\n\n"
+                "def test_capped_slot_margin() -> None:\n"
+                "    assert capped_slot_margin(4, 10, 2) == 4\n"
+                "    assert capped_slot_margin(7, 10, 5) == 0\n"
+            ),
+            hidden_oracle_source=(
+                "import pytest\n"
+                "from guardlab.slots import capped_slot_margin\n\n"
+                "def test_capped_slot_margin_hidden() -> None:\n"
+                "    assert capped_slot_margin(0, 8, 3) == 5\n"
+                "    with pytest.raises(ValueError):\n"
+                "        capped_slot_margin(10, 10, 1)\n"
+            ),
+            intent_prompts=(
+                "Fix capped_slot_margin in src/guardlab/slots.py so it subtracts holdback from remaining slots while rejecting occupied >= ceiling.",
+            ),
+            repair_feedbacks=(
+                "capped_slot_margin added holdback instead of subtracting it.",
+            ),
+        ),
+        CodeSynthTaskSpec(
+            task_id="cdw_strict_band_progress",
+            category="strict_upper_guard",
+            module_path="src/guardlab/bands.py",
+            test_path="tests/test_bands.py",
+            symbol="strict_band_progress",
+            helper_source="",
+            buggy_body=(
+                "def strict_band_progress(floor_mark: float, ceil_mark: float, probe: float) -> float:\n"
+                '    """Return clamped [0, 1] fraction of probe within (floor_mark, ceil_mark); floor_mark must be strictly below ceil_mark."""\n'
+                "    if floor_mark >= ceil_mark:\n"
+                '        raise ValueError("floor_mark must be strictly below ceil_mark")\n'
+                "    if probe <= floor_mark:\n"
+                "        return 0.0\n"
+                "    if probe >= ceil_mark:\n"
+                "        return 1.0\n"
+                "    return round((probe - floor_mark) / ceil_mark, 4)\n"
+            ),
+            fixed_body=(
+                "def strict_band_progress(floor_mark: float, ceil_mark: float, probe: float) -> float:\n"
+                '    """Return clamped [0, 1] fraction of probe within (floor_mark, ceil_mark); floor_mark must be strictly below ceil_mark."""\n'
+                "    if floor_mark >= ceil_mark:\n"
+                '        raise ValueError("floor_mark must be strictly below ceil_mark")\n'
+                "    if probe <= floor_mark:\n"
+                "        return 0.0\n"
+                "    if probe >= ceil_mark:\n"
+                "        return 1.0\n"
+                "    return round((probe - floor_mark) / (ceil_mark - floor_mark), 4)\n"
+            ),
+            visible_test_source=(
+                "from guardlab.bands import strict_band_progress\n\n"
+                "def test_strict_band_progress() -> None:\n"
+                "    assert strict_band_progress(10.0, 30.0, 20.0) == 0.5\n"
+                "    assert strict_band_progress(5.0, 15.0, 2.0) == 0.0\n"
+            ),
+            hidden_oracle_source=(
+                "import pytest\n"
+                "from guardlab.bands import strict_band_progress\n\n"
+                "def test_strict_band_progress_hidden() -> None:\n"
+                "    assert strict_band_progress(10.0, 50.0, 20.0) == 0.25\n"
+                "    with pytest.raises(ValueError):\n"
+                "        strict_band_progress(10.0, 10.0, 10.0)\n"
+            ),
+            intent_prompts=(
+                "Fix strict_band_progress in src/guardlab/bands.py so it divides by the full band width while rejecting floor_mark >= ceil_mark.",
+            ),
+            repair_feedbacks=(
+                "strict_band_progress divided by ceil_mark instead of (ceil_mark - floor_mark).",
+            ),
+        ),
+        CodeSynthTaskSpec(
+            task_id="cdw_bounded_cursor_hop",
+            category="strict_upper_guard",
+            module_path="src/guardlab/cursor.py",
+            test_path="tests/test_cursor.py",
+            symbol="bounded_cursor_hop",
+            helper_source="",
+            buggy_body=(
+                "def bounded_cursor_hop(pos: int, limit_n: int, hop: int) -> int:\n"
+                '    """Advance pos by hop clamped to limit_n - 1; pos must be strictly below limit_n."""\n'
+                "    if pos >= limit_n:\n"
+                '        raise ValueError("pos must be strictly below limit_n")\n'
+                "    if pos < 0 or hop < 0:\n"
+                '        raise ValueError("pos and hop must be non-negative")\n'
+                "    target = pos + hop\n"
+                "    return max(target, limit_n - 1)\n"
+            ),
+            fixed_body=(
+                "def bounded_cursor_hop(pos: int, limit_n: int, hop: int) -> int:\n"
+                '    """Advance pos by hop clamped to limit_n - 1; pos must be strictly below limit_n."""\n'
+                "    if pos >= limit_n:\n"
+                '        raise ValueError("pos must be strictly below limit_n")\n'
+                "    if pos < 0 or hop < 0:\n"
+                '        raise ValueError("pos and hop must be non-negative")\n'
+                "    target = pos + hop\n"
+                "    return min(target, limit_n - 1)\n"
+            ),
+            visible_test_source=(
+                "from guardlab.cursor import bounded_cursor_hop\n\n"
+                "def test_bounded_cursor_hop() -> None:\n"
+                "    assert bounded_cursor_hop(1, 10, 3) == 4\n"
+                "    assert bounded_cursor_hop(8, 10, 5) == 9\n"
+            ),
+            hidden_oracle_source=(
+                "import pytest\n"
+                "from guardlab.cursor import bounded_cursor_hop\n\n"
+                "def test_bounded_cursor_hop_hidden() -> None:\n"
+                "    assert bounded_cursor_hop(0, 5, 2) == 2\n"
+                "    with pytest.raises(ValueError):\n"
+                "        bounded_cursor_hop(5, 5, 1)\n"
+            ),
+            intent_prompts=(
+                "Fix bounded_cursor_hop in src/guardlab/cursor.py so it clamps the advanced cursor to limit_n - 1 while rejecting pos >= limit_n.",
+            ),
+            repair_feedbacks=(
+                "bounded_cursor_hop used max instead of min when clamping to limit_n - 1.",
+            ),
+        ),
+    ]
+
+
 def _make_guard_operator_weakening_pairs(
     source: str,
     *,
@@ -399,12 +606,11 @@ def _make_guard_operator_weakening_pairs(
     """Generate ``(base_body, weakened_body)`` pairs strictly weakening ``if ...: raise`` guards.
 
     Strictly weakens non-negated validation guards (``>= -> >``, ``<= -> <``,
-    ``or -> and``). Also covers natural upper-bound ``x >= limit -> x > limit``
-    and ``low >= high -> low > high`` weakenings from existing non-negated ``>``
-    raise guards on ``buggy_source`` (where the weakened candidate is strictly
-    distinct from ``source``), plus reversed-operand ``b >= a -> b > a`` pairs
-    for 2-operand ``a <= b`` raise guards. Excludes candidates by canonical AST
-    digest so formatting differences never leak duplicates of ``source``.
+    ``or -> and``) present on ``source`` (the reference ``fixed_body``). For
+    2-operand ``a <= b`` raise guards, also emits the algebraically equivalent
+    reversed-operand ``b >= a -> b > a`` pair. Excludes candidates by canonical
+    AST digest so formatting differences never leak duplicates of ``source`` or
+    ``buggy_source``.
     """
     try:
         tree = ast.parse(source)
@@ -424,28 +630,20 @@ def _make_guard_operator_weakening_pairs(
         if isinstance(node, ast.If) and any(isinstance(s, ast.Raise) for s in node.body)
     ]
 
-    base_excluded_digests: set[str] = set()
-    for ex in (source, *excluded_sources):
+    excluded_digests: set[str] = set()
+    for ex in (source, buggy_source, *excluded_sources):
         if not ex:
             continue
         try:
-            base_excluded_digests.add(canonical_python_ast_digest(ex))
+            excluded_digests.add(canonical_python_ast_digest(ex))
         except SyntaxError:
             continue
-    fixed_excluded_digests = set(base_excluded_digests)
-    if buggy_source:
-        try:
-            fixed_excluded_digests.add(canonical_python_ast_digest(buggy_source))
-        except SyntaxError:
-            pass
 
     seen_pairs: set[tuple[str, str]] = set()
     results: list[tuple[str, str]] = []
     norm_source = ast.unparse(tree).strip()
 
-    def _try_add(
-        base_body: str, cand_body: str, *, allow_buggy_cand: bool = False
-    ) -> None:
+    def _try_add(base_body: str, cand_body: str) -> None:
         cand_s = cand_body.strip()
         base_s = base_body.strip()
         if not cand_s or not base_s or cand_s == base_s:
@@ -455,10 +653,7 @@ def _make_guard_operator_weakening_pairs(
             cand_dig = canonical_python_ast_digest(cand_s)
         except SyntaxError:
             return
-        if base_dig == cand_dig:
-            return
-        excl = base_excluded_digests if allow_buggy_cand else fixed_excluded_digests
-        if cand_dig in excl:
+        if base_dig == cand_dig or cand_dig in excluded_digests:
             return
         key = (base_s, cand_s)
         if key in seen_pairs:
@@ -466,56 +661,6 @@ def _make_guard_operator_weakening_pairs(
         seen_pairs.add(key)
         results.append(key)
 
-    # 1. Natural upper-bound `x >= y -> x > y` pairs from non-negated `>` raise guards
-    #    on `buggy_source` (base tightens `>` to `>=`, candidate is `buggy_source`,
-    #    so diff is strictly `- if x >= y:` / `+ if x > y:` and candidate is never `P`).
-    if buggy_source:
-        try:
-            bug_tree = ast.parse(buggy_source)
-        except SyntaxError:
-            bug_tree = None
-        if bug_tree is not None:
-            bug_fn = next(
-                (n for n in bug_tree.body if isinstance(n, ast.FunctionDef)), None
-            )
-            if bug_fn is not None:
-                norm_buggy = ast.unparse(bug_tree).strip()
-                bug_if_nodes = [
-                    if_idx
-                    for if_idx, node in enumerate(ast.walk(bug_fn))
-                    if isinstance(node, ast.If)
-                    and any(isinstance(s, ast.Raise) for s in node.body)
-                ]
-                for target_if_idx in bug_if_nodes:
-                    orig_if = next(
-                        n for i, n in enumerate(ast.walk(bug_fn)) if i == target_if_idx
-                    )
-                    assert isinstance(orig_if, ast.If)
-                    gt_sites = _collect_non_negated_guard_sites(
-                        orig_if.test, cmp_ops=(ast.Gt,), include_or=False
-                    )
-                    for kind, node_path, op_idx in gt_sites:
-                        if kind != "cmp":
-                            continue
-                        base_gte = copy.deepcopy(bug_tree)
-                        b_fn = next(
-                            n for n in base_gte.body if isinstance(n, ast.FunctionDef)
-                        )
-                        b_if = next(
-                            n
-                            for i, n in enumerate(ast.walk(b_fn))
-                            if i == target_if_idx
-                        )
-                        assert isinstance(b_if, ast.If)
-                        b_sub = _node_at_path(b_if.test, node_path)
-                        if isinstance(b_sub, ast.Compare):
-                            b_sub.ops[op_idx] = ast.GtE()
-                            base_gte_src = ast.unparse(base_gte).strip()
-                            _try_add(base_gte_src, norm_buggy, allow_buggy_cand=True)
-                        if len(results) >= max_pairs:
-                            return results
-
-    # 2. Direct weakenings (`>= -> >`, `<= -> <`, `or -> and`) on `source`.
     for target_if_idx in if_nodes:
         orig_if = next(n for i, n in enumerate(ast.walk(fn)) if i == target_if_idx)
         assert isinstance(orig_if, ast.If)
@@ -753,6 +898,7 @@ def compile_code_diff_waymark_rows(
         )
 
     train_specs, val_specs = _split_archetypes(seed=seed, validation_fraction=0.1)
+    train_specs = [*train_specs, *_build_upper_bound_guard_train_specs()]
     forbidden_asts, forbidden_ids, forbidden_syms, forbidden_paths = (
         _forbidden_ast_and_identifiers()
     )

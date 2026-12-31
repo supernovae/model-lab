@@ -325,32 +325,31 @@ def test_guard_operator_weakening_mutator_covers_comparators_and_booleans() -> N
     assert all("not high < 100" not in m and "not (high < 100)" not in m for m in muts)
     assert all("high >= 10" not in m for m in muts)
 
-    # Natural upper-bound `low >= high -> low > high` pair derived from `>` raise guard on buggy_source.
+    # Must NOT synthesize a fake `>= -> >` negative from a `>` fixed guard (TarsBot-lab B1).
     fixed_gt = (
         "def span(low: int, high: int) -> int:\n"
         "    if low > high:\n"
-        '        raise ValueError("inverted")\n'
+        '        raise ValueError("low must not exceed high")\n'
         "    return high - low\n"
     )
     buggy_gt = (
         "def span(low: int, high: int) -> int:\n"
         "    if low > high:\n"
-        '        raise ValueError("inverted")\n'
+        '        raise ValueError("low must not exceed high")\n'
         "    return high + low\n"
     )
-    nat_pairs = _make_guard_operator_weakening_pairs(
-        fixed_gt, buggy_source=buggy_gt, max_pairs=6
-    )
-    assert any(
-        "if low >= high:" in base and "if low > high:" in cand
-        for base, cand in nat_pairs
+    assert (
+        _make_guard_operator_weakening_pairs(
+            fixed_gt, buggy_source=buggy_gt, max_pairs=6
+        )
+        == []
     )
 
 
 def test_code_diff_waymark_zero_quote_style_churn_and_natural_gte() -> None:
-    """Close #1009 (no quote-only diff lines) and cover natural `x >= y -> x > y` weakenings."""
+    """Close #1009 (no quote-only diff lines) and cover true natural `x >= y -> x > y` weakenings."""
     tr, va, _meta = compile_code_diff_waymark_rows(
-        examples=1200, validation_examples=120, seed=42
+        examples=4000, validation_examples=120, seed=42
     )
     panel = build_unseen_code_diff_veto_panel(seed=42)
 
@@ -377,7 +376,8 @@ def test_code_diff_waymark_zero_quote_style_churn_and_natural_gte() -> None:
     for case in panel:
         assert not _has_quote_only_change(case.unified_diff), case.case_id
 
-    # Verify natural `var >= var/limit -> var > var/limit` diffs appear in train O rows.
+    # Verify natural `var >= var/limit -> var > var/limit` diffs appear in train O rows
+    # strictly from specs whose guard genuinely rejects equality (never "must not exceed").
     natural_gte = [
         r
         for r in tr
@@ -391,6 +391,7 @@ def test_code_diff_waymark_zero_quote_style_churn_and_natural_gte() -> None:
         )
     ]
     assert len(natural_gte) > 0
+    assert all("must not exceed" not in r["prompt"] for r in natural_gte)
 
 
 def test_glassbox_10step_guided_demo_and_cold_resume_swap_over_http(
