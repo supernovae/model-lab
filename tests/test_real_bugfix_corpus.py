@@ -399,9 +399,20 @@ def test_pr1000_review_regressions_dedupe_outside_edit_subsample_and_quotas(
     assert abs(blend_low["real_fraction"] - 0.05) < 0.015
     assert blend_low["max_real_repeat_count"] == 1
 
-    # Stratified core_family_weight keeps 100% of train targets present at examples=1200, weight=3.0
-    w3_dir = tmp_path / "synth_w3"
+    # Water-filling core_family_weight keeps 100% of train targets AND hits requested ratio
+    m_w1 = compile_code_synth_corpus(
+        tmp_path / "synth_w1", examples=1200, seed=42, core_family_weight=1.0
+    )
     m_w3 = compile_code_synth_corpus(
-        w3_dir, examples=1200, seed=42, core_family_weight=3.0
+        tmp_path / "synth_w3", examples=1200, seed=42, core_family_weight=3.0
+    )
+    m_w025 = compile_code_synth_corpus(
+        tmp_path / "synth_w025", examples=1200, seed=42, core_family_weight=0.25
     )
     assert m_w3["uniqueness"]["unique_train_targets"] == m_w3["train_families"]
+    assert m_w025["uniqueness"]["unique_train_targets"] == m_w025["train_families"]
+    base_share = m_w1["realized_core_train_share"]
+    exp_w3 = (3.0 * base_share) / (3.0 * base_share + (1.0 - base_share))
+    exp_w025 = (0.25 * base_share) / (0.25 * base_share + (1.0 - base_share))
+    assert abs(m_w3["realized_core_train_share"] - exp_w3) < 0.01
+    assert abs(m_w025["realized_core_train_share"] - exp_w025) < 0.01

@@ -2826,43 +2826,61 @@ def compile_code_synth_corpus(
         *,
         core_ids: set[str] | None = None,
         core_weight: float = 1.0,
-    ) -> tuple[list[dict[str, Any]], set[str]]:
+    ) -> tuple[list[dict[str, Any]], set[str], int]:
         rows: list[dict[str, Any]] = []
         emitted_sigs: set[str] = set()
         checked_src: set[str] = set()
         if core_ids and core_weight != 1.0:
-            # Deterministic stratified quota allocation (largest-remainder method) so
-            # every train spec stays represented when count >= len(specs) while
-            # matching the requested core-vs-algorithmic weight ratio closely.
+            # Deterministic water-filling quota allocation: compute exact proportional
+            # shares count * w_i / sum(w), clamping any spec below 1 to quota=1 when
+            # count >= len(specs) and redistributing the remaining budget proportionally
+            # among unclamped specs via largest-remainder. Keeps 100% spec coverage
+            # while hitting the exact requested weight ratio whenever feasible.
             raw_weights = [
                 float(core_weight) if sp.task_id in core_ids else 1.0 for sp in specs
             ]
-            total_w = sum(raw_weights)
             n_specs = len(specs)
+            quotas = [0] * n_specs
             if count >= n_specs:
-                base_quotas = [1] * n_specs
-                rem_budget = count - n_specs
-                if rem_budget > 0:
-                    exact = [rem_budget * (w / total_w) for w in raw_weights]
-                    extra = [math.floor(x) for x in exact]
-                    leftover = rem_budget - sum(extra)
+                unclamped = list(range(n_specs))
+                rem_budget = count
+                while unclamped:
+                    w_sum = sum(raw_weights[i] for i in unclamped)
+                    to_clamp = [
+                        i
+                        for i in unclamped
+                        if rem_budget * (raw_weights[i] / w_sum) < 1.0
+                    ]
+                    if not to_clamp:
+                        break
+                    for i in to_clamp:
+                        quotas[i] = 1
+                    rem_budget -= len(to_clamp)
+                    clamp_set = set(to_clamp)
+                    unclamped = [i for i in unclamped if i not in clamp_set]
+                if unclamped and rem_budget > 0:
+                    w_sum = sum(raw_weights[i] for i in unclamped)
+                    exact = {
+                        i: rem_budget * (raw_weights[i] / w_sum) for i in unclamped
+                    }
+                    for i in unclamped:
+                        quotas[i] = math.floor(exact[i])
+                    leftover = rem_budget - sum(quotas[i] for i in unclamped)
                     order = sorted(
-                        range(n_specs),
-                        key=lambda idx: (exact[idx] - extra[idx], -idx),
+                        unclamped,
+                        key=lambda idx: (exact[idx] - quotas[idx], -idx),
                         reverse=True,
                     )
                     for idx in order[:leftover]:
-                        extra[idx] += 1
-                    quotas = [b + e for b, e in zip(base_quotas, extra, strict=True)]
-                else:
-                    quotas = base_quotas
+                        quotas[idx] += 1
             else:
-                exact = [count * (w / total_w) for w in raw_weights]
-                quotas = [math.floor(x) for x in exact]
+                total_w = sum(raw_weights)
+                exact_list = [count * (w / total_w) for w in raw_weights]
+                quotas = [math.floor(x) for x in exact_list]
                 leftover = count - sum(quotas)
                 order = sorted(
                     range(n_specs),
-                    key=lambda idx: (exact[idx] - quotas[idx], -idx),
+                    key=lambda idx: (exact_list[idx] - quotas[idx], -idx),
                     reverse=True,
                 )
                 for idx in order[:leftover]:
@@ -2873,6 +2891,9 @@ def compile_code_synth_corpus(
             rng.shuffle(chosen_specs)
         else:
             chosen_specs = [specs[i % len(specs)] for i in range(count)]
+        core_row_count = (
+            sum(1 for sp in chosen_specs if sp.task_id in core_ids) if core_ids else 0
+        )
         for i, sp in enumerate(chosen_specs):
             orig_buggy, orig_delta = verified_baseline[sp.task_id]
             ast_pool = verified_ast_mutants[sp.task_id]
@@ -2983,11 +3004,11 @@ def compile_code_synth_corpus(
                 }
             )
         rng.shuffle(rows)
-        return rows, emitted_sigs
+        return rows, emitted_sigs, core_row_count
 
     train_forbidden = global_forbidden_sigs | val_base_sigs | val_mutant_sigs
     val_forbidden = global_forbidden_sigs | train_base_sigs | train_mutant_sigs
-    train_rows, emitted_train_sigs = _build_rows(
+    train_rows, emitted_train_sigs, core_train_rows = _build_rows(
         train_specs,
         n_train,
         random.Random(seed ^ 0x1111),
@@ -2995,12 +3016,13 @@ def compile_code_synth_corpus(
         core_ids=train_core_ids,
         core_weight=float(core_family_weight),
     )
-    val_rows, emitted_val_sigs = _build_rows(
+    val_rows, emitted_val_sigs, _ = _build_rows(
         val_specs,
         n_val,
         random.Random(seed ^ 0x2222),
         val_forbidden | emitted_train_sigs,
     )
+    realized_core_train_share = round(core_train_rows / max(1, len(train_rows)), 6)
 
     # Audit canonical-AST overlap across EVERY emitted gold, source, and parseable failed_attempt
     emitted_overlap = (
@@ -3073,6 +3095,7 @@ def compile_code_synth_corpus(
         "verified_baselines_total": len(verified_baseline),
         "verified_ast_mutants_total": total_verified_ast_mutants,
         "core_family_weight": float(core_family_weight),
+        "realized_core_train_share": realized_core_train_share,
         "canonical_ast_overlap_count": len(emitted_overlap),
         "records": {
             "train": len(train_rows),
