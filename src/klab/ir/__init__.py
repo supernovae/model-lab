@@ -97,9 +97,11 @@ from klab.ir.code_airlock import (
 from klab.ir.code_synthesizer import (
     CODE_CONTEXT_OPEN,
     CodeSynthesisAttempt,
+    CodeSynthesisPassingCandidate,
     CodeSynthesisResult,
     format_code_synth_prompt,
     format_code_synth_target,
+    format_waymark_patch_prompt,
     run_code_patch_synthesis,
 )
 from klab.ir.crystallize import (
@@ -261,6 +263,7 @@ __all__ = [
     "CodeAirlockBackend",
     "CodePatchCard",
     "CodeSynthesisAttempt",
+    "CodeSynthesisPassingCandidate",
     "CodeSynthesisResult",
     "ColumnRef",
     "ColumnSpec",
@@ -349,6 +352,7 @@ __all__ = [
     "format_egress_input",
     "format_number",
     "format_string",
+    "format_waymark_patch_prompt",
     "has_zero_identity_violation",
     "is_builtin_backend",
     "is_bwrap_sandbox_available",

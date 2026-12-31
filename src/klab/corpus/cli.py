@@ -234,6 +234,10 @@ def _run(args: argparse.Namespace) -> None:
     if command == "compile-logic":
         from klab.corpus.logic_compiler import compile_logic_corpus
 
+        if args.include_code_diff_waymark and args.waymark_gate_bits != 4:
+            raise ValueError(
+                "--include-code-diff-waymark requires --waymark-gate-bits 4"
+            )
         manifest = compile_logic_corpus(
             args.output,
             skeletons=args.skeletons,
@@ -246,6 +250,16 @@ def _run(args: argparse.Namespace) -> None:
             lexical_replay_fraction=args.lexical_replay_fraction,
             corpus_version=args.corpus_version,
         )
+        if args.include_code_diff_waymark:
+            from klab.corpus.code_diff_waymark import (
+                append_code_diff_waymark_to_logic_corpus,
+            )
+
+            manifest = append_code_diff_waymark_to_logic_corpus(
+                args.output,
+                examples=args.code_diff_waymark_examples,
+                seed=args.seed,
+            )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return
     if command == "compile-code-synth":
@@ -2032,6 +2046,17 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         type=float,
         default=0.0,
         help="Fraction of train records drawn from --lexical-replay-path (default 0.0)",
+    )
+    command.add_argument(
+        "--include-code-diff-waymark",
+        action="store_true",
+        help="Additively append split-disjoint 4-bit diff-visible code-patch Waymark examples to train (preserving waymark_gate.validation.jsonl bit-for-bit)",
+    )
+    command.add_argument(
+        "--code-diff-waymark-examples",
+        type=int,
+        default=16000,
+        help="Number of additive code-diff Waymark train rows when --include-code-diff-waymark is set (default 16000)",
     )
     command.set_defaults(handler=_handle)
     command = sub.add_parser(

@@ -259,14 +259,24 @@
   <div class="brand">
     <h1>DarkMatter · Glass-Box Symbolic Compiler</h1>
     <span id="modeBadge" class="badge badge-replay">LOADING...</span>
+    <span id="brainBadge" class="badge badge-info">BRAIN: ...</span>
   </div>
   <div class="toolbar">
     <div id="packSwitcher" class="toolbar"></div>
+    <button class="btn" id="swapBrainBtn">Cold-Resume Swap (130M ↔ 391M)</button>
     <button class="btn" id="resetBtn">Reset Sandbox</button>
   </div>
 </header>
 
 <div class="container">
+  <div id="guidedDemoStrip" class="strip" style="display:none;">
+    <div class="strip-title">
+      <span>Guided 10-Step Airlock &amp; Cross-Size Cold-Resume Demo</span>
+      <span id="guidedDemoMeta"></span>
+    </div>
+    <div id="guidedDemoSteps" class="preset-row"></div>
+  </div>
+
   <div class="strip">
     <div class="strip-title">
       <span>Try to Break It · Declarative Pack Presets</span>
@@ -398,6 +408,12 @@ function renderTopBar() {
   const mb = document.getElementById("modeBadge");
   mb.textContent = g.execution_badge;
   mb.className = "badge " + (g.demo_replay ? "badge-replay" : "badge-live");
+
+  const bb = document.getElementById("brainBadge");
+  if (g.active_brain) {
+    bb.textContent = `BRAIN: ${g.active_brain.label}`;
+    bb.className = "badge " + (g.active_brain.brain_id === "asymmetric_391m" ? "badge-ok" : "badge-info");
+  }
 
   const sw = document.getElementById("packSwitcher");
   sw.innerHTML = "";
@@ -590,38 +606,47 @@ function renderResult(res) {
 
   const codeDiv = document.getElementById("codePatchCardBox");
   const card = res.code_patch_card;
-  if (card) {
-    const passBadge = card.passed
-      ? `<span class="badge badge-ok">WORKTREE VERIFIED · PASS</span>`
-      : `<span class="badge badge-warn">WORKTREE CHECK FAILED · LIVE REPO CLEAN</span>`;
-    const checksHtml = (card.checks || []).map(c => `
-      <div class="kv">
-        <span class="badge ${c.ok ? 'badge-ok' : 'badge-warn'}">${esc(c.check)}: ${c.ok ? 'PASS' : 'FAIL'}</span>
-        <span>${esc(c.summary)}</span>
-        <span>${esc(c.duration_ms)} ms</span>
-      </div>
-    `).join("");
-    const diffHtml = esc(card.unified_diff || "(no diff)");
-    codeDiv.innerHTML = `
-      <div class="attest-card">
-        <div class="attest-head">
-          <span>WORKTREE VERIFICATION CARD · ${esc(String(card.toolchain || "code").toUpperCase())} AIRLOCK</span>
-          <div>${passBadge}</div>
-        </div>
+  const nf = res.normalized_feedback;
+  if (card || nf) {
+    const nfHtml = nf && nf.line
+      ? `<pre style="border-color:var(--amber);color:var(--amber);">${esc(nf.line)}</pre>`
+      : "";
+    if (!card) {
+      codeDiv.innerHTML = nfHtml;
+    } else {
+      const passBadge = card.passed
+        ? `<span class="badge badge-ok">WORKTREE VERIFIED · PASS</span>`
+        : `<span class="badge badge-warn">WORKTREE CHECK FAILED · LIVE REPO CLEAN</span>`;
+      const checksHtml = (card.checks || []).map(c => `
         <div class="kv">
-          <span>target: <strong>${esc(card.path)}</strong>${card.symbol ? ` (${esc(card.symbol)})` : ""}</span>
-          <span>git_head: <strong>${esc(String(card.git_head || "").slice(0, 12))}</strong></span>
-          <span>blob: <strong>${esc(String(card.before_blob_sha256 || "").slice(0, 10))} → ${esc(String(card.after_blob_sha256 || "").slice(0, 10))}</strong></span>
-          ${card.plan_hash ? `<span>plan_hash: <strong>${esc(String(card.plan_hash).slice(0, 16))}…</strong></span>` : ""}
+          <span class="badge ${c.ok ? 'badge-ok' : 'badge-warn'}">${esc(c.check)}: ${c.ok ? 'PASS' : 'FAIL'}</span>
+          <span>${esc(c.summary)}</span>
+          <span>${esc(c.duration_ms)} ms</span>
         </div>
-        <div class="kv">
-          <span>read_only_globs: <strong>${esc((card.read_only_globs || []).join(", ") || "none")}</strong></span>
-          <span>secret_globs: <strong>${esc((card.secret_globs || []).join(", ") || "none")}</strong></span>
+      `).join("");
+      const diffHtml = esc(card.unified_diff || "(no diff)");
+      codeDiv.innerHTML = `
+        <div class="attest-card">
+          <div class="attest-head">
+            <span>WORKTREE VERIFICATION CARD · ${esc(String(card.toolchain || "code").toUpperCase())} AIRLOCK</span>
+            <div>${passBadge}</div>
+          </div>
+          ${nfHtml}
+          <div class="kv">
+            <span>target: <strong>${esc(card.path)}</strong>${card.symbol ? ` (${esc(card.symbol)})` : ""}</span>
+            <span>git_head: <strong>${esc(String(card.git_head || "").slice(0, 12))}</strong></span>
+            <span>blob: <strong>${esc(String(card.before_blob_sha256 || "").slice(0, 10))} → ${esc(String(card.after_blob_sha256 || "").slice(0, 10))}</strong></span>
+            ${card.plan_hash ? `<span>plan_hash: <strong>${esc(String(card.plan_hash).slice(0, 16))}…</strong></span>` : ""}
+          </div>
+          <div class="kv">
+            <span>read_only_globs: <strong>${esc((card.read_only_globs || []).join(", ") || "none")}</strong></span>
+            <span>secret_globs: <strong>${esc((card.secret_globs || []).join(", ") || "none")}</strong></span>
+          </div>
+          ${checksHtml}
+          <pre style="margin-top:6px;padding:8px;border-radius:6px;background:rgba(0,0,0,0.35);overflow-x:auto;font-size:11px;line-height:1.35;">${diffHtml}</pre>
         </div>
-        ${checksHtml}
-        <pre style="margin-top:6px;padding:8px;border-radius:6px;background:rgba(0,0,0,0.35);overflow-x:auto;font-size:11px;line-height:1.35;">${diffHtml}</pre>
-      </div>
-    `;
+      `;
+    }
   } else {
     codeDiv.innerHTML = "";
   }
@@ -692,8 +717,46 @@ async function refreshGraphs() {
   renderAll();
 }
 
+function renderGuidedDemo() {
+  const strip = document.getElementById("guidedDemoStrip");
+  const row = document.getElementById("guidedDemoSteps");
+  const meta = document.getElementById("guidedDemoMeta");
+  const pk = activePack();
+  const steps = pk && pk.guided_demo ? pk.guided_demo : [];
+  if (!steps.length) {
+    strip.style.display = "none";
+    return;
+  }
+  strip.style.display = "block";
+  const rh = pk.repo_health;
+  meta.textContent = rh
+    ? `live_repo_clean=${rh.live_repo_clean} · stale_worktrees=${rh.stale_worktrees} · swaps=${(state.graphs.cold_resume_swaps || []).length}`
+    : `${steps.length} guided steps`;
+  row.innerHTML = "";
+  for (const st of steps) {
+    const btn = document.createElement("button");
+    btn.className = "preset-btn";
+    btn.innerHTML = `<span class="ptag">STEP ${esc(st.step)}/${esc(steps.length)} · ${esc(String(st.kind).toUpperCase())}</span><strong>${esc(st.title)}</strong>`;
+    btn.title = st.description || st.title;
+    btn.onclick = async () => {
+      try {
+        const resp = await api("/api/guided_demo/step", {
+          method: "POST",
+          body: JSON.stringify({ pack_id: pk.pack_id, step: st.step }),
+        });
+        renderResult(resp.result);
+        await refreshGraphs();
+      } catch (err) {
+        renderResult({ status: "BLOCKED:DEMO_STEP_ERROR", error: err.message, output: err.message });
+      }
+    };
+    row.appendChild(btn);
+  }
+}
+
 function renderAll() {
   renderTopBar();
+  renderGuidedDemo();
   renderPresets();
   renderMacroDrawer();
 }
@@ -776,6 +839,19 @@ async function runMacroByName(name, expectedId) {
 document.getElementById("runBtn").onclick = () => runCommand("run");
 document.getElementById("planBtn").onclick = () => runCommand("plan");
 document.getElementById("crystallizeBtn").onclick = () => crystallizeCurrent();
+document.getElementById("swapBrainBtn").onclick = async () => {
+  const pk = activePack();
+  try {
+    const res = await api("/api/cold_resume_swap", {
+      method: "POST",
+      body: JSON.stringify({ pack_id: pk ? pk.pack_id : null }),
+    });
+    renderResult({ status: "COLD_RESUMED", ...res });
+    await refreshGraphs();
+  } catch (err) {
+    renderResult({ status: "BLOCKED:SWAP_ERROR", error: err.message, output: err.message });
+  }
+};
 document.getElementById("resetBtn").onclick = async () => {
   await api("/api/reset-sandbox", { method: "POST", body: JSON.stringify({ clear_macros: false }) });
   await refreshGraphs();
