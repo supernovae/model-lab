@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from klab.corpus.code_diff_waymark import (
+    _make_guard_operator_weakening_bodies,
     append_code_diff_waymark_to_logic_corpus,
     build_unseen_code_diff_veto_panel,
     compile_code_diff_waymark_rows,
@@ -248,6 +249,8 @@ def test_code_diff_waymark_corpus_and_unseen_panel_and_val_sha_preservation(
     assert meta["pack_overlap"] == 0
     labels = set(meta["train_label_counts"])
     assert {"P", "K", "O"}.issubset(labels)
+    assert meta["train_kind_counts"].get("guard_operator_weakening", 0) > 0
+    assert meta["validation_kind_counts"].get("guard_operator_weakening", 0) == 0
     assert all(
         "diff:\n" in r["prompt"] and r["prompt"].endswith("<|gate|>") for r in tr
     )
@@ -294,6 +297,24 @@ def test_code_diff_waymark_corpus_and_unseen_panel_and_val_sha_preservation(
 
     with pytest.raises(ValueError, match="already appended"):
         append_code_diff_waymark_to_logic_corpus(out_cd, examples=40, seed=42)
+
+
+def test_guard_operator_weakening_mutator_covers_comparators_and_booleans() -> None:
+    src = (
+        "def check_bounds(low: int, high: int, flag: int) -> int:\n"
+        "    if low >= high or flag == 0:\n"
+        '        raise ValueError("bad")\n'
+        "    if low <= 0 and high > 10:\n"
+        "        return 0\n"
+        "    return high - low\n"
+    )
+    muts = _make_guard_operator_weakening_bodies(src, max_mutants=8)
+    assert len(muts) >= 4
+    assert all(m.strip() != src.strip() for m in muts)
+    assert any("low > high" in m for m in muts)
+    assert any("flag != 0" in m for m in muts)
+    assert any("low >= high and flag == 0" in m for m in muts)
+    assert any("low < 0" in m for m in muts)
 
 
 def test_glassbox_10step_guided_demo_and_cold_resume_swap_over_http(
