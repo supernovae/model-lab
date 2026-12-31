@@ -34,7 +34,7 @@ from klab.corpus.code_synth_corpus import CodeSynthTaskSpec
 CODE_FINAL_V1_SEALED: bool = True
 CODE_FINAL_V1_VERSION: str = "code_final_v1"
 CODE_FINAL_V1_MANIFEST_SHA256: str = (
-    "6b9a479fc77353b8a32b0a9187c29116f2604fe09e7d945e5e2840a863b6cd0f"
+    "94e7a56cc98bd5c73c9250eb108af6e034b4a9a41d4aaf2723c8cde09f3a9a80"
 )
 
 CODE_FINAL_V1_CATEGORIES: tuple[str, ...] = (
@@ -213,7 +213,7 @@ def test_ring_subarray_hidden() -> None:
 """,
         prompt=(
             "Fix max_ring_subarray_sum in src/seq_ops/ring_sum.py so an all-negative "
-            "array returns best_max instead of 0 (total - best_min)."
+            "array returns its largest element instead of 0."
         ),
     ),
     _spec(

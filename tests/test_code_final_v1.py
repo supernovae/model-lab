@@ -78,39 +78,27 @@ def _jaccard(a: Counter[tuple[str, str]], b: Counter[tuple[str, str]]) -> float:
     return sum((a & b).values()) / max(1, sum((a | b).values()))
 
 
-class _NormalizedAstEraser(ast.NodeTransformer):
-    """Erase identifiers, annotations, docstrings, and literals for sequence similarity."""
-
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
-        node.name = "fn"
-        node.returns = None
+def _ast_preorder_tokens(src: str) -> list[str]:
+    """Return preorder AST node-type tokens (docstring stripped) for fast autojunk=False matching."""
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
         if (
-            node.body
+            isinstance(node, ast.FunctionDef)
+            and node.body
             and isinstance(node.body[0], ast.Expr)
             and isinstance(node.body[0].value, ast.Constant)
             and isinstance(node.body[0].value.value, str)
         ):
             node.body = node.body[1:]
-        return self.generic_visit(node)
+    tokens: list[str] = []
 
-    def visit_arg(self, node: ast.arg) -> ast.AST:
-        node.arg = "v"
-        node.annotation = None
-        return node
+    def _walk(node: ast.AST) -> None:
+        tokens.append(type(node).__name__)
+        for child in ast.iter_child_nodes(node):
+            _walk(child)
 
-    def visit_Name(self, node: ast.Name) -> ast.AST:
-        node.id = "v"
-        return node
-
-    def visit_Constant(self, node: ast.Constant) -> ast.AST:
-        node.value = "<C>"
-        return node
-
-
-def _normalized_ast_dump(src: str) -> str:
-    return ast.dump(
-        _NormalizedAstEraser().visit(ast.parse(src)), include_attributes=False
-    )
+    _walk(tree)
+    return tokens
 
 
 def test_code_final_v1_sealed_structure_balance_and_pinned_digest() -> None:
@@ -149,12 +137,38 @@ def test_code_final_v1_zero_ast_identifier_and_structural_near_duplicate_overlap
         (sp.task_id, sp.symbol, _ast_edge_multiset(sp.fixed_body))
         for sp in train_val_specs
     ]
-    # Representative normalized-AST dump per archetype (one per archetype -> fast & thorough)
-    archetype_dumps = [
-        (arch, specs[0].symbol, _normalized_ast_dump(specs[0].fixed_body))
+    # Representative preorder AST-token sequence per archetype (fast, autojunk=False)
+    archetype_tokens = [
+        (arch, specs[0].symbol, _ast_preorder_tokens(specs[0].fixed_body))
         for arch, specs in _all_archetype_specs(seed=42)
         if specs
     ]
+
+    # Regression fixture: verify this gate catches the retired cf02_zigzag_turns near-duplicate
+    retired_cf02_body = (
+        "def count_direction_flips(series: list[float]) -> int:\n"
+        "    if len(series) < 3:\n"
+        "        return 0\n"
+        "    flips = 0\n"
+        "    prev_dir = 0\n"
+        "    for i in range(1, len(series)):\n"
+        "        delta = series[i] - series[i - 1]\n"
+        "        if delta == 0:\n"
+        "            continue\n"
+        "        cur_dir = 1 if delta > 0 else -1\n"
+        "        if prev_dir != 0 and cur_dir != prev_dir:\n"
+        "            flips += 1\n"
+        "        prev_dir = cur_dir\n"
+        "    return flips\n"
+    )
+    retired_toks = _ast_preorder_tokens(retired_cf02_body)
+    retired_max = max(
+        difflib.SequenceMatcher(None, retired_toks, atoks, autojunk=False).ratio()
+        for _arch, _sym, atoks in archetype_tokens
+    )
+    assert retired_max >= 0.77, (
+        f"near-duplicate gate failed to catch retired cf02 fixture (got {retired_max:.3f})"
+    )
 
     final_fixed_digests: set[str] = set()
     for sp in CODE_FINAL_V1_SUITE:
@@ -186,16 +200,20 @@ def test_code_final_v1_zero_ast_identifier_and_structural_near_duplicate_overlap
             f"structural near-duplicate detected for {sp.task_id}: "
             f"Jaccard={best_sim:.3f} vs {best_tid} ({best_sym})"
         )
-        nd = _normalized_ast_dump(sp.fixed_body)
+        ftoks = _ast_preorder_tokens(sp.fixed_body)
         best_seq, best_arch, best_asym = max(
             (
-                (difflib.SequenceMatcher(None, nd, adump).ratio(), arch, sym)
-                for arch, sym, adump in archetype_dumps
+                (
+                    difflib.SequenceMatcher(None, ftoks, atoks, autojunk=False).ratio(),
+                    arch,
+                    sym,
+                )
+                for arch, sym, atoks in archetype_tokens
             ),
             key=lambda x: x[0],
         )
-        assert best_seq < 0.75, (
-            f"normalized-AST sequence near-duplicate for {sp.task_id}: "
+        assert best_seq < 0.77, (
+            f"preorder AST-token near-duplicate for {sp.task_id}: "
             f"ratio={best_seq:.3f} vs {best_arch} ({best_asym})"
         )
 
