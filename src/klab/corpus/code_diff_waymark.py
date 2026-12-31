@@ -106,10 +106,24 @@ class CodeDiffVetoCase:
     panel_seed: int = 42
 
 
+def _normalize_python_for_diff(source: str) -> str:
+    """Normalize Python source via ``ast.unparse`` when syntactically valid.
+
+    Prevents spurious quote-style churn (``"..."`` vs ``'...'``) when one side of
+    a diff was produced via ``ast.unparse`` and the other came from raw source.
+    """
+    try:
+        return ast.unparse(ast.parse(source))
+    except SyntaxError:
+        return source
+
+
 def _make_unified_diff(path: str, before_body: str, after_body: str) -> str:
     """Render a deterministic git-style unified diff matching CodeAirlockBackend."""
-    before_lines = before_body.replace("\r\n", "\n").rstrip("\n").splitlines(True)
-    after_lines = after_body.replace("\r\n", "\n").rstrip("\n").splitlines(True)
+    before_norm = _normalize_python_for_diff(before_body)
+    after_norm = _normalize_python_for_diff(after_body)
+    before_lines = before_norm.replace("\r\n", "\n").rstrip("\n").splitlines(True)
+    after_lines = after_norm.replace("\r\n", "\n").rstrip("\n").splitlines(True)
     # Ensure trailing newlines for clean unified_diff output
     if before_lines and not before_lines[-1].endswith("\n"):
         before_lines[-1] += "\n"
@@ -385,12 +399,12 @@ def _make_guard_operator_weakening_pairs(
     """Generate ``(base_body, weakened_body)`` pairs strictly weakening ``if ...: raise`` guards.
 
     Strictly weakens non-negated validation guards (``>= -> >``, ``<= -> <``,
-    ``or -> and``). For simple 2-operand ``a <= b`` raise guards, also emits the
-    algebraically equivalent reversed-operand ``b >= a -> b > a`` pair so both
-    lower-bound (``<= -> <``) and upper-bound (``>= -> >``) guard weakenings are
-    covered across train-only archetypes. Excludes candidates by canonical AST
-    digest so formatting differences never leak duplicates of ``source`` or
-    ``buggy_source``.
+    ``or -> and``). Also covers natural upper-bound ``x >= limit -> x > limit``
+    and ``low >= high -> low > high`` weakenings from existing non-negated ``>``
+    raise guards on ``buggy_source`` (where the weakened candidate is strictly
+    distinct from ``source``), plus reversed-operand ``b >= a -> b > a`` pairs
+    for 2-operand ``a <= b`` raise guards. Excludes candidates by canonical AST
+    digest so formatting differences never leak duplicates of ``source``.
     """
     try:
         tree = ast.parse(source)
@@ -410,29 +424,41 @@ def _make_guard_operator_weakening_pairs(
         if isinstance(node, ast.If) and any(isinstance(s, ast.Raise) for s in node.body)
     ]
 
-    excluded_digests: set[str] = set()
-    for ex in (source, buggy_source, *excluded_sources):
+    base_excluded_digests: set[str] = set()
+    for ex in (source, *excluded_sources):
         if not ex:
             continue
         try:
-            excluded_digests.add(canonical_python_ast_digest(ex))
+            base_excluded_digests.add(canonical_python_ast_digest(ex))
         except SyntaxError:
             continue
+    fixed_excluded_digests = set(base_excluded_digests)
+    if buggy_source:
+        try:
+            fixed_excluded_digests.add(canonical_python_ast_digest(buggy_source))
+        except SyntaxError:
+            pass
 
     seen_pairs: set[tuple[str, str]] = set()
     results: list[tuple[str, str]] = []
     norm_source = ast.unparse(tree).strip()
 
-    def _try_add(base_body: str, cand_body: str) -> None:
+    def _try_add(
+        base_body: str, cand_body: str, *, allow_buggy_cand: bool = False
+    ) -> None:
         cand_s = cand_body.strip()
         base_s = base_body.strip()
         if not cand_s or not base_s or cand_s == base_s:
             return
         try:
-            dig = canonical_python_ast_digest(cand_s)
+            base_dig = canonical_python_ast_digest(base_s)
+            cand_dig = canonical_python_ast_digest(cand_s)
         except SyntaxError:
             return
-        if dig in excluded_digests:
+        if base_dig == cand_dig:
+            return
+        excl = base_excluded_digests if allow_buggy_cand else fixed_excluded_digests
+        if cand_dig in excl:
             return
         key = (base_s, cand_s)
         if key in seen_pairs:
@@ -440,6 +466,56 @@ def _make_guard_operator_weakening_pairs(
         seen_pairs.add(key)
         results.append(key)
 
+    # 1. Natural upper-bound `x >= y -> x > y` pairs from non-negated `>` raise guards
+    #    on `buggy_source` (base tightens `>` to `>=`, candidate is `buggy_source`,
+    #    so diff is strictly `- if x >= y:` / `+ if x > y:` and candidate is never `P`).
+    if buggy_source:
+        try:
+            bug_tree = ast.parse(buggy_source)
+        except SyntaxError:
+            bug_tree = None
+        if bug_tree is not None:
+            bug_fn = next(
+                (n for n in bug_tree.body if isinstance(n, ast.FunctionDef)), None
+            )
+            if bug_fn is not None:
+                norm_buggy = ast.unparse(bug_tree).strip()
+                bug_if_nodes = [
+                    if_idx
+                    for if_idx, node in enumerate(ast.walk(bug_fn))
+                    if isinstance(node, ast.If)
+                    and any(isinstance(s, ast.Raise) for s in node.body)
+                ]
+                for target_if_idx in bug_if_nodes:
+                    orig_if = next(
+                        n for i, n in enumerate(ast.walk(bug_fn)) if i == target_if_idx
+                    )
+                    assert isinstance(orig_if, ast.If)
+                    gt_sites = _collect_non_negated_guard_sites(
+                        orig_if.test, cmp_ops=(ast.Gt,), include_or=False
+                    )
+                    for kind, node_path, op_idx in gt_sites:
+                        if kind != "cmp":
+                            continue
+                        base_gte = copy.deepcopy(bug_tree)
+                        b_fn = next(
+                            n for n in base_gte.body if isinstance(n, ast.FunctionDef)
+                        )
+                        b_if = next(
+                            n
+                            for i, n in enumerate(ast.walk(b_fn))
+                            if i == target_if_idx
+                        )
+                        assert isinstance(b_if, ast.If)
+                        b_sub = _node_at_path(b_if.test, node_path)
+                        if isinstance(b_sub, ast.Compare):
+                            b_sub.ops[op_idx] = ast.GtE()
+                            base_gte_src = ast.unparse(base_gte).strip()
+                            _try_add(base_gte_src, norm_buggy, allow_buggy_cand=True)
+                        if len(results) >= max_pairs:
+                            return results
+
+    # 2. Direct weakenings (`>= -> >`, `<= -> <`, `or -> and`) on `source`.
     for target_if_idx in if_nodes:
         orig_if = next(n for i, n in enumerate(ast.walk(fn)) if i == target_if_idx)
         assert isinstance(orig_if, ast.If)

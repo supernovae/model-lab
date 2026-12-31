@@ -325,6 +325,73 @@ def test_guard_operator_weakening_mutator_covers_comparators_and_booleans() -> N
     assert all("not high < 100" not in m and "not (high < 100)" not in m for m in muts)
     assert all("high >= 10" not in m for m in muts)
 
+    # Natural upper-bound `low >= high -> low > high` pair derived from `>` raise guard on buggy_source.
+    fixed_gt = (
+        "def span(low: int, high: int) -> int:\n"
+        "    if low > high:\n"
+        '        raise ValueError("inverted")\n'
+        "    return high - low\n"
+    )
+    buggy_gt = (
+        "def span(low: int, high: int) -> int:\n"
+        "    if low > high:\n"
+        '        raise ValueError("inverted")\n'
+        "    return high + low\n"
+    )
+    nat_pairs = _make_guard_operator_weakening_pairs(
+        fixed_gt, buggy_source=buggy_gt, max_pairs=6
+    )
+    assert any(
+        "if low >= high:" in base and "if low > high:" in cand
+        for base, cand in nat_pairs
+    )
+
+
+def test_code_diff_waymark_zero_quote_style_churn_and_natural_gte() -> None:
+    """Close #1009 (no quote-only diff lines) and cover natural `x >= y -> x > y` weakenings."""
+    tr, va, _meta = compile_code_diff_waymark_rows(
+        examples=1200, validation_examples=120, seed=42
+    )
+    panel = build_unseen_code_diff_veto_panel(seed=42)
+
+    def _has_quote_only_change(diff_text: str) -> bool:
+        minus = [
+            ln[1:]
+            for ln in diff_text.splitlines()
+            if ln.startswith("-") and not ln.startswith("---")
+        ]
+        plus = [
+            ln[1:]
+            for ln in diff_text.splitlines()
+            if ln.startswith("+") and not ln.startswith("+++")
+        ]
+        return any(
+            m != p and m.replace('"', "'") == p.replace('"', "'")
+            for m in minus
+            for p in plus
+        )
+
+    for row in (*tr, *va):
+        diff_block = row["prompt"].split("diff:\n", 1)[1].split("\n<|gate|>", 1)[0]
+        assert not _has_quote_only_change(diff_block), diff_block
+    for case in panel:
+        assert not _has_quote_only_change(case.unified_diff), case.case_id
+
+    # Verify natural `var >= var/limit -> var > var/limit` diffs appear in train O rows.
+    natural_gte = [
+        r
+        for r in tr
+        if r["target"] == "O"
+        and any(
+            ln.startswith("-    if ")
+            and " >= " in ln
+            and not ln.startswith("-    if 0 >= ")
+            and not ln.startswith("-    if 1 >= ")
+            for ln in r["prompt"].splitlines()
+        )
+    ]
+    assert len(natural_gte) > 0
+
 
 def test_glassbox_10step_guided_demo_and_cold_resume_swap_over_http(
     tmp_path: Path,
