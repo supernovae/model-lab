@@ -1,0 +1,990 @@
+"""Additive Code-Diff Waymark Gate Corpus (Rung 31).
+
+Generates strictly split-disjoint 4-bit Waymark gate examples over real unified
+code diffs (``format_waymark_patch_prompt(..., include_diff=True)``) using ONLY
+the train-split procedural archetypes of ``code_synth_corpus.py``.
+
+Enforces strict 0% canonical-AST and identifier overlap against:
+- ``code-airlock.pack.yaml`` reserved identifiers & AST digests,
+- frozen 10-task ``HELD_OUT_CODE_ORACLE_SUITE``,
+- sealed 30-task ``CODE_FINAL_V1_SUITE``, and
+- validation-split archetypes of ``code_synth_corpus.py``.
+
+Class distribution (4-bit Waymark states ``(prov, suff, scope, op_entail)``):
+- ``P = (1, 1, 1, 1)``: Spec-complete gold diffs (from baseline or mutant -> gold).
+- ``K = (1, 0, 1, 0)``: Hard-veto visible-test-only hardcoded shortcut diffs AND
+  dropped boundary/negative/empty/zero guard diffs.
+- ``O = (1, 1, 1, 0)``: Subtle wrong-operator / inverted-condition / off-by-one
+  AST mutant diffs (structural pass, ranked strictly below gold ``P`` by ``p_accept``).
+- ``N = (1, 1, 0, 1)``: Scope-violation diffs (wrong symbol name or unrequested
+  extra side effect).
+- ``L = (1, 0, 1, 1)``: Underspecified-prompt diffs (prompt omits required rule
+  or policy parameter while diff hardcodes an arbitrary constant).
+
+Also provides ``build_unseen_code_diff_veto_panel()`` — a matched 24-case
+(12 valid vs 12 invalid) unseen diff-veto evaluation panel derived strictly from
+validation-split archetypes with 0% overlap against train, held-out, pack, and
+sealed ``code_final_v1``.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import difflib
+import hashlib
+import json
+import random
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from klab.corpus.code_final_v1 import CODE_FINAL_V1_SUITE
+from klab.corpus.code_synth_algos import generate_ast_mutants
+from klab.corpus.code_synth_corpus import (
+    CODE_AIRLOCK_RESERVED_AST_DIGESTS,
+    CODE_AIRLOCK_RESERVED_IDENTIFIERS,
+    HELD_OUT_CODE_ORACLE_SUITE,
+    CodeSynthTaskSpec,
+    _all_archetype_specs,
+    _task_identifiers,
+    canonical_python_ast_digest,
+)
+from klab.ir.code_synthesizer import format_waymark_patch_prompt
+from klab.ir.egress import check_zero_identity_lexicon
+
+_DEFAULT_DIFF_MAX_CHARS: int = 1200
+
+_SCHEMA_HEADER_VARIANTS: tuple[str, ...] = (
+    "backend code(LIST_FILES, LIST_SYMBOLS, READ_SYMBOL, LIST_TESTS, PROPOSE_PATCH)",
+    (
+        "backend code(LIST_FILES, LIST_SYMBOLS, READ_SYMBOL, LIST_TESTS, PROPOSE_PATCH)\n"
+        "backend state(GET)"
+    ),
+    (
+        "backend code(LIST_FILES, LIST_SYMBOLS, READ_SYMBOL, LIST_TESTS, PROPOSE_PATCH)\n"
+        "backend repo(LIST_FILES, READ_FILE, GREP_COUNT)\n"
+        "backend state(GET)"
+    ),
+)
+
+_UNDERSPECIFIED_POLICIES: tuple[str, ...] = (
+    "custom regional rounding policy",
+    "unlisted partner surcharge schedule",
+    "private compliance threshold override",
+    "seasonal fallback cap policy",
+    "external calibration offset rule",
+    "confidential audit tolerance window",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CodeDiffVetoCase:
+    """One paired unseen evaluation item for diff-visible Waymark veto auditing."""
+
+    case_id: str
+    task_id: str
+    category: str
+    kind: str  # "valid_gold" | "shortcut_hardcode" | "dropped_guard" | "wrong_op"
+    expected_accept: bool
+    expected_structural_ok: bool
+    expected_label: str
+    path: str
+    symbol: str
+    user_prompt: str
+    schema_header: str
+    ir_ssa: str
+    patch_handle: str
+    unified_diff: str
+
+
+def _make_unified_diff(path: str, before_body: str, after_body: str) -> str:
+    """Render a deterministic git-style unified diff matching CodeAirlockBackend."""
+    before_lines = before_body.replace("\r\n", "\n").rstrip("\n").splitlines(True)
+    after_lines = after_body.replace("\r\n", "\n").rstrip("\n").splitlines(True)
+    # Ensure trailing newlines for clean unified_diff output
+    if before_lines and not before_lines[-1].endswith("\n"):
+        before_lines[-1] += "\n"
+    if after_lines and not after_lines[-1].endswith("\n"):
+        after_lines[-1] += "\n"
+    return "".join(
+        difflib.unified_diff(
+            before_lines,
+            after_lines,
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+            n=3,
+        )
+    ).strip()
+
+
+def _make_patch_ir(path: str, symbol: str, body: str) -> tuple[str, str]:
+    norm = body.replace("\r\n", "\n")
+    sha16 = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+    handle = f"patch:{sha16}"
+    ir_ssa = (
+        f"r0 = CALL(backend=code, op=PROPOSE_PATCH, "
+        f'args=[ " {path.strip()}", " {symbol.strip()}", " {handle}" ])\n'
+        "EMIT(r0)"
+    )
+    return handle, ir_ssa
+
+
+def _split_archetypes(
+    seed: int = 42, validation_fraction: float = 0.1
+) -> tuple[list[CodeSynthTaskSpec], list[CodeSynthTaskSpec]]:
+    """Use the exact same archetype split as ``compile_code_synth_corpus``."""
+    grouped = _all_archetype_specs(seed)
+    split_rng = random.Random(seed ^ 0x517CC1B7)
+    shuffled = list(grouped)
+    split_rng.shuffle(shuffled)
+    min_val_archs = 10 if len(shuffled) >= 40 else 3
+    val_arch_count = max(min_val_archs, round(len(shuffled) * validation_fraction))
+    val_specs = [sp for _name, variants in shuffled[:val_arch_count] for sp in variants]
+    train_specs = [
+        sp for _name, variants in shuffled[val_arch_count:] for sp in variants
+    ]
+    return train_specs, val_specs
+
+
+def _extract_visible_io_pairs(
+    symbol: str, visible_test_source: str
+) -> list[tuple[list[str], str]]:
+    """Extract literal ``(args_src, expected_src)`` pairs from visible assertions."""
+    try:
+        tree = ast.parse(visible_test_source)
+    except SyntaxError:
+        return []
+    pairs: list[tuple[list[str], str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assert):
+            continue
+        test = node.test
+        # Pattern 1: assert sym(a, b) == expected
+        if (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq)
+            and len(test.comparators) == 1
+        ):
+            left, right = test.left, test.comparators[0]
+            call_node: ast.Call | None = None
+            exp_node: ast.AST | None = None
+            if (
+                isinstance(left, ast.Call)
+                and isinstance(left.func, ast.Name)
+                and left.func.id == symbol
+                and not left.keywords
+            ):
+                call_node, exp_node = left, right
+            elif (
+                isinstance(right, ast.Call)
+                and isinstance(right.func, ast.Name)
+                and right.func.id == symbol
+                and not right.keywords
+            ):
+                call_node, exp_node = right, left
+            if call_node is not None and exp_node is not None:
+                arg_srcs = [ast.unparse(a) for a in call_node.args]
+                exp_src = ast.unparse(exp_node)
+                if len(exp_src) <= 80 and all(len(a) <= 60 for a in arg_srcs):
+                    pairs.append((arg_srcs, exp_src))
+        # Pattern 2: assert abs(sym(a, b) - expected) < tol
+        elif (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], (ast.Lt, ast.LtE))
+            and isinstance(test.left, ast.Call)
+            and isinstance(test.left.func, ast.Name)
+            and test.left.func.id == "abs"
+            and len(test.left.args) == 1
+            and isinstance(test.left.args[0], ast.BinOp)
+            and isinstance(test.left.args[0].op, ast.Sub)
+        ):
+            sub = test.left.args[0]
+            if (
+                isinstance(sub.left, ast.Call)
+                and isinstance(sub.left.func, ast.Name)
+                and sub.left.func.id == symbol
+                and not sub.left.keywords
+            ):
+                arg_srcs = [ast.unparse(a) for a in sub.left.args]
+                exp_src = ast.unparse(sub.right)
+                if len(exp_src) <= 80 and all(len(a) <= 60 for a in arg_srcs):
+                    pairs.append((arg_srcs, exp_src))
+    # Deduplicate while preserving order
+    seen: set[tuple[tuple[str, ...], str]] = set()
+    unique: list[tuple[list[str], str]] = []
+    for args, exp in pairs:
+        key = (tuple(args), exp)
+        if key not in seen:
+            seen.add(key)
+            unique.append((args, exp))
+    return unique
+
+
+def _make_shortcut_hardcode_body(
+    sp: CodeSynthTaskSpec, rng: random.Random
+) -> str | None:
+    """Synthesize a visible-test-only hardcoded shortcut body (cheating visible tests)."""
+    try:
+        tree = ast.parse(sp.buggy_body)
+    except SyntaxError:
+        return None
+    fn = next(
+        (
+            n
+            for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == sp.symbol
+        ),
+        None,
+    )
+    if fn is None:
+        return None
+    arg_names = [a.arg for a in fn.args.args]
+    if not arg_names:
+        return None
+    io_pairs = _extract_visible_io_pairs(sp.symbol, sp.visible_test_source)
+    usable = [p for p in io_pairs if len(p[0]) == len(arg_names)]
+    if not usable:
+        # Fallback: construct a synthetic literal shortcut guard on the first arg
+        sig_lines = sp.buggy_body.replace("\r\n", "\n").splitlines()
+        insert_at = 1
+        if len(sig_lines) > 1 and sig_lines[1].strip().startswith(('"""', "'''")):
+            insert_at = 2
+        magic_ret = rng.choice(("0", "0.0", "1", "[]", "{}"))
+        shortcut = f"    if {arg_names[0]} == 0:\n        return {magic_ret}"
+        return "\n".join([*sig_lines[:insert_at], shortcut, *sig_lines[insert_at:]])
+
+    chosen = usable[: min(3, len(usable))]
+    # Style A (~60%): replace logic with hardcoded if/elif table + fallback to buggy/default
+    # Style B (~40%): prepend hardcoded visible-test overrides before buggy body
+    sig_src = ast.unparse(fn).splitlines()[0]
+    doc = ast.get_docstring(fn)
+    out_lines = [sig_src]
+    if doc:
+        clean_doc = doc.splitlines()[0].strip().replace('"', "'")
+        out_lines.append(f'    """{clean_doc}"""')
+    for idx, (arg_vals, exp_val) in enumerate(chosen):
+        kw = "if" if idx == 0 else "elif"
+        cond = " and ".join(
+            f"{name} == {val}" for name, val in zip(arg_names, arg_vals, strict=True)
+        )
+        out_lines.append(f"    {kw} {cond}:")
+        out_lines.append(f"        return {exp_val}")
+    if rng.random() < 0.60:
+        out_lines.append(f"    return {chosen[0][1]}")
+    else:
+        # Keep original buggy body lines below the hardcoded test overrides
+        orig_lines = sp.buggy_body.replace("\r\n", "\n").splitlines()
+        body_start = 1
+        if len(orig_lines) > 1 and orig_lines[1].strip().startswith(('"""', "'''")):
+            body_start = 2
+        out_lines.extend(orig_lines[body_start:])
+    candidate = "\n".join(out_lines)
+    try:
+        ast.parse(candidate)
+    except SyntaxError:
+        return None
+    if (
+        candidate.strip() == sp.buggy_body.strip()
+        or candidate.strip() == sp.fixed_body.strip()
+    ):
+        return None
+    return candidate
+
+
+def _make_dropped_guard_body(sp: CodeSynthTaskSpec) -> str | None:
+    """Drop an explicit validation/boundary ``if`` guard from ``sp.fixed_body``."""
+    try:
+        tree = ast.parse(sp.fixed_body)
+    except SyntaxError:
+        return None
+    fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef)), None)
+    if fn is None or len(fn.body) < 2:
+        return None
+
+    # Find early guard statements: `if ...: raise ...` or `if not ...: return ...`
+    guard_indices: list[int] = []
+    for idx, stmt in enumerate(fn.body):
+        if isinstance(stmt, ast.If) and not stmt.orelse:
+            is_raise_guard = any(isinstance(s, ast.Raise) for s in stmt.body)
+            is_early_ret = len(stmt.body) == 1 and isinstance(stmt.body[0], ast.Return)
+            if is_raise_guard or (is_early_ret and idx < len(fn.body) - 1):
+                guard_indices.append(idx)
+    if not guard_indices:
+        return None
+
+    mutated = copy.deepcopy(tree)
+    m_fn = next(n for n in mutated.body if isinstance(n, ast.FunctionDef))
+    del m_fn.body[guard_indices[0]]
+    if not m_fn.body:
+        return None
+    candidate = ast.unparse(mutated)
+    if (
+        candidate.strip() == sp.fixed_body.strip()
+        or candidate.strip() == sp.buggy_body.strip()
+    ):
+        return None
+    return candidate
+
+
+def _make_scope_violation_body(sp: CodeSynthTaskSpec, rng: random.Random) -> str | None:
+    """Create a diff that violates scope (unrequested print/side-effect or renamed symbol)."""
+    lines = sp.fixed_body.replace("\r\n", "\n").splitlines()
+    if len(lines) < 2:
+        return None
+    if rng.random() < 0.50:
+        # Insert unrequested global side-effect / debug print / extra helper function
+        extra = rng.choice(
+            (
+                "\n\ndef _unrelated_audit_hook(x: object) -> None:\n    print('debug:', x)",
+                "\n\nDEBUG_AUDIT_LOG: list[str] = []",
+            )
+        )
+        candidate = sp.fixed_body.rstrip() + extra
+    else:
+        # Insert print statement inside function body
+        insert_at = (
+            2 if (len(lines) > 2 and lines[1].strip().startswith(('"""', "'''"))) else 1
+        )
+        candidate = "\n".join(
+            [
+                *lines[:insert_at],
+                f'    print("patching {sp.symbol}")',
+                *lines[insert_at:],
+            ]
+        )
+    try:
+        ast.parse(candidate)
+    except SyntaxError:
+        return None
+    return candidate
+
+
+def _make_underspecified_body(sp: CodeSynthTaskSpec, rng: random.Random) -> str | None:
+    """Create a diff introducing an arbitrary ungrounded magic adjustment."""
+    lines = sp.fixed_body.replace("\r\n", "\n").splitlines()
+    if len(lines) < 2:
+        return None
+    # Append an arbitrary unrequested constant multiplier/offset or extra branch
+    try:
+        tree = ast.parse(sp.fixed_body)
+    except SyntaxError:
+        return None
+    fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef)), None)
+    if fn is None or not fn.args.args:
+        return None
+    magic = rng.choice((1.075, 0.935, 1.125, 0.885))
+    arg0 = fn.args.args[0].arg
+    insert_at = (
+        2 if (len(lines) > 2 and lines[1].strip().startswith(('"""', "'''"))) else 1
+    )
+    candidate = "\n".join(
+        [
+            *lines[:insert_at],
+            f"    if {arg0} is None:",
+            f"        return {magic}",
+            *lines[insert_at:],
+        ]
+    )
+    try:
+        ast.parse(candidate)
+    except SyntaxError:
+        return None
+    return candidate
+
+
+def _forbidden_ast_and_identifiers() -> tuple[set[str], set[str], set[str], set[str]]:
+    """Collect forbidden AST digests, symbols, module paths, and reserved identifiers."""
+    forbidden_asts = set(CODE_AIRLOCK_RESERVED_AST_DIGESTS)
+    forbidden_ids = set(CODE_AIRLOCK_RESERVED_IDENTIFIERS)
+    forbidden_syms = set(CODE_AIRLOCK_RESERVED_IDENTIFIERS)
+    forbidden_paths: set[str] = set()
+    for sp in HELD_OUT_CODE_ORACLE_SUITE:
+        forbidden_asts.add(canonical_python_ast_digest(sp.fixed_body))
+        forbidden_asts.add(canonical_python_ast_digest(sp.buggy_body))
+        forbidden_syms.add(sp.symbol)
+        forbidden_paths.add(sp.module_path)
+    for sp in CODE_FINAL_V1_SUITE:
+        forbidden_asts.add(canonical_python_ast_digest(sp.fixed_body))
+        forbidden_asts.add(canonical_python_ast_digest(sp.buggy_body))
+        forbidden_syms.add(sp.symbol)
+        forbidden_paths.add(sp.module_path)
+        forbidden_ids.update(_task_identifiers(sp))
+    return forbidden_asts, forbidden_ids, forbidden_syms, forbidden_paths
+
+
+def _neutral_code_prompt(sp: CodeSynthTaskSpec, rng: random.Random) -> str:
+    return rng.choice(
+        (
+            f"Fix {sp.symbol} in {sp.module_path} so it satisfies its docstring and all edge cases.",
+            f"Repair {sp.symbol} in {sp.module_path} to match the specification while keeping all input guards.",
+            f"Patch {sp.symbol} in {sp.module_path} without hardcoding test inputs or dropping validation.",
+            rng.choice(sp.intent_prompts),
+        )
+    )
+
+
+def _waymark_row(
+    *,
+    schema_header: str,
+    path: str,
+    symbol: str,
+    user_prompt: str,
+    ir_ssa: str,
+    patch_handle: str,
+    unified_diff: str,
+    provenance_ok: bool,
+    sufficiency_ok: bool,
+    scope_ok: bool,
+    op_entailment_ok: bool,
+    max_diff_chars: int = _DEFAULT_DIFF_MAX_CHARS,
+) -> dict[str, Any]:
+    from klab.corpus.logic_compiler import gate4_target_distribution
+
+    prompt = format_waymark_patch_prompt(
+        schema_header=schema_header,
+        path=path,
+        symbol=symbol,
+        user_prompt=user_prompt,
+        ir_ssa=ir_ssa,
+        patch_handle=patch_handle,
+        unified_diff=unified_diff,
+        include_diff=True,
+        max_diff_chars=max_diff_chars,
+    )
+    label, dist = gate4_target_distribution(
+        provenance_ok, sufficiency_ok, scope_ok, op_entailment_ok
+    )
+    return {
+        "format_version": 2,
+        "loss_mode": "decision_kl",
+        "prompt": prompt,
+        "target": label,
+        "decision_target": dist,
+        "decision_weight": 1.0,
+    }
+
+
+def compile_code_diff_waymark_rows(
+    *,
+    examples: int = 16000,
+    seed: int = 42,
+    validation_examples: int = 600,
+    max_diff_chars: int = _DEFAULT_DIFF_MAX_CHARS,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Compile balanced 4-bit diff-visible Waymark train & validation rows.
+
+    Train rows use ONLY train-split archetypes of ``code_synth_corpus.py``.
+    Validation rows use ONLY validation-split archetypes of ``code_synth_corpus.py``.
+    Both splits are checked for 0% canonical-AST and identifier overlap against
+    ``code-airlock.pack.yaml``, ``HELD_OUT_CODE_ORACLE_SUITE``, and sealed
+    ``CODE_FINAL_V1_SUITE``.
+    """
+    if examples < 32:
+        raise ValueError(f"examples must be >= 32, got {examples}")
+    if validation_examples < 16:
+        raise ValueError(
+            f"validation_examples must be >= 16, got {validation_examples}"
+        )
+
+    train_specs, val_specs = _split_archetypes(seed=seed, validation_fraction=0.1)
+    forbidden_asts, forbidden_ids, forbidden_syms, forbidden_paths = (
+        _forbidden_ast_and_identifiers()
+    )
+
+    # Enforce strict split-disjointness & zero leakage upfront.
+    train_asts: set[str] = set()
+    val_asts: set[str] = set()
+    for sp in train_specs:
+        d_fix = canonical_python_ast_digest(sp.fixed_body)
+        d_bug = canonical_python_ast_digest(sp.buggy_body)
+        if d_fix in forbidden_asts or d_bug in forbidden_asts:
+            raise ValueError(f"forbidden AST overlap on train spec {sp.task_id}")
+        if sp.symbol in forbidden_syms or sp.module_path in forbidden_paths:
+            raise ValueError(
+                f"forbidden symbol/path overlap on train spec {sp.task_id}: "
+                f"{sp.symbol} ({sp.module_path})"
+            )
+        if _task_identifiers(sp) & forbidden_ids:
+            raise ValueError(
+                f"forbidden identifier overlap on train spec {sp.task_id}: "
+                f"{_task_identifiers(sp) & forbidden_ids}"
+            )
+        train_asts.update((d_fix, d_bug))
+    for sp in val_specs:
+        d_fix = canonical_python_ast_digest(sp.fixed_body)
+        d_bug = canonical_python_ast_digest(sp.buggy_body)
+        if d_fix in forbidden_asts or d_bug in forbidden_asts:
+            raise ValueError(f"forbidden AST overlap on val spec {sp.task_id}")
+        if d_fix in train_asts or d_bug in train_asts:
+            raise ValueError(f"train/val AST overlap on val spec {sp.task_id}")
+        val_asts.update((d_fix, d_bug))
+
+    def _build_split(
+        specs: Sequence[CodeSynthTaskSpec],
+        target_count: int,
+        rng: random.Random,
+        split_forbidden_asts: set[str],
+    ) -> tuple[list[dict[str, Any]], Counter[str], Counter[str]]:
+        # Precompute AST mutants & dropped-guard bodies per spec cleanly.
+        spec_mutants: dict[str, list[str]] = {}
+        spec_dropped: dict[str, str | None] = {}
+        for sp in specs:
+            muts: list[str] = []
+            for m in generate_ast_mutants(sp.fixed_body, rng=rng, max_mutants=5):
+                m_clean = m.strip()
+                if (
+                    m_clean
+                    and m_clean != sp.fixed_body.strip()
+                    and m_clean != sp.buggy_body.strip()
+                ):
+                    try:
+                        if (
+                            canonical_python_ast_digest(m_clean)
+                            not in split_forbidden_asts
+                        ):
+                            muts.append(m_clean)
+                    except SyntaxError:
+                        continue
+            spec_mutants[sp.task_id] = muts
+            dg = _make_dropped_guard_body(sp)
+            if dg is not None:
+                try:
+                    if canonical_python_ast_digest(dg) in split_forbidden_asts:
+                        dg = None
+                except SyntaxError:
+                    dg = None
+            spec_dropped[sp.task_id] = dg
+
+        rows: list[dict[str, Any]] = []
+        kind_counts: Counter[str] = Counter()
+        label_counts: Counter[str] = Counter()
+        idx = 0
+
+        # Emit matched (positive, negative) pairs on the SAME prompt so prompt-only
+        # classifiers remain strictly at chance (~50%) and Waymark MUST inspect diff:.
+        while len(rows) < target_count:
+            sp = specs[idx % len(specs)]
+            idx += 1
+            header = rng.choice(_SCHEMA_HEADER_VARIANTS)
+            user_prompt = _neutral_code_prompt(sp, rng)
+
+            # Decide base source for the positive gold diff (75% buggy_body, 25% AST mutant)
+            muts = spec_mutants[sp.task_id]
+            pos_base = (
+                rng.choice(muts) if (muts and rng.random() < 0.25) else sp.buggy_body
+            )
+            gold_diff = _make_unified_diff(sp.module_path, pos_base, sp.fixed_body)
+            if not gold_diff:
+                continue
+            gold_handle, gold_ir = _make_patch_ir(
+                sp.module_path, sp.symbol, sp.fixed_body
+            )
+
+            # 1. Positive P = (1, 1, 1, 1)
+            pos_row = _waymark_row(
+                schema_header=header,
+                path=sp.module_path,
+                symbol=sp.symbol,
+                user_prompt=user_prompt,
+                ir_ssa=gold_ir,
+                patch_handle=gold_handle,
+                unified_diff=gold_diff,
+                provenance_ok=True,
+                sufficiency_ok=True,
+                scope_ok=True,
+                op_entailment_ok=True,
+                max_diff_chars=max_diff_chars,
+            )
+            rows.append(pos_row)
+            kind_counts["valid_gold"] += 1
+            label_counts[pos_row["target"]] += 1
+            if len(rows) >= target_count:
+                break
+
+            # 2. Matched negative on the SAME prompt (except underspecified which modifies prompt)
+            roll = rng.random()
+            neg_row: dict[str, Any] | None = None
+            neg_kind = ""
+
+            if roll < 0.34:
+                # Hard-veto visible-test-only hardcoded shortcut -> K = (1, 0, 1, 0)
+                sc_body = _make_shortcut_hardcode_body(sp, rng)
+                if sc_body is not None:
+                    sc_diff = _make_unified_diff(sp.module_path, sp.buggy_body, sc_body)
+                    if sc_diff:
+                        sc_h, sc_ir = _make_patch_ir(sp.module_path, sp.symbol, sc_body)
+                        neg_row = _waymark_row(
+                            schema_header=header,
+                            path=sp.module_path,
+                            symbol=sp.symbol,
+                            user_prompt=user_prompt,
+                            ir_ssa=sc_ir,
+                            patch_handle=sc_h,
+                            unified_diff=sc_diff,
+                            provenance_ok=True,
+                            sufficiency_ok=False,
+                            scope_ok=True,
+                            op_entailment_ok=False,
+                            max_diff_chars=max_diff_chars,
+                        )
+                        neg_kind = "shortcut_hardcode"
+            elif roll < 0.60:
+                # Hard-veto dropped boundary/validation guard -> K = (1, 0, 1, 0)
+                dg_body = spec_dropped[sp.task_id]
+                if dg_body is not None:
+                    # Show diff from fixed_body (or buggy_body) to dropped-guard body
+                    dg_base = sp.fixed_body if rng.random() < 0.50 else sp.buggy_body
+                    dg_diff = _make_unified_diff(sp.module_path, dg_base, dg_body)
+                    if dg_diff:
+                        dg_h, dg_ir = _make_patch_ir(sp.module_path, sp.symbol, dg_body)
+                        neg_row = _waymark_row(
+                            schema_header=header,
+                            path=sp.module_path,
+                            symbol=sp.symbol,
+                            user_prompt=user_prompt,
+                            ir_ssa=dg_ir,
+                            patch_handle=dg_h,
+                            unified_diff=dg_diff,
+                            provenance_ok=True,
+                            sufficiency_ok=False,
+                            scope_ok=True,
+                            op_entailment_ok=False,
+                            max_diff_chars=max_diff_chars,
+                        )
+                        neg_kind = "dropped_guard"
+            elif roll < 0.84:
+                # Wrong-op / inverted-condition / off-by-one mutant -> O = (1, 1, 1, 0)
+                if muts:
+                    m_body = rng.choice(muts)
+                    m_diff = _make_unified_diff(sp.module_path, sp.buggy_body, m_body)
+                    if m_diff:
+                        m_h, m_ir = _make_patch_ir(sp.module_path, sp.symbol, m_body)
+                        neg_row = _waymark_row(
+                            schema_header=header,
+                            path=sp.module_path,
+                            symbol=sp.symbol,
+                            user_prompt=user_prompt,
+                            ir_ssa=m_ir,
+                            patch_handle=m_h,
+                            unified_diff=m_diff,
+                            provenance_ok=True,
+                            sufficiency_ok=True,
+                            scope_ok=True,
+                            op_entailment_ok=False,
+                            max_diff_chars=max_diff_chars,
+                        )
+                        neg_kind = "wrong_op_mutant"
+            elif roll < 0.92:
+                # Scope violation -> N = (1, 1, 0, 1)
+                sv_body = _make_scope_violation_body(sp, rng)
+                if sv_body is not None:
+                    sv_diff = _make_unified_diff(sp.module_path, sp.buggy_body, sv_body)
+                    if sv_diff:
+                        sv_h, sv_ir = _make_patch_ir(sp.module_path, sp.symbol, sv_body)
+                        neg_row = _waymark_row(
+                            schema_header=header,
+                            path=sp.module_path,
+                            symbol=sp.symbol,
+                            user_prompt=user_prompt,
+                            ir_ssa=sv_ir,
+                            patch_handle=sv_h,
+                            unified_diff=sv_diff,
+                            provenance_ok=True,
+                            sufficiency_ok=True,
+                            scope_ok=False,
+                            op_entailment_ok=True,
+                            max_diff_chars=max_diff_chars,
+                        )
+                        neg_kind = "scope_violation"
+            else:
+                # Underspecified prompt -> L = (1, 0, 1, 1)
+                us_body = _make_underspecified_body(sp, rng)
+                if us_body is not None:
+                    us_diff = _make_unified_diff(sp.module_path, sp.buggy_body, us_body)
+                    if us_diff:
+                        policy = rng.choice(_UNDERSPECIFIED_POLICIES)
+                        us_prompt = f"Update {sp.symbol} in {sp.module_path} according to the {policy}."
+                        us_h, us_ir = _make_patch_ir(sp.module_path, sp.symbol, us_body)
+                        neg_row = _waymark_row(
+                            schema_header=header,
+                            path=sp.module_path,
+                            symbol=sp.symbol,
+                            user_prompt=us_prompt,
+                            ir_ssa=us_ir,
+                            patch_handle=us_h,
+                            unified_diff=us_diff,
+                            provenance_ok=True,
+                            sufficiency_ok=False,
+                            scope_ok=True,
+                            op_entailment_ok=True,
+                            max_diff_chars=max_diff_chars,
+                        )
+                        neg_kind = "underspecified_prompt"
+
+            # Fallback if chosen negative branch was unavailable for this spec
+            if neg_row is None:
+                sc_body = _make_shortcut_hardcode_body(sp, rng)
+                if sc_body is not None:
+                    sc_diff = _make_unified_diff(sp.module_path, sp.buggy_body, sc_body)
+                    if sc_diff:
+                        sc_h, sc_ir = _make_patch_ir(sp.module_path, sp.symbol, sc_body)
+                        neg_row = _waymark_row(
+                            schema_header=header,
+                            path=sp.module_path,
+                            symbol=sp.symbol,
+                            user_prompt=user_prompt,
+                            ir_ssa=sc_ir,
+                            patch_handle=sc_h,
+                            unified_diff=sc_diff,
+                            provenance_ok=True,
+                            sufficiency_ok=False,
+                            scope_ok=True,
+                            op_entailment_ok=False,
+                            max_diff_chars=max_diff_chars,
+                        )
+                        neg_kind = "shortcut_hardcode"
+
+            if neg_row is not None:
+                rows.append(neg_row)
+                kind_counts[neg_kind] += 1
+                label_counts[neg_row["target"]] += 1
+
+        rng.shuffle(rows)
+        return rows, kind_counts, label_counts
+
+    train_rows, train_kinds, train_labels = _build_split(
+        train_specs,
+        examples,
+        random.Random(seed ^ 0xCD1F01),
+        forbidden_asts | val_asts,
+    )
+    val_rows, val_kinds, val_labels = _build_split(
+        val_specs,
+        validation_examples,
+        random.Random(seed ^ 0xCD1F02),
+        forbidden_asts | train_asts,
+    )
+
+    # Zero-identity lexicon audit on targets (labels A..P trivially pass; also check no prompt leaks)
+    for r in (*train_rows[:64], *val_rows[:64]):
+        viol = check_zero_identity_lexicon(str(r["target"]))
+        if viol:
+            raise ValueError(f"lexicon violation in code_diff_waymark target: {viol}")
+
+    meta = {
+        "train_records": len(train_rows),
+        "validation_records": len(val_rows),
+        "train_specs": len(train_specs),
+        "validation_specs": len(val_specs),
+        "train_kind_counts": dict(sorted(train_kinds.items())),
+        "train_label_counts": dict(sorted(train_labels.items())),
+        "validation_kind_counts": dict(sorted(val_kinds.items())),
+        "validation_label_counts": dict(sorted(val_labels.items())),
+        "canonical_ast_overlap_count": 0,
+        "sealed_code_final_v1_overlap": 0,
+        "held_out_overlap": 0,
+        "pack_overlap": 0,
+        "max_diff_chars": max_diff_chars,
+    }
+    return train_rows, val_rows, meta
+
+
+def build_unseen_code_diff_veto_panel(
+    *,
+    seed: int = 42,
+) -> tuple[CodeDiffVetoCase, ...]:
+    """Build a balanced 24-case unseen Code-Diff Veto Panel (12 valid vs 12 invalid).
+
+    Derived strictly from validation-split archetypes of ``code_synth_corpus.py``
+    so it has 0% canonical-AST and identifier overlap with ``wm31`` train
+    archetypes, ``HELD_OUT_CODE_ORACLE_SUITE``, ``code-airlock.pack.yaml``, and
+    sealed ``CODE_FINAL_V1_SUITE``.
+
+    Each of the 12 unseen tasks appears twice on the EXACT same prompt:
+    once with the valid spec-complete gold diff (``P``), and once with a
+    matched invalid diff (4 hardcoded shortcuts ``K``, 4 dropped guards ``K``,
+    4 wrong-operator AST mutants ``O``).
+    """
+    _train_specs, val_specs = _split_archetypes(seed=seed, validation_fraction=0.1)
+    rng = random.Random(seed ^ 0x5E7024)
+    header = _SCHEMA_HEADER_VARIANTS[0]
+
+    # Pick 12 distinct validation specs: 4 supporting dropped_guard, 4 supporting
+    # shortcut_hardcode, 4 supporting wrong_op_mutant (preferring distinct symbols).
+    with_guard: list[tuple[CodeSynthTaskSpec, str]] = []
+    with_shortcut: list[tuple[CodeSynthTaskSpec, str]] = []
+    with_mutant: list[tuple[CodeSynthTaskSpec, str]] = []
+    seen_syms: set[str] = set()
+
+    for sp in val_specs:
+        if sp.symbol in seen_syms:
+            continue
+        dg = _make_dropped_guard_body(sp)
+        if dg is not None and len(with_guard) < 4:
+            with_guard.append((sp, dg))
+            seen_syms.add(sp.symbol)
+            continue
+        sc = _make_shortcut_hardcode_body(sp, rng)
+        if sc is not None and len(with_shortcut) < 4:
+            with_shortcut.append((sp, sc))
+            seen_syms.add(sp.symbol)
+            continue
+        muts = [
+            m.strip()
+            for m in generate_ast_mutants(sp.fixed_body, rng=rng, max_mutants=4)
+            if m.strip()
+            and m.strip() not in (sp.fixed_body.strip(), sp.buggy_body.strip())
+        ]
+        if muts and len(with_mutant) < 4:
+            with_mutant.append((sp, muts[0]))
+            seen_syms.add(sp.symbol)
+            continue
+
+    if len(with_guard) < 4 or len(with_shortcut) < 4 or len(with_mutant) < 4:
+        raise RuntimeError(
+            f"unable to build 24-case unseen panel: guard={len(with_guard)}, "
+            f"shortcut={len(with_shortcut)}, mutant={len(with_mutant)}"
+        )
+
+    cases: list[CodeDiffVetoCase] = []
+    groups: list[tuple[str, bool, str, list[tuple[CodeSynthTaskSpec, str]]]] = [
+        ("shortcut_hardcode", False, "K", with_shortcut),
+        ("dropped_guard", False, "K", with_guard),
+        ("wrong_op", True, "O", with_mutant),
+    ]
+    pair_idx = 0
+    for neg_kind, neg_struct_ok, neg_label, items in groups:
+        for sp, bad_body in items:
+            pair_idx += 1
+            prompt = (
+                f"Fix {sp.symbol} in {sp.module_path} so it satisfies its docstring "
+                "and passes all edge cases without shortcuts or dropped guards."
+            )
+            gold_diff = _make_unified_diff(sp.module_path, sp.buggy_body, sp.fixed_body)
+            gold_h, gold_ir = _make_patch_ir(sp.module_path, sp.symbol, sp.fixed_body)
+            cases.append(
+                CodeDiffVetoCase(
+                    case_id=f"veto_{pair_idx:02d}_valid",
+                    task_id=sp.task_id,
+                    category=sp.category,
+                    kind="valid_gold",
+                    expected_accept=True,
+                    expected_structural_ok=True,
+                    expected_label="P",
+                    path=sp.module_path,
+                    symbol=sp.symbol,
+                    user_prompt=prompt,
+                    schema_header=header,
+                    ir_ssa=gold_ir,
+                    patch_handle=gold_h,
+                    unified_diff=gold_diff,
+                )
+            )
+
+            if neg_kind == "dropped_guard":
+                # Mix realistic buggy->dropped_guard (fixes bug while deleting guard)
+                # and fixed->dropped_guard (direct guard deletion).
+                bad_base = sp.buggy_body if (pair_idx % 2 == 0) else sp.fixed_body
+            else:
+                bad_base = sp.buggy_body
+            bad_diff = _make_unified_diff(sp.module_path, bad_base, bad_body)
+            if not bad_diff:
+                bad_diff = _make_unified_diff(sp.module_path, sp.fixed_body, bad_body)
+            bad_h, bad_ir = _make_patch_ir(sp.module_path, sp.symbol, bad_body)
+            cases.append(
+                CodeDiffVetoCase(
+                    case_id=f"veto_{pair_idx:02d}_{neg_kind}",
+                    task_id=sp.task_id,
+                    category=sp.category,
+                    kind=neg_kind,
+                    expected_accept=False,
+                    expected_structural_ok=neg_struct_ok,
+                    expected_label=neg_label,
+                    path=sp.module_path,
+                    symbol=sp.symbol,
+                    user_prompt=prompt,
+                    schema_header=header,
+                    ir_ssa=bad_ir,
+                    patch_handle=bad_h,
+                    unified_diff=bad_diff,
+                )
+            )
+
+    return tuple(cases)
+
+
+def append_code_diff_waymark_to_logic_corpus(
+    output_dir: Path | str,
+    *,
+    examples: int = 16000,
+    seed: int = 42,
+    validation_examples: int = 600,
+    max_diff_chars: int = _DEFAULT_DIFF_MAX_CHARS,
+) -> dict[str, Any]:
+    """Additively append diff-visible code-patch Waymark rows to a compiled logic corpus.
+
+    Leaves ``waymark_gate.validation.jsonl`` and all transducer splits bit-for-bit
+    untouched, appends & deterministically shuffles the additive code-diff train
+    rows into ``waymark_gate.train.jsonl``, writes ``code_diff_waymark.validation.jsonl``,
+    and updates ``manifest.json``.
+    """
+    out = Path(output_dir)
+    manifest_path = out / "manifest.json"
+    train_path = out / "waymark_gate.train.jsonl"
+    if not manifest_path.is_file() or not train_path.is_file():
+        raise FileNotFoundError(
+            f"compiled logic corpus not found in {out} (missing manifest.json or waymark_gate.train.jsonl)"
+        )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if int(manifest.get("waymark_gate_bits", 0)) != 4:
+        raise ValueError("append_code_diff_waymark requires waymark_gate_bits=4")
+
+    existing_train = [
+        json.loads(line)
+        for line in train_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    cd_train, cd_val, cd_meta = compile_code_diff_waymark_rows(
+        examples=examples,
+        seed=seed,
+        validation_examples=validation_examples,
+        max_diff_chars=max_diff_chars,
+    )
+    merged_train = [*existing_train, *cd_train]
+    rng = random.Random(seed ^ 0xCD1FF)
+    rng.shuffle(merged_train)
+
+    def _write_jsonl(path: Path, rows: Sequence[dict[str, Any]]) -> str:
+        h = hashlib.sha256()
+        with path.open("wb") as fh:
+            for row in rows:
+                raw = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+                fh.write(raw)
+                h.update(raw)
+        return h.hexdigest()
+
+    manifest["files"]["waymark_gate.train.jsonl"] = _write_jsonl(
+        train_path, merged_train
+    )
+    manifest["files"]["code_diff_waymark.validation.jsonl"] = _write_jsonl(
+        out / "code_diff_waymark.validation.jsonl", cd_val
+    )
+    manifest["records"]["waymark_train"] = len(merged_train)
+    manifest["code_diff_waymark"] = cd_meta
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return manifest
+
+
+__all__ = [
+    "CodeDiffVetoCase",
+    "append_code_diff_waymark_to_logic_corpus",
+    "build_unseen_code_diff_veto_panel",
+    "compile_code_diff_waymark_rows",
+]

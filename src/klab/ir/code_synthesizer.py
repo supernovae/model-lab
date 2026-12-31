@@ -44,8 +44,58 @@ from klab.ir.workflow import NormalizedStepFeedback
 CODE_CONTEXT_OPEN: str = "<|code_context|>"
 _MAX_TEST_EXCERPT_CHARS: int = 1600
 _MAX_FAILED_ATTEMPT_CHARS: int = 1200
+_DEFAULT_WAYMARK_MAX_DIFF_CHARS: int = 1200
 
 CandidateGenerator = Callable[[str, int, int], Sequence[str]]
+
+
+def format_waymark_patch_prompt(
+    *,
+    schema_header: str,
+    path: str,
+    symbol: str,
+    user_prompt: str,
+    ir_ssa: str,
+    patch_handle: str | None = None,
+    unified_diff: str = "",
+    include_diff: bool = True,
+    max_diff_chars: int = _DEFAULT_WAYMARK_MAX_DIFF_CHARS,
+) -> str:
+    """Format a Waymark gate prompt for a ``code.PROPOSE_PATCH`` candidate.
+
+    When ``include_diff=True`` and ``unified_diff`` is non-empty, appends a
+    bounded read-only ``diff:`` block (truncated deterministically at
+    ``max_diff_chars``, zero hidden-oracle or secret content) before ``<|gate|>``
+    so Waymark inspects the actual proposed code delta instead of an opaque
+    ``patch:<sha16>`` handle alone. When ``include_diff=False`` (or no diff is
+    supplied), emits the exact legacy opaque-handle prompt for A/B comparison.
+    """
+    if max_diff_chars < 0:
+        raise ValueError(f"max_diff_chars must be >= 0, got {max_diff_chars}")
+    handle_suffix = (
+        f": {patch_handle.strip()}"
+        if isinstance(patch_handle, str) and patch_handle.strip()
+        else ""
+    )
+    parts: list[str] = [
+        "<|schema|>",
+        schema_header.strip(),
+        "<|ingress|>",
+        (
+            f"Patch symbol {symbol.strip()} in {path.strip()} "
+            f"using code ({user_prompt.strip()}){handle_suffix}"
+        ),
+        "<|ir|>",
+        ir_ssa.strip(),
+    ]
+    if include_diff and unified_diff.strip() and max_diff_chars > 0:
+        clean_diff = unified_diff.replace("\r\n", "\n").strip()
+        if len(clean_diff) > max_diff_chars:
+            clean_diff = clean_diff[:max_diff_chars].rstrip()
+        parts.append("diff:")
+        parts.append(clean_diff)
+    parts.append("<|gate|>")
+    return "\n".join(parts)
 
 
 def format_code_synth_prompt(
@@ -170,6 +220,20 @@ class CodeSynthesisAttempt:
 
 
 @dataclass(frozen=True, slots=True)
+class CodeSynthesisPassingCandidate:
+    """Telemetry record for one worktree-passing candidate in the final round pool."""
+
+    round_index: int
+    candidate_index: int
+    patch_handle: str
+    patch_body: str
+    unified_diff: str
+    p_structural: float | None = None
+    p_accept: float | None = None
+    selected: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class CodeSynthesisResult:
     """Outcome of conditional Lobe 4 multi-line patch synthesis."""
 
@@ -190,6 +254,7 @@ class CodeSynthesisResult:
     attempts: tuple[CodeSynthesisAttempt, ...]
     timing_ms: dict[str, float]
     round_index: int | None = None
+    passing_candidates: tuple[CodeSynthesisPassingCandidate, ...] = ()
 
 
 def run_code_patch_synthesis(
@@ -204,6 +269,8 @@ def run_code_patch_synthesis(
     waymark_calibration: WaymarkCalibration | Path | None = None,
     waymark_veto_threshold: float | None = None,
     waymark_temperature: float | None = None,
+    include_diff_for_waymark: bool = True,
+    waymark_max_diff_chars: int = _DEFAULT_WAYMARK_MAX_DIFF_CHARS,
     rerank_k: int = 4,
     max_repair_rounds: int = 1,
     include_baseline_feedback: bool = False,
@@ -447,11 +514,17 @@ def run_code_patch_synthesis(
                     if backend.last_patch_card is not None
                     else None
                 )
+                unified_diff = (
+                    str(card_dict.get("unified_diff") or "")
+                    if isinstance(card_dict, dict)
+                    else ""
+                )
                 passing.append(
                     {
                         "candidate_index": c_idx,
                         "handle": handle,
                         "body": body,
+                        "unified_diff": unified_diff,
                         "ir_ssa": ir_ssa,
                         "trace": trace,
                         "card": card_dict,
@@ -477,14 +550,22 @@ def run_code_patch_synthesis(
             chosen = passing[0]
             chosen_p_struct: float | None = None
             chosen_p_acc: float | None = None
+            cand_scores: dict[str, tuple[float | None, float | None]] = {
+                str(c["handle"]): (None, None) for c in passing
+            }
             if waymark_loaded is not None:
                 t_wm0 = time.perf_counter()
                 wm_prompts = [
-                    (
-                        f"<|schema|>\n{schema_header}\n"
-                        f"<|ingress|>\nPatch symbol {symbol.strip()} in {path.strip()} "
-                        f"using code ({user_prompt.strip()}): {cand['handle']}\n"
-                        f"<|ir|>\n{cand['ir_ssa']}\n<|gate|>"
+                    format_waymark_patch_prompt(
+                        schema_header=schema_header,
+                        path=path,
+                        symbol=symbol,
+                        user_prompt=user_prompt,
+                        ir_ssa=str(cand["ir_ssa"]),
+                        patch_handle=str(cand["handle"]),
+                        unified_diff=str(cand.get("unified_diff") or ""),
+                        include_diff=include_diff_for_waymark,
+                        max_diff_chars=waymark_max_diff_chars,
                     )
                     for cand in passing
                 ]
@@ -501,6 +582,7 @@ def run_code_patch_synthesis(
                 for cand, sc in zip(passing, scores, strict=True):
                     ps = float(sc["p_structural"])
                     pa = float(sc["p_accept"])
+                    cand_scores[str(cand["handle"])] = (ps, pa)
                     attempts.append(
                         CodeSynthesisAttempt(
                             round_index=round_idx,
@@ -519,6 +601,19 @@ def run_code_patch_synthesis(
                     if ps >= resolved_thresh:
                         survivors.append((pa, ps, cand))
                 if not survivors:
+                    pool_records = tuple(
+                        CodeSynthesisPassingCandidate(
+                            round_index=round_idx,
+                            candidate_index=int(cand["candidate_index"]),
+                            patch_handle=str(cand["handle"]),
+                            patch_body=str(cand["body"]),
+                            unified_diff=str(cand.get("unified_diff") or ""),
+                            p_structural=cand_scores[str(cand["handle"])][0],
+                            p_accept=cand_scores[str(cand["handle"])][1],
+                            selected=False,
+                        )
+                        for cand in passing
+                    )
                     _cleanup_unselected(keep_handle=None)
                     timing["total_ms"] = round(
                         (time.perf_counter() - t_total0) * 1000.0, 3
@@ -541,6 +636,7 @@ def run_code_patch_synthesis(
                         attempts=tuple(attempts),
                         timing_ms=timing,
                         round_index=None,
+                        passing_candidates=pool_records,
                     )
                 survivors.sort(key=lambda t: (t[0], t[1]), reverse=True)
                 chosen_p_acc, chosen_p_struct, chosen = survivors[0]
@@ -557,6 +653,20 @@ def run_code_patch_synthesis(
                     )
                 )
 
+            chosen_handle = str(chosen["handle"])
+            pool_records = tuple(
+                CodeSynthesisPassingCandidate(
+                    round_index=round_idx,
+                    candidate_index=int(cand["candidate_index"]),
+                    patch_handle=str(cand["handle"]),
+                    patch_body=str(cand["body"]),
+                    unified_diff=str(cand.get("unified_diff") or ""),
+                    p_structural=cand_scores[str(cand["handle"])][0],
+                    p_accept=cand_scores[str(cand["handle"])][1],
+                    selected=(str(cand["handle"]) == chosen_handle),
+                )
+                for cand in passing
+            )
             plan_hash: str | None = None
             if session is not None and chosen["trace"].plan_diff is not None:
                 session.last_feedback = None
@@ -569,14 +679,14 @@ def run_code_patch_synthesis(
                     backend_names=("code",),
                     backend_params=merged_params,
                 )
-            _cleanup_unselected(keep_handle=str(chosen["handle"]))
+            _cleanup_unselected(keep_handle=chosen_handle)
             timing["total_ms"] = round((time.perf_counter() - t_total0) * 1000.0, 3)
             return CodeSynthesisResult(
                 status="PLAN_READY",
                 path=path,
                 symbol=symbol,
                 rounds_used=rounds_used,
-                patch_handle=str(chosen["handle"]),
+                patch_handle=chosen_handle,
                 patch_body=str(chosen["body"]),
                 ir_ssa=str(chosen["ir_ssa"]),
                 trace=chosen["trace"],
@@ -589,6 +699,7 @@ def run_code_patch_synthesis(
                 attempts=tuple(attempts),
                 timing_ms=timing,
                 round_index=round_idx,
+                passing_candidates=pool_records,
             )
 
         # No passing candidate this round: discard rejected payloads and advance
@@ -629,8 +740,10 @@ __all__ = [
     "CODE_CONTEXT_OPEN",
     "CandidateGenerator",
     "CodeSynthesisAttempt",
+    "CodeSynthesisPassingCandidate",
     "CodeSynthesisResult",
     "format_code_synth_prompt",
     "format_code_synth_target",
+    "format_waymark_patch_prompt",
     "run_code_patch_synthesis",
 ]
