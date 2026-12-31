@@ -34,7 +34,7 @@ from klab.corpus.code_synth_corpus import CodeSynthTaskSpec
 CODE_FINAL_V1_SEALED: bool = True
 CODE_FINAL_V1_VERSION: str = "code_final_v1"
 CODE_FINAL_V1_MANIFEST_SHA256: str = (
-    "fdc5a17dcf59a9ffd5847017fa5723388eadd2034a610031019707bf02b87726"
+    "6b9a479fc77353b8a32b0a9187c29116f2604fe09e7d945e5e2840a863b6cd0f"
 )
 
 CODE_FINAL_V1_CATEGORIES: tuple[str, ...] = (
@@ -149,62 +149,71 @@ def test_max_drawdown_hidden() -> None:
         ),
     ),
     _spec(
-        task_id="cf02_zigzag_turns",
+        task_id="cf02_circular_subarray_max",
         category="stateful_sequence",
-        module_path="src/seq_ops/turns.py",
-        test_path="tests/test_turns.py",
-        symbol="count_direction_flips",
+        module_path="src/seq_ops/ring_sum.py",
+        test_path="tests/test_ring_sum.py",
+        symbol="max_ring_subarray_sum",
         buggy_body="""
-def count_direction_flips(series: list[float]) -> int:
-    if len(series) < 3:
-        return 0
-    flips = 0
-    prev_dir = 0
-    for i in range(1, len(series)):
-        delta = series[i] - series[i - 1]
-        cur_dir = 1 if delta > 0 else (-1 if delta < 0 else 0)
-        if prev_dir != 0 and cur_dir != 0 and cur_dir != prev_dir:
-            flips += 1
-        prev_dir = cur_dir
-    return flips
+def max_ring_subarray_sum(nums: list[int]) -> int:
+    if not nums:
+        raise ValueError("nums must be non-empty")
+    total = 0
+    cur_max = 0
+    best_max = nums[0]
+    cur_min = 0
+    best_min = nums[0]
+    for x in nums:
+        cur_max = max(x, cur_max + x)
+        best_max = max(best_max, cur_max)
+        cur_min = min(x, cur_min + x)
+        best_min = min(best_min, cur_min)
+        total += x
+    return max(best_max, total - best_min)
 """,
         fixed_body="""
-def count_direction_flips(series: list[float]) -> int:
-    if len(series) < 3:
-        return 0
-    flips = 0
-    prev_dir = 0
-    for i in range(1, len(series)):
-        delta = series[i] - series[i - 1]
-        if delta == 0:
-            continue
-        cur_dir = 1 if delta > 0 else -1
-        if prev_dir != 0 and cur_dir != prev_dir:
-            flips += 1
-        prev_dir = cur_dir
-    return flips
+def max_ring_subarray_sum(nums: list[int]) -> int:
+    if not nums:
+        raise ValueError("nums must be non-empty")
+    total = 0
+    cur_max = 0
+    best_max = nums[0]
+    cur_min = 0
+    best_min = nums[0]
+    for x in nums:
+        cur_max = max(x, cur_max + x)
+        best_max = max(best_max, cur_max)
+        cur_min = min(x, cur_min + x)
+        best_min = min(best_min, cur_min)
+        total += x
+    if best_max < 0:
+        return best_max
+    return max(best_max, total - best_min)
 """,
         visible_tests="""
-from seq_ops.turns import count_direction_flips
+from seq_ops.ring_sum import max_ring_subarray_sum
 
 
-def test_direction_flips_plateau() -> None:
-    assert count_direction_flips([1.0, 3.0, 3.0, 2.0, 2.0, 4.0]) == 2
-    assert count_direction_flips([1.0, 2.0]) == 0
+def test_ring_subarray_all_negative() -> None:
+    assert max_ring_subarray_sum([-3, -2, -5]) == -2
+    assert max_ring_subarray_sum([5, -3, 5]) == 10
 """,
         hidden_oracle_tests="""
-from seq_ops.turns import count_direction_flips
+import pytest
+from seq_ops.ring_sum import max_ring_subarray_sum
 
 
-def test_direction_flips_hidden() -> None:
-    assert count_direction_flips([]) == 0
-    assert count_direction_flips([5.0, 5.0, 5.0, 5.0]) == 0
-    assert count_direction_flips([1.0, 2.0, 2.0, 5.0]) == 0
-    assert count_direction_flips([10.0, 8.0, 8.0, 9.0, 9.0, 1.0, 2.0]) == 3
+def test_ring_subarray_hidden() -> None:
+    assert max_ring_subarray_sum([-8]) == -8
+    assert max_ring_subarray_sum([1, -2, 3, -2]) == 3
+    assert max_ring_subarray_sum([3, -1, 2, -1]) == 4
+    assert max_ring_subarray_sum([-10, -1, -4, -7]) == -1
+    with pytest.raises(ValueError):
+        max_ring_subarray_sum([])
 """,
         prompt=(
-            "Fix count_direction_flips in src/seq_ops/turns.py so flat plateaus "
-            "(zero delta) are ignored instead of clearing the previous direction."
+            "Fix max_ring_subarray_sum in src/seq_ops/ring_sum.py so an all-negative "
+            "array returns best_max instead of 0 (total - best_min)."
         ),
     ),
     _spec(

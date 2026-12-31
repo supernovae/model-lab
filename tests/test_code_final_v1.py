@@ -10,6 +10,7 @@ the real-world bug-fix corpus extractor. Zero neural evaluation is performed her
 from __future__ import annotations
 
 import ast
+import difflib
 import json
 import tempfile
 from collections import Counter
@@ -77,6 +78,41 @@ def _jaccard(a: Counter[tuple[str, str]], b: Counter[tuple[str, str]]) -> float:
     return sum((a & b).values()) / max(1, sum((a | b).values()))
 
 
+class _NormalizedAstEraser(ast.NodeTransformer):
+    """Erase identifiers, annotations, docstrings, and literals for sequence similarity."""
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        node.name = "fn"
+        node.returns = None
+        if (
+            node.body
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+            and isinstance(node.body[0].value.value, str)
+        ):
+            node.body = node.body[1:]
+        return self.generic_visit(node)
+
+    def visit_arg(self, node: ast.arg) -> ast.AST:
+        node.arg = "v"
+        node.annotation = None
+        return node
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        node.id = "v"
+        return node
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:
+        node.value = "<C>"
+        return node
+
+
+def _normalized_ast_dump(src: str) -> str:
+    return ast.dump(
+        _NormalizedAstEraser().visit(ast.parse(src)), include_attributes=False
+    )
+
+
 def test_code_final_v1_sealed_structure_balance_and_pinned_digest() -> None:
     assert CODE_FINAL_V1_SEALED is True
     assert len(CODE_FINAL_V1_SUITE) == 30
@@ -113,6 +149,12 @@ def test_code_final_v1_zero_ast_identifier_and_structural_near_duplicate_overlap
         (sp.task_id, sp.symbol, _ast_edge_multiset(sp.fixed_body))
         for sp in train_val_specs
     ]
+    # Representative normalized-AST dump per archetype (one per archetype -> fast & thorough)
+    archetype_dumps = [
+        (arch, specs[0].symbol, _normalized_ast_dump(specs[0].fixed_body))
+        for arch, specs in _all_archetype_specs(seed=42)
+        if specs
+    ]
 
     final_fixed_digests: set[str] = set()
     for sp in CODE_FINAL_V1_SUITE:
@@ -143,6 +185,18 @@ def test_code_final_v1_zero_ast_identifier_and_structural_near_duplicate_overlap
         assert best_sim < 0.72, (
             f"structural near-duplicate detected for {sp.task_id}: "
             f"Jaccard={best_sim:.3f} vs {best_tid} ({best_sym})"
+        )
+        nd = _normalized_ast_dump(sp.fixed_body)
+        best_seq, best_arch, best_asym = max(
+            (
+                (difflib.SequenceMatcher(None, nd, adump).ratio(), arch, sym)
+                for arch, sym, adump in archetype_dumps
+            ),
+            key=lambda x: x[0],
+        )
+        assert best_seq < 0.75, (
+            f"normalized-AST sequence near-duplicate for {sp.task_id}: "
+            f"ratio={best_seq:.3f} vs {best_arch} ({best_asym})"
         )
 
 
