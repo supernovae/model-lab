@@ -117,6 +117,10 @@ class FabricWebState:
         }
         self._brain_models: dict[str, Any] = dict(brain_models or {})
         self.active_brain_id: str = next(iter(self.brain_profiles))
+        if not self.demo_replay and self.loaded is not None:
+            self._brain_models.setdefault(self.active_brain_id, self.loaded)
+        self._initial_loaded: Any | None = self.loaded
+        self._guided_plan_hashes: dict[str, str] = {}
         self.cold_resume_swaps: list[dict[str, Any]] = []
         self.session_path = self.sandbox_dir / "session.json"
         self.macro_store_path = self.sandbox_dir / "macros.json"
@@ -145,6 +149,7 @@ class FabricWebState:
     def reset_sandbox(self, *, clear_macros: bool = False) -> dict[str, Any]:
         with self._lock:
             self._close_openapi_mocks()
+            self._guided_plan_hashes.clear()
             if self.session_path.is_file():
                 self.session_path.unlink()
             if clear_macros and self.macro_store_path.is_file():
@@ -247,17 +252,27 @@ class FabricWebState:
             text=True,
             check=False,
         )
-        dirty = [line.strip() for line in st.stdout.splitlines() if line.strip()]
         wt = subprocess.run(
             ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
             capture_output=True,
             text=True,
             check=False,
         )
+        if st.returncode != 0 or wt.returncode != 0:
+            err_msg = (st.stderr or wt.stderr or "git command failed").strip()
+            return {
+                "status": "UNKNOWN",
+                "live_repo_clean": None,
+                "live_repo_modified_files": [],
+                "stale_worktrees": None,
+                "error": err_msg,
+            }
+        dirty = [line.strip() for line in st.stdout.splitlines() if line.strip()]
         wt_count = sum(
             1 for line in wt.stdout.splitlines() if line.startswith("worktree ")
         )
         return {
+            "status": "OK",
             "live_repo_clean": len(dirty) == 0,
             "live_repo_modified_files": dirty,
             "stale_worktrees": max(0, wt_count - 1),
@@ -363,14 +378,22 @@ class FabricWebState:
                 raise ValueError(
                     f"unknown target_brain {requested!r}; available: {sorted(self.brain_profiles)}"
                 )
-            self.active_brain_id = requested
-            if not self.demo_replay and requested in self._brain_models:
+            if not self.demo_replay:
+                if requested not in self._brain_models:
+                    raise ValueError(
+                        f"live cold-resume swap refused: target_brain {requested!r} is not loaded in brain_models"
+                    )
                 self.loaded = self._brain_models[requested]
+                swap_mode = "LIVE_MODEL_SWAP"
+            else:
+                swap_mode = "SIMULATED_REPLAY"
+            self.active_brain_id = requested
             # Reload FabricSession strictly from disk — 0 chat history replayed, KV wiped.
             session = FabricSession(self.session_path)
             swap_receipt = {
                 "format": "klab-fabric-cold-resume-swap-v1",
                 "execution_badge": self.execution_badge,
+                "swap_mode": swap_mode,
                 "pack_id": pack.pack_id,
                 "previous_brain": dict(self.brain_profiles[prev_id]),
                 "active_brain": dict(self.brain_profiles[requested]),
@@ -383,7 +406,7 @@ class FabricWebState:
                 },
                 "repo_health": self._code_repo_health(pack),
                 "output": (
-                    f"Cold-resume brain swap complete: {self.brain_profiles[prev_id]['label']} -> "
+                    f"Cold-resume brain swap ({swap_mode}): {self.brain_profiles[prev_id]['label']} -> "
                     f"{self.brain_profiles[requested]['label']} "
                     f"(kv_cache_wiped=True, chat_history_replayed=0, "
                     f"pending_plans={len(session.pending_plans)} preserved on disk)."
@@ -408,13 +431,21 @@ class FabricWebState:
             steps = self.guided_demo_steps(pack)
             if not steps:
                 raise ValueError(f"pack {pack.pack_id!r} does not define a guided demo")
-            step_num = int(body.get("step") or 1)
+            if "step" not in body or type(body["step"]) is not int:
+                raise ValueError(
+                    f"step must be an integer in 1..{len(steps)}, got {body.get('step')!r}"
+                )
+            step_num = body["step"]
             if step_num < 1 or step_num > len(steps):
                 raise ValueError(f"step must be in 1..{len(steps)}, got {step_num}")
             meta = steps[step_num - 1]
             kind = str(meta["kind"])
             if kind == "reset":
                 self.active_brain_id = next(iter(self.brain_profiles))
+                if not self.demo_replay:
+                    self.loaded = self._brain_models.get(
+                        self.active_brain_id, self._initial_loaded
+                    )
                 self.cold_resume_swaps.clear()
                 result = self.reset_sandbox(clear_macros=False)
                 result["repo_health"] = self._code_repo_health(pack)
@@ -430,6 +461,8 @@ class FabricWebState:
                     },
                     mode=str(meta.get("mode") or "run"),
                 )
+                if result.get("status") == "PLAN_READY" and result.get("plan_hash"):
+                    self._guided_plan_hashes[pack.pack_id] = str(result["plan_hash"])
             elif kind == "cold_resume_swap":
                 result = self.cold_resume_swap(
                     {
@@ -440,23 +473,28 @@ class FabricWebState:
                 result["status"] = "COLD_RESUMED"
             elif kind == "apply_latest_plan":
                 session = FabricSession(self.session_path)
-                if not session.pending_plans:
+                guided_hash = self._guided_plan_hashes.get(pack.pack_id)
+                if not guided_hash or guided_hash not in session.pending_plans:
                     raise ValueError(
-                        "no pending plan available to apply; run the plan step first"
+                        "no guided pending plan available to apply; run the guided plan step first"
                     )
-                latest_hash = max(session.pending_plans.keys())
                 result = self.apply_plan_request(
-                    {"pack_id": pack.pack_id, "plan_hash": latest_hash}
+                    {"pack_id": pack.pack_id, "plan_hash": guided_hash}
                 )
+                if result.get("status") == "COMMITTED":
+                    self._guided_plan_hashes.pop(pack.pack_id, None)
             else:
                 raise ValueError(f"unsupported guided demo step kind {kind!r}")
+            repo_health = result.get("repo_health")
+            if repo_health is None:
+                repo_health = self._code_repo_health(pack)
             return {
                 "format": "klab-fabric-guided-demo-step-v1",
                 "step": step_num,
                 "total_steps": len(steps),
                 "step_meta": meta,
                 "active_brain": dict(self.brain_profiles[self.active_brain_id]),
-                "repo_health": self._code_repo_health(pack),
+                "repo_health": repo_health,
                 "result": result,
             }
 
@@ -1006,6 +1044,8 @@ def create_fabric_http_server(
     waymark_loaded: Any | None = None,
     waymark_calibration: WaymarkCalibration | Path | None = None,
     rerank_k: int = 4,
+    brain_profiles: Mapping[str, Mapping[str, Any]] | None = None,
+    brain_models: Mapping[str, Any] | None = None,
 ) -> tuple[ThreadingHTTPServer, FabricWebState]:
     """Create a configured ``ThreadingHTTPServer`` + ``FabricWebState`` (testable on port 0)."""
     state = FabricWebState(
@@ -1016,6 +1056,8 @@ def create_fabric_http_server(
         waymark_loaded=waymark_loaded,
         waymark_calibration=waymark_calibration,
         rerank_k=rerank_k,
+        brain_profiles=brain_profiles,
+        brain_models=brain_models,
     )
     html_bytes = _UI_HTML_PATH.read_bytes()
 
@@ -1130,6 +1172,8 @@ def serve_fabric_web(
     waymark_loaded: Any | None = None,
     waymark_calibration: WaymarkCalibration | Path | None = None,
     rerank_k: int = 4,
+    brain_profiles: Mapping[str, Mapping[str, Any]] | None = None,
+    brain_models: Mapping[str, Any] | None = None,
 ) -> None:
     """Start the 4-pane Glass-Box HTTP server and block until Ctrl-C."""
     server, state = create_fabric_http_server(
@@ -1142,6 +1186,8 @@ def serve_fabric_web(
         waymark_loaded=waymark_loaded,
         waymark_calibration=waymark_calibration,
         rerank_k=rerank_k,
+        brain_profiles=brain_profiles,
+        brain_models=brain_models,
     )
     bound_host, bound_port = server.server_address[:2]
     print(

@@ -91,7 +91,13 @@ def format_waymark_patch_prompt(
     if include_diff and unified_diff.strip() and max_diff_chars > 0:
         clean_diff = unified_diff.replace("\r\n", "\n").strip()
         if len(clean_diff) > max_diff_chars:
-            clean_diff = clean_diff[:max_diff_chars].rstrip()
+            marker = "\n... [diff truncated]"
+            if max_diff_chars > len(marker) + 16:
+                clean_diff = (
+                    clean_diff[: max_diff_chars - len(marker)].rstrip() + marker
+                )
+            else:
+                clean_diff = clean_diff[:max_diff_chars].rstrip()
         parts.append("diff:")
         parts.append(clean_diff)
     parts.append("<|gate|>")
@@ -269,7 +275,7 @@ def run_code_patch_synthesis(
     waymark_calibration: WaymarkCalibration | Path | None = None,
     waymark_veto_threshold: float | None = None,
     waymark_temperature: float | None = None,
-    include_diff_for_waymark: bool = True,
+    include_diff_for_waymark: bool | None = None,
     waymark_max_diff_chars: int = _DEFAULT_WAYMARK_MAX_DIFF_CHARS,
     rerank_k: int = 4,
     max_repair_rounds: int = 1,
@@ -321,6 +327,11 @@ def run_code_patch_synthesis(
     resolved_temp = 1.0
     resolved_thresh = 0.05
     resolved_bits = 4
+    resolved_include_diff = (
+        bool(include_diff_for_waymark)
+        if include_diff_for_waymark is not None
+        else False
+    )
     if waymark_loaded is not None:
         cal_obj: WaymarkCalibration | None = None
         if isinstance(waymark_calibration, WaymarkCalibration):
@@ -334,6 +345,8 @@ def run_code_patch_synthesis(
             resolved_temp = float(cal_obj.temperature)
             resolved_thresh = float(cal_obj.veto_threshold)
             resolved_bits = int(cal_obj.gate_bits)
+            if include_diff_for_waymark is None:
+                resolved_include_diff = bool(cal_obj.diff_visible)
         if waymark_temperature is not None:
             resolved_temp = float(waymark_temperature)
         if waymark_veto_threshold is not None:
@@ -564,7 +577,7 @@ def run_code_patch_synthesis(
                         ir_ssa=str(cand["ir_ssa"]),
                         patch_handle=str(cand["handle"]),
                         unified_diff=str(cand.get("unified_diff") or ""),
-                        include_diff=include_diff_for_waymark,
+                        include_diff=resolved_include_diff,
                         max_diff_chars=waymark_max_diff_chars,
                     )
                     for cand in passing

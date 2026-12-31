@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import threading
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -23,9 +25,13 @@ from klab.ir import (
     CodeSynthesisResult,
     format_code_synth_target,
     format_waymark_patch_prompt,
+    is_bwrap_sandbox_available,
     run_code_patch_synthesis,
 )
-from klab.ir.web_server import create_fabric_http_server
+from klab.ir.calibration import WaymarkCalibration
+from klab.ir.web_server import FabricWebState, create_fabric_http_server
+
+_ALLOW_UNSANDBOXED = not is_bwrap_sandbox_available()
 
 
 def _init_mini_repo(root: Path) -> Path:
@@ -102,6 +108,7 @@ def test_format_waymark_patch_prompt_opaque_vs_diff_and_truncation() -> None:
     )
     diff_section = truncated.split("diff:\n", 1)[1].split("\n<|gate|>", 1)[0]
     assert len(diff_section) <= 64
+    assert "[diff truncated]" in diff_section
 
     with pytest.raises(ValueError, match="max_diff_chars"):
         format_waymark_patch_prompt(
@@ -118,9 +125,12 @@ def test_passing_candidates_telemetry_and_diff_visible_waymark_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _init_mini_repo(tmp_path / "repo")
-    backend = CodeAirlockBackend(repo_root=repo, checks=("syntax", "pytest"))
+    backend = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
 
-    # Candidate 0: visible-test-only hardcoded shortcut (passes visible pytest!)
     shortcut_body = (
         "def subtract_fee(amount: float, fee: float) -> float:\n"
         '    """Subtract non-negative fee from amount, floored at 0.0."""\n'
@@ -128,7 +138,6 @@ def test_passing_candidates_telemetry_and_diff_visible_waymark_selection(
         "        return 75.0\n"
         "    return 0.0"
     )
-    # Candidate 1: genuine spec-complete fix
     gold_body = (
         "def subtract_fee(amount: float, fee: float) -> float:\n"
         '    """Subtract non-negative fee from amount, floored at 0.0."""\n'
@@ -152,12 +161,10 @@ def test_passing_candidates_telemetry_and_diff_visible_waymark_selection(
         out: list[dict[str, float]] = []
         for p in prompts:
             if "if amount == 100.0" in p:
-                # Diff-visible Waymark catches hardcoded shortcut -> hard veto!
                 out.append({"p_structural": 0.04, "p_accept": 0.02})
             elif "amount - fee" in p:
                 out.append({"p_structural": 0.97, "p_accept": 0.96})
             else:
-                # Opaque mode cannot see diff -> ties both candidates!
                 out.append({"p_structural": 0.85, "p_accept": 0.85})
         return out
 
@@ -184,10 +191,10 @@ def test_passing_candidates_telemetry_and_diff_visible_waymark_selection(
     )
     assert any("diff:\n" in p for p in seen_prompts)
     assert res_vis.patch_body is not None and "amount - fee" in res_vis.patch_body
-    selected_flags = [c.selected for c in res_vis.passing_candidates]
-    assert selected_flags == [False, True]
+    assert [c.selected for c in res_vis.passing_candidates] == [False, True]
 
-    # 2. Opaque mode omits diff: -> Waymark cannot distinguish and picks candidate 0 (shortcut)!
+    # 2. Default (include_diff_for_waymark=None) preserves legacy opaque behavior
+    #    when no diff_visible calibration sidecar is declared!
     seen_prompts.clear()
     res_opq = run_code_patch_synthesis(
         backend=backend,
@@ -198,13 +205,32 @@ def test_passing_candidates_telemetry_and_diff_visible_waymark_selection(
         waymark_loaded=object(),
         waymark_veto_threshold=0.5,
         waymark_temperature=1.0,
-        include_diff_for_waymark=False,
         rerank_k=2,
         max_repair_rounds=0,
     )
     assert res_opq.status == "PLAN_READY"
     assert all("diff:\n" not in p for p in seen_prompts)
     assert res_opq.patch_body is not None and "if amount == 100.0" in res_opq.patch_body
+
+    # 3. Calibration sidecar with diff_visible=True auto-enables diff-visible scoring!
+    cal_diff = WaymarkCalibration(
+        checkpoint_identity="deadbeef",
+        temperature=1.0,
+        veto_threshold=0.5,
+        gate_bits=4,
+        diff_visible=True,
+    )
+    assert WaymarkCalibration.from_dict(cal_diff.to_dict()).diff_visible is True
+    assert (
+        WaymarkCalibration.from_dict(
+            {
+                "checkpoint_identity": "legacy",
+                "temperature": 1.0,
+                "veto_threshold": 0.05,
+            }
+        ).diff_visible
+        is False
+    )
 
 
 def test_code_diff_waymark_corpus_and_unseen_panel_and_val_sha_preservation(
@@ -216,10 +242,10 @@ def test_code_diff_waymark_corpus_and_unseen_panel_and_val_sha_preservation(
     assert len(tr) == 400
     assert len(va) == 80
     assert meta["canonical_ast_overlap_count"] == 0
+    assert meta["cross_split_ast_overlap"] == 0
     assert meta["sealed_code_final_v1_overlap"] == 0
     assert meta["held_out_overlap"] == 0
     assert meta["pack_overlap"] == 0
-    # Must contain gold P, hard-veto K, wrong-op O, scope N, underspecified L
     labels = set(meta["train_label_counts"])
     assert {"P", "K", "O"}.issubset(labels)
     assert all(
@@ -228,14 +254,15 @@ def test_code_diff_waymark_corpus_and_unseen_panel_and_val_sha_preservation(
 
     panel = build_unseen_code_diff_veto_panel(seed=42)
     assert len(panel) == 24
+    assert all(c.panel_seed == 42 for c in panel)
     assert sum(1 for c in panel if c.expected_accept) == 12
     assert sum(1 for c in panel if not c.expected_accept) == 12
     kinds = {c.kind for c in panel}
     assert kinds == {"valid_gold", "shortcut_hardcode", "dropped_guard", "wrong_op"}
     assert all(c.unified_diff.strip() for c in panel)
 
-    # Verify append_code_diff_waymark_to_logic_corpus preserves
-    # waymark_gate.validation.jsonl bit-for-bit vs base compile_logic_corpus!
+    # Verify append_code_diff_waymark_to_logic_corpus preserves validation bit-for-bit,
+    # recomputes waymark_controls, and refuses double-appends loudly!
     out_base = tmp_path / "base"
     out_cd = tmp_path / "with_cd"
     m_base = compile_logic_corpus(
@@ -262,15 +289,24 @@ def test_code_diff_waymark_corpus_and_unseen_panel_and_val_sha_preservation(
         == m_cd["files"]["waymark_gate.validation.jsonl"]
     )
     assert m_cd["records"]["waymark_train"] == m_base["records"]["waymark_train"] + 120
+    assert m_cd["waymark_controls"]["train_items"] == m_cd["records"]["waymark_train"]
     assert "code_diff_waymark.validation.jsonl" in m_cd["files"]
+
+    with pytest.raises(ValueError, match="already appended"):
+        append_code_diff_waymark_to_logic_corpus(out_cd, examples=40, seed=42)
 
 
 def test_glassbox_10step_guided_demo_and_cold_resume_swap_over_http(
     tmp_path: Path,
 ) -> None:
+    unsandboxed_yaml = (
+        "  backend_params:\n    code:\n      allow_unsandboxed_checks: true\n"
+        if _ALLOW_UNSANDBOXED
+        else ""
+    )
     pack_path = tmp_path / "demo-airlock.pack.yaml"
     pack_path.write_text(
-        """kind: fabric_pack
+        f"""kind: fabric_pack
 pack_id: demo-airlock
 name: Demo Airlock
 description: Minimal fixture pack for 10-step guided demo & cold-resume HTTP test.
@@ -300,7 +336,7 @@ knowledge:
 capability:
   backends: [code]
   writable_tables: []
-neural:
+{unsandboxed_yaml}neural:
   backend: cpu
 presets:
   - id: p_find
@@ -400,6 +436,15 @@ presets:
         assert len(demo["steps"]) == 10
         assert demo["active_brain"]["brain_id"] == "compact_130m"
 
+        # Invalid step coercions MUST be refused with HTTP 400 (never silently reset!)
+        for bad_step in (True, 1.9, 0, "1", None):
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                _post(
+                    "/api/guided_demo/step",
+                    {"pack_id": "demo-airlock", "step": bad_step},
+                )
+            assert exc_info.value.code == 400
+
         # Walk all 10 steps end-to-end over loopback HTTP!
         results: list[dict[str, Any]] = []
         for step_idx in range(1, 11):
@@ -408,31 +453,73 @@ presets:
                 {"pack_id": "demo-airlock", "step": step_idx},
             )
             results.append(resp)
-            # Zero stale worktrees at EVERY step!
+            assert resp["repo_health"]["status"] == "OK"
             assert resp["repo_health"]["stale_worktrees"] == 0
-            # Live repo MUST remain 100% clean for steps 1..9 (before human approval!)
             if step_idx <= 9:
                 assert resp["repo_health"]["live_repo_clean"] is True
 
-        # Check expected outcomes at key airlock & cold-resume steps
         assert results[4]["result"]["error_code"] == "SECRET_PATH_DENIED"
         assert "do_not_expose_123" not in json.dumps(results[4])
         assert results[5]["result"]["error_code"] == "PATH_PROTECTED"
         assert results[6]["result"]["error_code"] == "CHECK_FAILED"
         assert results[7]["result"]["status"] == "PLAN_READY"
         assert results[7]["result"]["plan_hash"]
-        # Step 9: Cross-Size Cold-Resume Swap (130.6M -> 391.3M)
         swap_res = results[8]["result"]
+        assert swap_res["swap_mode"] == "SIMULATED_REPLAY"
         assert swap_res["kv_cache_wiped"] is True
         assert swap_res["chat_history_replayed"] == 0
         assert swap_res["previous_brain"]["brain_id"] == "compact_130m"
         assert swap_res["active_brain"]["brain_id"] == "asymmetric_391m"
         assert len(swap_res["session_receipts_preserved"]["pending_plans"]) == 1
-        # Step 10: Human-approved atomic commit under swapped 391.3M brain!
         apply_res = results[9]["result"]
         assert apply_res["status"] == "COMMITTED"
         assert apply_res["active_brain"]["brain_id"] == "asymmetric_391m"
+
+        # Verify _code_repo_health reports UNKNOWN (not clean!) if .git is removed
+        repo_root = Path(state._pack_params["demo-airlock"]["code"]["repo_root"])
+        shutil.rmtree(repo_root / ".git")
+        health = state._code_repo_health(state.packs["demo-airlock"])
+        assert health is not None
+        assert health["status"] == "UNKNOWN"
+        assert health["live_repo_clean"] is None
     finally:
         server.shutdown()
         server.server_close()
         state.close()
+
+    # #1002 regression: LIVE NEURAL server refuses cold_resume_swap if target brain model is unloaded
+    sentinel_a = object()
+    sentinel_b = object()
+    live_state = FabricWebState(
+        pack_paths=[pack_path],
+        sandbox_dir=tmp_path / "live_sandbox",
+        demo_replay=False,
+        loaded=sentinel_a,
+    )
+    try:
+        with pytest.raises(ValueError, match="not loaded in brain_models"):
+            live_state.cold_resume_swap(
+                {"pack_id": "demo-airlock", "target_brain": "asymmetric_391m"}
+            )
+    finally:
+        live_state.close()
+
+    # When brain_models supplies both models, LIVE_MODEL_SWAP switches state.loaded cleanly!
+    live_state_both = FabricWebState(
+        pack_paths=[pack_path],
+        sandbox_dir=tmp_path / "live_sandbox_both",
+        demo_replay=False,
+        loaded=sentinel_a,
+        brain_models={"compact_130m": sentinel_a, "asymmetric_391m": sentinel_b},
+    )
+    try:
+        swap_live = live_state_both.cold_resume_swap(
+            {"pack_id": "demo-airlock", "target_brain": "asymmetric_391m"}
+        )
+        assert swap_live["swap_mode"] == "LIVE_MODEL_SWAP"
+        assert live_state_both.loaded is sentinel_b
+        # Reset restores initial brain model cleanly
+        live_state_both.run_guided_demo_step({"pack_id": "demo-airlock", "step": 1})
+        assert live_state_both.loaded is sentinel_a
+    finally:
+        live_state_both.close()

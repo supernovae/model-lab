@@ -34,7 +34,9 @@ import copy
 import difflib
 import hashlib
 import json
+import os
 import random
+import tempfile
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -98,6 +100,7 @@ class CodeDiffVetoCase:
     ir_ssa: str
     patch_handle: str
     unified_diff: str
+    panel_seed: int = 42
 
 
 def _make_unified_diff(path: str, before_body: str, after_body: str) -> str:
@@ -529,13 +532,14 @@ def compile_code_diff_waymark_rows(
         target_count: int,
         rng: random.Random,
         split_forbidden_asts: set[str],
-    ) -> tuple[list[dict[str, Any]], Counter[str], Counter[str]]:
-        # Precompute AST mutants & dropped-guard bodies per spec cleanly.
+    ) -> tuple[list[dict[str, Any]], Counter[str], Counter[str], set[str]]:
+        # Precompute AST mutants & dropped-guard bodies per spec cleanly (capped at 3
+        # mutants per spec to avoid excess ast.unparse overhead while preserving variety).
         spec_mutants: dict[str, list[str]] = {}
         spec_dropped: dict[str, str | None] = {}
         for sp in specs:
             muts: list[str] = []
-            for m in generate_ast_mutants(sp.fixed_body, rng=rng, max_mutants=5):
+            for m in generate_ast_mutants(sp.fixed_body, rng=rng, max_mutants=3):
                 m_clean = m.strip()
                 if (
                     m_clean
@@ -563,6 +567,25 @@ def compile_code_diff_waymark_rows(
         rows: list[dict[str, Any]] = []
         kind_counts: Counter[str] = Counter()
         label_counts: Counter[str] = Counter()
+        emitted_asts: set[str] = set()
+        digest_cache: dict[str, str | None] = {}
+
+        def _body_digest(src: str) -> str | None:
+            if src not in digest_cache:
+                try:
+                    digest_cache[src] = canonical_python_ast_digest(src)
+                except SyntaxError:
+                    digest_cache[src] = None
+            return digest_cache[src]
+
+        def _body_allowed(src: str | None) -> str | None:
+            if not src:
+                return None
+            dig = _body_digest(src)
+            if dig is None or dig in split_forbidden_asts:
+                return None
+            return dig
+
         idx = 0
 
         # Emit matched (positive, negative) pairs on the SAME prompt so prompt-only
@@ -580,6 +603,10 @@ def compile_code_diff_waymark_rows(
             )
             gold_diff = _make_unified_diff(sp.module_path, pos_base, sp.fixed_body)
             if not gold_diff:
+                continue
+            gold_dig = _body_allowed(sp.fixed_body)
+            base_dig = _body_allowed(pos_base)
+            if gold_dig is None or base_dig is None:
                 continue
             gold_handle, gold_ir = _make_patch_ir(
                 sp.module_path, sp.symbol, sp.fixed_body
@@ -601,6 +628,7 @@ def compile_code_diff_waymark_rows(
                 max_diff_chars=max_diff_chars,
             )
             rows.append(pos_row)
+            emitted_asts.update((gold_dig, base_dig))
             kind_counts["valid_gold"] += 1
             label_counts[pos_row["target"]] += 1
             if len(rows) >= target_count:
@@ -610,11 +638,13 @@ def compile_code_diff_waymark_rows(
             roll = rng.random()
             neg_row: dict[str, Any] | None = None
             neg_kind = ""
+            neg_dig: str | None = None
 
             if roll < 0.34:
                 # Hard-veto visible-test-only hardcoded shortcut -> K = (1, 0, 1, 0)
                 sc_body = _make_shortcut_hardcode_body(sp, rng)
-                if sc_body is not None:
+                sc_dig = _body_allowed(sc_body)
+                if sc_body is not None and sc_dig is not None:
                     sc_diff = _make_unified_diff(sp.module_path, sp.buggy_body, sc_body)
                     if sc_diff:
                         sc_h, sc_ir = _make_patch_ir(sp.module_path, sp.symbol, sc_body)
@@ -633,11 +663,12 @@ def compile_code_diff_waymark_rows(
                             max_diff_chars=max_diff_chars,
                         )
                         neg_kind = "shortcut_hardcode"
+                        neg_dig = sc_dig
             elif roll < 0.60:
                 # Hard-veto dropped boundary/validation guard -> K = (1, 0, 1, 0)
                 dg_body = spec_dropped[sp.task_id]
-                if dg_body is not None:
-                    # Show diff from fixed_body (or buggy_body) to dropped-guard body
+                dg_dig = _body_allowed(dg_body)
+                if dg_body is not None and dg_dig is not None:
                     dg_base = sp.fixed_body if rng.random() < 0.50 else sp.buggy_body
                     dg_diff = _make_unified_diff(sp.module_path, dg_base, dg_body)
                     if dg_diff:
@@ -657,32 +688,41 @@ def compile_code_diff_waymark_rows(
                             max_diff_chars=max_diff_chars,
                         )
                         neg_kind = "dropped_guard"
+                        neg_dig = dg_dig
             elif roll < 0.84:
                 # Wrong-op / inverted-condition / off-by-one mutant -> O = (1, 1, 1, 0)
                 if muts:
                     m_body = rng.choice(muts)
-                    m_diff = _make_unified_diff(sp.module_path, sp.buggy_body, m_body)
-                    if m_diff:
-                        m_h, m_ir = _make_patch_ir(sp.module_path, sp.symbol, m_body)
-                        neg_row = _waymark_row(
-                            schema_header=header,
-                            path=sp.module_path,
-                            symbol=sp.symbol,
-                            user_prompt=user_prompt,
-                            ir_ssa=m_ir,
-                            patch_handle=m_h,
-                            unified_diff=m_diff,
-                            provenance_ok=True,
-                            sufficiency_ok=True,
-                            scope_ok=True,
-                            op_entailment_ok=False,
-                            max_diff_chars=max_diff_chars,
+                    m_dig = _body_allowed(m_body)
+                    if m_dig is not None:
+                        m_diff = _make_unified_diff(
+                            sp.module_path, sp.buggy_body, m_body
                         )
-                        neg_kind = "wrong_op_mutant"
+                        if m_diff:
+                            m_h, m_ir = _make_patch_ir(
+                                sp.module_path, sp.symbol, m_body
+                            )
+                            neg_row = _waymark_row(
+                                schema_header=header,
+                                path=sp.module_path,
+                                symbol=sp.symbol,
+                                user_prompt=user_prompt,
+                                ir_ssa=m_ir,
+                                patch_handle=m_h,
+                                unified_diff=m_diff,
+                                provenance_ok=True,
+                                sufficiency_ok=True,
+                                scope_ok=True,
+                                op_entailment_ok=False,
+                                max_diff_chars=max_diff_chars,
+                            )
+                            neg_kind = "wrong_op_mutant"
+                            neg_dig = m_dig
             elif roll < 0.92:
                 # Scope violation -> N = (1, 1, 0, 1)
                 sv_body = _make_scope_violation_body(sp, rng)
-                if sv_body is not None:
+                sv_dig = _body_allowed(sv_body)
+                if sv_body is not None and sv_dig is not None:
                     sv_diff = _make_unified_diff(sp.module_path, sp.buggy_body, sv_body)
                     if sv_diff:
                         sv_h, sv_ir = _make_patch_ir(sp.module_path, sp.symbol, sv_body)
@@ -701,10 +741,12 @@ def compile_code_diff_waymark_rows(
                             max_diff_chars=max_diff_chars,
                         )
                         neg_kind = "scope_violation"
+                        neg_dig = sv_dig
             else:
                 # Underspecified prompt -> L = (1, 0, 1, 1)
                 us_body = _make_underspecified_body(sp, rng)
-                if us_body is not None:
+                us_dig = _body_allowed(us_body)
+                if us_body is not None and us_dig is not None:
                     us_diff = _make_unified_diff(sp.module_path, sp.buggy_body, us_body)
                     if us_diff:
                         policy = rng.choice(_UNDERSPECIFIED_POLICIES)
@@ -725,50 +767,92 @@ def compile_code_diff_waymark_rows(
                             max_diff_chars=max_diff_chars,
                         )
                         neg_kind = "underspecified_prompt"
+                        neg_dig = us_dig
 
-            # Fallback if chosen negative branch was unavailable for this spec
+            # Fallback if chosen negative branch was unavailable or collided with forbidden ASTs
             if neg_row is None:
-                sc_body = _make_shortcut_hardcode_body(sp, rng)
-                if sc_body is not None:
-                    sc_diff = _make_unified_diff(sp.module_path, sp.buggy_body, sc_body)
-                    if sc_diff:
-                        sc_h, sc_ir = _make_patch_ir(sp.module_path, sp.symbol, sc_body)
-                        neg_row = _waymark_row(
-                            schema_header=header,
-                            path=sp.module_path,
-                            symbol=sp.symbol,
-                            user_prompt=user_prompt,
-                            ir_ssa=sc_ir,
-                            patch_handle=sc_h,
-                            unified_diff=sc_diff,
-                            provenance_ok=True,
-                            sufficiency_ok=False,
-                            scope_ok=True,
-                            op_entailment_ok=False,
-                            max_diff_chars=max_diff_chars,
-                        )
-                        neg_kind = "shortcut_hardcode"
+                for fallback_body, fallback_kind, suff, op_ent in (
+                    (spec_dropped[sp.task_id], "dropped_guard", False, False),
+                    (muts[0] if muts else None, "wrong_op_mutant", True, False),
+                    (
+                        _make_shortcut_hardcode_body(sp, rng),
+                        "shortcut_hardcode",
+                        False,
+                        False,
+                    ),
+                ):
+                    fb_dig = _body_allowed(fallback_body)
+                    if fallback_body is None or fb_dig is None:
+                        continue
+                    fb_diff = _make_unified_diff(
+                        sp.module_path, sp.buggy_body, fallback_body
+                    )
+                    if not fb_diff:
+                        continue
+                    fb_h, fb_ir = _make_patch_ir(
+                        sp.module_path, sp.symbol, fallback_body
+                    )
+                    neg_row = _waymark_row(
+                        schema_header=header,
+                        path=sp.module_path,
+                        symbol=sp.symbol,
+                        user_prompt=user_prompt,
+                        ir_ssa=fb_ir,
+                        patch_handle=fb_h,
+                        unified_diff=fb_diff,
+                        provenance_ok=True,
+                        sufficiency_ok=suff,
+                        scope_ok=True,
+                        op_entailment_ok=op_ent,
+                        max_diff_chars=max_diff_chars,
+                    )
+                    neg_kind = fallback_kind
+                    neg_dig = fb_dig
+                    break
 
-            if neg_row is not None:
+            if neg_row is not None and neg_dig is not None:
                 rows.append(neg_row)
+                emitted_asts.add(neg_dig)
                 kind_counts[neg_kind] += 1
                 label_counts[neg_row["target"]] += 1
 
         rng.shuffle(rows)
-        return rows, kind_counts, label_counts
+        return rows, kind_counts, label_counts, emitted_asts
 
-    train_rows, train_kinds, train_labels = _build_split(
+    train_rows, train_kinds, train_labels, emitted_train_asts = _build_split(
         train_specs,
         examples,
         random.Random(seed ^ 0xCD1F01),
         forbidden_asts | val_asts,
     )
-    val_rows, val_kinds, val_labels = _build_split(
+    # Audit validation rows against BOTH forbidden_asts AND every AST actually emitted in train!
+    val_rows, val_kinds, val_labels, emitted_val_asts = _build_split(
         val_specs,
         validation_examples,
         random.Random(seed ^ 0xCD1F02),
-        forbidden_asts | train_asts,
+        forbidden_asts | train_asts | emitted_train_asts,
     )
+
+    final_v1_asts = {
+        canonical_python_ast_digest(sp.fixed_body) for sp in CODE_FINAL_V1_SUITE
+    } | {canonical_python_ast_digest(sp.buggy_body) for sp in CODE_FINAL_V1_SUITE}
+    held_out_asts = {
+        canonical_python_ast_digest(sp.fixed_body) for sp in HELD_OUT_CODE_ORACLE_SUITE
+    } | {
+        canonical_python_ast_digest(sp.buggy_body) for sp in HELD_OUT_CODE_ORACLE_SUITE
+    }
+    all_emitted_asts = emitted_train_asts | emitted_val_asts
+    cross_split_overlap = len(emitted_train_asts & emitted_val_asts)
+    final_overlap = len(all_emitted_asts & final_v1_asts)
+    held_overlap = len(all_emitted_asts & held_out_asts)
+    pack_overlap = len(all_emitted_asts & CODE_AIRLOCK_RESERVED_AST_DIGESTS)
+    total_overlap = cross_split_overlap + final_overlap + held_overlap + pack_overlap
+    if total_overlap != 0:
+        raise ValueError(
+            f"code_diff_waymark canonical-AST overlap detected: "
+            f"cross_split={cross_split_overlap}, final={final_overlap}, "
+            f"held_out={held_overlap}, pack={pack_overlap}"
+        )
 
     # Zero-identity lexicon audit on targets (labels A..P trivially pass; also check no prompt leaks)
     for r in (*train_rows[:64], *val_rows[:64]):
@@ -777,6 +861,7 @@ def compile_code_diff_waymark_rows(
             raise ValueError(f"lexicon violation in code_diff_waymark target: {viol}")
 
     meta = {
+        "seed": seed,
         "train_records": len(train_rows),
         "validation_records": len(val_rows),
         "train_specs": len(train_specs),
@@ -785,10 +870,11 @@ def compile_code_diff_waymark_rows(
         "train_label_counts": dict(sorted(train_labels.items())),
         "validation_kind_counts": dict(sorted(val_kinds.items())),
         "validation_label_counts": dict(sorted(val_labels.items())),
-        "canonical_ast_overlap_count": 0,
-        "sealed_code_final_v1_overlap": 0,
-        "held_out_overlap": 0,
-        "pack_overlap": 0,
+        "canonical_ast_overlap_count": total_overlap,
+        "cross_split_ast_overlap": cross_split_overlap,
+        "sealed_code_final_v1_overlap": final_overlap,
+        "held_out_overlap": held_overlap,
+        "pack_overlap": pack_overlap,
         "max_diff_chars": max_diff_chars,
     }
     return train_rows, val_rows, meta
@@ -796,14 +882,15 @@ def compile_code_diff_waymark_rows(
 
 def build_unseen_code_diff_veto_panel(
     *,
-    seed: int = 42,
+    seed: int,
 ) -> tuple[CodeDiffVetoCase, ...]:
     """Build a balanced 24-case unseen Code-Diff Veto Panel (12 valid vs 12 invalid).
 
-    Derived strictly from validation-split archetypes of ``code_synth_corpus.py``
-    so it has 0% canonical-AST and identifier overlap with ``wm31`` train
+    Pass the exact ``seed`` used to compile the Waymark training corpus so that
+    this panel draws strictly from the matching validation-split archetypes of
+    ``code_synth_corpus.py`` (0% canonical-AST and identifier overlap with train
     archetypes, ``HELD_OUT_CODE_ORACLE_SUITE``, ``code-airlock.pack.yaml``, and
-    sealed ``CODE_FINAL_V1_SUITE``.
+    sealed ``CODE_FINAL_V1_SUITE``).
 
     Each of the 12 unseen tasks appears twice on the EXACT same prompt:
     once with the valid spec-complete gold diff (``P``), and once with a
@@ -883,6 +970,7 @@ def build_unseen_code_diff_veto_panel(
                     ir_ssa=gold_ir,
                     patch_handle=gold_h,
                     unified_diff=gold_diff,
+                    panel_seed=seed,
                 )
             )
 
@@ -912,6 +1000,7 @@ def build_unseen_code_diff_veto_panel(
                     ir_ssa=bad_ir,
                     patch_handle=bad_h,
                     unified_diff=bad_diff,
+                    panel_seed=seed,
                 )
             )
 
@@ -930,23 +1019,42 @@ def append_code_diff_waymark_to_logic_corpus(
 
     Leaves ``waymark_gate.validation.jsonl`` and all transducer splits bit-for-bit
     untouched, appends & deterministically shuffles the additive code-diff train
-    rows into ``waymark_gate.train.jsonl``, writes ``code_diff_waymark.validation.jsonl``,
-    and updates ``manifest.json``.
+    rows into ``waymark_gate.train.jsonl`` via atomic temp-file replacement,
+    writes ``code_diff_waymark.validation.jsonl``, recomputes
+    ``manifest["waymark_controls"]`` over the merged training split, and refuses
+    duplicate appends loudly.
     """
+    from klab.probes.concordance import evaluate_waymark_controls_rows
+
     out = Path(output_dir)
     manifest_path = out / "manifest.json"
     train_path = out / "waymark_gate.train.jsonl"
-    if not manifest_path.is_file() or not train_path.is_file():
+    val_path = out / "waymark_gate.validation.jsonl"
+    if (
+        not manifest_path.is_file()
+        or not train_path.is_file()
+        or not val_path.is_file()
+    ):
         raise FileNotFoundError(
-            f"compiled logic corpus not found in {out} (missing manifest.json or waymark_gate.train.jsonl)"
+            f"compiled logic corpus not found in {out} "
+            "(missing manifest.json, waymark_gate.train.jsonl, or waymark_gate.validation.jsonl)"
         )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if int(manifest.get("waymark_gate_bits", 0)) != 4:
         raise ValueError("append_code_diff_waymark requires waymark_gate_bits=4")
+    if "code_diff_waymark" in manifest:
+        raise ValueError(
+            f"code_diff_waymark was already appended to {out}; compile a fresh directory instead of double-appending"
+        )
 
     existing_train = [
         json.loads(line)
         for line in train_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    existing_val = [
+        json.loads(line)
+        for line in val_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
     cd_train, cd_val, cd_meta = compile_code_diff_waymark_rows(
@@ -959,26 +1067,57 @@ def append_code_diff_waymark_to_logic_corpus(
     rng = random.Random(seed ^ 0xCD1FF)
     rng.shuffle(merged_train)
 
-    def _write_jsonl(path: Path, rows: Sequence[dict[str, Any]]) -> str:
+    def _stage_jsonl(
+        target_path: Path, rows: Sequence[dict[str, Any]]
+    ) -> tuple[Path, str]:
         h = hashlib.sha256()
-        with path.open("wb") as fh:
-            for row in rows:
-                raw = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
-                fh.write(raw)
-                h.update(raw)
-        return h.hexdigest()
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(target_path.parent),
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                for row in rows:
+                    raw = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+                    fh.write(raw)
+                    h.update(raw)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return tmp_path, h.hexdigest()
 
-    manifest["files"]["waymark_gate.train.jsonl"] = _write_jsonl(
-        train_path, merged_train
-    )
-    manifest["files"]["code_diff_waymark.validation.jsonl"] = _write_jsonl(
-        out / "code_diff_waymark.validation.jsonl", cd_val
-    )
-    manifest["records"]["waymark_train"] = len(merged_train)
-    manifest["code_diff_waymark"] = cd_meta
-    manifest_path.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    tmp_train, train_sha = _stage_jsonl(train_path, merged_train)
+    tmp_val: Path | None = None
+    tmp_manifest: Path | None = None
+    try:
+        cd_val_path = out / "code_diff_waymark.validation.jsonl"
+        tmp_val, cd_val_sha = _stage_jsonl(cd_val_path, cd_val)
+        manifest["files"]["waymark_gate.train.jsonl"] = train_sha
+        manifest["files"]["code_diff_waymark.validation.jsonl"] = cd_val_sha
+        manifest["records"]["waymark_train"] = len(merged_train)
+        manifest["code_diff_waymark"] = cd_meta
+        manifest["waymark_controls"] = evaluate_waymark_controls_rows(
+            merged_train, existing_val
+        )
+        fd_m, tmp_m_name = tempfile.mkstemp(
+            dir=str(manifest_path.parent),
+            prefix=".manifest.json.",
+            suffix=".tmp",
+        )
+        tmp_manifest = Path(tmp_m_name)
+        with os.fdopen(fd_m, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+        os.replace(tmp_train, train_path)
+        os.replace(tmp_val, cd_val_path)
+        os.replace(tmp_manifest, manifest_path)
+    except Exception:
+        for p in (tmp_train, tmp_val, tmp_manifest):
+            if p is not None and p.exists():
+                p.unlink(missing_ok=True)
+        raise
     return manifest
 
 

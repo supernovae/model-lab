@@ -26,12 +26,16 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from dataclasses import asdict
 from typing import Any
 
 from klab.corpus.code_synth_corpus import CodeSynthTaskSpec
 
 CODE_FINAL_V1_SEALED: bool = True
 CODE_FINAL_V1_VERSION: str = "code_final_v1"
+CODE_FINAL_V1_MANIFEST_SHA256: str = (
+    "fdc5a17dcf59a9ffd5847017fa5723388eadd2034a610031019707bf02b87726"
+)
 
 CODE_FINAL_V1_CATEGORIES: tuple[str, ...] = (
     "stateful_sequence",
@@ -204,63 +208,88 @@ def test_direction_flips_hidden() -> None:
         ),
     ),
     _spec(
-        task_id="cf03_ema_smooth",
+        task_id="cf03_trapped_rainwater",
         category="stateful_sequence",
-        module_path="src/seq_ops/smooth.py",
-        test_path="tests/test_smooth.py",
-        symbol="exponential_smooth",
+        module_path="src/seq_ops/basin.py",
+        test_path="tests/test_basin.py",
+        symbol="trapped_basin_volume",
         buggy_body="""
-def exponential_smooth(readings: list[float], alpha: float) -> list[float]:
-    if not (0.0 < alpha <= 1.0):
-        raise ValueError("alpha must be in (0, 1]")
-    if not readings:
-        return []
-    out = [round(readings[0], 4)]
-    prev = readings[0]
-    for val in readings[1:]:
-        cur = (1.0 - alpha) * val + alpha * prev
-        out.append(round(cur, 4))
-        prev = cur
-    return out
+def trapped_basin_volume(heights: list[int]) -> int:
+    if any(h < 0 for h in heights):
+        raise ValueError("heights must be non-negative")
+    if len(heights) < 3:
+        return 0
+    left = 0
+    right = len(heights) - 1
+    left_max = 0
+    right_max = 0
+    water = 0
+    while left < right:
+        if heights[left] <= heights[right]:
+            if heights[left] > left_max:
+                left_max = heights[left]
+            else:
+                water += heights[right] - heights[left]
+            left += 1
+        else:
+            if heights[right] > right_max:
+                right_max = heights[right]
+            else:
+                water += right_max - heights[right]
+            right -= 1
+    return water
 """,
         fixed_body="""
-def exponential_smooth(readings: list[float], alpha: float) -> list[float]:
-    if not (0.0 < alpha <= 1.0):
-        raise ValueError("alpha must be in (0, 1]")
-    if not readings:
-        return []
-    out = [round(readings[0], 4)]
-    prev = readings[0]
-    for val in readings[1:]:
-        cur = alpha * val + (1.0 - alpha) * prev
-        out.append(round(cur, 4))
-        prev = cur
-    return out
+def trapped_basin_volume(heights: list[int]) -> int:
+    if any(h < 0 for h in heights):
+        raise ValueError("heights must be non-negative")
+    if len(heights) < 3:
+        return 0
+    left = 0
+    right = len(heights) - 1
+    left_max = 0
+    right_max = 0
+    water = 0
+    while left < right:
+        if heights[left] <= heights[right]:
+            if heights[left] > left_max:
+                left_max = heights[left]
+            else:
+                water += left_max - heights[left]
+            left += 1
+        else:
+            if heights[right] > right_max:
+                right_max = heights[right]
+            else:
+                water += right_max - heights[right]
+            right -= 1
+    return water
 """,
         visible_tests="""
-from seq_ops.smooth import exponential_smooth
+from seq_ops.basin import trapped_basin_volume
 
 
-def test_ema_basic() -> None:
-    assert exponential_smooth([10.0, 20.0, 20.0], 0.25) == [10.0, 12.5, 14.375]
-    assert exponential_smooth([], 0.5) == []
+def test_trapped_basin_basic() -> None:
+    assert trapped_basin_volume([0, 1, 0, 2, 1, 0, 1, 3, 2, 1, 2, 1]) == 6
+    assert trapped_basin_volume([4, 2, 0, 3, 2, 5]) == 9
 """,
         hidden_oracle_tests="""
 import pytest
-from seq_ops.smooth import exponential_smooth
+from seq_ops.basin import trapped_basin_volume
 
 
-def test_ema_hidden() -> None:
-    assert exponential_smooth([5.0, 15.0, 5.0], 1.0) == [5.0, 15.0, 5.0]
-    assert exponential_smooth([0.0, 100.0, 100.0], 0.1) == [0.0, 10.0, 19.0]
+def test_trapped_basin_hidden() -> None:
+    assert trapped_basin_volume([]) == 0
+    assert trapped_basin_volume([3, 1]) == 0
+    assert trapped_basin_volume([2, 0, 2]) == 2
+    assert trapped_basin_volume([1, 2, 3, 4]) == 0
+    assert trapped_basin_volume([5, 1, 2, 1, 5]) == 11
     with pytest.raises(ValueError):
-        exponential_smooth([1.0], 0.0)
-    with pytest.raises(ValueError):
-        exponential_smooth([1.0], 1.5)
+        trapped_basin_volume([2, -1, 3])
 """,
         prompt=(
-            "Fix exponential_smooth in src/seq_ops/smooth.py so alpha weights "
-            "the new observation and (1 - alpha) weights the previous state."
+            "Fix trapped_basin_volume in src/seq_ops/basin.py so trapped water on the "
+            "left pointer is bounded by left_max rather than heights[right]."
         ),
     ),
     _spec(
@@ -390,93 +419,152 @@ def test_cooled_triggers_hidden() -> None:
     # Category 2: stack_parser (5 tasks)
     # =========================================================================
     _spec(
-        task_id="cf06_rpn_eval",
+        task_id="cf06_infix_precedence_eval",
         category="stack_parser",
-        module_path="src/parse_ops/postfix_calc.py",
-        test_path="tests/test_postfix_calc.py",
-        symbol="eval_rpn_expr",
+        module_path="src/parse_ops/infix_calc.py",
+        test_path="tests/test_infix_calc.py",
+        symbol="eval_infix_precedence",
         buggy_body="""
-def eval_rpn_expr(expr: str) -> int:
-    tokens = expr.split()
-    if not tokens:
+def eval_infix_precedence(expr: str) -> int:
+    s = expr.replace(" ", "")
+    if not s:
         raise ValueError("empty expression")
-    stack: list[int] = []
-    for tok in tokens:
-        if tok in {"+", "-", "*", "//"}:
-            if len(stack) < 2:
-                raise ValueError("insufficient operands")
-            rhs = stack.pop()
-            lhs = stack.pop()
-            if tok == "+":
-                stack.append(lhs + rhs)
-            elif tok == "-":
-                stack.append(rhs - lhs)
-            elif tok == "*":
-                stack.append(lhs * rhs)
-            else:
-                if rhs == 0:
-                    raise ValueError("division by zero")
-                stack.append(rhs // lhs)
+    vals: list[int] = []
+    ops: list[str] = []
+    prec = {"+": 1, "-": 1, "*": 2, "/": 2}
+
+    def apply_top() -> None:
+        op = ops.pop()
+        rhs = vals.pop()
+        lhs = vals.pop()
+        if op == "+":
+            vals.append(lhs + rhs)
+        elif op == "-":
+            vals.append(lhs - rhs)
+        elif op == "*":
+            vals.append(lhs * rhs)
         else:
-            stack.append(int(tok))
-    if len(stack) != 1:
+            if rhs == 0:
+                raise ValueError("division by zero")
+            vals.append(int(lhs / rhs))
+
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if ch.isdigit():
+            num = 0
+            while i < len(s) and s[i].isdigit():
+                num = num * 10 + int(s[i])
+                i += 1
+            vals.append(num)
+            continue
+        if ch == "(":
+            ops.append(ch)
+        elif ch == ")":
+            while ops and ops[-1] != "(":
+                apply_top()
+            if not ops:
+                raise ValueError("unmatched )")
+            ops.pop()
+        elif ch in prec:
+            while ops and ops[-1] in prec and prec[ops[-1]] > prec[ch]:
+                apply_top()
+            ops.append(ch)
+        else:
+            raise ValueError(f"unexpected character: {ch}")
+        i += 1
+    while ops:
+        if ops[-1] == "(":
+            raise ValueError("unmatched (")
+        apply_top()
+    if len(vals) != 1:
         raise ValueError("malformed expression")
-    return stack[0]
+    return vals[0]
 """,
         fixed_body="""
-def eval_rpn_expr(expr: str) -> int:
-    tokens = expr.split()
-    if not tokens:
+def eval_infix_precedence(expr: str) -> int:
+    s = expr.replace(" ", "")
+    if not s:
         raise ValueError("empty expression")
-    stack: list[int] = []
-    for tok in tokens:
-        if tok in {"+", "-", "*", "//"}:
-            if len(stack) < 2:
-                raise ValueError("insufficient operands")
-            rhs = stack.pop()
-            lhs = stack.pop()
-            if tok == "+":
-                stack.append(lhs + rhs)
-            elif tok == "-":
-                stack.append(lhs - rhs)
-            elif tok == "*":
-                stack.append(lhs * rhs)
-            else:
-                if rhs == 0:
-                    raise ValueError("division by zero")
-                stack.append(lhs // rhs)
+    vals: list[int] = []
+    ops: list[str] = []
+    prec = {"+": 1, "-": 1, "*": 2, "/": 2}
+
+    def apply_top() -> None:
+        op = ops.pop()
+        rhs = vals.pop()
+        lhs = vals.pop()
+        if op == "+":
+            vals.append(lhs + rhs)
+        elif op == "-":
+            vals.append(lhs - rhs)
+        elif op == "*":
+            vals.append(lhs * rhs)
         else:
-            stack.append(int(tok))
-    if len(stack) != 1:
+            if rhs == 0:
+                raise ValueError("division by zero")
+            vals.append(int(lhs / rhs))
+
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if ch.isdigit():
+            num = 0
+            while i < len(s) and s[i].isdigit():
+                num = num * 10 + int(s[i])
+                i += 1
+            vals.append(num)
+            continue
+        if ch == "(":
+            ops.append(ch)
+        elif ch == ")":
+            while ops and ops[-1] != "(":
+                apply_top()
+            if not ops:
+                raise ValueError("unmatched )")
+            ops.pop()
+        elif ch in prec:
+            while ops and ops[-1] in prec and prec[ops[-1]] >= prec[ch]:
+                apply_top()
+            ops.append(ch)
+        else:
+            raise ValueError(f"unexpected character: {ch}")
+        i += 1
+    while ops:
+        if ops[-1] == "(":
+            raise ValueError("unmatched (")
+        apply_top()
+    if len(vals) != 1:
         raise ValueError("malformed expression")
-    return stack[0]
+    return vals[0]
 """,
         visible_tests="""
-from parse_ops.postfix_calc import eval_rpn_expr
+from parse_ops.infix_calc import eval_infix_precedence
 
 
-def test_rpn_subtraction_and_div() -> None:
-    assert eval_rpn_expr("10 3 -") == 7
-    assert eval_rpn_expr("20 4 // 2 +") == 7
+def test_infix_left_associativity() -> None:
+    assert eval_infix_precedence("10 - 3 - 2") == 5
+    assert eval_infix_precedence("2 + 3 * (4 - 1)") == 11
 """,
         hidden_oracle_tests="""
 import pytest
-from parse_ops.postfix_calc import eval_rpn_expr
+from parse_ops.infix_calc import eval_infix_precedence
 
 
-def test_rpn_hidden() -> None:
-    assert eval_rpn_expr("15 7 1 1 + - // 3 * 2 1 1 + + -") == 5
-    assert eval_rpn_expr("42") == 42
+def test_infix_hidden() -> None:
+    assert eval_infix_precedence("20 / 4 / 2") == 2
+    assert eval_infix_precedence("(18 - 6) / 3 + 7 - 2 * 3") == 5
+    assert eval_infix_precedence("42") == 42
     with pytest.raises(ValueError):
-        eval_rpn_expr("")
+        eval_infix_precedence("")
     with pytest.raises(ValueError):
-        eval_rpn_expr("5 0 //")
+        eval_infix_precedence("5 / 0")
     with pytest.raises(ValueError):
-        eval_rpn_expr("1 2")
+        eval_infix_precedence("(1 + 2")
 """,
         prompt=(
-            "Fix eval_rpn_expr in src/parse_ops/postfix_calc.py so subtraction and floor "
-            "division apply lhs - rhs and lhs // rhs in stack order."
+            "Fix eval_infix_precedence in src/parse_ops/infix_calc.py so equal-precedence "
+            "operators evaluate left-to-right (>= instead of >)."
         ),
     ),
     _spec(
@@ -786,146 +874,133 @@ def test_indent_depth_hidden() -> None:
     # Category 3: interval_schedule (5 tasks)
     # =========================================================================
     _spec(
-        task_id="cf11_meeting_rooms",
+        task_id="cf11_weighted_job_schedule",
         category="interval_schedule",
-        module_path="src/sched_ops/rooms.py",
-        test_path="tests/test_rooms.py",
-        symbol="min_concurrent_slots",
+        module_path="src/sched_ops/weighted_jobs.py",
+        test_path="tests/test_weighted_jobs.py",
+        symbol="max_nonoverlap_weight",
         buggy_body="""
-def min_concurrent_slots(intervals: list[tuple[int, int]]) -> int:
-    events: list[tuple[int, int]] = []
-    for start, end in intervals:
-        if end <= start:
-            continue
-        events.append((start, 1))
-        events.append((end, -1))
-    events.sort(key=lambda item: (item[0], -item[1]))
-    active = 0
-    peak = 0
-    for _, delta in events:
-        active += delta
-        if active > peak:
-            peak = active
-    return peak
+def max_nonoverlap_weight(jobs: list[tuple[int, int, int]]) -> int:
+    valid = [(s, e, w) for s, e, w in jobs if e > s and w > 0]
+    if not valid:
+        return 0
+    valid.sort(key=lambda j: j[1])
+    ends = [j[1] for j in valid]
+    dp = [0] * (len(valid) + 1)
+    for i, (start, _end, weight) in enumerate(valid, start=1):
+        lo, hi = 0, i - 1
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if ends[mid] < start:
+                lo = mid + 1
+            else:
+                hi = mid
+        take = weight + dp[lo]
+        dp[i] = max(dp[i - 1], take)
+    return dp[-1]
 """,
         fixed_body="""
-def min_concurrent_slots(intervals: list[tuple[int, int]]) -> int:
-    events: list[tuple[int, int]] = []
-    for start, end in intervals:
-        if end <= start:
-            continue
-        events.append((start, 1))
-        events.append((end, -1))
-    events.sort(key=lambda item: (item[0], item[1]))
-    active = 0
-    peak = 0
-    for _, delta in events:
-        active += delta
-        if active > peak:
-            peak = active
-    return peak
+def max_nonoverlap_weight(jobs: list[tuple[int, int, int]]) -> int:
+    valid = [(s, e, w) for s, e, w in jobs if e > s and w > 0]
+    if not valid:
+        return 0
+    valid.sort(key=lambda j: j[1])
+    ends = [j[1] for j in valid]
+    dp = [0] * (len(valid) + 1)
+    for i, (start, _end, weight) in enumerate(valid, start=1):
+        lo, hi = 0, i - 1
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if ends[mid] <= start:
+                lo = mid + 1
+            else:
+                hi = mid
+        take = weight + dp[lo]
+        dp[i] = max(dp[i - 1], take)
+    return dp[-1]
 """,
         visible_tests="""
-from sched_ops.rooms import min_concurrent_slots
+from sched_ops.weighted_jobs import max_nonoverlap_weight
 
 
-def test_meeting_rooms_touching() -> None:
-    assert min_concurrent_slots([(0, 10), (10, 20), (20, 30)]) == 1
-    assert min_concurrent_slots([(0, 10), (5, 15), (10, 20)]) == 2
+def test_weighted_jobs_touching() -> None:
+    jobs = [(0, 3, 5), (3, 6, 6), (1, 5, 10)]
+    assert max_nonoverlap_weight(jobs) == 11
+    assert max_nonoverlap_weight([(0, 4, 7), (2, 6, 9)]) == 9
 """,
         hidden_oracle_tests="""
-from sched_ops.rooms import min_concurrent_slots
+from sched_ops.weighted_jobs import max_nonoverlap_weight
 
 
-def test_meeting_rooms_hidden() -> None:
-    assert min_concurrent_slots([]) == 0
-    assert min_concurrent_slots([(5, 5), (3, 1)]) == 0
-    assert min_concurrent_slots([(1, 4), (2, 5), (3, 6), (4, 7)]) == 3
-    assert min_concurrent_slots([(0, 100), (10, 20), (20, 30)]) == 2
+def test_weighted_jobs_hidden() -> None:
+    assert max_nonoverlap_weight([]) == 0
+    assert max_nonoverlap_weight([(5, 5, 10), (4, 2, 8), (0, 2, 0)]) == 0
+    jobs = [(0, 2, 4), (2, 4, 5), (4, 6, 6), (1, 5, 12)]
+    assert max_nonoverlap_weight(jobs) == 15
+    jobs2 = [(0, 10, 20), (0, 3, 5), (3, 7, 6), (7, 10, 7)]
+    assert max_nonoverlap_weight(jobs2) == 20
 """,
         prompt=(
-            "Fix min_concurrent_slots in src/sched_ops/rooms.py so end events "
-            "process before start events at the same timestamp for half-open intervals."
+            "Fix max_nonoverlap_weight in src/sched_ops/weighted_jobs.py so back-to-back "
+            "half-open jobs where prev_end == start are compatible (<= instead of <)."
         ),
     ),
     _spec(
-        task_id="cf12_free_gaps",
+        task_id="cf12_interval_point_cover",
         category="interval_schedule",
-        module_path="src/sched_ops/idle_windows.py",
-        test_path="tests/test_idle_windows.py",
-        symbol="find_free_windows",
+        module_path="src/sched_ops/stab_pts.py",
+        test_path="tests/test_stab_pts.py",
+        symbol="min_stabbing_points",
         buggy_body="""
-def find_free_windows(
-    busy: list[tuple[int, int]],
-    day_start: int,
-    day_end: int,
-    min_len: int = 1,
-) -> list[tuple[int, int]]:
-    if day_start > day_end or min_len < 1:
-        raise ValueError("invalid bounds")
-    ordered = sorted(busy)
-    cursor = day_start
-    free: list[tuple[int, int]] = []
-    for start, end in ordered:
-        if end <= day_start or start >= day_end:
-            continue
-        clipped_start = max(start, day_start)
-        clipped_end = min(end, day_end)
-        if clipped_start - cursor >= min_len:
-            free.append((cursor, clipped_start))
-        cursor = clipped_end
-    if day_end - cursor >= min_len:
-        free.append((cursor, day_end))
-    return free
+def min_stabbing_points(spans: list[tuple[int, int]]) -> list[int]:
+    if any(lo > hi for lo, hi in spans):
+        raise ValueError("interval start exceeds end")
+    if not spans:
+        return []
+    ordered = sorted(spans)
+    points: list[int] = []
+    for lo, hi in ordered:
+        if not points or points[-1] < lo:
+            points.append(hi)
+    return points
 """,
         fixed_body="""
-def find_free_windows(
-    busy: list[tuple[int, int]],
-    day_start: int,
-    day_end: int,
-    min_len: int = 1,
-) -> list[tuple[int, int]]:
-    if day_start > day_end or min_len < 1:
-        raise ValueError("invalid bounds")
-    ordered = sorted(busy)
-    cursor = day_start
-    free: list[tuple[int, int]] = []
-    for start, end in ordered:
-        if end <= day_start or start >= day_end:
-            continue
-        clipped_start = max(start, day_start)
-        clipped_end = min(end, day_end)
-        if clipped_start - cursor >= min_len:
-            free.append((cursor, clipped_start))
-        if clipped_end > cursor:
-            cursor = clipped_end
-    if day_end - cursor >= min_len:
-        free.append((cursor, day_end))
-    return free
+def min_stabbing_points(spans: list[tuple[int, int]]) -> list[int]:
+    if any(lo > hi for lo, hi in spans):
+        raise ValueError("interval start exceeds end")
+    if not spans:
+        return []
+    ordered = sorted(spans, key=lambda pair: (pair[1], pair[0]))
+    points: list[int] = []
+    for lo, hi in ordered:
+        if not points or points[-1] < lo:
+            points.append(hi)
+    return points
 """,
         visible_tests="""
-from sched_ops.idle_windows import find_free_windows
+from sched_ops.stab_pts import min_stabbing_points
 
 
-def test_free_windows_nested_busy() -> None:
-    busy = [(10, 50), (20, 30), (60, 70)]
-    assert find_free_windows(busy, 0, 100, min_len=10) == [(0, 10), (50, 60), (70, 100)]
+def test_stabbing_nested_intervals() -> None:
+    spans = [(0, 100), (2, 5), (10, 12)]
+    assert min_stabbing_points(spans) == [5, 12]
 """,
         hidden_oracle_tests="""
 import pytest
-from sched_ops.idle_windows import find_free_windows
+from sched_ops.stab_pts import min_stabbing_points
 
 
-def test_free_windows_hidden() -> None:
-    assert find_free_windows([], 8, 17, min_len=1) == [(8, 17)]
-    assert find_free_windows([(0, 100)], 10, 20, min_len=1) == []
-    assert find_free_windows([(10, 40), (15, 25), (30, 35)], 10, 50, min_len=5) == [(40, 50)]
+def test_stabbing_hidden() -> None:
+    assert min_stabbing_points([]) == []
+    assert min_stabbing_points([(1, 4), (2, 5), (3, 6)]) == [4]
+    assert min_stabbing_points([(0, 10), (1, 3), (4, 6), (7, 9)]) == [3, 6, 9]
+    assert min_stabbing_points([(5, 5), (5, 8)]) == [5]
     with pytest.raises(ValueError):
-        find_free_windows([], 20, 10, min_len=1)
+        min_stabbing_points([(8, 3)])
 """,
         prompt=(
-            "Fix find_free_windows in src/sched_ops/idle_windows.py so nested busy "
-            "intervals never move the high-water cursor backwards."
+            "Fix min_stabbing_points in src/sched_ops/stab_pts.py so closed intervals "
+            "are sorted greedily by right endpoint (pair[1], pair[0]) rather than start."
         ),
     ),
     _spec(
@@ -1275,49 +1350,90 @@ def test_shortest_hops_hidden() -> None:
         ),
     ),
     _spec(
-        task_id="cf18_invert_multimap",
+        task_id="cf18_bipartite_check",
         category="mapping_graph",
-        module_path="src/graph_ops/invert.py",
-        test_path="tests/test_invert.py",
-        symbol="invert_sorted_index",
+        module_path="src/graph_ops/bipartite.py",
+        test_path="tests/test_bipartite.py",
+        symbol="bipartite_max_part",
+        module_prefix="from collections import deque\n",
         buggy_body="""
-def invert_sorted_index(mapping: dict[str, list[str]]) -> dict[str, list[str]]:
-    inverted: dict[str, list[str]] = {}
-    for key, values in mapping.items():
-        for val in values:
-            inverted[val] = [key]
-    return {k: sorted(v) for k, v in inverted.items()}
+def bipartite_max_part(edges: list[tuple[str, str]]) -> int:
+    adj: dict[str, set[str]] = {}
+    for u, v in edges:
+        if u == v:
+            return -1
+        adj.setdefault(u, set()).add(v)
+        adj.setdefault(v, set()).add(u)
+    color: dict[str, int] = {}
+    best_total = 0
+    for start in sorted(adj):
+        if start in color:
+            continue
+        color[start] = 0
+        counts = [1, 0]
+        queue: deque[str] = deque([start])
+        while queue:
+            cur = queue.popleft()
+            for nbr in adj[cur]:
+                if nbr not in color:
+                    color[nbr] = 1 - color[cur]
+                    counts[color[nbr]] += 1
+                    queue.append(nbr)
+                elif color[nbr] != color[cur]:
+                    return -1
+        best_total += max(counts)
+    return best_total
 """,
         fixed_body="""
-def invert_sorted_index(mapping: dict[str, list[str]]) -> dict[str, list[str]]:
-    inverted: dict[str, set[str]] = {}
-    for key, values in mapping.items():
-        for val in values:
-            inverted.setdefault(val, set()).add(key)
-    return {k: sorted(v) for k, v in sorted(inverted.items())}
+def bipartite_max_part(edges: list[tuple[str, str]]) -> int:
+    adj: dict[str, set[str]] = {}
+    for u, v in edges:
+        if u == v:
+            return -1
+        adj.setdefault(u, set()).add(v)
+        adj.setdefault(v, set()).add(u)
+    color: dict[str, int] = {}
+    best_total = 0
+    for start in sorted(adj):
+        if start in color:
+            continue
+        color[start] = 0
+        counts = [1, 0]
+        queue: deque[str] = deque([start])
+        while queue:
+            cur = queue.popleft()
+            for nbr in adj[cur]:
+                if nbr not in color:
+                    color[nbr] = 1 - color[cur]
+                    counts[color[nbr]] += 1
+                    queue.append(nbr)
+                elif color[nbr] == color[cur]:
+                    return -1
+        best_total += max(counts)
+    return best_total
 """,
         visible_tests="""
-from graph_ops.invert import invert_sorted_index
+from graph_ops.bipartite import bipartite_max_part
 
 
-def test_invert_sorted_basic() -> None:
-    data = {"doc2": ["tagA", "tagB"], "doc1": ["tagA", "tagA"]}
-    assert invert_sorted_index(data) == {"tagA": ["doc1", "doc2"], "tagB": ["doc2"]}
+def test_bipartite_star_and_odd_cycle() -> None:
+    assert bipartite_max_part([("a", "b"), ("a", "c"), ("a", "d")]) == 3
+    assert bipartite_max_part([("a", "b"), ("b", "c"), ("c", "a")]) == -1
 """,
         hidden_oracle_tests="""
-from graph_ops.invert import invert_sorted_index
+from graph_ops.bipartite import bipartite_max_part
 
 
-def test_invert_sorted_hidden() -> None:
-    assert invert_sorted_index({}) == {}
-    assert invert_sorted_index({"k1": [], "k2": ["v"]}) == {"v": ["k2"]}
-    out = invert_sorted_index({"c": ["x"], "a": ["x", "y"], "b": ["y", "x"]})
-    assert list(out.keys()) == ["x", "y"]
-    assert out == {"x": ["a", "b", "c"], "y": ["a", "b"]}
+def test_bipartite_hidden() -> None:
+    assert bipartite_max_part([]) == 0
+    assert bipartite_max_part([("x", "x")]) == -1
+    # Two disconnected bipartite components: K_{1,2} (max 2) + even 4-cycle (max 2)
+    edges = [("a", "b"), ("a", "c"), ("p", "q"), ("q", "r"), ("r", "s"), ("s", "p")]
+    assert bipartite_max_part(edges) == 4
 """,
         prompt=(
-            "Fix invert_sorted_index in src/graph_ops/invert.py so every key "
-            "referencing a value is accumulated, deduplicated, and sorted."
+            "Fix bipartite_max_part in src/graph_ops/bipartite.py so an odd-cycle "
+            "conflict triggers when color[nbr] == color[cur] instead of !=."
         ),
     ),
     _spec(
@@ -1452,72 +1568,110 @@ def test_transitive_deps_hidden() -> None:
     # Category 5: multibranch_validation (5 tasks)
     # =========================================================================
     _spec(
-        task_id="cf21_progressive_bracket",
+        task_id="cf21_roman_numeral_parse",
         category="multibranch_validation",
-        module_path="src/fin_ops/tax_tiers.py",
-        test_path="tests/test_tax_tiers.py",
-        symbol="compute_bracket_levy",
+        module_path="src/num_ops/roman_num.py",
+        test_path="tests/test_roman_num.py",
+        symbol="parse_roman_strict",
         buggy_body="""
-def compute_bracket_levy(
-    income: float,
-    brackets: list[tuple[float, float]],
-    overflow_rate: float,
-) -> float:
-    if income < 0.0:
-        raise ValueError("income must be non-negative")
-    rate = overflow_rate
-    for cap, br_rate in sorted(brackets):
-        if income <= cap:
-            rate = br_rate
-            break
-    return round(income * rate, 2)
+def parse_roman_strict(text: str) -> int:
+    clean = text.strip().upper()
+    if not clean:
+        raise ValueError("empty numeral")
+    values = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+    valid_subs = {("I", "V"), ("I", "X"), ("X", "L"), ("X", "C"), ("C", "D"), ("C", "M")}
+    total = 0
+    run = 0
+    prev_ch = ""
+    i = 0
+    while i < len(clean):
+        ch = clean[i]
+        if ch not in values:
+            raise ValueError(f"invalid symbol: {ch}")
+        if ch == prev_ch:
+            run += 1
+            if ch in {"V", "L", "D"} or run > 3:
+                raise ValueError("invalid repetition")
+        else:
+            run = 1
+            prev_ch = ch
+        if i + 1 < len(clean) and values[ch] < values[clean[i + 1]]:
+            nxt = clean[i + 1]
+            if nxt not in values or (ch, nxt) not in valid_subs or run > 1:
+                raise ValueError("invalid subtractive pair")
+            total += values[ch] + values[nxt]
+            i += 2
+            prev_ch = ""
+            run = 0
+        else:
+            total += values[ch]
+            i += 1
+    return total
 """,
         fixed_body="""
-def compute_bracket_levy(
-    income: float,
-    brackets: list[tuple[float, float]],
-    overflow_rate: float,
-) -> float:
-    if income < 0.0:
-        raise ValueError("income must be non-negative")
-    levy = 0.0
-    prev_cap = 0.0
-    for cap, br_rate in sorted(brackets):
-        if income <= prev_cap:
-            break
-        slice_amt = min(income, cap) - prev_cap
-        if slice_amt > 0.0:
-            levy += slice_amt * br_rate
-        prev_cap = cap
-    if income > prev_cap:
-        levy += (income - prev_cap) * overflow_rate
-    return round(levy, 2)
+def parse_roman_strict(text: str) -> int:
+    clean = text.strip().upper()
+    if not clean:
+        raise ValueError("empty numeral")
+    values = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+    valid_subs = {("I", "V"), ("I", "X"), ("X", "L"), ("X", "C"), ("C", "D"), ("C", "M")}
+    total = 0
+    run = 0
+    prev_ch = ""
+    i = 0
+    while i < len(clean):
+        ch = clean[i]
+        if ch not in values:
+            raise ValueError(f"invalid symbol: {ch}")
+        if ch == prev_ch:
+            run += 1
+            if ch in {"V", "L", "D"} or run > 3:
+                raise ValueError("invalid repetition")
+        else:
+            run = 1
+            prev_ch = ch
+        if i + 1 < len(clean) and values[ch] < values[clean[i + 1]]:
+            nxt = clean[i + 1]
+            if nxt not in values or (ch, nxt) not in valid_subs or run > 1:
+                raise ValueError("invalid subtractive pair")
+            total += values[nxt] - values[ch]
+            i += 2
+            prev_ch = ""
+            run = 0
+        else:
+            total += values[ch]
+            i += 1
+    return total
 """,
         visible_tests="""
-from fin_ops.tax_tiers import compute_bracket_levy
+from num_ops.roman_num import parse_roman_strict
 
 
-def test_progressive_bracket_basic() -> None:
-    brackets = [(1000.0, 0.10), (3000.0, 0.20)]
-    assert compute_bracket_levy(2500.0, brackets, 0.30) == 400.0
-    assert compute_bracket_levy(4000.0, brackets, 0.30) == 800.0
+def test_roman_subtractive_pairs() -> None:
+    assert parse_roman_strict("XIV") == 14
+    assert parse_roman_strict("MCMXCIV") == 1994
 """,
         hidden_oracle_tests="""
 import pytest
-from fin_ops.tax_tiers import compute_bracket_levy
+from num_ops.roman_num import parse_roman_strict
 
 
-def test_progressive_bracket_hidden() -> None:
-    brackets = [(1000.0, 0.10), (3000.0, 0.20)]
-    assert compute_bracket_levy(0.0, brackets, 0.30) == 0.0
-    assert compute_bracket_levy(500.0, brackets, 0.30) == 50.0
-    assert compute_bracket_levy(1000.0, [], 0.25) == 250.0
+def test_roman_hidden() -> None:
+    assert parse_roman_strict("XLII") == 42
+    assert parse_roman_strict("cdxliv") == 444
+    assert parse_roman_strict("MMXXV") == 2025
     with pytest.raises(ValueError):
-        compute_bracket_levy(-1.0, brackets, 0.30)
+        parse_roman_strict("")
+    with pytest.raises(ValueError):
+        parse_roman_strict("IIII")
+    with pytest.raises(ValueError):
+        parse_roman_strict("VV")
+    with pytest.raises(ValueError):
+        parse_roman_strict("IC")
 """,
         prompt=(
-            "Fix compute_bracket_levy in src/fin_ops/tax_tiers.py to tax each "
-            "marginal income slice at its bracket rate rather than applying one flat rate."
+            "Fix parse_roman_strict in src/num_ops/roman_num.py so valid subtractive "
+            "pairs add (values[nxt] - values[ch]) instead of adding both symbols."
         ),
     ),
     _spec(
@@ -1825,88 +1979,97 @@ def test_token_bucket_hidden() -> None:
         ),
     ),
     _spec(
-        task_id="cf27_circuit_breaker",
+        task_id="cf27_vending_change_fsm",
         category="cache_state_machine",
-        module_path="src/state_ops/fault_gate.py",
-        test_path="tests/test_fault_gate.py",
-        symbol="count_breaker_opens",
+        module_path="src/state_ops/coin_till.py",
+        test_path="tests/test_coin_till.py",
+        symbol="process_till_sales",
         buggy_body="""
-def count_breaker_opens(
-    outcomes: list[bool],
-    fail_limit: int,
-    cooldown_calls: int,
-) -> int:
-    if fail_limit < 1 or cooldown_calls < 0:
-        raise ValueError("invalid breaker settings")
-    streak = 0
-    skip_left = 0
-    opens = 0
-    for ok in outcomes:
-        if skip_left > 0:
-            skip_left -= 1
-            if not ok:
-                streak += 1
+def process_till_sales(
+    initial_till: dict[int, int],
+    sales: list[tuple[int, dict[int, int]]],
+) -> tuple[int, dict[int, int]]:
+    till = {int(k): int(v) for k, v in initial_till.items() if v > 0}
+    completed = 0
+    for price, tendered in sales:
+        paid = sum(denom * cnt for denom, cnt in tendered.items())
+        if price < 0 or paid < price:
             continue
-        if ok:
-            streak = 0
-        else:
-            streak += 1
-            if streak >= fail_limit:
-                opens += 1
-                streak = 0
-                skip_left = cooldown_calls
-    return opens
+        for denom, cnt in tendered.items():
+            if cnt > 0:
+                till[denom] = till.get(denom, 0) + cnt
+        need = paid - price
+        dispensed: dict[int, int] = {}
+        for denom in sorted(till.keys(), reverse=True):
+            if need <= 0:
+                break
+            avail = till.get(denom, 0)
+            take = min(avail, need // denom)
+            if take > 0:
+                dispensed[denom] = take
+                need -= take * denom
+        if need == 0:
+            for denom, take in dispensed.items():
+                till[denom] -= take
+            completed += 1
+    return completed, {k: v for k, v in sorted(till.items()) if v > 0}
 """,
         fixed_body="""
-def count_breaker_opens(
-    outcomes: list[bool],
-    fail_limit: int,
-    cooldown_calls: int,
-) -> int:
-    if fail_limit < 1 or cooldown_calls < 0:
-        raise ValueError("invalid breaker settings")
-    streak = 0
-    skip_left = 0
-    opens = 0
-    for ok in outcomes:
-        if skip_left > 0:
-            skip_left -= 1
+def process_till_sales(
+    initial_till: dict[int, int],
+    sales: list[tuple[int, dict[int, int]]],
+) -> tuple[int, dict[int, int]]:
+    till = {int(k): int(v) for k, v in initial_till.items() if v > 0}
+    completed = 0
+    for price, tendered in sales:
+        paid = sum(denom * cnt for denom, cnt in tendered.items())
+        if price < 0 or paid < price:
             continue
-        if ok:
-            streak = 0
-        else:
-            streak += 1
-            if streak >= fail_limit:
-                opens += 1
-                streak = 0
-                skip_left = cooldown_calls
-    return opens
+        trial = dict(till)
+        for denom, cnt in tendered.items():
+            if cnt > 0:
+                trial[denom] = trial.get(denom, 0) + cnt
+        need = paid - price
+        for denom in sorted(trial.keys(), reverse=True):
+            if need <= 0:
+                break
+            avail = trial.get(denom, 0)
+            take = min(avail, need // denom)
+            if take > 0:
+                trial[denom] -= take
+                need -= take * denom
+        if need == 0:
+            till = trial
+            completed += 1
+    return completed, {k: v for k, v in sorted(till.items()) if v > 0}
 """,
         visible_tests="""
-from state_ops.fault_gate import count_breaker_opens
+from state_ops.coin_till import process_till_sales
 
 
-def test_breaker_ignores_cooldown_calls() -> None:
-    outcomes = [False, False, False, False, False]
-    assert count_breaker_opens(outcomes, fail_limit=2, cooldown_calls=2) == 1
+def test_till_rollback_on_unmakeable_change() -> None:
+    done, till = process_till_sales(
+        {5: 1},
+        [(5, {20: 1}), (5, {10: 1})],
+    )
+    assert done == 1
+    assert till == {10: 1}
 """,
         hidden_oracle_tests="""
-import pytest
-from state_ops.fault_gate import count_breaker_opens
+from state_ops.coin_till import process_till_sales
 
 
-def test_breaker_hidden() -> None:
-    assert count_breaker_opens([], 2, 1) == 0
-    assert count_breaker_opens([False, False, False, False, False, False], 2, 2) == 2
-    assert count_breaker_opens([False, True, False, True], 2, 1) == 0
-    with pytest.raises(ValueError):
-        count_breaker_opens([], 0, 1)
-    with pytest.raises(ValueError):
-        count_breaker_opens([], 2, -1)
+def test_till_hidden() -> None:
+    done, till = process_till_sales({1: 2, 5: 1}, [(3, {5: 1}), (4, {10: 1})])
+    assert done == 1
+    assert till == {5: 2}
+    done2, till2 = process_till_sales({}, [(10, {10: 1}), (5, {1: 3})])
+    assert done2 == 1
+    assert till2 == {10: 1}
 """,
         prompt=(
-            "Fix count_breaker_opens in src/state_ops/fault_gate.py so skipped "
-            "calls during open cooldown do not increment the failure streak."
+            "Fix process_till_sales in src/state_ops/coin_till.py so failed "
+            "transactions where exact change cannot be made roll back tendered coins."
         ),
     ),
     _spec(
@@ -2106,21 +2269,14 @@ def test_sliding_rate_limit_hidden() -> None:
 
 
 def code_final_v1_manifest() -> dict[str, Any]:
-    """Return a deterministic digest & category summary for sealed ``code_final_v1``."""
+    """Return a deterministic digest & category summary for sealed ``code_final_v1``.
+
+    Hashes ``dataclasses.asdict(sp)`` for every task (including ``intent_prompts``,
+    ``test_path``, ``helper_source``, ``repair_feedbacks``, bodies, and oracles)
+    so any modification to any field changes the sealed suite digest.
+    """
     cat_counts = Counter(sp.category for sp in CODE_FINAL_V1_SUITE)
-    canonical_rows = [
-        {
-            "task_id": sp.task_id,
-            "category": sp.category,
-            "module_path": sp.module_path,
-            "symbol": sp.symbol,
-            "buggy_body": sp.buggy_body,
-            "fixed_body": sp.fixed_body,
-            "visible_test_source": sp.visible_test_source,
-            "hidden_oracle_source": sp.hidden_oracle_source,
-        }
-        for sp in CODE_FINAL_V1_SUITE
-    ]
+    canonical_rows = [asdict(sp) for sp in CODE_FINAL_V1_SUITE]
     digest = hashlib.sha256(
         json.dumps(canonical_rows, sort_keys=True).encode("utf-8")
     ).hexdigest()
@@ -2136,6 +2292,7 @@ def code_final_v1_manifest() -> dict[str, Any]:
 
 __all__ = [
     "CODE_FINAL_V1_CATEGORIES",
+    "CODE_FINAL_V1_MANIFEST_SHA256",
     "CODE_FINAL_V1_SEALED",
     "CODE_FINAL_V1_SUITE",
     "CODE_FINAL_V1_VERSION",

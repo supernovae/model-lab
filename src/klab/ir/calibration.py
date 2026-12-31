@@ -27,6 +27,7 @@ class WaymarkCalibration:
     )
     run_id: str | None = None
     checkpoint_relative_path: str | None = None
+    diff_visible: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -76,6 +77,8 @@ class WaymarkCalibration:
             payload["run_id"] = self.run_id
         if self.checkpoint_relative_path is not None:
             payload["checkpoint_relative_path"] = self.checkpoint_relative_path
+        if self.diff_visible:
+            payload["diff_visible"] = True
         return payload
 
     @classmethod
@@ -102,6 +105,9 @@ class WaymarkCalibration:
             raise TypeError("WaymarkCalibration veto_threshold cannot be bool")
         if isinstance(raw_bits, bool):
             raise TypeError("WaymarkCalibration gate_bits cannot be bool")
+        raw_diff_vis = raw.get("diff_visible", False)
+        if not isinstance(raw_diff_vis, bool):
+            raise TypeError("WaymarkCalibration diff_visible must be bool")
         return cls(
             checkpoint_identity=str(ident),
             temperature=float(raw_temp),
@@ -114,6 +120,7 @@ class WaymarkCalibration:
                 if raw.get("checkpoint_relative_path") is not None
                 else None
             ),
+            diff_visible=raw_diff_vis,
         )
 
     @classmethod

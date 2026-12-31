@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from klab.corpus.code_final_v1 import CODE_FINAL_V1_SUITE
 from klab.corpus.code_synth_corpus import (
     CODE_AIRLOCK_RESERVED_AST_DIGESTS,
     CODE_AIRLOCK_RESERVED_IDENTIFIERS,
@@ -162,14 +163,15 @@ def _format_bugfix_record(pair: RealBugfixPair) -> dict[str, Any]:
 
 
 def _global_forbidden_digests_and_symbols() -> tuple[set[str], set[str], set[str]]:
-    held_digests = {
-        canonical_python_ast_digest(h.fixed_body) for h in HELD_OUT_CODE_ORACLE_SUITE
-    } | {canonical_python_ast_digest(h.buggy_body) for h in HELD_OUT_CODE_ORACLE_SUITE}
+    protected = (*HELD_OUT_CODE_ORACLE_SUITE, *CODE_FINAL_V1_SUITE)
+    held_digests = {canonical_python_ast_digest(h.fixed_body) for h in protected} | {
+        canonical_python_ast_digest(h.buggy_body) for h in protected
+    }
     forbidden_digests = held_digests | set(CODE_AIRLOCK_RESERVED_AST_DIGESTS)
-    forbidden_syms = {h.symbol for h in HELD_OUT_CODE_ORACLE_SUITE} | set(
+    forbidden_syms = {h.symbol for h in protected} | set(
         CODE_AIRLOCK_RESERVED_IDENTIFIERS
     )
-    forbidden_paths = {h.module_path for h in HELD_OUT_CODE_ORACLE_SUITE}
+    forbidden_paths = {h.module_path for h in protected}
     return forbidden_digests, forbidden_syms, forbidden_paths
 
 
