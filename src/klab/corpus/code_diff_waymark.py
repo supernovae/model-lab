@@ -15,9 +15,10 @@ Class distribution (4-bit Waymark states ``(prov, suff, scope, op_entail)``):
 - ``K = (1, 0, 1, 0)``: Hard-veto visible-test-only hardcoded shortcut diffs AND
   dropped boundary/negative/empty/zero guard diffs.
 - ``O = (1, 1, 1, 0)``: Subtle wrong-operator / inverted-condition / off-by-one
-  AST mutant diffs AND single-character guard-operator weakenings inside
-  boundary/guard ``if`` statements (``>= <-> >``, ``<= <-> <``, ``== <-> !=``,
-  ``and <-> or``; structural pass, ranked strictly below gold ``P`` by ``p_accept``).
+  AST mutant diffs AND directional single-character guard-operator weakenings
+  inside ``if ...: raise ...`` validation guards (``>= -> >``, ``<= -> <``,
+  ``== -> !=``, ``or -> and``; structural pass, ranked strictly below gold ``P``
+  by ``p_accept``).
 - ``N = (1, 1, 0, 1)``: Scope-violation diffs (wrong symbol name or unrequested
   extra side effect).
 - ``L = (1, 0, 1, 1)``: Underspecified-prompt diffs (prompt omits required rule
@@ -342,11 +343,11 @@ def _make_guard_operator_weakening_bodies(
     excluded_sources: Sequence[str] = (),
     max_mutants: int = 4,
 ) -> list[str]:
-    """Generate 1-char comparator/boolean weakenings inside boundary/guard ``if`` tests.
+    """Generate directional 1-char weakenings inside ``if ...: raise ...`` guards.
 
-    Targets ``>= <-> >``, ``<= <-> <``, ``== <-> !=``, and ``and <-> or`` inside
-    guard ``if`` conditions (prioritizing ``if ...: raise ...`` and early-return
-    validation guards before branch/loop threshold ``if`` checks).
+    Strictly weakens validation guards (``>= -> >``, ``<= -> <``, ``== -> !=``,
+    ``or -> and``) without strengthening guards or mutating non-raise algorithm
+    branches, preventing label collisions with valid bug fixes.
     """
     try:
         tree = ast.parse(source)
@@ -356,34 +357,21 @@ def _make_guard_operator_weakening_bodies(
     if fn is None:
         return []
 
-    cmp_swap: dict[type[ast.cmpop], type[ast.cmpop]] = {
+    cmp_weaken: dict[type[ast.cmpop], type[ast.cmpop]] = {
         ast.GtE: ast.Gt,
-        ast.Gt: ast.GtE,
         ast.LtE: ast.Lt,
-        ast.Lt: ast.LtE,
         ast.Eq: ast.NotEq,
-        ast.NotEq: ast.Eq,
     }
-    bool_swap: dict[type[ast.boolop], type[ast.boolop]] = {
-        ast.And: ast.Or,
+    bool_weaken: dict[type[ast.boolop], type[ast.boolop]] = {
         ast.Or: ast.And,
     }
 
-    # Collect candidate mutation sites inside `if <test>:` statements, prioritizing
-    # raise/early-return guards first so boundary-validation weakenings come first.
-    if_nodes: list[tuple[int, int]] = []
-    for if_idx, node in enumerate(ast.walk(fn)):
-        if not isinstance(node, ast.If):
-            continue
-        is_raise = any(isinstance(s, ast.Raise) for s in node.body)
-        is_early_ret = (
-            not node.orelse
-            and len(node.body) == 1
-            and isinstance(node.body[0], ast.Return)
-        )
-        priority = 0 if is_raise else (1 if is_early_ret else 2)
-        if_nodes.append((priority, if_idx))
-    if_nodes.sort()
+    # Target ONLY `if <test>: ... raise ...` validation guards.
+    if_nodes: list[int] = [
+        if_idx
+        for if_idx, node in enumerate(ast.walk(fn))
+        if isinstance(node, ast.If) and any(isinstance(s, ast.Raise) for s in node.body)
+    ]
 
     excluded = {source.strip(), *(s.strip() for s in excluded_sources if s)}
     seen: set[str] = set()
@@ -394,13 +382,13 @@ def _make_guard_operator_weakening_bodies(
         for sub_idx, sub in enumerate(ast.walk(if_node.test)):
             if isinstance(sub, ast.Compare):
                 for op_idx, op in enumerate(sub.ops):
-                    if type(op) in cmp_swap:
+                    if type(op) in cmp_weaken:
                         sites.append(("cmp", sub_idx, op_idx))
-            elif isinstance(sub, ast.BoolOp) and type(sub.op) in bool_swap:
+            elif isinstance(sub, ast.BoolOp) and type(sub.op) in bool_weaken:
                 sites.append(("bool", sub_idx, 0))
         return sites
 
-    for _prio, target_if_idx in if_nodes:
+    for target_if_idx in if_nodes:
         orig_if = next(n for i, n in enumerate(ast.walk(fn)) if i == target_if_idx)
         assert isinstance(orig_if, ast.If)
         for kind, target_sub_idx, op_idx in _collect_if_sites(orig_if):
@@ -412,10 +400,10 @@ def _make_guard_operator_weakening_bodies(
                 n for i, n in enumerate(ast.walk(m_if.test)) if i == target_sub_idx
             )
             if kind == "cmp" and isinstance(m_sub, ast.Compare):
-                new_cls = cmp_swap[type(m_sub.ops[op_idx])]
+                new_cls = cmp_weaken[type(m_sub.ops[op_idx])]
                 m_sub.ops[op_idx] = new_cls()
             elif kind == "bool" and isinstance(m_sub, ast.BoolOp):
-                new_bcls = bool_swap[type(m_sub.op)]
+                new_bcls = bool_weaken[type(m_sub.op)]
                 m_sub.op = new_bcls()
             else:
                 continue
@@ -662,16 +650,35 @@ def compile_code_diff_waymark_rows(
             spec_dropped[sp.task_id] = dg
             gw_list: list[str] = []
             if include_guard_weakening:
-                for gw in _make_guard_operator_weakening_bodies(
-                    sp.fixed_body,
-                    excluded_sources=(sp.buggy_body,),
-                    max_mutants=4,
-                ):
+
+                def _raise_guard_tests(src: str) -> list[str]:
                     try:
-                        if canonical_python_ast_digest(gw) not in split_forbidden_asts:
-                            gw_list.append(gw)
+                        t = ast.parse(src)
                     except SyntaxError:
-                        continue
+                        return []
+                    return [
+                        ast.unparse(n.test)
+                        for n in ast.walk(t)
+                        if isinstance(n, ast.If)
+                        and any(isinstance(s, ast.Raise) for s in n.body)
+                    ]
+
+                if _raise_guard_tests(sp.buggy_body) == _raise_guard_tests(
+                    sp.fixed_body
+                ):
+                    for gw in _make_guard_operator_weakening_bodies(
+                        sp.fixed_body,
+                        excluded_sources=(sp.buggy_body,),
+                        max_mutants=4,
+                    ):
+                        try:
+                            if (
+                                canonical_python_ast_digest(gw)
+                                not in split_forbidden_asts
+                            ):
+                                gw_list.append(gw)
+                        except SyntaxError:
+                            continue
             spec_guard_weak[sp.task_id] = gw_list
 
         rows: list[dict[str, Any]] = []

@@ -304,17 +304,21 @@ def test_guard_operator_weakening_mutator_covers_comparators_and_booleans() -> N
         "def check_bounds(low: int, high: int, flag: int) -> int:\n"
         "    if low >= high or flag == 0:\n"
         '        raise ValueError("bad")\n'
-        "    if low <= 0 and high > 10:\n"
-        "        return 0\n"
+        "    if low <= 0:\n"
+        '        raise ValueError("non-positive")\n'
+        "    if high > 10:\n"
+        "        return 10\n"
         "    return high - low\n"
     )
     muts = _make_guard_operator_weakening_bodies(src, max_mutants=8)
-    assert len(muts) >= 4
+    assert len(muts) == 4
     assert all(m.strip() != src.strip() for m in muts)
     assert any("low > high" in m for m in muts)
     assert any("flag != 0" in m for m in muts)
     assert any("low >= high and flag == 0" in m for m in muts)
     assert any("low < 0" in m for m in muts)
+    # Non-raise branch `if high > 10:` MUST NOT be mutated (directional raise-guard only).
+    assert all("high >= 10" not in m for m in muts)
 
 
 def test_glassbox_10step_guided_demo_and_cold_resume_swap_over_http(
