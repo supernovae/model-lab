@@ -2,7 +2,8 @@
 
 Generates strictly split-disjoint 4-bit Waymark gate examples over real unified
 code diffs (``format_waymark_patch_prompt(..., include_diff=True)``) using ONLY
-the train-split procedural archetypes of ``code_synth_corpus.py``.
+the train-split procedural archetypes of ``code_synth_corpus.py`` plus dedicated
+train-only strict-``>=`` upper-bound guard specs.
 
 Enforces strict 0% canonical-AST and identifier overlap against:
 - ``code-airlock.pack.yaml`` reserved identifiers & AST digests,
@@ -396,204 +397,258 @@ def _build_upper_bound_guard_train_specs() -> list[CodeSynthTaskSpec]:
 
     Provides natural ``x >= limit -> x > limit`` and ``lo >= hi -> lo > hi``
     guard-operator weakenings strictly from ``fixed_body`` guards whose docstrings
-    and error messages explicitly reject equality. Kept strictly in the train split
-    and audited for 0% canonical-AST and identifier overlap against all validation,
-    pack, held-out, and sealed-final suites.
+    and error messages explicitly reject equality across 4 distinct archetypes
+    (6 neutral identifier variants each = 24 train specs). Kept strictly in the
+    train split and audited for 0% canonical-AST and identifier overlap against
+    all validation, pack, held-out, and sealed-final suites.
     """
-    return [
-        CodeSynthTaskSpec(
-            task_id="cdw_strict_interval_blend",
-            category="strict_upper_guard",
-            module_path="src/guardlab/intervals.py",
-            test_path="tests/test_intervals.py",
-            symbol="strict_interval_blend",
-            helper_source="",
-            buggy_body=(
-                "def strict_interval_blend(lo_mark: float, hi_mark: float, weight: float) -> float:\n"
-                '    """Blend lo_mark and hi_mark using weight in [0, 1]; lo_mark must be strictly less than hi_mark."""\n'
-                "    if lo_mark >= hi_mark:\n"
-                '        raise ValueError("lo_mark must be strictly less than hi_mark")\n'
-                "    if weight < 0.0 or weight > 1.0:\n"
-                '        raise ValueError("weight out of unit range")\n'
-                "    return round(lo_mark + (hi_mark + lo_mark) * weight, 4)\n"
-            ),
-            fixed_body=(
-                "def strict_interval_blend(lo_mark: float, hi_mark: float, weight: float) -> float:\n"
-                '    """Blend lo_mark and hi_mark using weight in [0, 1]; lo_mark must be strictly less than hi_mark."""\n'
-                "    if lo_mark >= hi_mark:\n"
-                '        raise ValueError("lo_mark must be strictly less than hi_mark")\n'
-                "    if weight < 0.0 or weight > 1.0:\n"
-                '        raise ValueError("weight out of unit range")\n'
-                "    return round(lo_mark + (hi_mark - lo_mark) * weight, 4)\n"
-            ),
-            visible_test_source=(
-                "from guardlab.intervals import strict_interval_blend\n\n"
-                "def test_strict_interval_blend() -> None:\n"
-                "    assert strict_interval_blend(10.0, 20.0, 0.25) == 12.5\n"
-                "    assert strict_interval_blend(2.0, 6.0, 0.5) == 4.0\n"
-            ),
-            hidden_oracle_source=(
-                "import pytest\n"
-                "from guardlab.intervals import strict_interval_blend\n\n"
-                "def test_strict_interval_blend_hidden() -> None:\n"
-                "    assert strict_interval_blend(-4.0, 4.0, 0.75) == 2.0\n"
-                "    with pytest.raises(ValueError):\n"
-                "        strict_interval_blend(5.0, 5.0, 0.5)\n"
-            ),
-            intent_prompts=(
-                "Fix strict_interval_blend in src/guardlab/intervals.py so it linearly interpolates from lo_mark to hi_mark while enforcing lo_mark < hi_mark.",
-            ),
-            repair_feedbacks=(
-                "strict_interval_blend added lo_mark instead of subtracting it inside the span term.",
-            ),
+    specs: list[CodeSynthTaskSpec] = []
+
+    # Archetype 1: strict lower < upper linear blend
+    for idx, (mod, sym, lo, hi, wt) in enumerate(
+        (
+            ("intervals", "strict_interval_blend", "lo_mark", "hi_mark", "weight"),
+            ("ranges", "strict_span_lerp", "min_edge", "max_edge", "alpha"),
+            ("ramps", "strict_ramp_point", "start_lvl", "end_lvl", "ratio"),
+            ("scales", "strict_scale_interp", "low_pt", "high_pt", "frac"),
+            ("brackets", "strict_bracket_mix", "base_val", "peak_val", "blend"),
+            ("windows", "strict_window_lerp", "left_cut", "right_cut", "mix"),
         ),
-        CodeSynthTaskSpec(
-            task_id="cdw_capped_slot_margin",
-            category="strict_upper_guard",
-            module_path="src/guardlab/slots.py",
-            test_path="tests/test_slots.py",
-            symbol="capped_slot_margin",
-            helper_source="",
-            buggy_body=(
-                "def capped_slot_margin(occupied: int, ceiling: int, holdback: int) -> int:\n"
-                '    """Return free slots after holdback; occupied must be strictly below ceiling."""\n'
-                "    if occupied >= ceiling:\n"
-                '        raise ValueError("occupied must be strictly below ceiling")\n'
-                "    if occupied < 0 or holdback < 0:\n"
-                '        raise ValueError("negative slot count")\n'
-                "    free = ceiling - occupied + holdback\n"
-                "    return max(0, free)\n"
-            ),
-            fixed_body=(
-                "def capped_slot_margin(occupied: int, ceiling: int, holdback: int) -> int:\n"
-                '    """Return free slots after holdback; occupied must be strictly below ceiling."""\n'
-                "    if occupied >= ceiling:\n"
-                '        raise ValueError("occupied must be strictly below ceiling")\n'
-                "    if occupied < 0 or holdback < 0:\n"
-                '        raise ValueError("negative slot count")\n'
-                "    free = ceiling - occupied - holdback\n"
-                "    return max(0, free)\n"
-            ),
-            visible_test_source=(
-                "from guardlab.slots import capped_slot_margin\n\n"
-                "def test_capped_slot_margin() -> None:\n"
-                "    assert capped_slot_margin(4, 10, 2) == 4\n"
-                "    assert capped_slot_margin(7, 10, 5) == 0\n"
-            ),
-            hidden_oracle_source=(
-                "import pytest\n"
-                "from guardlab.slots import capped_slot_margin\n\n"
-                "def test_capped_slot_margin_hidden() -> None:\n"
-                "    assert capped_slot_margin(0, 8, 3) == 5\n"
-                "    with pytest.raises(ValueError):\n"
-                "        capped_slot_margin(10, 10, 1)\n"
-            ),
-            intent_prompts=(
-                "Fix capped_slot_margin in src/guardlab/slots.py so it subtracts holdback from remaining slots while rejecting occupied >= ceiling.",
-            ),
-            repair_feedbacks=(
-                "capped_slot_margin added holdback instead of subtracting it.",
-            ),
+        start=1,
+    ):
+        specs.append(
+            CodeSynthTaskSpec(
+                task_id=f"cdw_strict_blend_{idx:02d}",
+                category="strict_upper_guard",
+                module_path=f"src/guardlab/{mod}.py",
+                test_path=f"tests/test_{mod}.py",
+                symbol=sym,
+                helper_source="",
+                buggy_body=(
+                    f"def {sym}({lo}: float, {hi}: float, {wt}: float) -> float:\n"
+                    f'    """Blend {lo} and {hi} using {wt} in [0, 1]; {lo} must be strictly less than {hi}."""\n'
+                    f"    if {lo} >= {hi}:\n"
+                    f'        raise ValueError("{lo} must be strictly less than {hi}")\n'
+                    f"    if {wt} < 0.0 or {wt} > 1.0:\n"
+                    f'        raise ValueError("{wt} out of unit range")\n'
+                    f"    return round({lo} + ({hi} + {lo}) * {wt}, 4)\n"
+                ),
+                fixed_body=(
+                    f"def {sym}({lo}: float, {hi}: float, {wt}: float) -> float:\n"
+                    f'    """Blend {lo} and {hi} using {wt} in [0, 1]; {lo} must be strictly less than {hi}."""\n'
+                    f"    if {lo} >= {hi}:\n"
+                    f'        raise ValueError("{lo} must be strictly less than {hi}")\n'
+                    f"    if {wt} < 0.0 or {wt} > 1.0:\n"
+                    f'        raise ValueError("{wt} out of unit range")\n'
+                    f"    return round({lo} + ({hi} - {lo}) * {wt}, 4)\n"
+                ),
+                visible_test_source=(
+                    f"from guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}() -> None:\n"
+                    f"    assert {sym}(10.0, 20.0, 0.25) == 12.5\n"
+                    f"    assert {sym}(2.0, 6.0, 0.5) == 4.0\n"
+                ),
+                hidden_oracle_source=(
+                    f"import pytest\nfrom guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}_hidden() -> None:\n"
+                    f"    assert {sym}(-4.0, 4.0, 0.75) == 2.0\n"
+                    f"    with pytest.raises(ValueError):\n"
+                    f"        {sym}(5.0, 5.0, 0.5)\n"
+                ),
+                intent_prompts=(
+                    f"Fix {sym} in src/guardlab/{mod}.py so it linearly interpolates from {lo} to {hi} while rejecting {lo} >= {hi}.",
+                ),
+                repair_feedbacks=(
+                    f"{sym} added {lo} instead of subtracting it inside the span term.",
+                ),
+            )
+        )
+
+    # Archetype 2: strict usage < ceiling remaining capacity after holdback
+    for idx, (mod, sym, used, cap, hold) in enumerate(
+        (
+            ("slots", "capped_slot_margin", "occupied", "ceiling", "holdback"),
+            ("quotas", "strict_quota_spare", "consumed", "max_cap", "buffer"),
+            ("pools", "strict_pool_slack", "active_n", "cap_n", "reserve_n"),
+            ("buckets", "strict_bucket_free", "filled", "upper_n", "cushion"),
+            ("lanes", "strict_lane_open", "taken", "cap_lim", "pad_n"),
+            ("racks", "strict_rack_spare", "in_use", "top_lim", "guard_n"),
         ),
-        CodeSynthTaskSpec(
-            task_id="cdw_strict_band_progress",
-            category="strict_upper_guard",
-            module_path="src/guardlab/bands.py",
-            test_path="tests/test_bands.py",
-            symbol="strict_band_progress",
-            helper_source="",
-            buggy_body=(
-                "def strict_band_progress(floor_mark: float, ceil_mark: float, probe: float) -> float:\n"
-                '    """Return clamped [0, 1] fraction of probe within (floor_mark, ceil_mark); floor_mark must be strictly below ceil_mark."""\n'
-                "    if floor_mark >= ceil_mark:\n"
-                '        raise ValueError("floor_mark must be strictly below ceil_mark")\n'
-                "    if probe <= floor_mark:\n"
-                "        return 0.0\n"
-                "    if probe >= ceil_mark:\n"
-                "        return 1.0\n"
-                "    return round((probe - floor_mark) / ceil_mark, 4)\n"
-            ),
-            fixed_body=(
-                "def strict_band_progress(floor_mark: float, ceil_mark: float, probe: float) -> float:\n"
-                '    """Return clamped [0, 1] fraction of probe within (floor_mark, ceil_mark); floor_mark must be strictly below ceil_mark."""\n'
-                "    if floor_mark >= ceil_mark:\n"
-                '        raise ValueError("floor_mark must be strictly below ceil_mark")\n'
-                "    if probe <= floor_mark:\n"
-                "        return 0.0\n"
-                "    if probe >= ceil_mark:\n"
-                "        return 1.0\n"
-                "    return round((probe - floor_mark) / (ceil_mark - floor_mark), 4)\n"
-            ),
-            visible_test_source=(
-                "from guardlab.bands import strict_band_progress\n\n"
-                "def test_strict_band_progress() -> None:\n"
-                "    assert strict_band_progress(10.0, 30.0, 20.0) == 0.5\n"
-                "    assert strict_band_progress(5.0, 15.0, 2.0) == 0.0\n"
-            ),
-            hidden_oracle_source=(
-                "import pytest\n"
-                "from guardlab.bands import strict_band_progress\n\n"
-                "def test_strict_band_progress_hidden() -> None:\n"
-                "    assert strict_band_progress(10.0, 50.0, 20.0) == 0.25\n"
-                "    with pytest.raises(ValueError):\n"
-                "        strict_band_progress(10.0, 10.0, 10.0)\n"
-            ),
-            intent_prompts=(
-                "Fix strict_band_progress in src/guardlab/bands.py so it divides by the full band width while rejecting floor_mark >= ceil_mark.",
-            ),
-            repair_feedbacks=(
-                "strict_band_progress divided by ceil_mark instead of (ceil_mark - floor_mark).",
-            ),
+        start=1,
+    ):
+        specs.append(
+            CodeSynthTaskSpec(
+                task_id=f"cdw_strict_margin_{idx:02d}",
+                category="strict_upper_guard",
+                module_path=f"src/guardlab/{mod}.py",
+                test_path=f"tests/test_{mod}.py",
+                symbol=sym,
+                helper_source="",
+                buggy_body=(
+                    f"def {sym}({used}: int, {cap}: int, {hold}: int) -> int:\n"
+                    f'    """Return free units after {hold}; {used} must be strictly below {cap}."""\n'
+                    f"    if {used} >= {cap}:\n"
+                    f'        raise ValueError("{used} must be strictly below {cap}")\n'
+                    f"    if {used} < 0 or {hold} < 0:\n"
+                    f'        raise ValueError("negative unit count")\n'
+                    f"    free = {cap} - {used} + {hold}\n"
+                    f"    return max(0, free)\n"
+                ),
+                fixed_body=(
+                    f"def {sym}({used}: int, {cap}: int, {hold}: int) -> int:\n"
+                    f'    """Return free units after {hold}; {used} must be strictly below {cap}."""\n'
+                    f"    if {used} >= {cap}:\n"
+                    f'        raise ValueError("{used} must be strictly below {cap}")\n'
+                    f"    if {used} < 0 or {hold} < 0:\n"
+                    f'        raise ValueError("negative unit count")\n'
+                    f"    free = {cap} - {used} - {hold}\n"
+                    f"    return max(0, free)\n"
+                ),
+                visible_test_source=(
+                    f"from guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}() -> None:\n"
+                    f"    assert {sym}(4, 10, 2) == 4\n"
+                    f"    assert {sym}(7, 10, 5) == 0\n"
+                ),
+                hidden_oracle_source=(
+                    f"import pytest\nfrom guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}_hidden() -> None:\n"
+                    f"    assert {sym}(0, 8, 3) == 5\n"
+                    f"    with pytest.raises(ValueError):\n"
+                    f"        {sym}(10, 10, 1)\n"
+                ),
+                intent_prompts=(
+                    f"Fix {sym} in src/guardlab/{mod}.py so it subtracts {hold} from remaining capacity while rejecting {used} >= {cap}.",
+                ),
+                repair_feedbacks=(f"{sym} added {hold} instead of subtracting it.",),
+            )
+        )
+
+    # Archetype 3: strict floor < ceiling clamped normalized progress
+    for idx, (mod, sym, fl, cl, pr) in enumerate(
+        (
+            ("bands", "strict_band_progress", "floor_mark", "ceil_mark", "probe"),
+            ("gauges", "strict_gauge_norm", "bot_lim", "top_lim", "sample"),
+            ("zones", "strict_zone_frac", "low_cut", "high_cut", "reading"),
+            ("meters", "strict_meter_ratio", "min_cut", "max_cut", "level"),
+            ("spans", "strict_span_pos", "lo_bar", "hi_bar", "point"),
+            ("bounds", "strict_bound_share", "lo_end", "hi_end", "val_x"),
         ),
-        CodeSynthTaskSpec(
-            task_id="cdw_bounded_cursor_hop",
-            category="strict_upper_guard",
-            module_path="src/guardlab/cursor.py",
-            test_path="tests/test_cursor.py",
-            symbol="bounded_cursor_hop",
-            helper_source="",
-            buggy_body=(
-                "def bounded_cursor_hop(pos: int, limit_n: int, hop: int) -> int:\n"
-                '    """Advance pos by hop clamped to limit_n - 1; pos must be strictly below limit_n."""\n'
-                "    if pos >= limit_n:\n"
-                '        raise ValueError("pos must be strictly below limit_n")\n'
-                "    if pos < 0 or hop < 0:\n"
-                '        raise ValueError("pos and hop must be non-negative")\n'
-                "    target = pos + hop\n"
-                "    return max(target, limit_n - 1)\n"
-            ),
-            fixed_body=(
-                "def bounded_cursor_hop(pos: int, limit_n: int, hop: int) -> int:\n"
-                '    """Advance pos by hop clamped to limit_n - 1; pos must be strictly below limit_n."""\n'
-                "    if pos >= limit_n:\n"
-                '        raise ValueError("pos must be strictly below limit_n")\n'
-                "    if pos < 0 or hop < 0:\n"
-                '        raise ValueError("pos and hop must be non-negative")\n'
-                "    target = pos + hop\n"
-                "    return min(target, limit_n - 1)\n"
-            ),
-            visible_test_source=(
-                "from guardlab.cursor import bounded_cursor_hop\n\n"
-                "def test_bounded_cursor_hop() -> None:\n"
-                "    assert bounded_cursor_hop(1, 10, 3) == 4\n"
-                "    assert bounded_cursor_hop(8, 10, 5) == 9\n"
-            ),
-            hidden_oracle_source=(
-                "import pytest\n"
-                "from guardlab.cursor import bounded_cursor_hop\n\n"
-                "def test_bounded_cursor_hop_hidden() -> None:\n"
-                "    assert bounded_cursor_hop(0, 5, 2) == 2\n"
-                "    with pytest.raises(ValueError):\n"
-                "        bounded_cursor_hop(5, 5, 1)\n"
-            ),
-            intent_prompts=(
-                "Fix bounded_cursor_hop in src/guardlab/cursor.py so it clamps the advanced cursor to limit_n - 1 while rejecting pos >= limit_n.",
-            ),
-            repair_feedbacks=(
-                "bounded_cursor_hop used max instead of min when clamping to limit_n - 1.",
-            ),
+        start=1,
+    ):
+        specs.append(
+            CodeSynthTaskSpec(
+                task_id=f"cdw_strict_progress_{idx:02d}",
+                category="strict_upper_guard",
+                module_path=f"src/guardlab/{mod}.py",
+                test_path=f"tests/test_{mod}.py",
+                symbol=sym,
+                helper_source="",
+                buggy_body=(
+                    f"def {sym}({fl}: float, {cl}: float, {pr}: float) -> float:\n"
+                    f'    """Return clamped [0, 1] fraction of {pr} within ({fl}, {cl}); {fl} must be strictly below {cl}."""\n'
+                    f"    if {fl} >= {cl}:\n"
+                    f'        raise ValueError("{fl} must be strictly below {cl}")\n'
+                    f"    if {pr} <= {fl}:\n"
+                    f"        return 0.0\n"
+                    f"    if {pr} >= {cl}:\n"
+                    f"        return 1.0\n"
+                    f"    return round(({pr} - {fl}) / {cl}, 4)\n"
+                ),
+                fixed_body=(
+                    f"def {sym}({fl}: float, {cl}: float, {pr}: float) -> float:\n"
+                    f'    """Return clamped [0, 1] fraction of {pr} within ({fl}, {cl}); {fl} must be strictly below {cl}."""\n'
+                    f"    if {fl} >= {cl}:\n"
+                    f'        raise ValueError("{fl} must be strictly below {cl}")\n'
+                    f"    if {pr} <= {fl}:\n"
+                    f"        return 0.0\n"
+                    f"    if {pr} >= {cl}:\n"
+                    f"        return 1.0\n"
+                    f"    return round(({pr} - {fl}) / ({cl} - {fl}), 4)\n"
+                ),
+                visible_test_source=(
+                    f"from guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}() -> None:\n"
+                    f"    assert {sym}(10.0, 30.0, 20.0) == 0.5\n"
+                    f"    assert {sym}(5.0, 15.0, 2.0) == 0.0\n"
+                ),
+                hidden_oracle_source=(
+                    f"import pytest\nfrom guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}_hidden() -> None:\n"
+                    f"    assert {sym}(10.0, 50.0, 20.0) == 0.25\n"
+                    f"    with pytest.raises(ValueError):\n"
+                    f"        {sym}(10.0, 10.0, 10.0)\n"
+                ),
+                intent_prompts=(
+                    f"Fix {sym} in src/guardlab/{mod}.py so it divides by the full span width while rejecting {fl} >= {cl}.",
+                ),
+                repair_feedbacks=(f"{sym} divided by {cl} instead of ({cl} - {fl}).",),
+            )
+        )
+
+    # Archetype 4: strict cursor < limit_n clamped advance
+    for idx, (mod, sym, pos, lim, hop) in enumerate(
+        (
+            ("cursor", "bounded_cursor_hop", "pos", "limit_n", "hop"),
+            ("offsets", "bounded_offset_step", "cursor", "cap_len", "delta"),
+            ("pages", "bounded_page_jump", "idx_cur", "num_pages", "stride"),
+            ("rings", "bounded_ring_shift", "head_i", "ring_len", "shift"),
+            ("frames", "bounded_frame_seek", "frame_i", "total_n", "advance"),
+            ("tracks", "bounded_track_move", "slot_i", "track_n", "jump_n"),
         ),
-    ]
+        start=1,
+    ):
+        specs.append(
+            CodeSynthTaskSpec(
+                task_id=f"cdw_strict_cursor_{idx:02d}",
+                category="strict_upper_guard",
+                module_path=f"src/guardlab/{mod}.py",
+                test_path=f"tests/test_{mod}.py",
+                symbol=sym,
+                helper_source="",
+                buggy_body=(
+                    f"def {sym}({pos}: int, {lim}: int, {hop}: int) -> int:\n"
+                    f'    """Advance {pos} by {hop} clamped to {lim} - 1; {pos} must be strictly below {lim}."""\n'
+                    f"    if {pos} >= {lim}:\n"
+                    f'        raise ValueError("{pos} must be strictly below {lim}")\n'
+                    f"    if {pos} < 0 or {hop} < 0:\n"
+                    f'        raise ValueError("{pos} and {hop} must be non-negative")\n'
+                    f"    target = {pos} + {hop}\n"
+                    f"    return max(target, {lim} - 1)\n"
+                ),
+                fixed_body=(
+                    f"def {sym}({pos}: int, {lim}: int, {hop}: int) -> int:\n"
+                    f'    """Advance {pos} by {hop} clamped to {lim} - 1; {pos} must be strictly below {lim}."""\n'
+                    f"    if {pos} >= {lim}:\n"
+                    f'        raise ValueError("{pos} must be strictly below {lim}")\n'
+                    f"    if {pos} < 0 or {hop} < 0:\n"
+                    f'        raise ValueError("{pos} and {hop} must be non-negative")\n'
+                    f"    target = {pos} + {hop}\n"
+                    f"    return min(target, {lim} - 1)\n"
+                ),
+                visible_test_source=(
+                    f"from guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}() -> None:\n"
+                    f"    assert {sym}(1, 10, 3) == 4\n"
+                    f"    assert {sym}(8, 10, 5) == 9\n"
+                ),
+                hidden_oracle_source=(
+                    f"import pytest\nfrom guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}_hidden() -> None:\n"
+                    f"    assert {sym}(0, 5, 2) == 2\n"
+                    f"    with pytest.raises(ValueError):\n"
+                    f"        {sym}(5, 5, 1)\n"
+                ),
+                intent_prompts=(
+                    f"Fix {sym} in src/guardlab/{mod}.py so it clamps the advanced index to {lim} - 1 while rejecting {pos} >= {lim}.",
+                ),
+                repair_feedbacks=(
+                    f"{sym} used max instead of min when clamping to {lim} - 1.",
+                ),
+            )
+        )
+
+    return specs
 
 
 def _make_guard_operator_weakening_pairs(
@@ -884,7 +939,8 @@ def compile_code_diff_waymark_rows(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Compile balanced 4-bit diff-visible Waymark train & validation rows.
 
-    Train rows use ONLY train-split archetypes of ``code_synth_corpus.py``.
+    Train rows use ONLY train-split archetypes of ``code_synth_corpus.py`` plus
+    dedicated train-only strict-``>=`` upper-bound guard specs.
     Validation rows use ONLY validation-split archetypes of ``code_synth_corpus.py``.
     Both splits are checked for 0% canonical-AST and identifier overlap against
     ``code-airlock.pack.yaml``, ``HELD_OUT_CODE_ORACLE_SUITE``, and sealed
