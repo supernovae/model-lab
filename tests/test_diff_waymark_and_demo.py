@@ -15,6 +15,7 @@ import pytest
 
 from klab.corpus.code_diff_waymark import (
     _make_guard_operator_weakening_bodies,
+    _make_guard_operator_weakening_pairs,
     append_code_diff_waymark_to_logic_corpus,
     build_unseen_code_diff_veto_panel,
     compile_code_diff_waymark_rows,
@@ -306,18 +307,22 @@ def test_guard_operator_weakening_mutator_covers_comparators_and_booleans() -> N
         '        raise ValueError("bad")\n'
         "    if low <= 0:\n"
         '        raise ValueError("non-positive")\n'
+        "    if not (high <= 100):\n"
+        '        raise ValueError("too high")\n'
         "    if high > 10:\n"
         "        return 10\n"
         "    return high - low\n"
     )
+    pairs = _make_guard_operator_weakening_pairs(src, max_pairs=10)
     muts = _make_guard_operator_weakening_bodies(src, max_mutants=8)
-    assert len(muts) == 4
-    assert all(m.strip() != src.strip() for m in muts)
     assert any("low > high" in m for m in muts)
-    assert any("flag != 0" in m for m in muts)
     assert any("low >= high and flag == 0" in m for m in muts)
     assert any("low < 0" in m for m in muts)
-    # Non-raise branch `if high > 10:` MUST NOT be mutated (directional raise-guard only).
+    # Synthesizes reversed-operand `0 >= low -> 0 > low` pair for `low <= 0`.
+    assert any("0 >= low" in base and "0 > low" in cand for base, cand in pairs)
+    # Must NOT invert `== -> !=`, weaken under `not (...)`, or mutate non-raise `if high > 10:`.
+    assert all("flag != 0" not in m for m in muts)
+    assert all("not high < 100" not in m and "not (high < 100)" not in m for m in muts)
     assert all("high >= 10" not in m for m in muts)
 
 

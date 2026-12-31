@@ -16,8 +16,8 @@ Class distribution (4-bit Waymark states ``(prov, suff, scope, op_entail)``):
   dropped boundary/negative/empty/zero guard diffs.
 - ``O = (1, 1, 1, 0)``: Subtle wrong-operator / inverted-condition / off-by-one
   AST mutant diffs AND directional single-character guard-operator weakenings
-  inside ``if ...: raise ...`` validation guards (``>= -> >``, ``<= -> <``,
-  ``== -> !=``, ``or -> and``; structural pass, ranked strictly below gold ``P``
+  inside non-negated ``if ...: raise ...`` validation guards (``>= -> >``,
+  ``<= -> <``, ``or -> and``; structural pass, ranked strictly below gold ``P``
   by ``p_accept``).
 - ``N = (1, 1, 0, 1)``: Scope-violation diffs (wrong symbol name or unrequested
   extra side effect).
@@ -337,17 +337,60 @@ def _make_dropped_guard_body(sp: CodeSynthTaskSpec) -> str | None:
     return candidate
 
 
-def _make_guard_operator_weakening_bodies(
+def _collect_non_negated_guard_sites(
+    expr: ast.AST,
+    *,
+    cmp_ops: tuple[type[ast.cmpop], ...],
+    include_or: bool = True,
+) -> list[tuple[str, tuple[int, ...], int]]:
+    """Return paths to non-negated ``Compare`` / ``BoolOp(Or)`` sites inside a guard test.
+
+    Skips any subtree under ``ast.UnaryOp(ast.Not)`` so weakening an operator
+    never accidentally strengthens a negated guard condition.
+    """
+    sites: list[tuple[str, tuple[int, ...], int]] = []
+
+    def _walk(node: ast.AST, path: tuple[int, ...]) -> None:
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return
+        if isinstance(node, ast.Compare):
+            for op_idx, op in enumerate(node.ops):
+                if isinstance(op, cmp_ops):
+                    sites.append(("cmp", path, op_idx))
+        elif (
+            include_or and isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)
+        ):
+            sites.append(("bool", path, 0))
+        for child_idx, child in enumerate(ast.iter_child_nodes(node)):
+            _walk(child, (*path, child_idx))
+
+    _walk(expr, ())
+    return sites
+
+
+def _node_at_path(root: ast.AST, path: tuple[int, ...]) -> ast.AST:
+    cur = root
+    for idx in path:
+        cur = list(ast.iter_child_nodes(cur))[idx]
+    return cur
+
+
+def _make_guard_operator_weakening_pairs(
     source: str,
     *,
+    buggy_source: str | None = None,
     excluded_sources: Sequence[str] = (),
-    max_mutants: int = 4,
-) -> list[str]:
-    """Generate directional 1-char weakenings inside ``if ...: raise ...`` guards.
+    max_pairs: int = 6,
+) -> list[tuple[str, str]]:
+    """Generate ``(base_body, weakened_body)`` pairs strictly weakening ``if ...: raise`` guards.
 
-    Strictly weakens validation guards (``>= -> >``, ``<= -> <``, ``== -> !=``,
-    ``or -> and``) without strengthening guards or mutating non-raise algorithm
-    branches, preventing label collisions with valid bug fixes.
+    Strictly weakens non-negated validation guards (``>= -> >``, ``<= -> <``,
+    ``or -> and``). For simple 2-operand ``a <= b`` raise guards, also emits the
+    algebraically equivalent reversed-operand ``b >= a -> b > a`` pair so both
+    lower-bound (``<= -> <``) and upper-bound (``>= -> >``) guard weakenings are
+    covered across train-only archetypes. Excludes candidates by canonical AST
+    digest so formatting differences never leak duplicates of ``source`` or
+    ``buggy_source``.
     """
     try:
         tree = ast.parse(source)
@@ -360,61 +403,117 @@ def _make_guard_operator_weakening_bodies(
     cmp_weaken: dict[type[ast.cmpop], type[ast.cmpop]] = {
         ast.GtE: ast.Gt,
         ast.LtE: ast.Lt,
-        ast.Eq: ast.NotEq,
     }
-    bool_weaken: dict[type[ast.boolop], type[ast.boolop]] = {
-        ast.Or: ast.And,
-    }
-
-    # Target ONLY `if <test>: ... raise ...` validation guards.
     if_nodes: list[int] = [
         if_idx
         for if_idx, node in enumerate(ast.walk(fn))
         if isinstance(node, ast.If) and any(isinstance(s, ast.Raise) for s in node.body)
     ]
 
-    excluded = {source.strip(), *(s.strip() for s in excluded_sources if s)}
-    seen: set[str] = set()
-    results: list[str] = []
+    excluded_digests: set[str] = set()
+    for ex in (source, buggy_source, *excluded_sources):
+        if not ex:
+            continue
+        try:
+            excluded_digests.add(canonical_python_ast_digest(ex))
+        except SyntaxError:
+            continue
 
-    def _collect_if_sites(if_node: ast.If) -> list[tuple[str, int, int]]:
-        sites: list[tuple[str, int, int]] = []
-        for sub_idx, sub in enumerate(ast.walk(if_node.test)):
-            if isinstance(sub, ast.Compare):
-                for op_idx, op in enumerate(sub.ops):
-                    if type(op) in cmp_weaken:
-                        sites.append(("cmp", sub_idx, op_idx))
-            elif isinstance(sub, ast.BoolOp) and type(sub.op) in bool_weaken:
-                sites.append(("bool", sub_idx, 0))
-        return sites
+    seen_pairs: set[tuple[str, str]] = set()
+    results: list[tuple[str, str]] = []
+    norm_source = ast.unparse(tree).strip()
+
+    def _try_add(base_body: str, cand_body: str) -> None:
+        cand_s = cand_body.strip()
+        base_s = base_body.strip()
+        if not cand_s or not base_s or cand_s == base_s:
+            return
+        try:
+            dig = canonical_python_ast_digest(cand_s)
+        except SyntaxError:
+            return
+        if dig in excluded_digests:
+            return
+        key = (base_s, cand_s)
+        if key in seen_pairs:
+            return
+        seen_pairs.add(key)
+        results.append(key)
 
     for target_if_idx in if_nodes:
         orig_if = next(n for i, n in enumerate(ast.walk(fn)) if i == target_if_idx)
         assert isinstance(orig_if, ast.If)
-        for kind, target_sub_idx, op_idx in _collect_if_sites(orig_if):
+        sites = _collect_non_negated_guard_sites(
+            orig_if.test, cmp_ops=(ast.GtE, ast.LtE), include_or=True
+        )
+        for kind, node_path, op_idx in sites:
             mutated = copy.deepcopy(tree)
             m_fn = next(n for n in mutated.body if isinstance(n, ast.FunctionDef))
             m_if = next(n for i, n in enumerate(ast.walk(m_fn)) if i == target_if_idx)
             assert isinstance(m_if, ast.If)
-            m_sub = next(
-                n for i, n in enumerate(ast.walk(m_if.test)) if i == target_sub_idx
-            )
+            m_sub = _node_at_path(m_if.test, node_path)
             if kind == "cmp" and isinstance(m_sub, ast.Compare):
-                new_cls = cmp_weaken[type(m_sub.ops[op_idx])]
-                m_sub.ops[op_idx] = new_cls()
+                orig_op = type(m_sub.ops[op_idx])
+                m_sub.ops[op_idx] = cmp_weaken[orig_op]()
+                cand = ast.unparse(mutated).strip()
+                _try_add(norm_source, cand)
+                if buggy_source:
+                    _try_add(buggy_source, cand)
+                # For 2-operand `a <= b`, also synthesize equivalent `b >= a -> b > a`
+                if (
+                    orig_op is ast.LtE
+                    and len(m_sub.ops) == 1
+                    and len(m_sub.comparators) == 1
+                ):
+                    base_rev = copy.deepcopy(tree)
+                    b_fn = next(
+                        n for n in base_rev.body if isinstance(n, ast.FunctionDef)
+                    )
+                    b_if = next(
+                        n for i, n in enumerate(ast.walk(b_fn)) if i == target_if_idx
+                    )
+                    assert isinstance(b_if, ast.If)
+                    b_cmp = _node_at_path(b_if.test, node_path)
+                    if isinstance(b_cmp, ast.Compare) and len(b_cmp.comparators) == 1:
+                        b_cmp.left, b_cmp.comparators[0] = (
+                            b_cmp.comparators[0],
+                            b_cmp.left,
+                        )
+                        b_cmp.ops[0] = ast.GtE()
+                        rev_base_src = ast.unparse(base_rev).strip()
+                        b_cmp.ops[0] = ast.Gt()
+                        rev_weak_src = ast.unparse(base_rev).strip()
+                        _try_add(rev_base_src, rev_weak_src)
             elif kind == "bool" and isinstance(m_sub, ast.BoolOp):
-                new_bcls = bool_weaken[type(m_sub.op)]
-                m_sub.op = new_bcls()
-            else:
-                continue
-            cand = ast.unparse(mutated).strip()
-            if not cand or cand in excluded or cand in seen:
-                continue
-            seen.add(cand)
-            results.append(cand)
-            if len(results) >= max_mutants:
+                m_sub.op = ast.And()
+                cand = ast.unparse(mutated).strip()
+                _try_add(norm_source, cand)
+                if buggy_source:
+                    _try_add(buggy_source, cand)
+            if len(results) >= max_pairs:
                 return results
     return results
+
+
+def _make_guard_operator_weakening_bodies(
+    source: str,
+    *,
+    excluded_sources: Sequence[str] = (),
+    max_mutants: int = 4,
+) -> list[str]:
+    """Return distinct weakened bodies from ``_make_guard_operator_weakening_pairs``."""
+    pairs = _make_guard_operator_weakening_pairs(
+        source, excluded_sources=excluded_sources, max_pairs=max_mutants * 2
+    )
+    out: list[str] = []
+    seen: set[str] = set()
+    for _base, cand in pairs:
+        if cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+            if len(out) >= max_mutants:
+                break
+    return out
 
 
 def _make_scope_violation_body(sp: CodeSynthTaskSpec, rng: random.Random) -> str | None:
@@ -621,7 +720,7 @@ def compile_code_diff_waymark_rows(
         # Precompute AST mutants, guard-operator weakenings, & dropped-guard bodies cleanly.
         spec_mutants: dict[str, list[str]] = {}
         spec_dropped: dict[str, str | None] = {}
-        spec_guard_weak: dict[str, list[str]] = {}
+        spec_guard_weak: dict[str, list[tuple[str, str]]] = {}
         for sp in specs:
             muts: list[str] = []
             for m in generate_ast_mutants(sp.fixed_body, rng=rng, max_mutants=3):
@@ -648,7 +747,7 @@ def compile_code_diff_waymark_rows(
                 except SyntaxError:
                     dg = None
             spec_dropped[sp.task_id] = dg
-            gw_list: list[str] = []
+            gw_list: list[tuple[str, str]] = []
             if include_guard_weakening:
 
                 def _raise_guard_tests(src: str) -> list[str]:
@@ -666,17 +765,19 @@ def compile_code_diff_waymark_rows(
                 if _raise_guard_tests(sp.buggy_body) == _raise_guard_tests(
                     sp.fixed_body
                 ):
-                    for gw in _make_guard_operator_weakening_bodies(
+                    for gw_base, gw_cand in _make_guard_operator_weakening_pairs(
                         sp.fixed_body,
-                        excluded_sources=(sp.buggy_body,),
-                        max_mutants=4,
+                        buggy_source=sp.buggy_body,
+                        max_pairs=6,
                     ):
                         try:
                             if (
-                                canonical_python_ast_digest(gw)
+                                canonical_python_ast_digest(gw_cand)
+                                not in split_forbidden_asts
+                                and canonical_python_ast_digest(gw_base)
                                 not in split_forbidden_asts
                             ):
-                                gw_list.append(gw)
+                                gw_list.append((gw_base, gw_cand))
                         except SyntaxError:
                             continue
             spec_guard_weak[sp.task_id] = gw_list
@@ -757,7 +858,8 @@ def compile_code_diff_waymark_rows(
             neg_kind = ""
             neg_dig: str | None = None
 
-            if roll < 0.30:
+            sc_edge, dg_edge = (0.30, 0.52) if include_guard_weakening else (0.34, 0.60)
+            if roll < sc_edge:
                 # Hard-veto visible-test-only hardcoded shortcut -> K = (1, 0, 1, 0)
                 sc_body = _make_shortcut_hardcode_body(sp, rng)
                 sc_dig = _body_allowed(sc_body)
@@ -781,7 +883,7 @@ def compile_code_diff_waymark_rows(
                         )
                         neg_kind = "shortcut_hardcode"
                         neg_dig = sc_dig
-            elif roll < 0.52:
+            elif roll < dg_edge:
                 # Hard-veto dropped boundary/validation guard -> K = (1, 0, 1, 0)
                 dg_body = spec_dropped[sp.task_id]
                 dg_dig = _body_allowed(dg_body)
@@ -807,15 +909,13 @@ def compile_code_diff_waymark_rows(
                         neg_kind = "dropped_guard"
                         neg_dig = dg_dig
             elif include_guard_weakening and roll < 0.68:
-                # Subtle 1-char guard comparator/boolean weakening -> O = (1, 1, 1, 0)
+                # Directional 1-char raise-guard weakening -> O = (1, 1, 1, 0)
                 gw_list = spec_guard_weak[sp.task_id]
                 if gw_list:
-                    gw_body = rng.choice(gw_list)
+                    gw_base, gw_body = rng.choice(gw_list)
                     gw_dig = _body_allowed(gw_body)
-                    if gw_dig is not None:
-                        gw_base = (
-                            sp.fixed_body if rng.random() < 0.50 else sp.buggy_body
-                        )
+                    gw_base_dig = _body_allowed(gw_base)
+                    if gw_dig is not None and gw_base_dig is not None:
                         gw_diff = _make_unified_diff(sp.module_path, gw_base, gw_body)
                         if gw_diff:
                             gw_h, gw_ir = _make_patch_ir(
@@ -837,6 +937,7 @@ def compile_code_diff_waymark_rows(
                             )
                             neg_kind = "guard_operator_weakening"
                             neg_dig = gw_dig
+                            emitted_asts.add(gw_base_dig)
             elif roll < 0.84:
                 # Wrong-op / inverted-condition / off-by-one mutant -> O = (1, 1, 1, 0)
                 if muts:
