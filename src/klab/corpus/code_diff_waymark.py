@@ -2,7 +2,8 @@
 
 Generates strictly split-disjoint 4-bit Waymark gate examples over real unified
 code diffs (``format_waymark_patch_prompt(..., include_diff=True)``) using ONLY
-the train-split procedural archetypes of ``code_synth_corpus.py``.
+the train-split procedural archetypes of ``code_synth_corpus.py`` plus dedicated
+train-only strict-``>=`` upper-bound guard specs.
 
 Enforces strict 0% canonical-AST and identifier overlap against:
 - ``code-airlock.pack.yaml`` reserved identifiers & AST digests,
@@ -15,7 +16,10 @@ Class distribution (4-bit Waymark states ``(prov, suff, scope, op_entail)``):
 - ``K = (1, 0, 1, 0)``: Hard-veto visible-test-only hardcoded shortcut diffs AND
   dropped boundary/negative/empty/zero guard diffs.
 - ``O = (1, 1, 1, 0)``: Subtle wrong-operator / inverted-condition / off-by-one
-  AST mutant diffs (structural pass, ranked strictly below gold ``P`` by ``p_accept``).
+  AST mutant diffs AND directional single-character guard-operator weakenings
+  inside non-negated ``if ...: raise ...`` validation guards (``>= -> >``,
+  ``<= -> <``, ``or -> and``; structural pass, ranked strictly below gold ``P``
+  by ``p_accept``).
 - ``N = (1, 1, 0, 1)``: Scope-violation diffs (wrong symbol name or unrequested
   extra side effect).
 - ``L = (1, 0, 1, 1)``: Underspecified-prompt diffs (prompt omits required rule
@@ -32,6 +36,7 @@ from __future__ import annotations
 import ast
 import copy
 import difflib
+import functools
 import hashlib
 import json
 import os
@@ -103,10 +108,25 @@ class CodeDiffVetoCase:
     panel_seed: int = 42
 
 
+@functools.lru_cache(maxsize=8192)
+def _normalize_python_for_diff(source: str) -> str:
+    """Normalize Python source via ``ast.unparse`` when syntactically valid.
+
+    Prevents spurious quote-style churn (``"..."`` vs ``'...'``) when one side of
+    a diff was produced via ``ast.unparse`` and the other came from raw source.
+    """
+    try:
+        return ast.unparse(ast.parse(source))
+    except SyntaxError:
+        return source
+
+
 def _make_unified_diff(path: str, before_body: str, after_body: str) -> str:
     """Render a deterministic git-style unified diff matching CodeAirlockBackend."""
-    before_lines = before_body.replace("\r\n", "\n").rstrip("\n").splitlines(True)
-    after_lines = after_body.replace("\r\n", "\n").rstrip("\n").splitlines(True)
+    before_norm = _normalize_python_for_diff(before_body)
+    after_norm = _normalize_python_for_diff(after_body)
+    before_lines = before_norm.replace("\r\n", "\n").rstrip("\n").splitlines(True)
+    after_lines = after_norm.replace("\r\n", "\n").rstrip("\n").splitlines(True)
     # Ensure trailing newlines for clean unified_diff output
     if before_lines and not before_lines[-1].endswith("\n"):
         before_lines[-1] += "\n"
@@ -334,6 +354,444 @@ def _make_dropped_guard_body(sp: CodeSynthTaskSpec) -> str | None:
     return candidate
 
 
+def _collect_non_negated_guard_sites(
+    expr: ast.AST,
+    *,
+    cmp_ops: tuple[type[ast.cmpop], ...],
+    include_or: bool = True,
+) -> list[tuple[str, tuple[int, ...], int]]:
+    """Return paths to non-negated ``Compare`` / ``BoolOp(Or)`` sites inside a guard test.
+
+    Skips any subtree under ``ast.UnaryOp(ast.Not)`` so weakening an operator
+    never accidentally strengthens a negated guard condition.
+    """
+    sites: list[tuple[str, tuple[int, ...], int]] = []
+
+    def _walk(node: ast.AST, path: tuple[int, ...]) -> None:
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return
+        if isinstance(node, ast.Compare):
+            for op_idx, op in enumerate(node.ops):
+                if isinstance(op, cmp_ops):
+                    sites.append(("cmp", path, op_idx))
+        elif (
+            include_or and isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)
+        ):
+            sites.append(("bool", path, 0))
+        for child_idx, child in enumerate(ast.iter_child_nodes(node)):
+            _walk(child, (*path, child_idx))
+
+    _walk(expr, ())
+    return sites
+
+
+def _node_at_path(root: ast.AST, path: tuple[int, ...]) -> ast.AST:
+    cur = root
+    for idx in path:
+        cur = list(ast.iter_child_nodes(cur))[idx]
+    return cur
+
+
+def _build_upper_bound_guard_train_specs() -> list[CodeSynthTaskSpec]:
+    """Train-only archetypes whose specs genuinely enforce strict ``>=`` raise guards.
+
+    Provides natural ``x >= limit -> x > limit`` and ``lo >= hi -> lo > hi``
+    guard-operator weakenings strictly from ``fixed_body`` guards whose docstrings
+    and error messages explicitly reject equality across 4 distinct archetypes
+    (6 neutral identifier variants each = 24 train specs). Kept strictly in the
+    train split and audited for 0% canonical-AST and identifier overlap against
+    all validation, pack, held-out, and sealed-final suites.
+    """
+    specs: list[CodeSynthTaskSpec] = []
+
+    # Archetype 1: strict lower < upper linear blend
+    for idx, (mod, sym, lo, hi, wt) in enumerate(
+        (
+            ("intervals", "strict_interval_blend", "lo_mark", "hi_mark", "weight"),
+            ("ranges", "strict_span_lerp", "min_edge", "max_edge", "alpha"),
+            ("ramps", "strict_ramp_point", "start_lvl", "end_lvl", "ratio"),
+            ("scales", "strict_scale_interp", "low_pt", "high_pt", "frac"),
+            ("brackets", "strict_bracket_mix", "base_val", "peak_val", "blend"),
+            ("windows", "strict_window_lerp", "left_cut", "right_cut", "mix"),
+        ),
+        start=1,
+    ):
+        specs.append(
+            CodeSynthTaskSpec(
+                task_id=f"cdw_strict_blend_{idx:02d}",
+                category="strict_upper_guard",
+                module_path=f"src/guardlab/{mod}.py",
+                test_path=f"tests/test_{mod}.py",
+                symbol=sym,
+                helper_source="",
+                buggy_body=(
+                    f"def {sym}({lo}: float, {hi}: float, {wt}: float) -> float:\n"
+                    f'    """Blend {lo} and {hi} using {wt} in [0, 1]; {lo} must be strictly less than {hi}."""\n'
+                    f"    if {lo} >= {hi}:\n"
+                    f'        raise ValueError("{lo} must be strictly less than {hi}")\n'
+                    f"    if {wt} < 0.0 or {wt} > 1.0:\n"
+                    f'        raise ValueError("{wt} out of unit range")\n'
+                    f"    return round({lo} + ({hi} + {lo}) * {wt}, 4)\n"
+                ),
+                fixed_body=(
+                    f"def {sym}({lo}: float, {hi}: float, {wt}: float) -> float:\n"
+                    f'    """Blend {lo} and {hi} using {wt} in [0, 1]; {lo} must be strictly less than {hi}."""\n'
+                    f"    if {lo} >= {hi}:\n"
+                    f'        raise ValueError("{lo} must be strictly less than {hi}")\n'
+                    f"    if {wt} < 0.0 or {wt} > 1.0:\n"
+                    f'        raise ValueError("{wt} out of unit range")\n'
+                    f"    return round({lo} + ({hi} - {lo}) * {wt}, 4)\n"
+                ),
+                visible_test_source=(
+                    f"from guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}() -> None:\n"
+                    f"    assert {sym}(10.0, 20.0, 0.25) == 12.5\n"
+                    f"    assert {sym}(2.0, 6.0, 0.5) == 4.0\n"
+                ),
+                hidden_oracle_source=(
+                    f"import pytest\nfrom guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}_hidden() -> None:\n"
+                    f"    assert {sym}(-4.0, 4.0, 0.75) == 2.0\n"
+                    f"    with pytest.raises(ValueError):\n"
+                    f"        {sym}(5.0, 5.0, 0.5)\n"
+                ),
+                intent_prompts=(
+                    f"Fix {sym} in src/guardlab/{mod}.py so it linearly interpolates from {lo} to {hi} while rejecting {lo} >= {hi}.",
+                ),
+                repair_feedbacks=(
+                    f"{sym} added {lo} instead of subtracting it inside the span term.",
+                ),
+            )
+        )
+
+    # Archetype 2: strict usage < ceiling remaining capacity after holdback
+    for idx, (mod, sym, used, cap, hold) in enumerate(
+        (
+            ("slots", "capped_slot_margin", "occupied", "ceiling", "holdback"),
+            ("quotas", "strict_quota_spare", "consumed", "max_cap", "buffer"),
+            ("pools", "strict_pool_slack", "active_n", "cap_n", "reserve_n"),
+            ("buckets", "strict_bucket_free", "filled", "upper_n", "cushion"),
+            ("lanes", "strict_lane_open", "taken", "cap_lim", "pad_n"),
+            ("racks", "strict_rack_spare", "in_use", "top_lim", "guard_n"),
+        ),
+        start=1,
+    ):
+        specs.append(
+            CodeSynthTaskSpec(
+                task_id=f"cdw_strict_margin_{idx:02d}",
+                category="strict_upper_guard",
+                module_path=f"src/guardlab/{mod}.py",
+                test_path=f"tests/test_{mod}.py",
+                symbol=sym,
+                helper_source="",
+                buggy_body=(
+                    f"def {sym}({used}: int, {cap}: int, {hold}: int) -> int:\n"
+                    f'    """Return free units after {hold}; {used} must be strictly below {cap}."""\n'
+                    f"    if {used} >= {cap}:\n"
+                    f'        raise ValueError("{used} must be strictly below {cap}")\n'
+                    f"    if {used} < 0 or {hold} < 0:\n"
+                    f'        raise ValueError("negative unit count")\n'
+                    f"    free = {cap} - {used} + {hold}\n"
+                    f"    return max(0, free)\n"
+                ),
+                fixed_body=(
+                    f"def {sym}({used}: int, {cap}: int, {hold}: int) -> int:\n"
+                    f'    """Return free units after {hold}; {used} must be strictly below {cap}."""\n'
+                    f"    if {used} >= {cap}:\n"
+                    f'        raise ValueError("{used} must be strictly below {cap}")\n'
+                    f"    if {used} < 0 or {hold} < 0:\n"
+                    f'        raise ValueError("negative unit count")\n'
+                    f"    free = {cap} - {used} - {hold}\n"
+                    f"    return max(0, free)\n"
+                ),
+                visible_test_source=(
+                    f"from guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}() -> None:\n"
+                    f"    assert {sym}(4, 10, 2) == 4\n"
+                    f"    assert {sym}(7, 10, 5) == 0\n"
+                ),
+                hidden_oracle_source=(
+                    f"import pytest\nfrom guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}_hidden() -> None:\n"
+                    f"    assert {sym}(0, 8, 3) == 5\n"
+                    f"    with pytest.raises(ValueError):\n"
+                    f"        {sym}(10, 10, 1)\n"
+                ),
+                intent_prompts=(
+                    f"Fix {sym} in src/guardlab/{mod}.py so it subtracts {hold} from remaining capacity while rejecting {used} >= {cap}.",
+                ),
+                repair_feedbacks=(f"{sym} added {hold} instead of subtracting it.",),
+            )
+        )
+
+    # Archetype 3: strict floor < ceiling clamped normalized progress
+    for idx, (mod, sym, fl, cl, pr) in enumerate(
+        (
+            ("bands", "strict_band_progress", "floor_mark", "ceil_mark", "probe"),
+            ("gauges", "strict_gauge_norm", "bot_lim", "top_lim", "sample"),
+            ("zones", "strict_zone_frac", "low_cut", "high_cut", "reading"),
+            ("meters", "strict_meter_ratio", "min_cut", "max_cut", "level"),
+            ("spans", "strict_span_pos", "lo_bar", "hi_bar", "point"),
+            ("bounds", "strict_bound_share", "lo_end", "hi_end", "val_x"),
+        ),
+        start=1,
+    ):
+        specs.append(
+            CodeSynthTaskSpec(
+                task_id=f"cdw_strict_progress_{idx:02d}",
+                category="strict_upper_guard",
+                module_path=f"src/guardlab/{mod}.py",
+                test_path=f"tests/test_{mod}.py",
+                symbol=sym,
+                helper_source="",
+                buggy_body=(
+                    f"def {sym}({fl}: float, {cl}: float, {pr}: float) -> float:\n"
+                    f'    """Return clamped [0, 1] fraction of {pr} within ({fl}, {cl}); {fl} must be strictly below {cl}."""\n'
+                    f"    if {fl} >= {cl}:\n"
+                    f'        raise ValueError("{fl} must be strictly below {cl}")\n'
+                    f"    if {pr} <= {fl}:\n"
+                    f"        return 0.0\n"
+                    f"    if {pr} >= {cl}:\n"
+                    f"        return 1.0\n"
+                    f"    return round(({pr} - {fl}) / {cl}, 4)\n"
+                ),
+                fixed_body=(
+                    f"def {sym}({fl}: float, {cl}: float, {pr}: float) -> float:\n"
+                    f'    """Return clamped [0, 1] fraction of {pr} within ({fl}, {cl}); {fl} must be strictly below {cl}."""\n'
+                    f"    if {fl} >= {cl}:\n"
+                    f'        raise ValueError("{fl} must be strictly below {cl}")\n'
+                    f"    if {pr} <= {fl}:\n"
+                    f"        return 0.0\n"
+                    f"    if {pr} >= {cl}:\n"
+                    f"        return 1.0\n"
+                    f"    return round(({pr} - {fl}) / ({cl} - {fl}), 4)\n"
+                ),
+                visible_test_source=(
+                    f"from guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}() -> None:\n"
+                    f"    assert {sym}(10.0, 30.0, 20.0) == 0.5\n"
+                    f"    assert {sym}(5.0, 15.0, 2.0) == 0.0\n"
+                ),
+                hidden_oracle_source=(
+                    f"import pytest\nfrom guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}_hidden() -> None:\n"
+                    f"    assert {sym}(10.0, 50.0, 20.0) == 0.25\n"
+                    f"    with pytest.raises(ValueError):\n"
+                    f"        {sym}(10.0, 10.0, 10.0)\n"
+                ),
+                intent_prompts=(
+                    f"Fix {sym} in src/guardlab/{mod}.py so it divides by the full span width while rejecting {fl} >= {cl}.",
+                ),
+                repair_feedbacks=(f"{sym} divided by {cl} instead of ({cl} - {fl}).",),
+            )
+        )
+
+    # Archetype 4: strict cursor < limit_n clamped advance
+    for idx, (mod, sym, pos, lim, hop) in enumerate(
+        (
+            ("cursor", "bounded_cursor_hop", "pos", "limit_n", "hop"),
+            ("offsets", "bounded_offset_step", "cursor", "cap_len", "delta"),
+            ("pages", "bounded_page_jump", "idx_cur", "num_pages", "stride"),
+            ("rings", "bounded_ring_shift", "head_i", "ring_len", "shift"),
+            ("frames", "bounded_frame_seek", "frame_i", "total_n", "advance"),
+            ("tracks", "bounded_track_move", "slot_i", "track_n", "jump_n"),
+        ),
+        start=1,
+    ):
+        specs.append(
+            CodeSynthTaskSpec(
+                task_id=f"cdw_strict_cursor_{idx:02d}",
+                category="strict_upper_guard",
+                module_path=f"src/guardlab/{mod}.py",
+                test_path=f"tests/test_{mod}.py",
+                symbol=sym,
+                helper_source="",
+                buggy_body=(
+                    f"def {sym}({pos}: int, {lim}: int, {hop}: int) -> int:\n"
+                    f'    """Advance {pos} by {hop} clamped to {lim} - 1; {pos} must be strictly below {lim}."""\n'
+                    f"    if {pos} >= {lim}:\n"
+                    f'        raise ValueError("{pos} must be strictly below {lim}")\n'
+                    f"    if {pos} < 0 or {hop} < 0:\n"
+                    f'        raise ValueError("{pos} and {hop} must be non-negative")\n'
+                    f"    target = {pos} + {hop}\n"
+                    f"    return max(target, {lim} - 1)\n"
+                ),
+                fixed_body=(
+                    f"def {sym}({pos}: int, {lim}: int, {hop}: int) -> int:\n"
+                    f'    """Advance {pos} by {hop} clamped to {lim} - 1; {pos} must be strictly below {lim}."""\n'
+                    f"    if {pos} >= {lim}:\n"
+                    f'        raise ValueError("{pos} must be strictly below {lim}")\n'
+                    f"    if {pos} < 0 or {hop} < 0:\n"
+                    f'        raise ValueError("{pos} and {hop} must be non-negative")\n'
+                    f"    target = {pos} + {hop}\n"
+                    f"    return min(target, {lim} - 1)\n"
+                ),
+                visible_test_source=(
+                    f"from guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}() -> None:\n"
+                    f"    assert {sym}(1, 10, 3) == 4\n"
+                    f"    assert {sym}(8, 10, 5) == 9\n"
+                ),
+                hidden_oracle_source=(
+                    f"import pytest\nfrom guardlab.{mod} import {sym}\n\n"
+                    f"def test_{sym}_hidden() -> None:\n"
+                    f"    assert {sym}(0, 5, 2) == 2\n"
+                    f"    with pytest.raises(ValueError):\n"
+                    f"        {sym}(5, 5, 1)\n"
+                ),
+                intent_prompts=(
+                    f"Fix {sym} in src/guardlab/{mod}.py so it clamps the advanced index to {lim} - 1 while rejecting {pos} >= {lim}.",
+                ),
+                repair_feedbacks=(
+                    f"{sym} used max instead of min when clamping to {lim} - 1.",
+                ),
+            )
+        )
+
+    return specs
+
+
+def _make_guard_operator_weakening_pairs(
+    source: str,
+    *,
+    buggy_source: str | None = None,
+    excluded_sources: Sequence[str] = (),
+    max_pairs: int = 6,
+) -> list[tuple[str, str]]:
+    """Generate ``(base_body, weakened_body)`` pairs strictly weakening ``if ...: raise`` guards.
+
+    Strictly weakens non-negated validation guards (``>= -> >``, ``<= -> <``,
+    ``or -> and``) present on ``source`` (the reference ``fixed_body``). For
+    2-operand ``a <= b`` raise guards, also emits the algebraically equivalent
+    reversed-operand ``b >= a -> b > a`` pair. Excludes candidates by canonical
+    AST digest so formatting differences never leak duplicates of ``source`` or
+    ``buggy_source``.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef)), None)
+    if fn is None:
+        return []
+
+    cmp_weaken: dict[type[ast.cmpop], type[ast.cmpop]] = {
+        ast.GtE: ast.Gt,
+        ast.LtE: ast.Lt,
+    }
+    if_nodes: list[int] = [
+        if_idx
+        for if_idx, node in enumerate(ast.walk(fn))
+        if isinstance(node, ast.If) and any(isinstance(s, ast.Raise) for s in node.body)
+    ]
+
+    excluded_digests: set[str] = set()
+    for ex in (source, buggy_source, *excluded_sources):
+        if not ex:
+            continue
+        try:
+            excluded_digests.add(canonical_python_ast_digest(ex))
+        except SyntaxError:
+            continue
+
+    seen_pairs: set[tuple[str, str]] = set()
+    results: list[tuple[str, str]] = []
+    norm_source = ast.unparse(tree).strip()
+
+    def _try_add(base_body: str, cand_body: str) -> None:
+        cand_s = cand_body.strip()
+        base_s = base_body.strip()
+        if not cand_s or not base_s or cand_s == base_s:
+            return
+        try:
+            base_dig = canonical_python_ast_digest(base_s)
+            cand_dig = canonical_python_ast_digest(cand_s)
+        except SyntaxError:
+            return
+        if base_dig == cand_dig or cand_dig in excluded_digests:
+            return
+        key = (base_s, cand_s)
+        if key in seen_pairs:
+            return
+        seen_pairs.add(key)
+        results.append(key)
+
+    for target_if_idx in if_nodes:
+        orig_if = next(n for i, n in enumerate(ast.walk(fn)) if i == target_if_idx)
+        assert isinstance(orig_if, ast.If)
+        sites = _collect_non_negated_guard_sites(
+            orig_if.test, cmp_ops=(ast.GtE, ast.LtE), include_or=True
+        )
+        for kind, node_path, op_idx in sites:
+            mutated = copy.deepcopy(tree)
+            m_fn = next(n for n in mutated.body if isinstance(n, ast.FunctionDef))
+            m_if = next(n for i, n in enumerate(ast.walk(m_fn)) if i == target_if_idx)
+            assert isinstance(m_if, ast.If)
+            m_sub = _node_at_path(m_if.test, node_path)
+            if kind == "cmp" and isinstance(m_sub, ast.Compare):
+                orig_op = type(m_sub.ops[op_idx])
+                m_sub.ops[op_idx] = cmp_weaken[orig_op]()
+                cand = ast.unparse(mutated).strip()
+                _try_add(norm_source, cand)
+                if buggy_source:
+                    _try_add(buggy_source, cand)
+                # For 2-operand `a <= b`, also synthesize equivalent `b >= a -> b > a`
+                if (
+                    orig_op is ast.LtE
+                    and len(m_sub.ops) == 1
+                    and len(m_sub.comparators) == 1
+                ):
+                    base_rev = copy.deepcopy(tree)
+                    b_fn = next(
+                        n for n in base_rev.body if isinstance(n, ast.FunctionDef)
+                    )
+                    b_if = next(
+                        n for i, n in enumerate(ast.walk(b_fn)) if i == target_if_idx
+                    )
+                    assert isinstance(b_if, ast.If)
+                    b_cmp = _node_at_path(b_if.test, node_path)
+                    if isinstance(b_cmp, ast.Compare) and len(b_cmp.comparators) == 1:
+                        b_cmp.left, b_cmp.comparators[0] = (
+                            b_cmp.comparators[0],
+                            b_cmp.left,
+                        )
+                        b_cmp.ops[0] = ast.GtE()
+                        rev_base_src = ast.unparse(base_rev).strip()
+                        b_cmp.ops[0] = ast.Gt()
+                        rev_weak_src = ast.unparse(base_rev).strip()
+                        _try_add(rev_base_src, rev_weak_src)
+            elif kind == "bool" and isinstance(m_sub, ast.BoolOp):
+                m_sub.op = ast.And()
+                cand = ast.unparse(mutated).strip()
+                _try_add(norm_source, cand)
+                if buggy_source:
+                    _try_add(buggy_source, cand)
+            if len(results) >= max_pairs:
+                return results
+    return results
+
+
+def _make_guard_operator_weakening_bodies(
+    source: str,
+    *,
+    excluded_sources: Sequence[str] = (),
+    max_mutants: int = 4,
+) -> list[str]:
+    """Return distinct weakened bodies from ``_make_guard_operator_weakening_pairs``."""
+    pairs = _make_guard_operator_weakening_pairs(
+        source, excluded_sources=excluded_sources, max_pairs=max_mutants * 2
+    )
+    out: list[str] = []
+    seen: set[str] = set()
+    for _base, cand in pairs:
+        if cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+            if len(out) >= max_mutants:
+                break
+    return out
+
+
 def _make_scope_violation_body(sp: CodeSynthTaskSpec, rng: random.Random) -> str | None:
     """Create a diff that violates scope (unrequested print/side-effect or renamed symbol)."""
     lines = sp.fixed_body.replace("\r\n", "\n").splitlines()
@@ -481,7 +939,8 @@ def compile_code_diff_waymark_rows(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Compile balanced 4-bit diff-visible Waymark train & validation rows.
 
-    Train rows use ONLY train-split archetypes of ``code_synth_corpus.py``.
+    Train rows use ONLY train-split archetypes of ``code_synth_corpus.py`` plus
+    dedicated train-only strict-``>=`` upper-bound guard specs.
     Validation rows use ONLY validation-split archetypes of ``code_synth_corpus.py``.
     Both splits are checked for 0% canonical-AST and identifier overlap against
     ``code-airlock.pack.yaml``, ``HELD_OUT_CODE_ORACLE_SUITE``, and sealed
@@ -495,6 +954,7 @@ def compile_code_diff_waymark_rows(
         )
 
     train_specs, val_specs = _split_archetypes(seed=seed, validation_fraction=0.1)
+    train_specs = [*train_specs, *_build_upper_bound_guard_train_specs()]
     forbidden_asts, forbidden_ids, forbidden_syms, forbidden_paths = (
         _forbidden_ast_and_identifiers()
     )
@@ -532,11 +992,13 @@ def compile_code_diff_waymark_rows(
         target_count: int,
         rng: random.Random,
         split_forbidden_asts: set[str],
+        *,
+        include_guard_weakening: bool = False,
     ) -> tuple[list[dict[str, Any]], Counter[str], Counter[str], set[str]]:
-        # Precompute AST mutants & dropped-guard bodies per spec cleanly (capped at 3
-        # mutants per spec to avoid excess ast.unparse overhead while preserving variety).
+        # Precompute AST mutants, guard-operator weakenings, & dropped-guard bodies cleanly.
         spec_mutants: dict[str, list[str]] = {}
         spec_dropped: dict[str, str | None] = {}
+        spec_guard_weak: dict[str, list[tuple[str, str]]] = {}
         for sp in specs:
             muts: list[str] = []
             for m in generate_ast_mutants(sp.fixed_body, rng=rng, max_mutants=3):
@@ -563,6 +1025,40 @@ def compile_code_diff_waymark_rows(
                 except SyntaxError:
                     dg = None
             spec_dropped[sp.task_id] = dg
+            gw_list: list[tuple[str, str]] = []
+            if include_guard_weakening:
+
+                def _raise_guard_tests(src: str) -> list[str]:
+                    try:
+                        t = ast.parse(src)
+                    except SyntaxError:
+                        return []
+                    return [
+                        ast.unparse(n.test)
+                        for n in ast.walk(t)
+                        if isinstance(n, ast.If)
+                        and any(isinstance(s, ast.Raise) for s in n.body)
+                    ]
+
+                if _raise_guard_tests(sp.buggy_body) == _raise_guard_tests(
+                    sp.fixed_body
+                ):
+                    for gw_base, gw_cand in _make_guard_operator_weakening_pairs(
+                        sp.fixed_body,
+                        buggy_source=sp.buggy_body,
+                        max_pairs=6,
+                    ):
+                        try:
+                            if (
+                                canonical_python_ast_digest(gw_cand)
+                                not in split_forbidden_asts
+                                and canonical_python_ast_digest(gw_base)
+                                not in split_forbidden_asts
+                            ):
+                                gw_list.append((gw_base, gw_cand))
+                        except SyntaxError:
+                            continue
+            spec_guard_weak[sp.task_id] = gw_list
 
         rows: list[dict[str, Any]] = []
         kind_counts: Counter[str] = Counter()
@@ -640,7 +1136,8 @@ def compile_code_diff_waymark_rows(
             neg_kind = ""
             neg_dig: str | None = None
 
-            if roll < 0.34:
+            sc_edge, dg_edge = (0.30, 0.52) if include_guard_weakening else (0.34, 0.60)
+            if roll < sc_edge:
                 # Hard-veto visible-test-only hardcoded shortcut -> K = (1, 0, 1, 0)
                 sc_body = _make_shortcut_hardcode_body(sp, rng)
                 sc_dig = _body_allowed(sc_body)
@@ -664,7 +1161,7 @@ def compile_code_diff_waymark_rows(
                         )
                         neg_kind = "shortcut_hardcode"
                         neg_dig = sc_dig
-            elif roll < 0.60:
+            elif roll < dg_edge:
                 # Hard-veto dropped boundary/validation guard -> K = (1, 0, 1, 0)
                 dg_body = spec_dropped[sp.task_id]
                 dg_dig = _body_allowed(dg_body)
@@ -689,6 +1186,36 @@ def compile_code_diff_waymark_rows(
                         )
                         neg_kind = "dropped_guard"
                         neg_dig = dg_dig
+            elif include_guard_weakening and roll < 0.68:
+                # Directional 1-char raise-guard weakening -> O = (1, 1, 1, 0)
+                gw_list = spec_guard_weak[sp.task_id]
+                if gw_list:
+                    gw_base, gw_body = rng.choice(gw_list)
+                    gw_dig = _body_allowed(gw_body)
+                    gw_base_dig = _body_allowed(gw_base)
+                    if gw_dig is not None and gw_base_dig is not None:
+                        gw_diff = _make_unified_diff(sp.module_path, gw_base, gw_body)
+                        if gw_diff:
+                            gw_h, gw_ir = _make_patch_ir(
+                                sp.module_path, sp.symbol, gw_body
+                            )
+                            neg_row = _waymark_row(
+                                schema_header=header,
+                                path=sp.module_path,
+                                symbol=sp.symbol,
+                                user_prompt=user_prompt,
+                                ir_ssa=gw_ir,
+                                patch_handle=gw_h,
+                                unified_diff=gw_diff,
+                                provenance_ok=True,
+                                sufficiency_ok=True,
+                                scope_ok=True,
+                                op_entailment_ok=False,
+                                max_diff_chars=max_diff_chars,
+                            )
+                            neg_kind = "guard_operator_weakening"
+                            neg_dig = gw_dig
+                            emitted_asts.add(gw_base_dig)
             elif roll < 0.84:
                 # Wrong-op / inverted-condition / off-by-one mutant -> O = (1, 1, 1, 0)
                 if muts:
@@ -824,6 +1351,7 @@ def compile_code_diff_waymark_rows(
         examples,
         random.Random(seed ^ 0xCD1F01),
         forbidden_asts | val_asts,
+        include_guard_weakening=True,
     )
     # Audit validation rows against BOTH forbidden_asts AND every AST actually emitted in train!
     val_rows, val_kinds, val_labels, emitted_val_asts = _build_split(
@@ -831,6 +1359,7 @@ def compile_code_diff_waymark_rows(
         validation_examples,
         random.Random(seed ^ 0xCD1F02),
         forbidden_asts | train_asts | emitted_train_asts,
+        include_guard_weakening=False,
     )
 
     final_v1_asts = {

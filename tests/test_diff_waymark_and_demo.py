@@ -14,6 +14,8 @@ from typing import Any
 import pytest
 
 from klab.corpus.code_diff_waymark import (
+    _make_guard_operator_weakening_bodies,
+    _make_guard_operator_weakening_pairs,
     append_code_diff_waymark_to_logic_corpus,
     build_unseen_code_diff_veto_panel,
     compile_code_diff_waymark_rows,
@@ -248,6 +250,8 @@ def test_code_diff_waymark_corpus_and_unseen_panel_and_val_sha_preservation(
     assert meta["pack_overlap"] == 0
     labels = set(meta["train_label_counts"])
     assert {"P", "K", "O"}.issubset(labels)
+    assert meta["train_kind_counts"].get("guard_operator_weakening", 0) > 0
+    assert meta["validation_kind_counts"].get("guard_operator_weakening", 0) == 0
     assert all(
         "diff:\n" in r["prompt"] and r["prompt"].endswith("<|gate|>") for r in tr
     )
@@ -294,6 +298,100 @@ def test_code_diff_waymark_corpus_and_unseen_panel_and_val_sha_preservation(
 
     with pytest.raises(ValueError, match="already appended"):
         append_code_diff_waymark_to_logic_corpus(out_cd, examples=40, seed=42)
+
+
+def test_guard_operator_weakening_mutator_covers_comparators_and_booleans() -> None:
+    src = (
+        "def check_bounds(low: int, high: int, flag: int) -> int:\n"
+        "    if low >= high or flag == 0:\n"
+        '        raise ValueError("bad")\n'
+        "    if low <= 0:\n"
+        '        raise ValueError("non-positive")\n'
+        "    if not (high <= 100):\n"
+        '        raise ValueError("too high")\n'
+        "    if high > 10:\n"
+        "        return 10\n"
+        "    return high - low\n"
+    )
+    pairs = _make_guard_operator_weakening_pairs(src, max_pairs=10)
+    muts = _make_guard_operator_weakening_bodies(src, max_mutants=8)
+    assert any("low > high" in m for m in muts)
+    assert any("low >= high and flag == 0" in m for m in muts)
+    assert any("low < 0" in m for m in muts)
+    # Synthesizes reversed-operand `0 >= low -> 0 > low` pair for `low <= 0`.
+    assert any("0 >= low" in base and "0 > low" in cand for base, cand in pairs)
+    # Must NOT invert `== -> !=`, weaken under `not (...)`, or mutate non-raise `if high > 10:`.
+    assert all("flag != 0" not in m for m in muts)
+    assert all("not high < 100" not in m and "not (high < 100)" not in m for m in muts)
+    assert all("high >= 10" not in m for m in muts)
+
+    # Must NOT synthesize a fake `>= -> >` negative from a `>` fixed guard (TarsBot-lab B1).
+    fixed_gt = (
+        "def span(low: int, high: int) -> int:\n"
+        "    if low > high:\n"
+        '        raise ValueError("low must not exceed high")\n'
+        "    return high - low\n"
+    )
+    buggy_gt = (
+        "def span(low: int, high: int) -> int:\n"
+        "    if low > high:\n"
+        '        raise ValueError("low must not exceed high")\n'
+        "    return high + low\n"
+    )
+    assert (
+        _make_guard_operator_weakening_pairs(
+            fixed_gt, buggy_source=buggy_gt, max_pairs=6
+        )
+        == []
+    )
+
+
+def test_code_diff_waymark_zero_quote_style_churn_and_natural_gte() -> None:
+    """Close #1009 (no quote-only diff lines) and cover true natural `x >= y -> x > y` weakenings."""
+    tr, va, _meta = compile_code_diff_waymark_rows(
+        examples=4000, validation_examples=120, seed=42
+    )
+    panel = build_unseen_code_diff_veto_panel(seed=42)
+
+    def _has_quote_only_change(diff_text: str) -> bool:
+        minus = [
+            ln[1:]
+            for ln in diff_text.splitlines()
+            if ln.startswith("-") and not ln.startswith("---")
+        ]
+        plus = [
+            ln[1:]
+            for ln in diff_text.splitlines()
+            if ln.startswith("+") and not ln.startswith("+++")
+        ]
+        return any(
+            m != p and m.replace('"', "'") == p.replace('"', "'")
+            for m in minus
+            for p in plus
+        )
+
+    for row in (*tr, *va):
+        diff_block = row["prompt"].split("diff:\n", 1)[1].split("\n<|gate|>", 1)[0]
+        assert not _has_quote_only_change(diff_block), diff_block
+    for case in panel:
+        assert not _has_quote_only_change(case.unified_diff), case.case_id
+
+    # Verify natural `var >= var/limit -> var > var/limit` diffs appear in train O rows
+    # strictly from specs whose guard genuinely rejects equality (never "must not exceed").
+    natural_gte = [
+        r
+        for r in tr
+        if r["target"] == "O"
+        and any(
+            ln.startswith("-    if ")
+            and " >= " in ln
+            and not ln.startswith("-    if 0 >= ")
+            and not ln.startswith("-    if 1 >= ")
+            for ln in r["prompt"].splitlines()
+        )
+    ]
+    assert len(natural_gte) > 0
+    assert all("must not exceed" not in r["prompt"] for r in natural_gte)
 
 
 def test_glassbox_10step_guided_demo_and_cold_resume_swap_over_http(
