@@ -564,19 +564,17 @@ def compile_exec_verified_bugfix_corpus(
             raise FileNotFoundError(
                 f"blend_code_synth_dir missing code_synth.train/validation.jsonl: {sdir}"
             )
-        for line in tr_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            # Strip prior lexical replay rows so lexical_replay_fraction controls exact share
-            if row.get("loss_mode") == "target_only":
-                continue
-            synth_train_rows.append(row)
-        val_rows = [
-            json.loads(line)
-            for line in va_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        with tr_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                # Strip prior lexical replay rows so lexical_replay_fraction controls exact share
+                if row.get("loss_mode") == "target_only":
+                    continue
+                synth_train_rows.append(row)
+        with va_path.open("r", encoding="utf-8") as fh:
+            val_rows = [json.loads(line) for line in fh if line.strip()]
     else:
         # Standalone split by function digest (90/10)
         rng.shuffle(exec_rows)
