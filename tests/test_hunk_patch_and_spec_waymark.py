@@ -10,6 +10,7 @@ import pytest
 
 from klab.corpus.code_diff_waymark import (
     _make_guard_replacement_triples,
+    append_code_diff_waymark_to_logic_corpus,
     build_unseen_code_diff_veto_panel,
     compile_code_diff_waymark_rows,
 )
@@ -21,6 +22,7 @@ from klab.corpus.code_synth_corpus import (
 from klab.corpus.exec_verified_bugfix import (
     compile_exec_verified_bugfix_corpus,
     extract_exec_verified_python_repairs,
+    load_exec_verified_pairs_jsonl,
 )
 from klab.corpus.real_bugfix_corpus import _extract_row_ast_digests
 from klab.ir import (
@@ -28,7 +30,9 @@ from klab.ir import (
     ExecutionError,
     apply_hunk_blocks_to_span,
     build_line_range_hunk_payload,
+    build_localized_line_range_hunk_payload,
     build_minimal_hunk_payload,
+    classify_python_defect_class,
     encode_hunk_payload,
     extract_fenced_patch_or_hunk,
     extract_hunk_base_blob_sha256,
@@ -1244,3 +1248,194 @@ def test_pr1017_nb1_and_nb2_unnumbered_helper_parity_and_huge_line_int() -> None
     with pytest.raises(ExecutionError) as exc_huge:
         parse_hunk_operations(huge_hunk)
     assert exc_huge.value.code == "PATCH_FENCE_INVALID"
+
+
+def test_rung36_localized_hunk_headers_and_blob_sha_binding(tmp_path: Path) -> None:
+    """Rung 36 Gate 1: # locate:/# defect: headers allowed strictly before first hunk, ignored at apply, preserve STALE_SOURCE_CONTEXT."""
+    buggy = (
+        "def compute_net(amount: float, rate: float) -> float:\n"
+        '    """Return net value after subtracting rate percentage; rejects negative amount."""\n'
+        "    if amount < 0.0:\n"
+        '        raise ValueError("negative amount")\n'
+        "    if rate < 0.0:\n"
+        '        raise ValueError("negative rate")\n'
+        "    scaled = amount * (1.0 + rate / 100.0)\n"
+        "    return round(scaled, 2)\n"
+    )
+    fixed = buggy.replace("1.0 + rate", "1.0 - rate")
+    assert classify_python_defect_class(buggy, fixed) == "operator_or_condition"
+    loc_payload = build_localized_line_range_hunk_payload(
+        buggy, fixed, symbol="compute_net"
+    )
+    assert loc_payload.startswith(
+        "# locate: L7 compute_net\n# defect: operator_or_condition\n<<<L7\n"
+    )
+    assert apply_hunk_blocks_to_span(buggy, loc_payload) == fixed
+
+    # Reject # locate: appearing AFTER a hunk block has started
+    trailing_header = (
+        "<<<L7\n===\n    scaled = amount * (1.0 - rate / 100.0)\n>>>\n"
+        "# locate: L7 compute_net\n"
+    )
+    with pytest.raises(ExecutionError) as exc_trail:
+        parse_hunk_operations(trailing_header)
+    assert exc_trail.value.code == "PATCH_FENCE_INVALID"
+
+    # Preserve STALE_SOURCE_CONTEXT snapshot SHA-256 binding when localized headers are present
+    repo = _seed_demo_repo(tmp_path)
+    be = CodeAirlockBackend(
+        repo_root=repo,
+        toolchain="python",
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=True,
+    )
+    be.call("GET_SYMBOL", ("src/mod/calc.py", "compute_net"))
+    base_sha = be.last_read_blob_sha256["src/mod/calc.py"]
+    encoded = encode_hunk_payload(loc_payload, base_blob_sha256=base_sha)
+    assert extract_hunk_base_blob_sha256(encoded) == base_sha
+    h_ok = be.payload_store.put(encoded)
+    diff = be.propose("PROPOSE_PATCH", ("src/mod/calc.py", "compute_net", h_ok))
+    assert diff["field"] == "compute_net"
+
+    # Drifting file still fails closed with STALE_SOURCE_CONTEXT
+    p = repo / "src/mod/calc.py"
+    p.write_text("# drift\n" + p.read_text(encoding="utf-8"))
+    with pytest.raises(ExecutionError) as exc_stale:
+        be.propose("PROPOSE_PATCH", ("src/mod/calc.py", "compute_net", h_ok))
+    assert exc_stale.value.code == "STALE_SOURCE_CONTEXT"
+
+
+def test_rung36_multi_hunk_exec_bugfix_and_real_python_code_diff_waymark(
+    tmp_path: Path,
+) -> None:
+    """Rung 36 Gate 1: 2-site multi-hunk verification + real-Python code_diff_waymark bounded <=8x repetition & combined val."""
+    # Construct 3 structurally distinct >=15-line stdlib-only Python modules with inline asserts
+    modules: list[str] = []
+    for k in range(3):
+        fn_name = f"segment_score_v{k}"
+        extra_branch = "\n".join(
+            f"    if bonus == {j + 4}:\n        total += {j + 1}" for j in range(k)
+        )
+        extra_block = f"{extra_branch}\n" if extra_branch else ""
+        modules.append(
+            f"def {fn_name}(values: list[int], threshold: int, scale: int) -> int:\n"
+            f'    """Accumulate scaled excess above threshold with non-negative clamp ({k})."""\n'
+            f"    if not values:\n"
+            f"        return 0\n"
+            f"    if scale <= 0:\n"
+            f'        raise ValueError("scale must be positive")\n'
+            f"    total = 0\n"
+            f"    bonus = 0\n"
+            f"    for idx, val in enumerate(values):\n"
+            f"        delta = val - threshold\n"
+            f"        if delta > 0:\n"
+            f"            total += delta * scale\n"
+            f"        else:\n"
+            f"            bonus += 1\n"
+            f"        if idx > 1 and val >= threshold:\n"
+            f"            total += 2\n"
+            f"    if bonus > 2:\n"
+            f"        total += 1\n"
+            f"{extra_block}"
+            f"    return total\n\n"
+            f"assert {fn_name}([10, 2, 12, 1, 1], 5, 2) == 27\n"
+            f"assert {fn_name}([], 5, 2) == 0\n"
+        )
+    src_jsonl = tmp_path / "real_py.jsonl"
+    src_jsonl.write_text(
+        "".join(json.dumps({"text": m}) + "\n" for m in modules), encoding="utf-8"
+    )
+
+    pairs, stats = extract_exec_verified_python_repairs(
+        [src_jsonl],
+        seed=42,
+        max_mutants_per_fn=3,
+        min_lines=10,
+        max_lines=40,
+        include_multi_hunk=True,
+    )
+    assert stats["unique_exec_functions"] == 3
+    assert stats["multi_hunk_pairs"] >= 1
+    assert any(p.hunk_count >= 2 for p in pairs)
+
+    # Compile with export_pairs_path + localize_hunks=True
+    export_path = tmp_path / "exported_pairs.jsonl"
+    exec_out = tmp_path / "exec_corp"
+    exec_manifest = compile_exec_verified_bugfix_corpus(
+        [src_jsonl],
+        exec_out,
+        seed=42,
+        max_mutants_per_fn=3,
+        min_lines=10,
+        max_lines=40,
+        hunk_fraction=1.0,
+        hunk_style="line",
+        localize_hunks=True,
+        include_multi_hunk=True,
+        export_pairs_path=export_path,
+    )
+    assert exec_manifest["localize_hunks"] is True
+    assert export_path.is_file()
+    reloaded = load_exec_verified_pairs_jsonl(export_path)
+    assert len(reloaded) == len(pairs)
+    train_lines = (
+        (exec_out / "code_synth.train.jsonl").read_text(encoding="utf-8").splitlines()
+    )
+    assert any("# locate: L" in ln and "# defect: " in ln for ln in train_lines)
+
+    # Ingest real-Python pairs into code_diff_waymark with bounded <=8x repetition
+    cd_tr, cd_va, cd_meta = compile_code_diff_waymark_rows(
+        examples=5000,
+        validation_examples=60,
+        seed=42,
+        include_spec=True,
+        exec_verified_pairs_path=export_path,
+        max_repeats_per_spec=8,
+    )
+    assert cd_meta["canonical_ast_overlap_count"] == 0
+    assert cd_meta["real_train_specs"] >= 2
+    assert cd_meta["real_validation_specs"] >= 1
+    assert cd_meta["max_spec_repeats"] <= 8
+    assert len(cd_tr) <= (cd_meta["train_specs"] * 8)
+    assert any("src/realmod/" in str(r["prompt"]) for r in cd_tr)
+    assert any("src/realmod/" in str(r["prompt"]) for r in cd_va)
+
+    # Verify append_code_diff_waymark_to_logic_corpus preserves waymark_gate.validation.jsonl
+    # bit-for-bit AND emits waymark_gate.combined_validation.jsonl
+    logic_dir = tmp_path / "logic_mini"
+    logic_dir.mkdir()
+    base_row = {
+        "format_version": 2,
+        "loss_mode": "decision_kl",
+        "prompt": '<|schema|>\ntable t [ro] ( id:TEXT, v:REAL )\n<|ingress|>\nGet v for K1\n<|ir|>\nr0 = LOOKUP(table= t, key_col= id, key_val=" K1", fields=[ v ])\nEMIT(r0)\n<|gate|>\n',
+        "target": "P",
+        "decision_target": [0.0] * 15 + [1.0],
+        "decision_weight": 1.0,
+    }
+    tr_p = logic_dir / "waymark_gate.train.jsonl"
+    va_p = logic_dir / "waymark_gate.validation.jsonl"
+    tr_p.write_text((json.dumps(base_row) + "\n") * 20, encoding="utf-8")
+    va_p.write_text((json.dumps(base_row) + "\n") * 12, encoding="utf-8")
+    orig_val_bytes = va_p.read_bytes()
+    (logic_dir / "manifest.json").write_text(
+        json.dumps({"waymark_gate_bits": 4, "files": {}, "records": {}}),
+        encoding="utf-8",
+    )
+    app_manifest = append_code_diff_waymark_to_logic_corpus(
+        logic_dir,
+        examples=400,
+        validation_examples=20,
+        seed=42,
+        exec_verified_pairs_path=export_path,
+        max_repeats_per_spec=8,
+    )
+    assert va_p.read_bytes() == orig_val_bytes
+    comb_p = logic_dir / "waymark_gate.combined_validation.jsonl"
+    assert comb_p.is_file()
+    assert "waymark_gate.combined_validation.jsonl" in app_manifest["files"]
+    assert app_manifest["code_diff_waymark"]["max_spec_repeats"] <= 8
+    comb_lines = comb_p.read_text(encoding="utf-8").splitlines()
+    comb_prompts = [json.loads(ln)["prompt"] for ln in comb_lines]
+    assert len(comb_prompts) >= 16
+    assert any("diff:\n" in p for p in comb_prompts)
+    assert any("table t [ro]" in p for p in comb_prompts)

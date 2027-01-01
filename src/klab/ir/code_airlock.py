@@ -166,6 +166,7 @@ def extract_fenced_patch_body(text: str) -> str:
 _HUNK_LINE_RANGE_RE = re.compile(r"^<<<L(\d{1,7})-L(\d{1,7})$")
 _HUNK_LINE_SINGLE_RE = re.compile(r"^<<<L(\d{1,7})$")
 _HUNK_LINE_INSERT_RE = re.compile(r"^<<<L(\d{1,7})\+$")
+_HUNK_LOCATE_HEADER_RE = re.compile(r"^# (?:locate|defect): .+$")
 _NUMBERED_LINE_PREFIX_RE = re.compile(r"^L\d+\| (.*)$")
 HUNK_BASE_BLOB_HEADER_PREFIX: str = "# klab-base-blob-sha256: "
 _HUNK_BASE_BLOB_RE = re.compile(r"^# klab-base-blob-sha256: ([0-9a-f]{64})$")
@@ -298,6 +299,9 @@ def parse_hunk_operations(
             i += 1
             continue
         hdr = lines[i]
+        if mode is None and _HUNK_LOCATE_HEADER_RE.match(hdr) is not None:
+            i += 1
+            continue
         line_hdr = _match_line_hunk_header(hdr)
         if hdr == HUNK_BLOCK_OLD:
             if mode == "line":
@@ -695,6 +699,73 @@ def build_minimal_hunk_payload(
     if applied_full.rstrip("\n") != new_norm:
         raise ValueError("build_minimal_hunk_payload failed round-trip verification")
     return full_payload
+
+
+def classify_python_defect_class(buggy_body: str, fixed_body: str) -> str:
+    """Return a compact, domain-agnostic defect class label for a Python repair diff."""
+    mode, ops = parse_hunk_operations(
+        build_line_range_hunk_payload(buggy_body, fixed_body)
+    )
+    if mode == "line" and len(ops) >= 2:
+        return "multi_region_logic"
+    old_lines = buggy_body.replace("\r\n", "\n").splitlines()
+    new_lines = fixed_body.replace("\r\n", "\n").splitlines()
+    changed_text = "\n".join(
+        ln
+        for ln in difflib.unified_diff(old_lines, new_lines, n=0)
+        if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---"))
+    )
+    if (
+        "raise " in changed_text
+        or "if not " in changed_text
+        or "is None" in changed_text
+    ):
+        return "guard_or_boundary"
+    if "return " in changed_text:
+        return "return_or_aggregation"
+    if any(
+        tok in changed_text for tok in ("for ", "while ", "elif ", "break", "continue")
+    ):
+        return "control_flow_update"
+    return "operator_or_condition"
+
+
+def build_localized_line_range_hunk_payload(
+    buggy_body: str,
+    fixed_body: str,
+    *,
+    symbol: str,
+    defect_class: str | None = None,
+) -> str:
+    """Build a 2-line ``# locate:`` / ``# defect:`` localized line-range hunk payload."""
+    base_payload = build_line_range_hunk_payload(buggy_body, fixed_body)
+    mode, ops = parse_hunk_operations(base_payload)
+    if mode != "line" or not ops:
+        raise ValueError("expected non-empty line-range hunk operations")
+    line_ops: list[HunkLineOp] = ops  # type: ignore[assignment]
+    min_line = min(op.start for op in line_ops)
+    max_line = max(op.end for op in line_ops)
+    span_label = f"L{min_line}" if min_line == max_line else f"L{min_line}-L{max_line}"
+    sym_clean = " ".join(str(symbol).strip().split()) or "symbol"
+    defect_clean = (
+        " ".join(
+            str(
+                defect_class
+                if defect_class is not None
+                else classify_python_defect_class(buggy_body, fixed_body)
+            )
+            .strip()
+            .split()
+        )
+        or "logic_mismatch"
+    )
+    payload = (
+        f"# locate: {span_label} {sym_clean}\n# defect: {defect_clean}\n{base_payload}"
+    )
+    applied = apply_hunk_blocks_to_span(buggy_body, payload)
+    if applied.rstrip("\n") != fixed_body.replace("\r\n", "\n").rstrip("\n"):
+        raise ValueError("build_localized_line_range_hunk_payload failed round-trip")
+    return payload
 
 
 class PatchPayloadStore:
@@ -3493,8 +3564,10 @@ __all__ = [
     "ToolchainSpec",
     "apply_hunk_blocks_to_span",
     "build_line_range_hunk_payload",
+    "build_localized_line_range_hunk_payload",
     "build_minimal_hunk_payload",
     "build_toolchain",
+    "classify_python_defect_class",
     "discover_toolchains",
     "encode_hunk_payload",
     "extract_fenced_patch_body",

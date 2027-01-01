@@ -57,6 +57,10 @@ from klab.corpus.code_synth_corpus import (
     _task_identifiers,
     canonical_python_ast_digest,
 )
+from klab.corpus.exec_verified_bugfix import (
+    ExecVerifiedBugfix,
+    load_exec_verified_pairs_jsonl,
+)
 from klab.ir.code_airlock import (
     make_normalized_unified_diff,
     normalize_python_for_diff,
@@ -1064,6 +1068,123 @@ def _waymark_row(
     }
 
 
+def _exec_pairs_to_waymark_specs(
+    pairs: Sequence[ExecVerifiedBugfix],
+    *,
+    seed: int,
+    forbidden_asts: set[str],
+    forbidden_ids: set[str],
+    forbidden_syms: set[str],
+    forbidden_paths: set[str],
+    existing_train_asts: set[str],
+    existing_val_asts: set[str],
+    validation_fraction: float = 0.1,
+) -> tuple[
+    list[CodeSynthTaskSpec],
+    list[CodeSynthTaskSpec],
+    dict[str, list[str]],
+]:
+    """Partition verified real-Python functions strictly into disjoint train/val specs."""
+    by_gold: dict[str, list[ExecVerifiedBugfix]] = {}
+    for p in pairs:
+        by_gold.setdefault(p.gold_ast_digest, []).append(p)
+
+    blocked_asts = forbidden_asts | existing_train_asts | existing_val_asts
+    clean_groups: list[tuple[str, CodeSynthTaskSpec, list[str], set[str]]] = []
+    for gold_dig in sorted(by_gold.keys()):
+        grp = by_gold[gold_dig]
+        primary = grp[0]
+        if (
+            primary.symbol in forbidden_syms
+            or primary.module_path in forbidden_paths
+            or gold_dig in blocked_asts
+        ):
+            continue
+        valid_muts: list[ExecVerifiedBugfix] = []
+        for cand in grp:
+            if (
+                cand.buggy_ast_digest in blocked_asts
+                or cand.buggy_ast_digest == gold_dig
+            ):
+                continue
+            if check_zero_identity_lexicon(
+                cand.gold_body
+            ) or check_zero_identity_lexicon(cand.buggy_body):
+                continue
+            valid_muts.append(cand)
+        if not valid_muts:
+            continue
+        first = valid_muts[0]
+        sp = CodeSynthTaskSpec(
+            task_id=f"real_exec_{gold_dig[:12]}",
+            category="real_exec_python",
+            module_path=first.module_path,
+            test_path=f"tests/test_real_{gold_dig[:8]}.py",
+            symbol=first.symbol,
+            helper_source="",
+            buggy_body=first.buggy_body,
+            fixed_body=first.gold_body,
+            visible_test_source=first.test_excerpt,
+            hidden_oracle_source=first.test_excerpt,
+            intent_prompts=(
+                f"Fix {first.symbol} in {first.module_path}. {first.prompt_hint}",
+            ),
+            repair_feedbacks=(),
+        )
+        if _task_identifiers(sp) & forbidden_ids:
+            continue
+        extra_mut_bodies = [
+            m.buggy_body.strip()
+            for m in valid_muts[1:]
+            if m.buggy_body.strip()
+            and m.buggy_body.strip()
+            not in (sp.fixed_body.strip(), sp.buggy_body.strip())
+        ]
+        all_digs = {gold_dig} | {m.buggy_ast_digest for m in valid_muts}
+        clean_groups.append((gold_dig, sp, extra_mut_bodies, all_digs))
+
+    if not clean_groups:
+        return [], [], {}
+
+    rng = random.Random(seed ^ 0xCD1F99)
+    rng.shuffle(clean_groups)
+    val_n = (
+        max(
+            1,
+            min(len(clean_groups) - 1, round(len(clean_groups) * validation_fraction)),
+        )
+        if len(clean_groups) >= 2
+        else 0
+    )
+    raw_val = clean_groups[:val_n]
+    raw_train = clean_groups[val_n:]
+
+    val_dig_union: set[str] = set()
+    for _gd, _sp, _em, digs in raw_val:
+        val_dig_union.update(digs)
+
+    real_train: list[CodeSynthTaskSpec] = []
+    train_dig_union: set[str] = set()
+    extra_mutants: dict[str, list[str]] = {}
+    for _gd, sp, em, digs in raw_train:
+        if digs & val_dig_union:
+            continue
+        real_train.append(sp)
+        train_dig_union.update(digs)
+        if em:
+            extra_mutants[sp.task_id] = em
+
+    real_val: list[CodeSynthTaskSpec] = []
+    for _gd, sp, em, digs in raw_val:
+        if digs & train_dig_union:
+            continue
+        real_val.append(sp)
+        if em:
+            extra_mutants[sp.task_id] = em
+
+    return real_train, real_val, extra_mutants
+
+
 def compile_code_diff_waymark_rows(
     *,
     examples: int = 16000,
@@ -1071,14 +1192,19 @@ def compile_code_diff_waymark_rows(
     validation_examples: int = 600,
     max_diff_chars: int = _DEFAULT_DIFF_MAX_CHARS,
     include_spec: bool = True,
+    exec_verified_pairs: Sequence[ExecVerifiedBugfix] | None = None,
+    exec_verified_pairs_path: Path | None = None,
+    max_repeats_per_spec: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Compile balanced 4-bit diff-visible Waymark train & validation rows.
 
-    Train rows use ONLY train-split archetypes of ``code_synth_corpus.py`` plus
-    dedicated train-only strict-``>=`` upper-bound guard specs.
-    Validation rows use ONLY validation-split archetypes of ``code_synth_corpus.py``.
+    Train rows use ONLY train-split archetypes of ``code_synth_corpus.py``,
+    dedicated train-only strict-``>=`` upper-bound guard specs, and optional
+    train-split real execution-verified Python functions.
+    Validation rows use ONLY validation-split archetypes (and optional
+    validation-split real functions).
     Both splits are checked for 0% canonical-AST and identifier overlap against
-    ``code-airlock.pack.yaml``, ``HELD_OUT_CODE_ORACLE_SUITE``, and sealed
+    ``code-airlock.pack.yaml``, ``HELD_OUT_CODE_ORACLE_SUITE``, and
     ``CODE_FINAL_V1_SUITE``.
     """
     if examples < 32:
@@ -1087,9 +1213,15 @@ def compile_code_diff_waymark_rows(
         raise ValueError(
             f"validation_examples must be >= 16, got {validation_examples}"
         )
+    if max_repeats_per_spec is not None and max_repeats_per_spec < 2:
+        raise ValueError(
+            f"max_repeats_per_spec must be >= 2 when set, got {max_repeats_per_spec}"
+        )
 
     train_specs, val_specs = _split_archetypes(seed=seed, validation_fraction=0.1)
     train_specs = [*train_specs, *_build_upper_bound_guard_train_specs()]
+    synth_train_count = len(train_specs)
+    synth_val_count = len(val_specs)
     forbidden_asts, forbidden_ids, forbidden_syms, forbidden_paths = (
         _forbidden_ast_and_identifiers()
     )
@@ -1122,6 +1254,58 @@ def compile_code_diff_waymark_rows(
             raise ValueError(f"train/val AST overlap on val spec {sp.task_id}")
         val_asts.update((d_fix, d_bug))
 
+    loaded_exec_pairs: list[ExecVerifiedBugfix] = []
+    if exec_verified_pairs is not None:
+        loaded_exec_pairs.extend(exec_verified_pairs)
+    if exec_verified_pairs_path is not None:
+        loaded_exec_pairs.extend(
+            load_exec_verified_pairs_jsonl(exec_verified_pairs_path)
+        )
+
+    real_train_specs: list[CodeSynthTaskSpec] = []
+    real_val_specs: list[CodeSynthTaskSpec] = []
+    extra_real_mutants: dict[str, list[str]] = {}
+    if loaded_exec_pairs:
+        real_train_specs, real_val_specs, extra_real_mutants = (
+            _exec_pairs_to_waymark_specs(
+                loaded_exec_pairs,
+                seed=seed,
+                forbidden_asts=forbidden_asts,
+                forbidden_ids=forbidden_ids,
+                forbidden_syms=forbidden_syms,
+                forbidden_paths=forbidden_paths,
+                existing_train_asts=train_asts,
+                existing_val_asts=val_asts,
+            )
+        )
+        for sp in real_train_specs:
+            train_asts.add(canonical_python_ast_digest(sp.fixed_body))
+            train_asts.add(canonical_python_ast_digest(sp.buggy_body))
+        for sp in real_val_specs:
+            val_asts.add(canonical_python_ast_digest(sp.fixed_body))
+            val_asts.add(canonical_python_ast_digest(sp.buggy_body))
+
+        def _interleave(
+            primary: list[CodeSynthTaskSpec], secondary: list[CodeSynthTaskSpec]
+        ) -> list[CodeSynthTaskSpec]:
+            if not secondary:
+                return list(primary)
+            out: list[CodeSynthTaskSpec] = []
+            # Spread secondary items evenly across primary so small budgets see both.
+            step = max(1, len(primary) // len(secondary)) if primary else 1
+            sec_idx = 0
+            for i, item in enumerate(primary):
+                out.append(item)
+                if sec_idx < len(secondary) and (i % step == 0):
+                    out.append(secondary[sec_idx])
+                    sec_idx += 1
+            if sec_idx < len(secondary):
+                out.extend(secondary[sec_idx:])
+            return out
+
+        train_specs = _interleave(train_specs, real_train_specs)
+        val_specs = _interleave(val_specs, real_val_specs)
+
     def _build_split(
         specs: Sequence[CodeSynthTaskSpec],
         target_count: int,
@@ -1130,7 +1314,10 @@ def compile_code_diff_waymark_rows(
         *,
         include_guard_weakening: bool = False,
         include_guard_replacement: bool = False,
-    ) -> tuple[list[dict[str, Any]], Counter[str], Counter[str], set[str], int]:
+        max_rows_per_spec: int | None = None,
+    ) -> tuple[
+        list[dict[str, Any]], Counter[str], Counter[str], set[str], int, Counter[str]
+    ]:
         # Precompute AST mutants, guard-operator weakenings, guard-replacement bases, & dropped-guard bodies.
         spec_mutants: dict[str, list[str]] = {}
         spec_dropped: dict[str, str | None] = {}
@@ -1138,12 +1325,16 @@ def compile_code_diff_waymark_rows(
         spec_guard_replace: dict[str, list[tuple[str, str, str]]] = {}
         for sp in specs:
             muts: list[str] = []
-            for m in generate_ast_mutants(sp.fixed_body, rng=rng, max_mutants=3):
+            for m in (
+                *extra_real_mutants.get(sp.task_id, ()),
+                *generate_ast_mutants(sp.fixed_body, rng=rng, max_mutants=3),
+            ):
                 m_clean = m.strip()
                 if (
                     m_clean
                     and m_clean != sp.fixed_body.strip()
                     and m_clean != sp.buggy_body.strip()
+                    and m_clean not in muts
                 ):
                     try:
                         if (
@@ -1242,12 +1433,22 @@ def compile_code_diff_waymark_rows(
             return dig
 
         idx = 0
+        spec_row_counts: Counter[str] = Counter()
+        idle_steps = 0
+        max_idle = max(1, len(specs) * 2)
 
         # Emit matched (positive, negative) pairs on the SAME prompt so prompt-only
         # classifiers remain strictly at chance (~50%) and Waymark MUST inspect diff:.
-        while len(rows) < target_count:
+        while len(rows) < target_count and idle_steps < max_idle:
             sp = specs[idx % len(specs)]
             idx += 1
+            if (
+                max_rows_per_spec is not None
+                and spec_row_counts[sp.task_id] + 2 > max_rows_per_spec
+            ):
+                idle_steps += 1
+                continue
+            rows_before = len(rows)
             header = rng.choice(_SCHEMA_HEADER_VARIANTS)
             user_prompt = _neutral_code_prompt(sp, rng)
 
@@ -1319,6 +1520,8 @@ def compile_code_diff_waymark_rows(
                         )
                         rows.append(gr_pos_row)
                         rows.append(gr_neg_row)
+                        spec_row_counts[sp.task_id] += 2
+                        idle_steps = 0
                         emitted_asts.add(gr_base_dig)
                         emitted_asts.add(gr_pos_dig)
                         emitted_asts.add(gr_neg_dig)
@@ -1585,6 +1788,13 @@ def compile_code_diff_waymark_rows(
                 kind_counts[neg_kind] += 1
                 label_counts[neg_row["target"]] += 1
 
+            added = len(rows) - rows_before
+            if added > 0:
+                spec_row_counts[sp.task_id] += added
+                idle_steps = 0
+            else:
+                idle_steps += 1
+
         # Fail loudly if any exact prompt receives contradictory target labels.
         seen_prompt_labels: dict[str, str] = {}
         for row in rows:
@@ -1599,26 +1809,47 @@ def compile_code_diff_waymark_rows(
             seen_prompt_labels[p_text] = t_label
 
         rng.shuffle(rows)
-        return rows, kind_counts, label_counts, emitted_asts, missing_spec_count
-
-    train_rows, train_kinds, train_labels, emitted_train_asts, train_missing_specs = (
-        _build_split(
-            train_specs,
-            examples,
-            random.Random(seed ^ 0xCD1F01),
-            forbidden_asts | val_asts,
-            include_guard_weakening=True,
-            include_guard_replacement=True,
+        return (
+            rows,
+            kind_counts,
+            label_counts,
+            emitted_asts,
+            missing_spec_count,
+            spec_row_counts,
         )
+
+    (
+        train_rows,
+        train_kinds,
+        train_labels,
+        emitted_train_asts,
+        train_missing_specs,
+        train_spec_rows,
+    ) = _build_split(
+        train_specs,
+        examples,
+        random.Random(seed ^ 0xCD1F01),
+        forbidden_asts | val_asts,
+        include_guard_weakening=True,
+        include_guard_replacement=True,
+        max_rows_per_spec=max_repeats_per_spec,
     )
     # Audit validation rows against BOTH forbidden_asts AND every AST actually emitted in train!
-    val_rows, val_kinds, val_labels, emitted_val_asts, val_missing_specs = _build_split(
+    (
+        val_rows,
+        val_kinds,
+        val_labels,
+        emitted_val_asts,
+        val_missing_specs,
+        val_spec_rows,
+    ) = _build_split(
         val_specs,
         validation_examples,
         random.Random(seed ^ 0xCD1F02),
         forbidden_asts | train_asts | emitted_train_asts,
         include_guard_weakening=False,
         include_guard_replacement=False,
+        max_rows_per_spec=None,
     )
 
     final_v1_asts = {
@@ -1648,12 +1879,27 @@ def compile_code_diff_waymark_rows(
         if viol:
             raise ValueError(f"lexicon violation in code_diff_waymark target: {viol}")
 
+    max_spec_reps = max(train_spec_rows.values()) if train_spec_rows else 0
+    mean_spec_reps = (
+        round(sum(train_spec_rows.values()) / len(train_spec_rows), 3)
+        if train_spec_rows
+        else 0.0
+    )
     meta = {
         "seed": seed,
         "train_records": len(train_rows),
         "validation_records": len(val_rows),
         "train_specs": len(train_specs),
         "validation_specs": len(val_specs),
+        "synthetic_train_specs": synth_train_count,
+        "real_train_specs": len(real_train_specs),
+        "synthetic_validation_specs": synth_val_count,
+        "real_validation_specs": len(real_val_specs),
+        "unique_train_specs_used": len(train_spec_rows),
+        "unique_validation_specs_used": len(val_spec_rows),
+        "max_spec_repeats": max_spec_reps,
+        "mean_spec_repeats": mean_spec_reps,
+        "max_repeats_per_spec_cap": max_repeats_per_spec,
         "train_kind_counts": dict(sorted(train_kinds.items())),
         "train_label_counts": dict(sorted(train_labels.items())),
         "validation_kind_counts": dict(sorted(val_kinds.items())),
@@ -1846,6 +2092,10 @@ def append_code_diff_waymark_to_logic_corpus(
     validation_examples: int = 600,
     max_diff_chars: int = _DEFAULT_DIFF_MAX_CHARS,
     include_spec: bool = True,
+    exec_verified_pairs: Sequence[ExecVerifiedBugfix] | None = None,
+    exec_verified_pairs_path: Path | None = None,
+    max_repeats_per_spec: int | None = None,
+    combined_validation_code_diff_fraction: float = 0.25,
 ) -> dict[str, Any]:
     """Additively append diff-visible code-patch Waymark rows to a compiled logic corpus.
 
@@ -1895,10 +2145,33 @@ def append_code_diff_waymark_to_logic_corpus(
         validation_examples=validation_examples,
         max_diff_chars=max_diff_chars,
         include_spec=include_spec,
+        exec_verified_pairs=exec_verified_pairs,
+        exec_verified_pairs_path=exec_verified_pairs_path,
+        max_repeats_per_spec=max_repeats_per_spec,
     )
     merged_train = [*existing_train, *cd_train]
     rng = random.Random(seed ^ 0xCD1FF)
     rng.shuffle(merged_train)
+
+    # Build a combined checkpoint-selection validation split blending untouched legacy
+    # v4 non-code validation rows with unseen code-diff validation rows so early stopping
+    # optimizes both regimes jointly while keeping waymark_gate.validation.jsonl untouched.
+    if not (0.0 < combined_validation_code_diff_fraction < 1.0):
+        raise ValueError(
+            "combined_validation_code_diff_fraction must be strictly in (0, 1)"
+        )
+    target_cd_val = max(
+        len(cd_val),
+        round(
+            len(existing_val)
+            * combined_validation_code_diff_fraction
+            / (1.0 - combined_validation_code_diff_fraction)
+        ),
+    )
+    cd_val_expanded = [cd_val[i % len(cd_val)] for i in range(target_cd_val)]
+    combined_val = [*existing_val, *cd_val_expanded]
+    val_rng = random.Random(seed ^ 0xCD1FA1)
+    val_rng.shuffle(combined_val)
 
     def _stage_jsonl(
         target_path: Path, rows: Sequence[dict[str, Any]]
@@ -1923,13 +2196,18 @@ def append_code_diff_waymark_to_logic_corpus(
 
     tmp_train, train_sha = _stage_jsonl(train_path, merged_train)
     tmp_val: Path | None = None
+    tmp_comb_val: Path | None = None
     tmp_manifest: Path | None = None
     try:
         cd_val_path = out / "code_diff_waymark.validation.jsonl"
+        comb_val_path = out / "waymark_gate.combined_validation.jsonl"
         tmp_val, cd_val_sha = _stage_jsonl(cd_val_path, cd_val)
+        tmp_comb_val, comb_val_sha = _stage_jsonl(comb_val_path, combined_val)
         manifest["files"]["waymark_gate.train.jsonl"] = train_sha
         manifest["files"]["code_diff_waymark.validation.jsonl"] = cd_val_sha
+        manifest["files"]["waymark_gate.combined_validation.jsonl"] = comb_val_sha
         manifest["records"]["waymark_train"] = len(merged_train)
+        manifest["records"]["waymark_combined_validation"] = len(combined_val)
         manifest["code_diff_waymark"] = cd_meta
         manifest["waymark_controls"] = evaluate_waymark_controls_rows(
             merged_train, existing_val
@@ -1945,9 +2223,10 @@ def append_code_diff_waymark_to_logic_corpus(
 
         os.replace(tmp_train, train_path)
         os.replace(tmp_val, cd_val_path)
+        os.replace(tmp_comb_val, comb_val_path)
         os.replace(tmp_manifest, manifest_path)
     except Exception:
-        for p in (tmp_train, tmp_val, tmp_manifest):
+        for p in (tmp_train, tmp_val, tmp_comb_val, tmp_manifest):
             if p is not None and p.exists():
                 p.unlink(missing_ok=True)
         raise

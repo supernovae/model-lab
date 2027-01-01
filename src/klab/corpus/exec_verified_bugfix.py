@@ -54,12 +54,16 @@ from klab.corpus.logic_compiler import (
     load_zero_identity_replay_records,
     validate_lexical_replay,
 )
+from klab.ir.ast import ExecutionError
 from klab.ir.code_airlock import (
     apply_hunk_blocks_to_span,
     build_line_range_hunk_payload,
+    build_localized_line_range_hunk_payload,
     build_minimal_hunk_payload,
+    classify_python_defect_class,
     extract_fenced_patch_body,
     extract_fenced_patch_or_hunk,
+    parse_hunk_operations,
 )
 from klab.ir.code_synthesizer import (
     format_code_synth_hunk_target,
@@ -111,6 +115,74 @@ class ExecVerifiedBugfix:
     buggy_ast_digest: str
     prompt_hint: str
     check_kind: str = "assert"
+    hunk_count: int = 1
+
+
+def save_exec_verified_pairs_jsonl(
+    path: Path | str, pairs: Sequence[ExecVerifiedBugfix]
+) -> str:
+    """Atomically serialize verified ``ExecVerifiedBugfix`` records to JSONL."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    h = hashlib.sha256()
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            for p in pairs:
+                rec = {
+                    "pair_id": p.pair_id,
+                    "module_path": p.module_path,
+                    "symbol": p.symbol,
+                    "gold_body": p.gold_body,
+                    "buggy_body": p.buggy_body,
+                    "test_excerpt": p.test_excerpt,
+                    "assertion_delta": p.assertion_delta,
+                    "gold_ast_digest": p.gold_ast_digest,
+                    "buggy_ast_digest": p.buggy_ast_digest,
+                    "prompt_hint": p.prompt_hint,
+                    "check_kind": p.check_kind,
+                    "hunk_count": int(p.hunk_count),
+                }
+                raw = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+                fh.write(raw)
+                h.update(raw)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return h.hexdigest()
+
+
+def load_exec_verified_pairs_jsonl(path: Path | str) -> list[ExecVerifiedBugfix]:
+    """Load verified ``ExecVerifiedBugfix`` records from JSONL."""
+    src = Path(path)
+    if not src.is_file():
+        raise FileNotFoundError(f"exec-verified pairs JSONL not found: {src}")
+    out: list[ExecVerifiedBugfix] = []
+    for raw_line in src.read_text(encoding="utf-8").splitlines():
+        if not raw_line.strip():
+            continue
+        obj = json.loads(raw_line)
+        out.append(
+            ExecVerifiedBugfix(
+                pair_id=str(obj["pair_id"]),
+                module_path=str(obj["module_path"]),
+                symbol=str(obj["symbol"]),
+                gold_body=str(obj["gold_body"]),
+                buggy_body=str(obj["buggy_body"]),
+                test_excerpt=str(obj["test_excerpt"]),
+                assertion_delta=str(obj["assertion_delta"]),
+                gold_ast_digest=str(obj["gold_ast_digest"]),
+                buggy_ast_digest=str(obj["buggy_ast_digest"]),
+                prompt_hint=str(obj["prompt_hint"]),
+                check_kind=str(obj.get("check_kind", "assert")),
+                hunk_count=int(obj.get("hunk_count", 1)),
+            )
+        )
+    return out
 
 
 def _collect_forbidden_sets(
@@ -434,6 +506,7 @@ def _verify_candidate_module(
         float,
         int,
         int,
+        bool,
         frozenset[str],
         frozenset[str],
         frozenset[str],
@@ -451,6 +524,7 @@ def _verify_candidate_module(
         timeout_s,
         min_lines,
         max_lines,
+        include_multi_hunk,
         forbidden_asts,
         forbidden_ids,
         forbidden_syms,
@@ -563,8 +637,85 @@ def _verify_candidate_module(
                     buggy_ast_digest=mut_dig,
                     prompt_hint=prompt_hint,
                     check_kind=check_kind,
+                    hunk_count=1,
                 )
             )
+        # Synthesize up to 1 verified 2-site / multi-hunk failing mutant on longer functions
+        # (>= 15 lines) so Lobe 4 balances multi-hunk edits alongside single-site repairs.
+        if include_multi_hunk and n_lines >= 15 and fn_pairs:
+            seen_mut_digs = {p.buggy_ast_digest for p in fn_pairs}
+            added_multi = False
+            for base_pair in fn_pairs[:2]:
+                if added_multi:
+                    break
+                second_muts = generate_ast_mutants(
+                    base_pair.buggy_body, rng=rng, max_mutants=4
+                )
+                for m2_idx, m2_raw in enumerate(second_muts):
+                    m2_clean = m2_raw.strip()
+                    if not m2_clean or m2_clean in (gold_src, base_pair.buggy_body):
+                        continue
+                    try:
+                        m2_dig = canonical_python_ast_digest(m2_clean)
+                        if (
+                            m2_dig in forbidden_asts
+                            or m2_dig == gold_dig
+                            or m2_dig in seen_mut_digs
+                        ):
+                            continue
+                        m2_fn = ast.parse(m2_clean).body[0]
+                        if not isinstance(m2_fn, ast.FunctionDef):
+                            continue
+                        hunk_raw = build_line_range_hunk_payload(m2_clean, gold_src)
+                        _mode, ops = parse_hunk_operations(hunk_raw)
+                        if len(ops) < 2:
+                            continue
+                    except SyntaxError, ValueError, TypeError, ExecutionError:
+                        continue
+                    if check_zero_identity_lexicon(m2_clean):
+                        continue
+                    mod_copy2 = ast.parse(runnable_gold)
+                    replaced2 = False
+                    for bi, bn in enumerate(mod_copy2.body):
+                        if isinstance(bn, ast.FunctionDef) and bn.name == fn_name:
+                            mod_copy2.body[bi] = m2_fn
+                            replaced2 = True
+                            break
+                    if not replaced2:
+                        continue
+                    ok_m2, out_m2 = _run_pytest_bounded(
+                        ast.unparse(mod_copy2), timeout_s=timeout_s
+                    )
+                    if ok_m2 or out_m2 == "TIMEOUT":
+                        continue
+                    if (
+                        "AssertionError" not in out_m2
+                        and "assert " not in out_m2
+                        and "FAILED" not in out_m2
+                    ):
+                        continue
+                    delta2 = _extract_pytest_reason(out_m2, "", "")
+                    if not delta2 or check_zero_identity_lexicon(delta2):
+                        continue
+                    fn_pairs.append(
+                        ExecVerifiedBugfix(
+                            pair_id=f"exec_{gold_dig[:10]}_mh{m2_idx}",
+                            module_path=base_pair.module_path,
+                            symbol=fn_name,
+                            gold_body=gold_src,
+                            buggy_body=m2_clean,
+                            test_excerpt=test_excerpt,
+                            assertion_delta=delta2,
+                            gold_ast_digest=gold_dig,
+                            buggy_ast_digest=m2_dig,
+                            prompt_hint=prompt_hint,
+                            check_kind=check_kind,
+                            hunk_count=len(ops),
+                        )
+                    )
+                    seen_mut_digs.add(m2_dig)
+                    added_multi = True
+                    break
         if fn_pairs:
             pairs_out.extend(fn_pairs)
         else:
@@ -583,6 +734,7 @@ def extract_exec_verified_python_repairs(
     min_lines: int = 3,
     max_lines: int = 65,
     workers: int = 1,
+    include_multi_hunk: bool = True,
 ) -> tuple[list[ExecVerifiedBugfix], dict[str, Any]]:
     """Scan local JSONL Python corpora and extract execution-verified AST-mutant repairs."""
     if workers < 1:
@@ -622,6 +774,7 @@ def extract_exec_verified_python_repairs(
             float,
             int,
             int,
+            bool,
             frozenset[str],
             frozenset[str],
             frozenset[str],
@@ -733,6 +886,7 @@ def extract_exec_verified_python_repairs(
                             timeout_s,
                             min_lines,
                             max_lines,
+                            bool(include_multi_hunk),
                             frozen_asts,
                             frozen_ids,
                             frozen_syms,
@@ -751,6 +905,7 @@ def extract_exec_verified_python_repairs(
         "gold_passed_modules": gold_passed_modules,
         "unique_exec_functions": len(seen_gold_digests),
         "total_exec_pairs": len(extracted),
+        "multi_hunk_pairs": sum(1 for p in extracted if p.hunk_count >= 2),
         "overlap_or_dup_skipped": overlap_skipped,
         "no_failing_mutant_skipped": no_failing_mutant,
         "check_kind_counts": dict(sorted(check_kind_counts.items())),
@@ -767,6 +922,7 @@ def _pairs_to_transducer_rows(
     max_tokens: int = 1000,
     hunk_fraction: float = 0.0,
     hunk_style: str = "line",
+    localize_hunks: bool = False,
     seed: int = 42,
 ) -> tuple[list[dict[str, Any]], dict[str, int], list[str]]:
     tok = None
@@ -815,9 +971,19 @@ def _pairs_to_transducer_rows(
             use_hunk = hunk_fraction > 0.0 and rng.random() < hunk_fraction
             if use_hunk:
                 if hunk_style == "line":
-                    hunk_inner = build_line_range_hunk_payload(
-                        p.buggy_body, p.gold_body
-                    )
+                    if localize_hunks:
+                        hunk_inner = build_localized_line_range_hunk_payload(
+                            p.buggy_body,
+                            p.gold_body,
+                            symbol=p.symbol,
+                            defect_class=classify_python_defect_class(
+                                p.buggy_body, p.gold_body
+                            ),
+                        )
+                    else:
+                        hunk_inner = build_line_range_hunk_payload(
+                            p.buggy_body, p.gold_body
+                        )
                 else:
                     hunk_inner = build_minimal_hunk_payload(
                         p.buggy_body, p.gold_body, context_lines=1
@@ -875,14 +1041,17 @@ def compile_exec_verified_bugfix_corpus(
     min_lines: int = 3,
     max_lines: int = 65,
     workers: int = 1,
+    include_multi_hunk: bool = True,
     tokenizer_path: Path | None = None,
     max_tokens: int = 1000,
     hunk_fraction: float = 0.0,
     hunk_style: str = "line",
+    localize_hunks: bool = False,
     blend_code_synth_dir: Path | None = None,
     exec_repeat: int = 2,
     lexical_replay_path: Path | None = None,
     lexical_replay_fraction: float = 0.0,
+    export_pairs_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compile execution-verified real Python repairs (standalone or blended with code_synth + replay)."""
     if exec_repeat < 1:
@@ -909,13 +1078,18 @@ def compile_exec_verified_bugfix_corpus(
         min_lines=min_lines,
         max_lines=max_lines,
         workers=workers,
+        include_multi_hunk=include_multi_hunk,
     )
+    exported_pairs_sha: str | None = None
+    if export_pairs_path is not None:
+        exported_pairs_sha = save_exec_verified_pairs_jsonl(export_pairs_path, pairs)
     exec_rows, exec_fmt_counts, exec_row_digests = _pairs_to_transducer_rows(
         pairs,
         tokenizer_path=tokenizer_path,
         max_tokens=max_tokens,
         hunk_fraction=float(hunk_fraction),
         hunk_style=hunk_style,
+        localize_hunks=localize_hunks,
         seed=seed,
     )
     if not exec_rows:
@@ -1017,6 +1191,8 @@ def compile_exec_verified_bugfix_corpus(
         "seed": seed,
         "hunk_fraction": float(hunk_fraction),
         "hunk_style": hunk_style,
+        "localize_hunks": bool(localize_hunks),
+        "include_multi_hunk": bool(include_multi_hunk),
         "exec_target_format_counts": exec_fmt_counts,
         "lexicon_violations": 0,
         "canonical_ast_overlap_count": split_ast_overlap,
@@ -1033,6 +1209,11 @@ def compile_exec_verified_bugfix_corpus(
         "files": {
             "code_synth.train.jsonl": train_sha,
             "code_synth.validation.jsonl": val_sha,
+            **(
+                {"exported_exec_pairs.jsonl": exported_pairs_sha}
+                if exported_pairs_sha is not None
+                else {}
+            ),
         },
     }
     (out / "manifest.json").write_text(
@@ -1045,4 +1226,6 @@ __all__ = [
     "ExecVerifiedBugfix",
     "compile_exec_verified_bugfix_corpus",
     "extract_exec_verified_python_repairs",
+    "load_exec_verified_pairs_jsonl",
+    "save_exec_verified_pairs_jsonl",
 ]
