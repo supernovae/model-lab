@@ -53,8 +53,14 @@ from klab.corpus.code_synth_algos import (
     generate_ast_mutants,
     verify_body_with_assertion_delta,
 )
-from klab.ir.code_airlock import extract_fenced_patch_body
+from klab.ir.code_airlock import (
+    apply_hunk_blocks_to_span,
+    build_minimal_hunk_payload,
+    extract_fenced_patch_body,
+    extract_fenced_patch_or_hunk,
+)
 from klab.ir.code_synthesizer import (
+    format_code_synth_hunk_target,
     format_code_synth_prompt,
     format_code_synth_target,
 )
@@ -2509,6 +2515,7 @@ def compile_code_synth_corpus(
     lexical_replay_fraction: float = 0.0,
     lexical_replay_max_chars: int = 400,
     core_family_weight: float = 1.0,
+    hunk_fraction: float = 0.0,
 ) -> dict[str, Any]:
     """Compile mechanically verified Lobe 4 multi-line code synthesis & repair corpus."""
     from klab.corpus.logic_compiler import (
@@ -2528,6 +2535,15 @@ def compile_code_synth_corpus(
     ):
         raise ValueError(
             f"core_family_weight must be a finite positive number, got {core_family_weight!r}"
+        )
+    if (
+        isinstance(hunk_fraction, bool)
+        or not isinstance(hunk_fraction, (int, float))
+        or not math.isfinite(float(hunk_fraction))
+        or not (0.0 <= float(hunk_fraction) <= 1.0)
+    ):
+        raise ValueError(
+            f"hunk_fraction must be a finite number in [0.0, 1.0], got {hunk_fraction!r}"
         )
     validate_lexical_replay(lexical_replay_path, lexical_replay_fraction)
 
@@ -2817,6 +2833,7 @@ def compile_code_synth_corpus(
 
     mode_counts: Counter[str] = Counter()
     category_counts: Counter[str] = Counter()
+    target_format_counts: Counter[str] = Counter()
 
     def _build_rows(
         specs: Sequence[CodeSynthTaskSpec],
@@ -2982,11 +2999,34 @@ def compile_code_synth_corpus(
                 failed_attempt=failed_attempt,
                 user_prompt=intent,
             )
-            target_core = format_code_synth_target(sp.fixed_body)
-            if extract_fenced_patch_body(target_core) != sp.fixed_body.replace(
-                "\r\n", "\n"
-            ):
-                raise ValueError(f"fence round-trip mismatch on {sp.task_id}")
+            use_hunk = (
+                float(hunk_fraction) > 0.0
+                and mode != "explicit_multiline_spec"
+                and base_buggy.replace("\r\n", "\n").strip()
+                != sp.fixed_body.replace("\r\n", "\n").strip()
+                and rng.random() < float(hunk_fraction)
+            )
+            if use_hunk:
+                hunk_inner = build_minimal_hunk_payload(
+                    base_buggy, sp.fixed_body, context_lines=1
+                )
+                target_core = format_code_synth_hunk_target(hunk_inner)
+                kind_rt, parsed_hunk = extract_fenced_patch_or_hunk(target_core)
+                if kind_rt != "hunk":
+                    raise ValueError(f"hunk fence round-trip mismatch on {sp.task_id}")
+                applied_rt = apply_hunk_blocks_to_span(base_buggy, parsed_hunk)
+                if applied_rt.rstrip("\n") != sp.fixed_body.replace(
+                    "\r\n", "\n"
+                ).rstrip("\n"):
+                    raise ValueError(f"hunk apply round-trip mismatch on {sp.task_id}")
+                target_format_counts["hunk"] += 1
+            else:
+                target_core = format_code_synth_target(sp.fixed_body)
+                if extract_fenced_patch_body(target_core) != sp.fixed_body.replace(
+                    "\r\n", "\n"
+                ):
+                    raise ValueError(f"fence round-trip mismatch on {sp.task_id}")
+                target_format_counts["patch"] += 1
             lex_viol = check_zero_identity_lexicon(target_core)
             if lex_viol:
                 raise ValueError(
@@ -3110,6 +3150,8 @@ def compile_code_synth_corpus(
         },
         "lexical_replay_fraction": lexical_replay_fraction,
         "lexical_replay_unique": replay_unique,
+        "hunk_fraction": float(hunk_fraction),
+        "target_format_counts": dict(sorted(target_format_counts.items())),
         "mode_counts": dict(sorted(mode_counts.items())),
         "category_counts": dict(sorted(category_counts.items())),
         "mechanical_oracle_verified": True,

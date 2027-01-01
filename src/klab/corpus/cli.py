@@ -273,6 +273,7 @@ def _run(args: argparse.Namespace) -> None:
             lexical_replay_path=args.lexical_replay_path,
             lexical_replay_fraction=args.lexical_replay_fraction,
             core_family_weight=args.core_family_weight,
+            hunk_fraction=args.hunk_fraction,
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return
@@ -304,8 +305,12 @@ def _run(args: argparse.Namespace) -> None:
             max_functions=args.max_functions,
             max_mutants_per_fn=args.max_mutants_per_fn,
             timeout_s=args.timeout_s,
+            min_lines=args.min_lines,
+            max_lines=args.max_lines,
+            workers=args.workers,
             tokenizer_path=args.tokenizer,
             max_tokens=args.max_tokens,
+            hunk_fraction=args.hunk_fraction,
             blend_code_synth_dir=args.blend_code_synth,
             exec_repeat=args.exec_repeat,
             lexical_replay_path=args.lexical_replay_path,
@@ -2102,6 +2107,12 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         default=1.0,
         help="Sampling weight multiplier for the 26 core families vs algorithmic archetypes (default 1.0)",
     )
+    command.add_argument(
+        "--hunk-fraction",
+        type=float,
+        default=0.0,
+        help="Fraction of repair/synthesis targets formatted as targeted <|hunk|> edits (default 0.0)",
+    )
     command.set_defaults(handler=_handle)
     command = sub.add_parser(
         "compile-real-bugfix",
@@ -2143,8 +2154,12 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     command.add_argument("--max-functions", type=int, default=None)
     command.add_argument("--max-mutants-per-fn", type=int, default=3)
     command.add_argument("--timeout-s", type=float, default=2.0)
+    command.add_argument("--min-lines", type=int, default=3)
+    command.add_argument("--max-lines", type=int, default=65)
+    command.add_argument("--workers", type=int, default=1)
     command.add_argument("--tokenizer", type=Path, default=None)
     command.add_argument("--max-tokens", type=int, default=1000)
+    command.add_argument("--hunk-fraction", type=float, default=0.0)
     command.add_argument("--blend-code-synth", type=Path, default=None)
     command.add_argument("--exec-repeat", type=int, default=2)
     command.add_argument("--lexical-replay-path", type=Path, default=None)

@@ -1,15 +1,20 @@
 """Execution-Verified Real-Python AST-Mutation Bug-Fix Extractor (Lobe 4).
 
 Extracts genuinely distinct, self-contained stdlib-only Python functions paired
-with real executable assertions from local JSONL corpora, verifies in bounded
-subprocesses that:
+with real executable assertions (``test_*`` functions, ``unittest.TestCase``
+methods, inline ``assert`` blocks, or docstring ``doctest`` examples) from local
+JSONL corpora, verifies in bounded subprocesses that:
 1. The gold function passes real ``pytest`` assertions cleanly,
 2. Deterministic AST mutants actually fail those assertions with real
    ``AssertionError`` / assertion deltas,
 3. Zero-identity lexicon purity holds (``0`` violations), and
 4. Canonical-AST and identifier overlap is strictly ``0%`` against
    ``code-airlock.pack.yaml``, frozen ``HELD_OUT_CODE_ORACLE_SUITE``,
-   sealed ``CODE_FINAL_V1_SUITE``, and ``code_synth`` validation archetypes.
+   ``CODE_FINAL_V1_SUITE``, and ``code_synth`` validation archetypes.
+
+Supports emitting targeted ``<|hunk|>...<|/hunk|>`` edits alongside whole-body
+``<|patch|>...<|/patch|>`` targets (verified round-trip through
+``apply_hunk_blocks_to_span``) and optional parallel CPU verification.
 
 Contains zero domain-vertical strings.
 """
@@ -17,6 +22,7 @@ Contains zero domain-vertical strings.
 from __future__ import annotations
 
 import ast
+import doctest
 import hashlib
 import json
 import math
@@ -26,7 +32,9 @@ import subprocess
 import sys
 import tempfile
 import warnings
+from collections import Counter
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -46,8 +54,14 @@ from klab.corpus.logic_compiler import (
     load_zero_identity_replay_records,
     validate_lexical_replay,
 )
-from klab.ir.code_synthesizer import (
+from klab.ir.code_airlock import (
+    apply_hunk_blocks_to_span,
+    build_minimal_hunk_payload,
     extract_fenced_patch_body,
+    extract_fenced_patch_or_hunk,
+)
+from klab.ir.code_synthesizer import (
+    format_code_synth_hunk_target,
     format_code_synth_prompt,
     format_code_synth_target,
 )
@@ -72,7 +86,13 @@ _FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
     "multiprocessing",
     "threading",
     "http.client",
+    "pathlib",
+    "tempfile",
+    "sqlite3",
+    "pickle",
+    "asyncio.run",
 )
+_DOCTEST_PARSER = doctest.DocTestParser()
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +109,7 @@ class ExecVerifiedBugfix:
     gold_ast_digest: str
     buggy_ast_digest: str
     prompt_hint: str
+    check_kind: str = "assert"
 
 
 def _collect_forbidden_sets(
@@ -103,8 +124,6 @@ def _collect_forbidden_sets(
         forbidden_asts.add(canonical_python_ast_digest(sp.buggy_body))
         forbidden_syms.add(sp.symbol)
         forbidden_ids.update(_task_identifiers(sp))
-    # Also forbid validation-split archetypes of code_synth_corpus so Arm B
-    # never leaks into code_synth validation!
     grouped = _all_archetype_specs(seed)
     split_rng = random.Random(seed ^ 0x517CC1B7)
     shuffled = list(grouped)
@@ -136,21 +155,127 @@ def _is_safe_stdlib_module(tree: ast.Module) -> bool:
     return True
 
 
-def _build_pytest_wrapper(tree: ast.Module) -> tuple[str, str]:
-    """Return ``(pytest_runnable_source, compact_test_excerpt)`` for a self-contained module."""
-    has_test_fn = any(
-        isinstance(n, ast.FunctionDef) and n.name.startswith("test_") for n in tree.body
-    )
-    if has_test_fn:
-        test_fns = [
-            ast.unparse(n)
-            for n in tree.body
-            if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")
-        ]
-        return ast.unparse(tree), "\n\n".join(test_fns)[:1400]
+def _is_unittest_class(node: ast.ClassDef) -> bool:
+    for base in node.bases:
+        if isinstance(base, ast.Name) and base.id == "TestCase":
+            return True
+        if isinstance(base, ast.Attribute) and base.attr == "TestCase":
+            return True
+    return False
 
-    # Wrap top-level executable statements (including top-level asserts / if __name__ == '__main__')
-    # inside a pytest function so pytest collects and reports concrete assertion deltas!
+
+def _extract_doctest_asserts(
+    fns: Sequence[ast.FunctionDef], fn_names: set[str]
+) -> tuple[list[str], set[str]]:
+    """Convert pure-expression docstring ``>>> expr\\nexpected`` pairs into ``assert`` lines."""
+    assert_lines: list[str] = []
+    called_syms: set[str] = set()
+    for fn in fns:
+        doc = ast.get_docstring(fn)
+        if not doc or ">>>" not in doc:
+            continue
+        try:
+            examples = _DOCTEST_PARSER.get_examples(doc)
+        except ValueError:
+            continue
+        for ex in examples:
+            src = ex.source.strip()
+            want = ex.want.strip()
+            if (
+                not src
+                or not want
+                or "\n" in src
+                or "\n" in want
+                or "Traceback" in want
+                or "print(" in src
+                or len(src) > 160
+                or len(want) > 160
+            ):
+                continue
+            try:
+                src_expr = ast.parse(src, mode="eval")
+                ast.parse(want, mode="eval")
+            except SyntaxError, ValueError, TypeError:
+                continue
+            direct_calls = {
+                sub.func.id
+                for sub in ast.walk(src_expr)
+                if isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Name)
+                and sub.func.id in fn_names
+            }
+            if not direct_calls:
+                continue
+            called_syms.update(direct_calls)
+            assert_lines.append(f"assert ({src}) == ({want})")
+    # Deduplicate preserving order
+    unique = list(dict.fromkeys(assert_lines))
+    return unique[:12], called_syms
+
+
+def _is_main_guard_if(stmt: ast.stmt) -> bool:
+    if not isinstance(stmt, ast.If):
+        return False
+    test_src = ast.unparse(stmt.test)
+    return "__name__" in test_src and "__main__" in test_src
+
+
+def _build_pytest_wrapper(
+    tree: ast.Module, fns: Sequence[ast.FunctionDef], fn_names: set[str]
+) -> tuple[str, str, list[str], str]:
+    """Return ``(pytest_runnable_source, test_excerpt, called_fn_names, check_kind)``."""
+    # 1. Native pytest test_* functions
+    test_fns = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")
+    ]
+    if test_fns:
+        called = sorted(
+            {
+                sub.func.id
+                for tf in test_fns
+                for sub in ast.walk(tf)
+                if isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Name)
+                and sub.func.id in fn_names
+            }
+        )
+        if called:
+            cleaned_body = [s for s in tree.body if not _is_main_guard_if(s)]
+            runnable = ast.unparse(ast.Module(body=cleaned_body, type_ignores=[]))
+            excerpt = "\n\n".join(ast.unparse(tf) for tf in test_fns)[:1400]
+            return runnable, excerpt, called, "pytest_fn"
+
+    # 2. Native unittest.TestCase subclasses
+    ut_classes = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.ClassDef)
+        and _is_unittest_class(n)
+        and any(
+            isinstance(m, ast.FunctionDef) and m.name.startswith("test_")
+            for m in n.body
+        )
+    ]
+    if ut_classes:
+        called = sorted(
+            {
+                sub.func.id
+                for cls in ut_classes
+                for sub in ast.walk(cls)
+                if isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Name)
+                and sub.func.id in fn_names
+            }
+        )
+        if called:
+            cleaned_body = [s for s in tree.body if not _is_main_guard_if(s)]
+            runnable = ast.unparse(ast.Module(body=cleaned_body, type_ignores=[]))
+            excerpt = "\n\n".join(ast.unparse(cls) for cls in ut_classes)[:1400]
+            return runnable, excerpt, called, "unittest"
+
+    # 3. Top-level / __main__ inline assert statements
     defs_and_imports: list[ast.stmt] = []
     exec_stmts: list[ast.stmt] = []
     for stmt in tree.body:
@@ -165,31 +290,63 @@ def _build_pytest_wrapper(tree: ast.Module) -> tuple[str, str]:
             ),
         ):
             defs_and_imports.append(stmt)
-        elif isinstance(stmt, ast.If):
-            # Unwrap `if __name__ == "__main__":` body into the test function
-            test_src = ast.unparse(stmt.test)
-            if "__name__" in test_src and "__main__" in test_src:
-                exec_stmts.extend(stmt.body)
-            else:
-                exec_stmts.append(stmt)
+        elif _is_main_guard_if(stmt):
+            assert isinstance(stmt, ast.If)
+            exec_stmts.extend(stmt.body)
         else:
             exec_stmts.append(stmt)
-    if not exec_stmts:
-        return "", ""
-    wrapped_lines = [ast.unparse(ast.Module(body=defs_and_imports, type_ignores=[]))]
-    wrapped_lines.append("\ndef test_extracted_assertions() -> None:")
-    body_src = ast.unparse(ast.Module(body=exec_stmts, type_ignores=[]))
-    for ln in body_src.splitlines():
-        wrapped_lines.append(f"    {ln}" if ln.strip() else "")
-    full_src = "\n".join(wrapped_lines) + "\n"
-    assert_lines = [
-        ln.strip() for ln in body_src.splitlines() if ln.strip().startswith("assert ")
-    ]
-    excerpt = "\n".join(
-        ["def test_extracted_assertions() -> None:"]
-        + [f"    {a}" for a in assert_lines[:12]]
-    )[:1400]
-    return full_src, excerpt
+
+    if exec_stmts:
+        exec_mod = ast.Module(body=exec_stmts, type_ignores=[])
+        asserts = [n for n in ast.walk(exec_mod) if isinstance(n, ast.Assert)]
+        if asserts:
+            called = sorted(
+                {
+                    sub.func.id
+                    for a in asserts
+                    for sub in ast.walk(a)
+                    if isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Name)
+                    and sub.func.id in fn_names
+                }
+            )
+            if called:
+                wrapped_lines = [
+                    ast.unparse(ast.Module(body=defs_and_imports, type_ignores=[]))
+                ]
+                wrapped_lines.append("\ndef test_extracted_assertions() -> None:")
+                body_src = ast.unparse(exec_mod)
+                for ln in body_src.splitlines():
+                    wrapped_lines.append(f"    {ln}" if ln.strip() else "")
+                full_src = "\n".join(wrapped_lines) + "\n"
+                assert_lines = [
+                    ln.strip()
+                    for ln in body_src.splitlines()
+                    if ln.strip().startswith("assert ")
+                ]
+                excerpt = "\n".join(
+                    ["def test_extracted_assertions() -> None:"]
+                    + [f"    {a}" for a in assert_lines[:12]]
+                )[:1400]
+                return full_src, excerpt, called, "assert"
+
+    # 4. Docstring doctest examples converted into concrete pytest assertions
+    dt_asserts, dt_called = _extract_doctest_asserts(fns, fn_names)
+    if dt_asserts and dt_called:
+        wrapped_lines = [
+            ast.unparse(ast.Module(body=defs_and_imports, type_ignores=[]))
+        ]
+        wrapped_lines.append("\ndef test_extracted_doctests() -> None:")
+        for ln in dt_asserts:
+            wrapped_lines.append(f"    {ln}")
+        full_src = "\n".join(wrapped_lines) + "\n"
+        excerpt = "\n".join(
+            ["def test_extracted_doctests() -> None:"]
+            + [f"    {a}" for a in dt_asserts[:12]]
+        )[:1400]
+        return full_src, excerpt, sorted(dt_called), "doctest"
+
+    return "", "", [], ""
 
 
 def _run_pytest_bounded(source: str, *, timeout_s: float = 5.0) -> tuple[bool, str]:
@@ -243,6 +400,157 @@ def _collect_source_files(sources: Sequence[Path]) -> list[Path]:
     return files
 
 
+def _verify_candidate_module(
+    task: tuple[
+        int,
+        str,
+        str,
+        list[str],
+        str,
+        int,
+        int,
+        float,
+        int,
+        int,
+        frozenset[str],
+        frozenset[str],
+        frozenset[str],
+    ],
+) -> tuple[int, bool, list[ExecVerifiedBugfix], int, int]:
+    """Worker entrypoint: verify gold pytest pass and failing AST mutants for one module."""
+    (
+        cand_idx,
+        runnable_gold,
+        test_excerpt,
+        called,
+        check_kind,
+        cand_seed,
+        max_mutants_per_fn,
+        timeout_s,
+        min_lines,
+        max_lines,
+        forbidden_asts,
+        forbidden_ids,
+        forbidden_syms,
+    ) = task
+    ok_gold, _out_gold = _run_pytest_bounded(runnable_gold, timeout_s=timeout_s)
+    if not ok_gold:
+        return cand_idx, False, [], 0, 0
+
+    try:
+        wrapped_tree = ast.parse(runnable_gold)
+    except SyntaxError:
+        return cand_idx, True, [], 0, 0
+
+    rng = random.Random(cand_seed)
+    pairs_out: list[ExecVerifiedBugfix] = []
+    overlap_skipped = 0
+    no_failing_mutant = 0
+
+    for fn_name in called:
+        fn_node = next(
+            (
+                n
+                for n in wrapped_tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == fn_name
+            ),
+            None,
+        )
+        if fn_node is None:
+            continue
+        gold_src = ast.unparse(fn_node).strip()
+        n_lines = len(gold_src.splitlines())
+        if n_lines < min_lines or n_lines > max_lines:
+            continue
+        ids = {fn_name} | {a.arg for a in fn_node.args.args}
+        if fn_name in forbidden_syms or (ids & forbidden_ids):
+            overlap_skipped += 1
+            continue
+        try:
+            gold_dig = canonical_python_ast_digest(gold_src)
+        except SyntaxError:
+            continue
+        if gold_dig in forbidden_asts:
+            overlap_skipped += 1
+            continue
+        if check_zero_identity_lexicon(gold_src):
+            continue
+
+        muts = generate_ast_mutants(gold_src, rng=rng, max_mutants=max_mutants_per_fn)
+        fn_pairs: list[ExecVerifiedBugfix] = []
+        doc_hint = (ast.get_docstring(fn_node) or "").splitlines()
+        prompt_hint = (
+            doc_hint[0].strip()
+            if doc_hint and len(doc_hint[0].strip()) >= 10
+            else f"Satisfy all visible assertions for {fn_name}."
+        )
+        if check_zero_identity_lexicon(prompt_hint):
+            prompt_hint = f"Satisfy all visible assertions for {fn_name}."
+
+        for m_idx, mut_src in enumerate(muts):
+            mut_clean = mut_src.strip()
+            if not mut_clean or mut_clean == gold_src:
+                continue
+            try:
+                mut_dig = canonical_python_ast_digest(mut_clean)
+                if mut_dig in forbidden_asts or mut_dig == gold_dig:
+                    continue
+                mut_fn = ast.parse(mut_clean).body[0]
+                if not isinstance(mut_fn, ast.FunctionDef):
+                    continue
+            except SyntaxError:
+                continue
+            if check_zero_identity_lexicon(mut_clean):
+                continue
+
+            mod_copy = ast.parse(runnable_gold)
+            replaced = False
+            for bi, bn in enumerate(mod_copy.body):
+                if isinstance(bn, ast.FunctionDef) and bn.name == fn_name:
+                    mod_copy.body[bi] = mut_fn
+                    replaced = True
+                    break
+            if not replaced:
+                continue
+            ok_mut, out_mut = _run_pytest_bounded(
+                ast.unparse(mod_copy), timeout_s=timeout_s
+            )
+            if ok_mut or out_mut == "TIMEOUT":
+                continue
+            if (
+                "AssertionError" not in out_mut
+                and "assert " not in out_mut
+                and "FAILED" not in out_mut
+            ):
+                continue
+            delta = _extract_pytest_reason(out_mut, "", "")
+            if not delta or check_zero_identity_lexicon(delta):
+                continue
+            mod_path = f"src/realmod/mod_{gold_dig[:8]}.py"
+            pair_id = f"exec_{gold_dig[:10]}_{m_idx}"
+            fn_pairs.append(
+                ExecVerifiedBugfix(
+                    pair_id=pair_id,
+                    module_path=mod_path,
+                    symbol=fn_name,
+                    gold_body=gold_src,
+                    buggy_body=mut_clean,
+                    test_excerpt=test_excerpt,
+                    assertion_delta=delta,
+                    gold_ast_digest=gold_dig,
+                    buggy_ast_digest=mut_dig,
+                    prompt_hint=prompt_hint,
+                    check_kind=check_kind,
+                )
+            )
+        if fn_pairs:
+            pairs_out.extend(fn_pairs)
+        else:
+            no_failing_mutant += 1
+
+    return cand_idx, True, pairs_out, overlap_skipped, no_failing_mutant
+
+
 def extract_exec_verified_python_repairs(
     sources: Sequence[Path],
     *,
@@ -250,195 +558,170 @@ def extract_exec_verified_python_repairs(
     max_functions: int | None = None,
     max_mutants_per_fn: int = 3,
     timeout_s: float = 5.0,
+    min_lines: int = 3,
+    max_lines: int = 65,
+    workers: int = 1,
 ) -> tuple[list[ExecVerifiedBugfix], dict[str, Any]]:
     """Scan local JSONL Python corpora and extract execution-verified AST-mutant repairs."""
+    if workers < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
+    if min_lines < 2 or max_lines < min_lines:
+        raise ValueError(
+            f"invalid line bounds: min_lines={min_lines}, max_lines={max_lines}"
+        )
+
     files = _collect_source_files(sources)
     forbidden_asts, forbidden_ids, forbidden_syms = _collect_forbidden_sets(seed=seed)
-    rng = random.Random(seed ^ 0xE7EC01)
+    frozen_asts = frozenset(forbidden_asts)
+    frozen_ids = frozenset(forbidden_ids)
+    frozen_syms = frozenset(forbidden_syms)
 
     docs_scanned = 0
     prefiltered = 0
     gold_passed_modules = 0
     overlap_skipped = 0
     no_failing_mutant = 0
+    check_kind_counts: Counter[str] = Counter()
+    line_bucket_counts: Counter[str] = Counter()
 
     seen_gold_digests: set[str] = set()
     extracted: list[ExecVerifiedBugfix] = []
 
-    for jf in files:
-        with jf.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
+    batch_size = max(16, workers * 8)
+    pending: list[
+        tuple[
+            int,
+            str,
+            str,
+            list[str],
+            str,
+            int,
+            int,
+            float,
+            int,
+            int,
+            frozenset[str],
+            frozenset[str],
+            frozenset[str],
+        ]
+    ] = []
+
+    def _flush_batch(executor: ThreadPoolExecutor | None) -> None:
+        nonlocal gold_passed_modules, overlap_skipped, no_failing_mutant
+        if not pending:
+            return
+        if executor is not None:
+            results = list(executor.map(_verify_candidate_module, pending))
+        else:
+            results = [_verify_candidate_module(t) for t in pending]
+        results.sort(key=lambda r: r[0])
+        for _idx, gold_ok, mod_pairs, ov_skip, no_mut in results:
+            if gold_ok:
+                gold_passed_modules += 1
+            overlap_skipped += ov_skip
+            no_failing_mutant += no_mut
+            by_dig: dict[str, list[ExecVerifiedBugfix]] = {}
+            for p in mod_pairs:
+                by_dig.setdefault(p.gold_ast_digest, []).append(p)
+            for dig, fn_pairs in by_dig.items():
                 if (
                     max_functions is not None
                     and len(seen_gold_digests) >= max_functions
                 ):
                     break
-                docs_scanned += 1
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
+                if dig in seen_gold_digests:
+                    overlap_skipped += 1
                     continue
-                txt = str(obj.get("text") or "")
-                if (
-                    "def " not in txt
-                    or "assert " not in txt
-                    or len(txt) < 120
-                    or len(txt) > 12000
-                ):
-                    continue
-                if any(bad in txt for bad in _FORBIDDEN_SUBSTRINGS):
-                    continue
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", SyntaxWarning)
-                    try:
-                        tree = ast.parse(txt)
-                    except SyntaxError, ValueError, TypeError:
-                        continue
-                if not _is_safe_stdlib_module(tree):
-                    continue
-                fns = [
-                    n
-                    for n in tree.body
-                    if isinstance(n, ast.FunctionDef)
-                    and not n.name.startswith("test_")
-                    and not n.name.startswith("_")
-                ]
-                if not fns:
-                    continue
-                asserts = [n for n in ast.walk(tree) if isinstance(n, ast.Assert)]
-                if len(asserts) < 2:
-                    continue
-                fn_names = {f.name for f in fns}
-                called = sorted(
-                    {
-                        sub.func.id
-                        for a in asserts
-                        for sub in ast.walk(a)
-                        if isinstance(sub, ast.Call)
-                        and isinstance(sub.func, ast.Name)
-                        and sub.func.id in fn_names
-                    }
-                )
-                if not called:
-                    continue
-                if check_zero_identity_lexicon(txt):
-                    continue
+                seen_gold_digests.add(dig)
+                extracted.extend(fn_pairs)
+                check_kind_counts[fn_pairs[0].check_kind] += 1
+                n_ln = len(fn_pairs[0].gold_body.splitlines())
+                bucket = "3_14" if n_ln < 15 else ("15_30" if n_ln <= 30 else "31_65")
+                line_bucket_counts[bucket] += 1
+        pending.clear()
 
-                prefiltered += 1
-                runnable_gold, test_excerpt = _build_pytest_wrapper(tree)
-                if not runnable_gold or not test_excerpt:
-                    continue
-                ok_gold, _out_gold = _run_pytest_bounded(
-                    runnable_gold, timeout_s=timeout_s
-                )
-                if not ok_gold:
-                    continue
-                gold_passed_modules += 1
-
-                wrapped_tree = ast.parse(runnable_gold)
-                for fn_name in called:
+    executor: ThreadPoolExecutor | None = (
+        ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+    )
+    try:
+        for jf in files:
+            if max_functions is not None and len(seen_gold_digests) >= max_functions:
+                break
+            with jf.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
                     if (
                         max_functions is not None
                         and len(seen_gold_digests) >= max_functions
                     ):
                         break
-                    fn_node = next(
-                        (
-                            n
-                            for n in wrapped_tree.body
-                            if isinstance(n, ast.FunctionDef) and n.name == fn_name
-                        ),
-                        None,
-                    )
-                    if fn_node is None:
-                        continue
-                    gold_src = ast.unparse(fn_node).strip()
-                    n_lines = len(gold_src.splitlines())
-                    if n_lines < 3 or n_lines > 45:
-                        continue
-                    ids = {fn_name} | {a.arg for a in fn_node.args.args}
-                    if fn_name in forbidden_syms or (ids & forbidden_ids):
-                        overlap_skipped += 1
-                        continue
+                    docs_scanned += 1
                     try:
-                        gold_dig = canonical_python_ast_digest(gold_src)
-                    except SyntaxError:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
                         continue
-                    if gold_dig in forbidden_asts or gold_dig in seen_gold_digests:
-                        overlap_skipped += 1
+                    txt = str(obj.get("text") or "")
+                    if "def " not in txt or len(txt) < 120 or len(txt) > 24000:
                         continue
-                    if check_zero_identity_lexicon(gold_src):
+                    if (
+                        "assert " not in txt
+                        and "def test_" not in txt
+                        and "TestCase" not in txt
+                        and ">>> " not in txt
+                    ):
                         continue
-
-                    muts = generate_ast_mutants(
-                        gold_src, rng=rng, max_mutants=max_mutants_per_fn
-                    )
-                    fn_pairs: list[ExecVerifiedBugfix] = []
-                    doc_hint = (ast.get_docstring(fn_node) or "").splitlines()
-                    prompt_hint = (
-                        doc_hint[0].strip()
-                        if doc_hint and len(doc_hint[0].strip()) >= 10
-                        else f"Satisfy all visible assertions for {fn_name}."
-                    )
-                    if check_zero_identity_lexicon(prompt_hint):
-                        prompt_hint = f"Satisfy all visible assertions for {fn_name}."
-
-                    for m_idx, mut_src in enumerate(muts):
-                        mut_clean = mut_src.strip()
-                        if not mut_clean or mut_clean == gold_src:
-                            continue
+                    if any(bad in txt for bad in _FORBIDDEN_SUBSTRINGS):
+                        continue
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", SyntaxWarning)
                         try:
-                            mut_dig = canonical_python_ast_digest(mut_clean)
-                            if mut_dig in forbidden_asts or mut_dig == gold_dig:
-                                continue
-                            mut_fn = ast.parse(mut_clean).body[0]
-                            if not isinstance(mut_fn, ast.FunctionDef):
-                                continue
-                        except SyntaxError:
+                            tree = ast.parse(txt)
+                        except SyntaxError, ValueError, TypeError:
                             continue
-                        if check_zero_identity_lexicon(mut_clean):
-                            continue
+                    if not _is_safe_stdlib_module(tree):
+                        continue
+                    fns = [
+                        n
+                        for n in tree.body
+                        if isinstance(n, ast.FunctionDef)
+                        and not n.name.startswith("test_")
+                        and not n.name.startswith("_")
+                    ]
+                    if not fns:
+                        continue
+                    fn_names = {f.name for f in fns}
+                    runnable_gold, test_excerpt, called, check_kind = (
+                        _build_pytest_wrapper(tree, fns, fn_names)
+                    )
+                    if not runnable_gold or not test_excerpt or not called:
+                        continue
+                    if check_zero_identity_lexicon(txt):
+                        continue
 
-                        mod_copy = ast.parse(runnable_gold)
-                        replaced = False
-                        for bi, bn in enumerate(mod_copy.body):
-                            if isinstance(bn, ast.FunctionDef) and bn.name == fn_name:
-                                mod_copy.body[bi] = mut_fn
-                                replaced = True
-                                break
-                        if not replaced:
-                            continue
-                        ok_mut, out_mut = _run_pytest_bounded(
-                            ast.unparse(mod_copy), timeout_s=timeout_s
+                    prefiltered += 1
+                    cand_seed = (seed ^ 0xE7EC01) + prefiltered * 131
+                    pending.append(
+                        (
+                            prefiltered,
+                            runnable_gold,
+                            test_excerpt,
+                            called,
+                            check_kind,
+                            cand_seed,
+                            max_mutants_per_fn,
+                            timeout_s,
+                            min_lines,
+                            max_lines,
+                            frozen_asts,
+                            frozen_ids,
+                            frozen_syms,
                         )
-                        if ok_mut or out_mut == "TIMEOUT":
-                            continue
-                        if "AssertionError" not in out_mut and "assert " not in out_mut:
-                            continue
-                        delta = _extract_pytest_reason(out_mut, "", "")
-                        if not delta or check_zero_identity_lexicon(delta):
-                            continue
-                        mod_path = f"src/realmod/mod_{gold_dig[:8]}.py"
-                        pair_id = f"exec_{gold_dig[:10]}_{m_idx}"
-                        fn_pairs.append(
-                            ExecVerifiedBugfix(
-                                pair_id=pair_id,
-                                module_path=mod_path,
-                                symbol=fn_name,
-                                gold_body=gold_src,
-                                buggy_body=mut_clean,
-                                test_excerpt=test_excerpt,
-                                assertion_delta=delta,
-                                gold_ast_digest=gold_dig,
-                                buggy_ast_digest=mut_dig,
-                                prompt_hint=prompt_hint,
-                            )
-                        )
-                    if fn_pairs:
-                        seen_gold_digests.add(gold_dig)
-                        extracted.extend(fn_pairs)
-                    else:
-                        no_failing_mutant += 1
+                    )
+                    if len(pending) >= batch_size:
+                        _flush_batch(executor)
+        _flush_batch(executor)
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
 
     stats = {
         "docs_scanned": docs_scanned,
@@ -448,6 +731,8 @@ def extract_exec_verified_python_repairs(
         "total_exec_pairs": len(extracted),
         "overlap_or_dup_skipped": overlap_skipped,
         "no_failing_mutant_skipped": no_failing_mutant,
+        "check_kind_counts": dict(sorted(check_kind_counts.items())),
+        "function_line_buckets": dict(sorted(line_bucket_counts.items())),
         "canonical_ast_overlap_count": 0,
     }
     return extracted, stats
@@ -458,18 +743,19 @@ def _pairs_to_transducer_rows(
     *,
     tokenizer_path: Path | None = None,
     max_tokens: int = 1000,
-) -> list[dict[str, Any]]:
+    hunk_fraction: float = 0.0,
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
     tok = None
     if tokenizer_path is not None:
         from tokenizers import Tokenizer
 
         tok = Tokenizer.from_file(str(tokenizer_path))
 
+    rng = random.Random(seed ^ 0x4C4B01)
+    fmt_counts: Counter[str] = Counter()
     rows: list[dict[str, Any]] = []
     for p in pairs:
-        target = format_code_synth_target(p.gold_body)
-        if extract_fenced_patch_body(target).strip() != p.gold_body.strip():
-            continue
         fb_line = NormalizedStepFeedback(
             code="CHECK_FAILED",
             backend="code",
@@ -477,7 +763,6 @@ def _pairs_to_transducer_rows(
             target=p.module_path,
             detail=f"pytest: {p.assertion_delta}",
         ).render()
-        # Mode 1: assertion-delta conditioned repair
         prompt_delta = format_code_synth_prompt(
             path=p.module_path,
             symbol=p.symbol,
@@ -488,7 +773,6 @@ def _pairs_to_transducer_rows(
                 f"Fix {p.symbol} in {p.module_path} so all tests pass. {p.prompt_hint}"
             ),
         )
-        # Mode 2: test-excerpt-only novel repair (no feedback line)
         prompt_novel = format_code_synth_prompt(
             path=p.module_path,
             symbol=p.symbol,
@@ -501,6 +785,32 @@ def _pairs_to_transducer_rows(
             ),
         )
         for prompt in (prompt_delta, prompt_novel):
+            use_hunk = hunk_fraction > 0.0 and rng.random() < hunk_fraction
+            if use_hunk:
+                hunk_inner = build_minimal_hunk_payload(
+                    p.buggy_body, p.gold_body, context_lines=1
+                )
+                target_core = format_code_synth_hunk_target(hunk_inner)
+                kind_rt, parsed_hunk = extract_fenced_patch_or_hunk(target_core)
+                if kind_rt != "hunk":
+                    continue
+                applied_rt = apply_hunk_blocks_to_span(p.buggy_body, parsed_hunk)
+                if applied_rt.rstrip("\n") != p.gold_body.replace("\r\n", "\n").rstrip(
+                    "\n"
+                ):
+                    continue
+                target = f"{target_core}<|end|>\n"
+                fmt_key = "hunk"
+            else:
+                target_core = format_code_synth_target(p.gold_body)
+                if (
+                    extract_fenced_patch_body(target_core).strip()
+                    != p.gold_body.strip()
+                ):
+                    continue
+                target = f"{target_core}<|end|>\n"
+                fmt_key = "patch"
+
             if check_zero_identity_lexicon(prompt) or check_zero_identity_lexicon(
                 target
             ):
@@ -509,6 +819,7 @@ def _pairs_to_transducer_rows(
                 n_toks = len(tok.encode(prompt + target, add_special_tokens=False).ids)
                 if n_toks > max_tokens:
                     continue
+            fmt_counts[fmt_key] += 1
             rows.append(
                 {
                     "format_version": 2,
@@ -517,7 +828,7 @@ def _pairs_to_transducer_rows(
                     "target": target,
                 }
             )
-    return rows
+    return rows, dict(sorted(fmt_counts.items()))
 
 
 def compile_exec_verified_bugfix_corpus(
@@ -528,8 +839,12 @@ def compile_exec_verified_bugfix_corpus(
     max_functions: int | None = None,
     max_mutants_per_fn: int = 3,
     timeout_s: float = 5.0,
+    min_lines: int = 3,
+    max_lines: int = 65,
+    workers: int = 1,
     tokenizer_path: Path | None = None,
     max_tokens: int = 1000,
+    hunk_fraction: float = 0.0,
     blend_code_synth_dir: Path | None = None,
     exec_repeat: int = 2,
     lexical_replay_path: Path | None = None,
@@ -538,6 +853,15 @@ def compile_exec_verified_bugfix_corpus(
     """Compile execution-verified real Python repairs (standalone or blended with code_synth + replay)."""
     if exec_repeat < 1:
         raise ValueError(f"exec_repeat must be >= 1, got {exec_repeat}")
+    if (
+        isinstance(hunk_fraction, bool)
+        or not isinstance(hunk_fraction, (int, float))
+        or not math.isfinite(float(hunk_fraction))
+        or not (0.0 <= float(hunk_fraction) <= 1.0)
+    ):
+        raise ValueError(
+            f"hunk_fraction must be a finite number in [0.0, 1.0], got {hunk_fraction!r}"
+        )
     validate_lexical_replay(lexical_replay_path, lexical_replay_fraction)
 
     pairs, extract_stats = extract_exec_verified_python_repairs(
@@ -546,9 +870,16 @@ def compile_exec_verified_bugfix_corpus(
         max_functions=max_functions,
         max_mutants_per_fn=max_mutants_per_fn,
         timeout_s=timeout_s,
+        min_lines=min_lines,
+        max_lines=max_lines,
+        workers=workers,
     )
-    exec_rows = _pairs_to_transducer_rows(
-        pairs, tokenizer_path=tokenizer_path, max_tokens=max_tokens
+    exec_rows, exec_fmt_counts = _pairs_to_transducer_rows(
+        pairs,
+        tokenizer_path=tokenizer_path,
+        max_tokens=max_tokens,
+        hunk_fraction=float(hunk_fraction),
+        seed=seed,
     )
     if not exec_rows:
         raise ValueError("no execution-verified rows extracted after filtering")
@@ -570,14 +901,12 @@ def compile_exec_verified_bugfix_corpus(
                 if not line.strip():
                     continue
                 row = json.loads(line)
-                # Strip prior lexical replay rows so lexical_replay_fraction controls exact share
                 if "<|code_context|>" not in str(row.get("prompt") or ""):
                     continue
                 synth_train_rows.append(row)
         with va_path.open("r", encoding="utf-8") as fh:
             val_rows = [json.loads(line) for line in fh if line.strip()]
     else:
-        # Standalone split by function digest (90/10)
         rng.shuffle(exec_rows)
         val_n = max(1, round(len(exec_rows) * 0.1))
         val_rows = exec_rows[:val_n]
@@ -633,6 +962,8 @@ def compile_exec_verified_bugfix_corpus(
     manifest = {
         "format": "klab-exec-verified-bugfix-corpus-v1",
         "seed": seed,
+        "hunk_fraction": float(hunk_fraction),
+        "exec_target_format_counts": exec_fmt_counts,
         "lexicon_violations": 0,
         "canonical_ast_overlap_count": 0,
         "extraction": extract_stats,
