@@ -260,6 +260,8 @@ def _run(args: argparse.Namespace) -> None:
                 examples=args.code_diff_waymark_examples,
                 seed=args.seed,
                 include_spec=args.code_diff_include_spec,
+                exec_verified_pairs_path=args.code_diff_exec_pairs_jsonl,
+                max_repeats_per_spec=args.code_diff_max_repeats_per_spec,
             )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return
@@ -276,6 +278,7 @@ def _run(args: argparse.Namespace) -> None:
             core_family_weight=args.core_family_weight,
             hunk_fraction=args.hunk_fraction,
             hunk_style=args.hunk_style,
+            localize_hunks=args.localize_hunks,
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return
@@ -310,14 +313,17 @@ def _run(args: argparse.Namespace) -> None:
             min_lines=args.min_lines,
             max_lines=args.max_lines,
             workers=args.workers,
+            include_multi_hunk=args.include_multi_hunk,
             tokenizer_path=args.tokenizer,
             max_tokens=args.max_tokens,
             hunk_fraction=args.hunk_fraction,
             hunk_style=args.hunk_style,
+            localize_hunks=args.localize_hunks,
             blend_code_synth_dir=args.blend_code_synth,
             exec_repeat=args.exec_repeat,
             lexical_replay_path=args.lexical_replay_path,
             lexical_replay_fraction=args.lexical_replay_fraction,
+            export_pairs_path=args.export_pairs_jsonl,
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return
@@ -2091,6 +2097,18 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         default=True,
         help="Include bounded AST symbol signature + docstring (spec:) before diff: in code-diff Waymark prompts (default: enabled; pass --no-code-diff-include-spec for pre-Rung-34 prompt format)",
     )
+    command.add_argument(
+        "--code-diff-exec-pairs-jsonl",
+        type=Path,
+        default=None,
+        help="Optional exported ExecVerifiedBugfix JSONL to mix real execution-verified Python diffs into code-diff Waymark train/val (0%% canonical-AST overlap)",
+    )
+    command.add_argument(
+        "--code-diff-max-repeats-per-spec",
+        type=int,
+        default=None,
+        help="Optional upper bound on total emitted train rows per unique code-diff spec (e.g. 8) to prevent spec memorization",
+    )
     command.set_defaults(handler=_handle)
     command = sub.add_parser(
         "compile-code-synth",
@@ -2127,6 +2145,11 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         choices=("line", "old"),
         default="line",
         help="Hunk addressing style: 1-indexed 'line' (<<<Lstart-Lend with L1| numbered source) or legacy 'old' (<<<OLD) (default: line)",
+    )
+    command.add_argument(
+        "--localize-hunks",
+        action="store_true",
+        help="Prepend 2-line structured # locate: / # defect: headers before <<<Lstart-Lend blocks",
     )
     command.set_defaults(handler=_handle)
     command = sub.add_parser(
@@ -2172,6 +2195,12 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     command.add_argument("--min-lines", type=int, default=3)
     command.add_argument("--max-lines", type=int, default=65)
     command.add_argument("--workers", type=int, default=1)
+    command.add_argument(
+        "--include-multi-hunk",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Synthesize verified 2-site/multi-hunk failing mutants on >=15-line functions (default: enabled)",
+    )
     command.add_argument("--tokenizer", type=Path, default=None)
     command.add_argument("--max-tokens", type=int, default=1000)
     command.add_argument("--hunk-fraction", type=float, default=0.0)
@@ -2181,10 +2210,21 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         default="line",
         help="Hunk addressing style: 'line' (<<<Lstart-Lend + L1| source) or legacy 'old' (<<<OLD) (default: line)",
     )
+    command.add_argument(
+        "--localize-hunks",
+        action="store_true",
+        help="Prepend 2-line structured # locate: / # defect: headers before <<<Lstart-Lend blocks",
+    )
     command.add_argument("--blend-code-synth", type=Path, default=None)
     command.add_argument("--exec-repeat", type=int, default=2)
     command.add_argument("--lexical-replay-path", type=Path, default=None)
     command.add_argument("--lexical-replay-fraction", type=float, default=0.0)
+    command.add_argument(
+        "--export-pairs-jsonl",
+        type=Path,
+        default=None,
+        help="Optional path to save extracted ExecVerifiedBugfix records as JSONL for downstream reuse",
+    )
     command.set_defaults(handler=_handle)
     command = sub.add_parser(
         "filter-zero-identity",

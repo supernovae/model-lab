@@ -56,7 +56,9 @@ from klab.corpus.code_synth_algos import (
 from klab.ir.code_airlock import (
     apply_hunk_blocks_to_span,
     build_line_range_hunk_payload,
+    build_localized_line_range_hunk_payload,
     build_minimal_hunk_payload,
+    classify_python_defect_class,
     extract_fenced_patch_body,
     extract_fenced_patch_or_hunk,
 )
@@ -2518,6 +2520,7 @@ def compile_code_synth_corpus(
     core_family_weight: float = 1.0,
     hunk_fraction: float = 0.0,
     hunk_style: str = "line",
+    localize_hunks: bool = False,
 ) -> dict[str, Any]:
     """Compile mechanically verified Lobe 4 multi-line code synthesis & repair corpus."""
     from klab.corpus.logic_compiler import (
@@ -3014,9 +3017,19 @@ def compile_code_synth_corpus(
             )
             if use_hunk:
                 if hunk_style == "line":
-                    hunk_inner = build_line_range_hunk_payload(
-                        base_buggy, sp.fixed_body
-                    )
+                    if localize_hunks:
+                        hunk_inner = build_localized_line_range_hunk_payload(
+                            base_buggy,
+                            sp.fixed_body,
+                            symbol=sp.symbol,
+                            defect_class=classify_python_defect_class(
+                                base_buggy, sp.fixed_body
+                            ),
+                        )
+                    else:
+                        hunk_inner = build_line_range_hunk_payload(
+                            base_buggy, sp.fixed_body
+                        )
                 else:
                     hunk_inner = build_minimal_hunk_payload(
                         base_buggy, sp.fixed_body, context_lines=1
@@ -3165,6 +3178,7 @@ def compile_code_synth_corpus(
         "lexical_replay_unique": replay_unique,
         "hunk_fraction": float(hunk_fraction),
         "hunk_style": hunk_style,
+        "localize_hunks": bool(localize_hunks),
         "number_symbol_lines": use_numbered_lines,
         "target_format_counts": dict(sorted(target_format_counts.items())),
         "mode_counts": dict(sorted(mode_counts.items())),
