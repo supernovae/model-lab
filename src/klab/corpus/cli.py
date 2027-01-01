@@ -259,6 +259,7 @@ def _run(args: argparse.Namespace) -> None:
                 args.output,
                 examples=args.code_diff_waymark_examples,
                 seed=args.seed,
+                include_spec=args.code_diff_include_spec,
             )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return
@@ -2081,6 +2082,12 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         type=int,
         default=16000,
         help="Number of additive code-diff Waymark train rows when --include-code-diff-waymark is set (default 16000)",
+    )
+    command.add_argument(
+        "--code-diff-include-spec",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include bounded AST symbol signature + docstring (spec:) before diff: in code-diff Waymark prompts (default: enabled; pass --no-code-diff-include-spec for pre-Rung-34 prompt format)",
     )
     command.set_defaults(handler=_handle)
     command = sub.add_parser(

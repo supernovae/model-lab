@@ -2153,6 +2153,101 @@ def build_toolchain(name: str) -> ToolchainAdapter:
     return adapter
 
 
+def _locate_ast_symbol_slot(
+    tree: ast.Module, symbol: str
+) -> tuple[str, int, int | None, str]:
+    """Locate the unique AST container slot for ``symbol`` matching ``locate_symbol_span``.
+
+    Returns ``(resolution_kind, top_idx, child_idx, def_group)`` where ``def_group`` is
+    ``"func"`` for ``FunctionDef``/``AsyncFunctionDef`` and ``"class"`` for ``ClassDef``.
+    """
+    sym = symbol.strip()
+    top_matches: list[tuple[int, str]] = []
+    qualified_matches: list[tuple[int, int, str]] = []
+    method_matches: list[tuple[int, int, str]] = []
+
+    for top_idx, node in enumerate(tree.body):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            def_group = "class" if isinstance(node, ast.ClassDef) else "func"
+            if node.name == sym:
+                top_matches.append((top_idx, def_group))
+            if isinstance(node, ast.ClassDef):
+                for child_idx, child in enumerate(node.body):
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if f"{node.name}.{child.name}" == sym:
+                            qualified_matches.append((top_idx, child_idx, "func"))
+                        elif child.name == sym:
+                            method_matches.append((top_idx, child_idx, "func"))
+
+    if len(qualified_matches) == 1:
+        t_idx, c_idx, grp = qualified_matches[0]
+        return ("qualified", t_idx, c_idx, grp)
+    if len(top_matches) == 1:
+        t_idx, grp = top_matches[0]
+        return ("top", t_idx, None, grp)
+    if len(top_matches) > 1 or len(qualified_matches) > 1:
+        raise ExecutionError(
+            f"patch left symbol {sym!r} multiply defined",
+            code="SYMBOL_BOUNDARY_VIOLATION",
+        )
+    if len(method_matches) == 1:
+        t_idx, c_idx, grp = method_matches[0]
+        return ("method", t_idx, c_idx, grp)
+    if len(method_matches) > 1:
+        raise ExecutionError(
+            f"patch left unqualified method {sym!r} multiply defined",
+            code="SYMBOL_BOUNDARY_VIOLATION",
+        )
+    raise ExecutionError(
+        f"patch removed or renamed declared symbol {sym!r}",
+        code="SYMBOL_BOUNDARY_VIOLATION",
+    )
+
+
+def _verify_python_symbol_boundary(
+    original_text: str,
+    candidate_text: str,
+    symbol: str,
+    rel_path: str,
+) -> None:
+    """Enforce that a ``PROPOSE_PATCH`` edit mutates ONLY the declared Python symbol AST."""
+    orig_tree = ast.parse(original_text)
+    try:
+        cand_tree = ast.parse(candidate_text)
+    except SyntaxError as exc:
+        raise ExecutionError(
+            f"patch produced invalid Python syntax in {rel_path!r}: {exc.msg}",
+            code="SYNTAX_ERROR",
+        ) from None
+
+    orig_slot = _locate_ast_symbol_slot(orig_tree, symbol)
+    cand_slot = _locate_ast_symbol_slot(cand_tree, symbol)
+    if orig_slot != cand_slot:
+        raise ExecutionError(
+            f"patch on {symbol!r} in {rel_path!r} altered symbol kind or surrounding declarations",
+            code="SYMBOL_BOUNDARY_VIOLATION",
+        )
+
+    _, top_idx, child_idx, _ = orig_slot
+    if child_idx is None:
+        orig_tree.body[top_idx] = ast.Pass()
+        cand_tree.body[top_idx] = ast.Pass()
+    else:
+        orig_cls = orig_tree.body[top_idx]
+        cand_cls = cand_tree.body[top_idx]
+        assert isinstance(orig_cls, ast.ClassDef) and isinstance(cand_cls, ast.ClassDef)
+        orig_cls.body[child_idx] = ast.Pass()
+        cand_cls.body[child_idx] = ast.Pass()
+
+    if ast.dump(orig_tree, include_attributes=False) != ast.dump(
+        cand_tree, include_attributes=False
+    ):
+        raise ExecutionError(
+            f"patch on {symbol!r} in {rel_path!r} modified AST outside the declared symbol boundary",
+            code="SYMBOL_BOUNDARY_VIOLATION",
+        )
+
+
 def materialize_seed_git_repo(
     seed_files: Mapping[str, str],
     target_dir: Path,
@@ -2401,13 +2496,9 @@ class CodeAirlockBackend:
                     + "".join(orig_lines[end_line:])
                 )
                 if str(args[0]).endswith(".py"):
-                    try:
-                        ast.parse(candidate_text)
-                    except SyntaxError as exc:
-                        raise ExecutionError(
-                            f"hunk edit produced invalid Python syntax in {args[0]!r}: {exc.msg}",
-                            code="SYNTAX_ERROR",
-                        ) from None
+                    _verify_python_symbol_boundary(
+                        original_text, candidate_text, symbol, str(args[0])
+                    )
                 return candidate_text, symbol
 
             first_line = orig_lines[start_line - 1]
@@ -2431,7 +2522,12 @@ class CodeAirlockBackend:
             new_lines = (
                 orig_lines[: start_line - 1] + replacement_lines + orig_lines[end_line:]
             )
-            return "".join(new_lines), symbol
+            candidate_text = "".join(new_lines)
+            if str(args[0]).endswith(".py"):
+                _verify_python_symbol_boundary(
+                    original_text, candidate_text, symbol, str(args[0])
+                )
+            return candidate_text, symbol
 
         raise ExecutionError(f"unsupported mutating code op {op!r}", code="UNKNOWN_OP")
 

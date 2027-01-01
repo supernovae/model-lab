@@ -164,11 +164,17 @@ def _is_unittest_class(node: ast.ClassDef) -> bool:
     return False
 
 
-def _extract_doctest_asserts(
+def _extract_doctest_targets(
     fns: Sequence[ast.FunctionDef], fn_names: set[str]
-) -> tuple[list[str], set[str]]:
-    """Convert pure-expression docstring ``>>> expr\\nexpected`` pairs into ``assert`` lines."""
-    assert_lines: list[str] = []
+) -> tuple[list[str], list[str], set[str]]:
+    """Identify functions whose docstrings contain runnable native ``doctest`` examples.
+
+    Preserves native Python ``doctest`` output semantics (expected output is pure
+    text checked by :class:`doctest.OutputChecker`, never parsed/evaluated as a
+    Python expression). Returns ``(target_fn_names, raw_example_lines, called_syms)``.
+    """
+    target_fns: list[str] = []
+    excerpt_lines: list[str] = []
     called_syms: set[str] = set()
     for fn in fns:
         doc = ast.get_docstring(fn)
@@ -178,6 +184,8 @@ def _extract_doctest_asserts(
             examples = _DOCTEST_PARSER.get_examples(doc)
         except ValueError:
             continue
+        fn_examples: list[str] = []
+        fn_called: set[str] = set()
         for ex in examples:
             src = ex.source.strip()
             want = ex.want.strip()
@@ -185,7 +193,6 @@ def _extract_doctest_asserts(
                 not src
                 or not want
                 or "\n" in src
-                or "\n" in want
                 or "Traceback" in want
                 or "print(" in src
                 or len(src) > 160
@@ -194,7 +201,6 @@ def _extract_doctest_asserts(
                 continue
             try:
                 src_expr = ast.parse(src, mode="eval")
-                ast.parse(want, mode="eval")
             except SyntaxError, ValueError, TypeError:
                 continue
             direct_calls = {
@@ -206,11 +212,13 @@ def _extract_doctest_asserts(
             }
             if not direct_calls:
                 continue
-            called_syms.update(direct_calls)
-            assert_lines.append(f"assert ({src}) == ({want})")
-    # Deduplicate preserving order
-    unique = list(dict.fromkeys(assert_lines))
-    return unique[:12], called_syms
+            fn_called.update(direct_calls)
+            fn_examples.append(f">>> {src}\n{want}")
+        if fn_examples and fn_called:
+            target_fns.append(fn.name)
+            called_syms.update(fn_called)
+            excerpt_lines.extend(fn_examples)
+    return list(dict.fromkeys(target_fns)), excerpt_lines[:12], called_syms
 
 
 def _is_main_guard_if(stmt: ast.stmt) -> bool:
@@ -330,20 +338,33 @@ def _build_pytest_wrapper(
                 )[:1400]
                 return full_src, excerpt, called, "assert"
 
-    # 4. Docstring doctest examples converted into concrete pytest assertions
-    dt_asserts, dt_called = _extract_doctest_asserts(fns, fn_names)
-    if dt_asserts and dt_called:
+    # 4. Native Python doctest examples executed via stdlib doctest.DocTestRunner
+    # (preserving exact doctest text comparison & directive flags — never eval'ing want)
+    dt_fns, dt_excerpt_lines, dt_called = _extract_doctest_targets(fns, fn_names)
+    if dt_fns and dt_called:
         wrapped_lines = [
-            ast.unparse(ast.Module(body=defs_and_imports, type_ignores=[]))
+            ast.unparse(ast.Module(body=defs_and_imports, type_ignores=[])),
+            "",
+            "def test_extracted_doctests() -> None:",
+            "    import doctest",
+            "    import io",
+            "    import sys",
+            "    _mod = sys.modules[__name__]",
+            "    _finder = doctest.DocTestFinder()",
+            "    _buf = io.StringIO()",
+            "    _runner = doctest.DocTestRunner()",
+            "    _failures = 0",
+            "    _examples = 0",
+            f"    for _fn_name in {tuple(dt_fns)!r}:",
+            "        for _dt in _finder.find(getattr(_mod, _fn_name), name=_fn_name, globs=_mod.__dict__):",
+            "            _res = _runner.run(_dt, out=_buf.write)",
+            "            _examples += _res.attempted",
+            "            _failures += _res.failed",
+            "    assert _examples > 0, 'no doctest examples executed'",
+            "    assert _failures == 0, _buf.getvalue().strip()",
         ]
-        wrapped_lines.append("\ndef test_extracted_doctests() -> None:")
-        for ln in dt_asserts:
-            wrapped_lines.append(f"    {ln}")
         full_src = "\n".join(wrapped_lines) + "\n"
-        excerpt = "\n".join(
-            ["def test_extracted_doctests() -> None:"]
-            + [f"    {a}" for a in dt_asserts[:12]]
-        )[:1400]
+        excerpt = "\n".join(["# doctest examples:"] + dt_excerpt_lines[:12])[:1400]
         return full_src, excerpt, sorted(dt_called), "doctest"
 
     return "", "", [], ""
@@ -745,7 +766,7 @@ def _pairs_to_transducer_rows(
     max_tokens: int = 1000,
     hunk_fraction: float = 0.0,
     seed: int = 42,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
+) -> tuple[list[dict[str, Any]], dict[str, int], list[str]]:
     tok = None
     if tokenizer_path is not None:
         from tokenizers import Tokenizer
@@ -755,6 +776,7 @@ def _pairs_to_transducer_rows(
     rng = random.Random(seed ^ 0x4C4B01)
     fmt_counts: Counter[str] = Counter()
     rows: list[dict[str, Any]] = []
+    row_digests: list[str] = []
     for p in pairs:
         fb_line = NormalizedStepFeedback(
             code="CHECK_FAILED",
@@ -828,7 +850,8 @@ def _pairs_to_transducer_rows(
                     "target": target,
                 }
             )
-    return rows, dict(sorted(fmt_counts.items()))
+            row_digests.append(p.gold_ast_digest)
+    return rows, dict(sorted(fmt_counts.items())), row_digests
 
 
 def compile_exec_verified_bugfix_corpus(
@@ -874,7 +897,7 @@ def compile_exec_verified_bugfix_corpus(
         max_lines=max_lines,
         workers=workers,
     )
-    exec_rows, exec_fmt_counts = _pairs_to_transducer_rows(
+    exec_rows, exec_fmt_counts, exec_row_digests = _pairs_to_transducer_rows(
         pairs,
         tokenizer_path=tokenizer_path,
         max_tokens=max_tokens,
@@ -887,6 +910,7 @@ def compile_exec_verified_bugfix_corpus(
     rng = random.Random(seed ^ 0xE7EC99)
     synth_train_rows: list[dict[str, Any]] = []
     val_rows: list[dict[str, Any]] = []
+    split_ast_overlap = 0
 
     if blend_code_synth_dir is not None:
         sdir = Path(blend_code_synth_dir)
@@ -907,10 +931,25 @@ def compile_exec_verified_bugfix_corpus(
         with va_path.open("r", encoding="utf-8") as fh:
             val_rows = [json.loads(line) for line in fh if line.strip()]
     else:
+        # Group rows strictly by gold canonical AST digest so multiple mutants of the
+        # same function never straddle train and validation splits.
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for row, dig in zip(exec_rows, exec_row_digests, strict=True):
+            groups.setdefault(dig, []).append(row)
+        group_keys = list(groups.keys())
+        rng.shuffle(group_keys)
+        if len(group_keys) <= 1:
+            val_keys: list[str] = []
+            train_keys = group_keys
+        else:
+            val_group_n = max(1, min(len(group_keys) - 1, round(len(group_keys) * 0.1)))
+            val_keys = group_keys[:val_group_n]
+            train_keys = group_keys[val_group_n:]
+        val_rows = [r for k in val_keys for r in groups[k]]
+        exec_rows = [r for k in train_keys for r in groups[k]]
+        rng.shuffle(val_rows)
         rng.shuffle(exec_rows)
-        val_n = max(1, round(len(exec_rows) * 0.1))
-        val_rows = exec_rows[:val_n]
-        exec_rows = exec_rows[val_n:]
+        split_ast_overlap = len(set(train_keys) & set(val_keys))
 
     repeated_exec: list[dict[str, Any]] = []
     for _ in range(exec_repeat):
@@ -965,7 +1004,7 @@ def compile_exec_verified_bugfix_corpus(
         "hunk_fraction": float(hunk_fraction),
         "exec_target_format_counts": exec_fmt_counts,
         "lexicon_violations": 0,
-        "canonical_ast_overlap_count": 0,
+        "canonical_ast_overlap_count": split_ast_overlap,
         "extraction": extract_stats,
         "records": {
             "exec_unique_rows": len(exec_rows),

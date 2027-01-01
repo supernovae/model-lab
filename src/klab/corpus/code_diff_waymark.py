@@ -1047,6 +1047,7 @@ def compile_code_diff_waymark_rows(
         kind_counts: Counter[str] = Counter()
         label_counts: Counter[str] = Counter()
         emitted_asts: set[str] = set()
+        missing_spec_count = 0
         digest_cache: dict[str, str | None] = {}
 
         def _body_digest(src: str) -> str | None:
@@ -1081,6 +1082,8 @@ def compile_code_diff_waymark_rows(
             muts = spec_mutants[sp.task_id]
             pos_base = sp.buggy_body
             sym_spec = extract_symbol_spec(pos_base, sp.symbol) if include_spec else ""
+            if include_spec and not sym_spec:
+                missing_spec_count += 1
             gold_diff = _make_unified_diff(sp.module_path, pos_base, sp.fixed_body)
             if not gold_diff:
                 continue
@@ -1335,17 +1338,19 @@ def compile_code_diff_waymark_rows(
                 label_counts[neg_row["target"]] += 1
 
         rng.shuffle(rows)
-        return rows, kind_counts, label_counts, emitted_asts
+        return rows, kind_counts, label_counts, emitted_asts, missing_spec_count
 
-    train_rows, train_kinds, train_labels, emitted_train_asts = _build_split(
-        train_specs,
-        examples,
-        random.Random(seed ^ 0xCD1F01),
-        forbidden_asts | val_asts,
-        include_guard_weakening=True,
+    train_rows, train_kinds, train_labels, emitted_train_asts, train_missing_specs = (
+        _build_split(
+            train_specs,
+            examples,
+            random.Random(seed ^ 0xCD1F01),
+            forbidden_asts | val_asts,
+            include_guard_weakening=True,
+        )
     )
     # Audit validation rows against BOTH forbidden_asts AND every AST actually emitted in train!
-    val_rows, val_kinds, val_labels, emitted_val_asts = _build_split(
+    val_rows, val_kinds, val_labels, emitted_val_asts, val_missing_specs = _build_split(
         val_specs,
         validation_examples,
         random.Random(seed ^ 0xCD1F02),
@@ -1397,6 +1402,7 @@ def compile_code_diff_waymark_rows(
         "pack_overlap": pack_overlap,
         "max_diff_chars": max_diff_chars,
         "include_spec": include_spec,
+        "missing_spec_count": train_missing_specs + val_missing_specs,
     }
     return train_rows, val_rows, meta
 

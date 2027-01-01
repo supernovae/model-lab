@@ -340,9 +340,17 @@ def test_run_code_patch_synthesis_hunk_default_512_and_policy3_recovery(
     )
     assert res.status == "PLAN_READY"
     assert res.rounds_used == 2
-    assert res.passing_candidates[0].payload_kind == "hunk"
+    assert len(res.passing_candidates) == 2
+    assert res.passing_candidates[0].round_index == 0
+    assert res.passing_candidates[0].selected is False
+    assert res.passing_candidates[1].round_index == 1
+    assert res.passing_candidates[1].selected is True
+    assert res.passing_candidates[1].payload_kind == "hunk"
     assert "WAYMARK_VETO" in seen_synth_prompts[1]
-    assert "spec/guard incomplete; p_accept=0.0100" in seen_synth_prompts[1]
+    assert (
+        "low_accept: p_accept=0.0100 < min_p_accept=0.1000 (p_structural=0.9500)"
+        in seen_synth_prompts[1]
+    )
     assert all("spec:\ndef compute_net(" in p for p in seen_wm_prompts)
 
     # When round 1 also fails min_p_accept, Policy 3 fails closed with GATE_EXHAUSTED.
@@ -375,6 +383,7 @@ def test_code_diff_waymark_emits_identical_spec_and_panel_specs() -> None:
         examples=64, validation_examples=24, seed=42, include_spec=True
     )
     assert meta["include_spec"] is True
+    assert meta["missing_spec_count"] == 0
     assert meta["canonical_ast_overlap_count"] == 0
     assert all("\nspec:\n" in r["prompt"] for r in train_rows)
     assert all("\nspec:\n" in r["prompt"] for r in val_rows)
@@ -501,3 +510,370 @@ def test_zero_domain_strings_in_core_ir_and_exec_extractor() -> None:
         text = fp.read_text(encoding="utf-8").lower()
         for needle in forbidden:
             assert needle not in text, f"domain string {needle!r} leaked into {fp.name}"
+
+
+def test_propose_patch_rejects_symbol_boundary_violation_hunk_and_full_patch(
+    tmp_path: Path,
+) -> None:
+    """B1 regression: hunk and full-body PROPOSE_PATCH cannot add sibling methods outside target symbol."""
+    repo = materialize_seed_git_repo(
+        {
+            "src/mod/__init__.py": "",
+            "src/mod/box.py": (
+                "class CounterBox:\n"
+                "    def score(self, x: int) -> int:\n"
+                '        """Double x."""\n'
+                "        return x + 1\n\n"
+                "    def keep(self) -> int:\n"
+                "        return 7\n"
+            ),
+            "tests/test_box.py": (
+                "from mod.box import CounterBox\n\n"
+                "def test_box() -> None:\n"
+                "    assert CounterBox().score(4) == 8\n"
+                "    assert CounterBox().keep() == 7\n"
+            ),
+        },
+        tmp_path / "box_repo",
+        overwrite=True,
+    )
+    be = CodeAirlockBackend(
+        repo_root=repo,
+        toolchain="python",
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=True,
+    )
+
+    # 1. Hunk keeping the return line and appending a new sibling method at class indentation -> rejected!
+    evil_hunk = encode_hunk_payload(
+        "<<<OLD\n"
+        "        return x + 1\n"
+        "===\n"
+        "        return x * 2\n\n"
+        "    def smuggled_sibling(self) -> int:\n"
+        "        return 99\n"
+        ">>>"
+    )
+    h_hunk = be.payload_store.put(evil_hunk)
+    with pytest.raises(ExecutionError) as exc_h:
+        be.propose("PROPOSE_PATCH", ("src/mod/box.py", "CounterBox.score", h_hunk))
+    assert exc_h.value.code == "SYMBOL_BOUNDARY_VIOLATION"
+
+    # 2. Full-body patch attempting the same sibling injection -> also rejected!
+    evil_full = (
+        "    def score(self, x: int) -> int:\n"
+        '        """Double x."""\n'
+        "        return x * 2\n\n"
+        "    def smuggled_sibling(self) -> int:\n"
+        "        return 99\n"
+    )
+    h_full = be.payload_store.put(evil_full)
+    with pytest.raises(ExecutionError) as exc_f:
+        be.propose("PROPOSE_PATCH", ("src/mod/box.py", "CounterBox.score", h_full))
+    assert exc_f.value.code == "SYMBOL_BOUNDARY_VIOLATION"
+
+    # 3. Clean hunk editing only CounterBox.score -> succeeds!
+    clean_hunk = encode_hunk_payload(
+        "<<<OLD\n        return x + 1\n===\n        return x * 2\n>>>"
+    )
+    h_ok = be.payload_store.put(clean_hunk)
+    diff = be.propose("PROPOSE_PATCH", ("src/mod/box.py", "CounterBox.score", h_ok))
+    assert diff["field"] == "CounterBox.score"
+
+
+def test_exec_verified_doctest_preserves_native_bool_int_semantics(
+    tmp_path: Path,
+) -> None:
+    """B2 regression: native doctest rejects True vs 1; extractor must never certify broken gold."""
+    broken_bool_int = (
+        "def zeta_value(x: int) -> int:\n"
+        '    """Check zero flag.\n'
+        "    >>> zeta_value(0)\n"
+        "    True\n"
+        "    >>> zeta_value(2)\n"
+        "    False\n"
+        '    """\n'
+        "    return 1 if x == 0 else 0\n"
+    )
+    valid_doctest = (
+        "def double_step(n: int) -> int:\n"
+        '    """Return twice n plus 1.\n'
+        "    >>> double_step(3)\n"
+        "    7\n"
+        "    >>> double_step(0)\n"
+        "    1\n"
+        '    """\n'
+        "    return n * 2 + 1\n"
+    )
+    src_jsonl = tmp_path / "doctest_bool_int.jsonl"
+    src_jsonl.write_text(
+        "\n".join(json.dumps({"text": t}) for t in (broken_bool_int, valid_doctest))
+        + "\n",
+        encoding="utf-8",
+    )
+
+    pairs, stats = extract_exec_verified_python_repairs(
+        [src_jsonl], seed=42, timeout_s=15.0, workers=1
+    )
+    assert stats["unique_exec_functions"] == 1
+    assert {p.symbol for p in pairs} == {"double_step"}
+    assert "zeta_value" not in {p.symbol for p in pairs}
+    assert stats["check_kind_counts"] == {"doctest": 1}
+
+
+def test_compile_code_synth_hunk_fraction_preserves_prompts_modes_and_gold_bodies(
+    tmp_path: Path,
+) -> None:
+    """B3 regression: --hunk-fraction changes ONLY target format, preserving prompts, modes, splits, and gold bodies."""
+    out_patch = tmp_path / "synth_p0"
+    out_hunk = tmp_path / "synth_p8"
+    m0 = compile_code_synth_corpus(out_patch, examples=120, seed=42, hunk_fraction=0.0)
+    m8 = compile_code_synth_corpus(out_hunk, examples=120, seed=42, hunk_fraction=0.8)
+
+    assert m0["mode_counts"] == m8["mode_counts"]
+    assert m0["category_counts"] == m8["category_counts"]
+    assert m8["target_format_counts"].get("hunk", 0) > 0
+    assert m8["target_format_counts"].get("patch", 0) > 0
+
+    for split_file in ("code_synth.train.jsonl", "code_synth.validation.jsonl"):
+        r0 = [
+            json.loads(ln)
+            for ln in (out_patch / split_file).read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        r8 = [
+            json.loads(ln)
+            for ln in (out_hunk / split_file).read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        assert [row["prompt"] for row in r0] == [row["prompt"] for row in r8]
+
+        for row0, row8 in zip(r0, r8, strict=True):
+            kind0, gold0 = extract_fenced_patch_or_hunk(row0["target"])
+            assert kind0 == "patch"
+            kind8, body8 = extract_fenced_patch_or_hunk(row8["target"])
+            if kind8 == "patch":
+                assert body8.rstrip("\n") == gold0.rstrip("\n")
+            else:
+                # Extract the source block from prompt and verify hunk decodes to the exact gold body.
+                prompt_text = row8["prompt"]
+                src_block = prompt_text.split("\nsource:\n", 1)[1].split(
+                    "\ntests:\n", 1
+                )[0]
+                applied = apply_hunk_blocks_to_span(src_block, body8)
+                assert applied.rstrip("\n").endswith(gold0.rstrip("\n"))
+
+
+def test_extract_symbol_spec_handles_indented_methods_classes_and_absent_symbol(
+    tmp_path: Path,
+) -> None:
+    """NB1 regression: dedent GET_SYMBOL methods, match classes/qualified targets, never substitute unrelated fn."""
+    full_src = (
+        "class CounterBox:\n"
+        '    """Tracks integer scores."""\n\n'
+        "    def score(self, x: int) -> int:\n"
+        '        """Double x cleanly."""\n'
+        "        return x * 2\n\n"
+        "def other(a: int) -> int:\n"
+        '    """Unrelated helper."""\n'
+        "    return a + 1\n"
+    )
+    repo = materialize_seed_git_repo(
+        {"src/mod/box.py": full_src}, tmp_path / "spec_repo", overwrite=True
+    )
+    be = CodeAirlockBackend(repo_root=repo, toolchain="python", checks=("syntax",))
+    get_out = be.call("GET_SYMBOL", ("src/mod/box.py", "CounterBox.score"))
+    # Strip leading "path:start-end\n" header returned by GET_SYMBOL.
+    method_snippet = get_out.split("\n", 1)[1]
+
+    spec_indented = extract_symbol_spec(method_snippet, "CounterBox.score")
+    assert spec_indented.startswith("def score(self, x: int) -> int:")
+    assert "Double x cleanly." in spec_indented
+
+    spec_qualified = extract_symbol_spec(full_src, "CounterBox.score")
+    assert spec_qualified == spec_indented
+
+    spec_cls = extract_symbol_spec(full_src, "CounterBox")
+    assert spec_cls.startswith("class CounterBox:")
+    assert "Tracks integer scores." in spec_cls
+
+    # Absent symbol MUST return empty string, never substituting `other`.
+    assert extract_symbol_spec(full_src, "missing_symbol") == ""
+    assert extract_symbol_spec(method_snippet, "CounterBox.other") == ""
+
+
+def test_policy3_structural_vs_low_accept_feedback_and_pool_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NB2 regression: distinguish structural veto from low_accept and retain earlier passing pool on retry failure."""
+    repo = _seed_demo_repo(tmp_path)
+    be = CodeAirlockBackend(
+        repo_root=repo,
+        toolchain="python",
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=True,
+    )
+    seen_prompts: list[str] = []
+
+    def _gen(prompt: str, k: int, round_idx: int) -> list[str]:
+        seen_prompts.append(prompt)
+        if round_idx == 0:
+            return [
+                format_code_synth_hunk_target(
+                    "<<<OLD\n"
+                    "    scaled = amount * (1.0 + rate / 100.0)\n"
+                    "===\n"
+                    "    scaled = amount * (1.0 - rate / 100.0)\n"
+                    ">>>"
+                )
+            ]
+        # Malformed second candidate (missing fence)
+        return ["not a fenced patch or hunk"]
+
+    monkeypatch.setattr(
+        "klab.probes.concordance.score_waymark_candidates",
+        lambda waymark_loaded, prompts, **kwargs: [
+            {
+                "p_structural": 0.80,
+                "p_accept": 0.70,
+                "prompt_tokens": 100,
+                "diff_truncated": False,
+            }
+            for _ in prompts
+        ],
+    )
+    dummy_wm = types.SimpleNamespace(identity={"checkpoint_sha256": "deadbeef"})
+    cal = WaymarkCalibration(
+        checkpoint_identity="deadbeef",
+        temperature=1.0,
+        veto_threshold=0.90,
+        diff_visible=True,
+        spec_visible=True,
+        min_p_accept=0.10,
+    )
+
+    res = run_code_patch_synthesis(
+        backend=be,
+        path="src/mod/calc.py",
+        symbol="compute_net",
+        user_prompt="Fix compute_net so rate reduces amount.",
+        candidate_generator=_gen,
+        waymark_loaded=dummy_wm,
+        waymark_calibration=cal,
+        rerank_k=1,
+        max_repair_rounds=1,
+    )
+    assert res.status == "PATCH_FENCE_INVALID"
+    assert res.rounds_used == 2
+    assert (
+        "structural_veto: p_structural=0.8000 < threshold=0.9000 (p_accept=0.7000)"
+        in seen_prompts[1]
+    )
+    assert "spec/guard incomplete" not in seen_prompts[1]
+    # Earlier round's vetoed passing candidate record is preserved on final result.
+    assert len(res.passing_candidates) == 1
+    assert res.passing_candidates[0].round_index == 0
+    assert res.passing_candidates[0].selected is False
+    assert res.passing_candidates[0].p_structural == pytest.approx(0.80)
+    assert res.passing_candidates[0].p_accept == pytest.approx(0.70)
+
+
+def test_compile_logic_cli_code_diff_include_spec_flag() -> None:
+    """NB3 regression: expose explicit --code-diff-include-spec / --no-code-diff-include-spec on compile-logic."""
+    from klab.cli.main import build_parser
+
+    parser = build_parser()
+    args_default = parser.parse_args(
+        [
+            "corpus",
+            "compile-logic",
+            "--output",
+            "/tmp/out",
+            "--include-code-diff-waymark",
+        ]
+    )
+    assert args_default.code_diff_include_spec is True
+
+    args_off = parser.parse_args(
+        [
+            "corpus",
+            "compile-logic",
+            "--output",
+            "/tmp/out",
+            "--include-code-diff-waymark",
+            "--no-code-diff-include-spec",
+        ]
+    )
+    assert args_off.code_diff_include_spec is False
+
+
+def test_standalone_exec_verified_groups_split_by_gold_ast_digest(
+    tmp_path: Path,
+) -> None:
+    """NB4 regression: standalone extraction groups train/val by gold canonical AST digest (0 cross-split leakage)."""
+    mod_a = (
+        "def running_weighted_total(items: list[int], scale: int, floor_val: int) -> int:\n"
+        '    """Accumulate scaled items above floor_val."""\n'
+        "    acc = 0\n"
+        "    for idx, val in enumerate(items):\n"
+        "        if val >= floor_val:\n"
+        "            acc += (val - floor_val) * scale + idx\n"
+        "    return acc\n\n"
+        "assert running_weighted_total([1, 5, 8], 2, 4) == 13\n"
+        "assert running_weighted_total([0, 2], 3, 5) == 0\n"
+        "assert running_weighted_total([4, 6], 1, 4) == 3\n"
+    )
+    src_single = tmp_path / "single_fn.jsonl"
+    src_single.write_text(json.dumps({"text": mod_a}) + "\n", encoding="utf-8")
+
+    # 1 function with multiple mutants -> all rows stay in train, 0 cross-split overlap!
+    out_single = tmp_path / "out_single"
+    m_single = compile_exec_verified_bugfix_corpus(
+        [src_single], out_single, seed=42, timeout_s=15.0, exec_repeat=1
+    )
+    assert m_single["canonical_ast_overlap_count"] == 0
+    assert m_single["records"]["validation"] == 0
+    assert m_single["records"]["train"] >= 2
+
+    # 2 distinct functions -> 1 group in train, 1 group in val, 0 shared symbols/digests!
+    mod_b = (
+        "def tiered_surcharge(subtotal: int, tier: int) -> int:\n"
+        '    """Compute tiered surcharge in integer cents."""\n'
+        "    if subtotal <= 0:\n"
+        "        return 0\n"
+        "    if tier >= 2:\n"
+        "        return (subtotal * 15) // 100\n"
+        "    if tier == 1:\n"
+        "        return (subtotal * 8) // 100\n"
+        "    return (subtotal * 2) // 100\n\n"
+        "assert tiered_surcharge(200, 2) == 30\n"
+        "assert tiered_surcharge(200, 1) == 16\n"
+        "assert tiered_surcharge(200, 0) == 4\n"
+    )
+    src_two = tmp_path / "two_fns.jsonl"
+    src_two.write_text(
+        "\n".join(json.dumps({"text": m}) for m in (mod_a, mod_b)) + "\n",
+        encoding="utf-8",
+    )
+    out_two = tmp_path / "out_two"
+    m_two = compile_exec_verified_bugfix_corpus(
+        [src_two], out_two, seed=42, timeout_s=15.0, exec_repeat=1
+    )
+    assert m_two["canonical_ast_overlap_count"] == 0
+    assert m_two["records"]["train"] >= 2
+    assert m_two["records"]["validation"] >= 2
+    tr_syms = {
+        json.loads(ln)["prompt"].split("\nsymbol: ", 1)[1].splitlines()[0]
+        for ln in (out_two / "code_synth.train.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if ln.strip()
+    }
+    va_syms = {
+        json.loads(ln)["prompt"].split("\nsymbol: ", 1)[1].splitlines()[0]
+        for ln in (out_two / "code_synth.validation.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if ln.strip()
+    }
+    assert tr_syms.isdisjoint(va_syms)

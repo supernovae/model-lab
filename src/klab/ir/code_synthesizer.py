@@ -21,6 +21,7 @@ import ast
 import copy
 import hashlib
 import math
+import textwrap
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -63,29 +64,63 @@ def extract_symbol_spec(
 ) -> str:
     """Extract a bounded ``def <name>(...) -> <ret>:`` signature + docstring via ``ast``.
 
-    Returns an empty string when ``symbol_source`` cannot be parsed or contains no
-    matching function definition. Never executes untrusted code.
+    Supports both top-level functions and indented/qualified class methods (e.g.
+    ``CounterBox.score`` from ``GET_SYMBOL``). Returns an empty string when
+    ``symbol_source`` cannot be parsed or contains no exact matching definition
+    (never substituting an unrelated function). Never executes untrusted code.
     """
     if max_chars <= 0:
         return ""
-    src = str(symbol_source).replace("\r\n", "\n")
+    src = textwrap.dedent(str(symbol_source).replace("\r\n", "\n"))
     try:
         tree = ast.parse(src)
     except SyntaxError:
         return ""
 
     target_name = str(symbol).strip()
-    fn_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None
-    first_fn: ast.FunctionDef | ast.AsyncFunctionDef | None = None
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if first_fn is None:
-                first_fn = node
-            if node.name == target_name:
+    if not target_name:
+        return ""
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | None = None
+    if "." in target_name:
+        cls_name, meth_name = target_name.rsplit(".", 1)
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                for child in node.body:
+                    if (
+                        isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and child.name == meth_name
+                    ):
+                        fn_node = child
+                        break
+                if fn_node is not None:
+                    break
+        if (
+            fn_node is None
+            and len(tree.body) == 1
+            and isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef))
+            and tree.body[0].name == meth_name
+        ):
+            # Dedented standalone method snippet returned by GET_SYMBOL(path, "Cls.meth").
+            fn_node = tree.body[0]
+    else:
+        for node in tree.body:
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node.name == target_name
+            ):
                 fn_node = node
                 break
-    if fn_node is None:
-        fn_node = first_fn
+        if fn_node is None:
+            method_matches = [
+                child
+                for node in tree.body
+                if isinstance(node, ast.ClassDef)
+                for child in node.body
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and child.name == target_name
+            ]
+            if len(method_matches) == 1:
+                fn_node = method_matches[0]
     if fn_node is None:
         return ""
 
@@ -97,6 +132,15 @@ def extract_symbol_spec(
 
     doc = ast.get_docstring(fn_node, clean=True) or ""
     doc_clean = " ".join(ln.strip() for ln in doc.splitlines() if ln.strip())
+    if not doc_clean and isinstance(fn_node, ast.ClassDef):
+        meth_sigs: list[str] = []
+        for child in fn_node.body:
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                cstub = copy.copy(child)
+                cstub.decorator_list = []
+                cstub.body = [ast.Pass()]
+                meth_sigs.append(ast.unparse(cstub).splitlines()[0].strip())
+        doc_clean = "; ".join(meth_sigs)
     rendered = f"{sig_line}\n{doc_clean}" if doc_clean else sig_line
     if len(rendered) > max_chars:
         if max_chars > 4:
@@ -612,6 +656,7 @@ def run_code_patch_synthesis(
     active_failed_attempt: str | None = None
     last_error_code = "CHECK_FAILED"
     rounds_used = 0
+    all_pool_records: list[CodeSynthesisPassingCandidate] = []
 
     for round_idx in range(max_repair_rounds + 1):
         rounds_used = round_idx + 1
@@ -897,28 +942,75 @@ def run_code_patch_synthesis(
                     if passed_gate:
                         survivors.append((pa, ps, cand))
                 if not survivors:
+                    round_pool_records = [
+                        CodeSynthesisPassingCandidate(
+                            round_index=round_idx,
+                            candidate_index=int(cand["candidate_index"]),
+                            patch_handle=str(cand["handle"]),
+                            patch_body=str(cand["body"]),
+                            unified_diff=str(cand.get("unified_diff") or ""),
+                            p_structural=cand_scores[str(cand["handle"])][0],
+                            p_accept=cand_scores[str(cand["handle"])][1],
+                            selected=False,
+                            diff_truncated=cand_prompt_meta[str(cand["handle"])][0],
+                            waymark_prompt_tokens=cand_prompt_meta[str(cand["handle"])][
+                                1
+                            ],
+                            payload_kind=str(cand.get("payload_kind") or "patch"),
+                        )
+                        for cand in passing
+                    ]
+                    all_pool_records.extend(round_pool_records)
                     # Policy 3: when waymark_min_p_accept is set and rounds remain,
-                    # attach a 1-line NormalizedStepFeedback WAYMARK_VETO and allow
-                    # the remaining bounded Markov repair round before failing closed.
+                    # attach a 1-line NormalizedStepFeedback WAYMARK_VETO reporting
+                    # the exact failed predicate and scores, and allow the remaining
+                    # bounded Markov repair round before failing closed.
                     if (
                         resolved_min_p_accept is not None
                         and round_idx < max_repair_rounds
                     ):
-                        best_idx = max(
-                            range(len(scores)),
-                            key=lambda i: (
-                                float(scores[i]["p_accept"]),
-                                float(scores[i]["p_structural"]),
-                            ),
-                        )
-                        best_pa = float(scores[best_idx]["p_accept"])
+                        struct_passing_idxs = [
+                            i
+                            for i, sc in enumerate(scores)
+                            if float(sc["p_structural"]) >= resolved_thresh
+                        ]
+                        if struct_passing_idxs:
+                            best_idx = max(
+                                struct_passing_idxs,
+                                key=lambda i: (
+                                    float(scores[i]["p_accept"]),
+                                    float(scores[i]["p_structural"]),
+                                ),
+                            )
+                            best_ps = float(scores[best_idx]["p_structural"])
+                            best_pa = float(scores[best_idx]["p_accept"])
+                            veto_detail = (
+                                f"low_accept: p_accept={best_pa:.4f} < "
+                                f"min_p_accept={resolved_min_p_accept:.4f} "
+                                f"(p_structural={best_ps:.4f})"
+                            )
+                        else:
+                            best_idx = max(
+                                range(len(scores)),
+                                key=lambda i: (
+                                    float(scores[i]["p_structural"]),
+                                    float(scores[i]["p_accept"]),
+                                ),
+                            )
+                            best_ps = float(scores[best_idx]["p_structural"])
+                            best_pa = float(scores[best_idx]["p_accept"])
+                            veto_detail = (
+                                f"structural_veto: p_structural={best_ps:.4f} < "
+                                f"threshold={resolved_thresh:.4f} "
+                                f"(p_accept={best_pa:.4f})"
+                            )
                         best_cand = passing[best_idx]
                         wm_fb = NormalizedStepFeedback(
                             code="WAYMARK_VETO",
                             backend="code",
                             op="PROPOSE_PATCH",
                             target=path,
-                            detail=f"spec/guard incomplete; p_accept={best_pa:.4f}",
+                            detail=veto_detail,
                         ).render()
                         if best_cand.get("payload_kind") == "hunk":
                             try:
@@ -936,24 +1028,6 @@ def run_code_patch_synthesis(
                         _cleanup_unselected(keep_handle=None)
                         continue
 
-                    pool_records = tuple(
-                        CodeSynthesisPassingCandidate(
-                            round_index=round_idx,
-                            candidate_index=int(cand["candidate_index"]),
-                            patch_handle=str(cand["handle"]),
-                            patch_body=str(cand["body"]),
-                            unified_diff=str(cand.get("unified_diff") or ""),
-                            p_structural=cand_scores[str(cand["handle"])][0],
-                            p_accept=cand_scores[str(cand["handle"])][1],
-                            selected=False,
-                            diff_truncated=cand_prompt_meta[str(cand["handle"])][0],
-                            waymark_prompt_tokens=cand_prompt_meta[str(cand["handle"])][
-                                1
-                            ],
-                            payload_kind=str(cand.get("payload_kind") or "patch"),
-                        )
-                        for cand in passing
-                    )
                     _cleanup_unselected(keep_handle=None)
                     timing["total_ms"] = round(
                         (time.perf_counter() - t_total0) * 1000.0, 3
@@ -976,7 +1050,7 @@ def run_code_patch_synthesis(
                         attempts=tuple(attempts),
                         timing_ms=timing,
                         round_index=None,
-                        passing_candidates=pool_records,
+                        passing_candidates=tuple(all_pool_records),
                     )
                 survivors.sort(key=lambda t: (t[0], t[1]), reverse=True)
                 chosen_p_acc, chosen_p_struct, chosen = survivors[0]
@@ -994,7 +1068,7 @@ def run_code_patch_synthesis(
                 )
 
             chosen_handle = str(chosen["handle"])
-            pool_records = tuple(
+            all_pool_records.extend(
                 CodeSynthesisPassingCandidate(
                     round_index=round_idx,
                     candidate_index=int(cand["candidate_index"]),
@@ -1010,6 +1084,7 @@ def run_code_patch_synthesis(
                 )
                 for cand in passing
             )
+            pool_records = tuple(all_pool_records)
             plan_hash: str | None = None
             if session is not None and chosen["trace"].plan_diff is not None:
                 session.last_feedback = None
@@ -1076,6 +1151,7 @@ def run_code_patch_synthesis(
         attempts=tuple(attempts),
         timing_ms=timing,
         round_index=None,
+        passing_candidates=tuple(all_pool_records),
     )
 
 

@@ -2841,6 +2841,7 @@ def compile_code_synth_corpus(
         rng: random.Random,
         forbidden_sigs: set[str],
         *,
+        fmt_rng: random.Random,
         core_ids: set[str] | None = None,
         core_weight: float = 1.0,
     ) -> tuple[list[dict[str, Any]], set[str], int]:
@@ -2999,12 +3000,15 @@ def compile_code_synth_corpus(
                 failed_attempt=failed_attempt,
                 user_prompt=intent,
             )
+            # Consume target-format RNG strictly independently of problem RNG so
+            # hunk_fraction never perturbs prompts, mutants, modes, or splits.
+            fmt_draw = fmt_rng.random()
             use_hunk = (
                 float(hunk_fraction) > 0.0
                 and mode != "explicit_multiline_spec"
                 and base_buggy.replace("\r\n", "\n").strip()
                 != sp.fixed_body.replace("\r\n", "\n").strip()
-                and rng.random() < float(hunk_fraction)
+                and fmt_draw < float(hunk_fraction)
             )
             if use_hunk:
                 hunk_inner = build_minimal_hunk_payload(
@@ -3053,6 +3057,7 @@ def compile_code_synth_corpus(
         n_train,
         random.Random(seed ^ 0x1111),
         train_forbidden,
+        fmt_rng=random.Random(seed ^ 0x5A174855),
         core_ids=train_core_ids,
         core_weight=float(core_family_weight),
     )
@@ -3061,6 +3066,7 @@ def compile_code_synth_corpus(
         n_val,
         random.Random(seed ^ 0x2222),
         val_forbidden | emitted_train_sigs,
+        fmt_rng=random.Random(seed ^ 0x5A174856),
     )
     realized_core_train_share = round(core_train_rows / max(1, len(train_rows)), 6)
 
