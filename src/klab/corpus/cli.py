@@ -294,6 +294,25 @@ def _run(args: argparse.Namespace) -> None:
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return
+    if command == "compile-exec-bugfix":
+        from klab.corpus.exec_verified_bugfix import compile_exec_verified_bugfix_corpus
+
+        manifest = compile_exec_verified_bugfix_corpus(
+            args.sources,
+            args.output,
+            seed=args.seed,
+            max_functions=args.max_functions,
+            max_mutants_per_fn=args.max_mutants_per_fn,
+            timeout_s=args.timeout_s,
+            tokenizer_path=args.tokenizer,
+            max_tokens=args.max_tokens,
+            blend_code_synth_dir=args.blend_code_synth,
+            exec_repeat=args.exec_repeat,
+            lexical_replay_path=args.lexical_replay_path,
+            lexical_replay_fraction=args.lexical_replay_fraction,
+        )
+        print(json.dumps(manifest, indent=2, sort_keys=True))
+        return
     if command == "filter-zero-identity":
         from klab.corpus.logic_compiler import filter_zero_identity_lexical_corpus
 
@@ -2111,6 +2130,23 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         ),
     )
     command.add_argument("--real-fraction", type=float, default=0.5)
+    command.add_argument("--lexical-replay-path", type=Path, default=None)
+    command.add_argument("--lexical-replay-fraction", type=float, default=0.0)
+    command.set_defaults(handler=_handle)
+    command = sub.add_parser(
+        "compile-exec-bugfix",
+        help="Extract execution-verified real Python AST-mutation bug-fix pairs with pytest assertion deltas for Lobe 4",
+    )
+    command.add_argument("--sources", type=Path, nargs="+", required=True)
+    command.add_argument("--output", type=Path, required=True)
+    command.add_argument("--seed", type=int, default=42)
+    command.add_argument("--max-functions", type=int, default=None)
+    command.add_argument("--max-mutants-per-fn", type=int, default=3)
+    command.add_argument("--timeout-s", type=float, default=2.0)
+    command.add_argument("--tokenizer", type=Path, default=None)
+    command.add_argument("--max-tokens", type=int, default=1000)
+    command.add_argument("--blend-code-synth", type=Path, default=None)
+    command.add_argument("--exec-repeat", type=int, default=2)
     command.add_argument("--lexical-replay-path", type=Path, default=None)
     command.add_argument("--lexical-replay-fraction", type=float, default=0.0)
     command.set_defaults(handler=_handle)

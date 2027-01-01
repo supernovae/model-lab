@@ -89,6 +89,43 @@ PATCH_FENCE_OPEN: str = "<|patch|>"
 PATCH_FENCE_CLOSE: str = "<|/patch|>"
 
 
+@lru_cache(maxsize=8192)
+def normalize_python_for_diff(source: str) -> str:
+    """Normalize Python source via ``ast.unparse`` when syntactically valid.
+
+    Eliminates quote-style and comment churn so runtime diffs handed to Waymark
+    match ``code_diff_waymark`` training diffs while leaving raw file diffs and
+    ``CodePatchCard.patch_sha256`` untouched.
+    """
+    try:
+        return ast.unparse(ast.parse(source))
+    except SyntaxError:
+        return source
+
+
+def make_normalized_unified_diff(
+    path: str, before_source: str, after_source: str
+) -> str:
+    """Render a deterministic git-style unified diff over AST-normalized Python."""
+    before_norm = normalize_python_for_diff(before_source)
+    after_norm = normalize_python_for_diff(after_source)
+    before_lines = before_norm.replace("\r\n", "\n").rstrip("\n").splitlines(True)
+    after_lines = after_norm.replace("\r\n", "\n").rstrip("\n").splitlines(True)
+    if before_lines and not before_lines[-1].endswith("\n"):
+        before_lines[-1] += "\n"
+    if after_lines and not after_lines[-1].endswith("\n"):
+        after_lines[-1] += "\n"
+    return "".join(
+        difflib.unified_diff(
+            before_lines,
+            after_lines,
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+            n=3,
+        )
+    ).strip()
+
+
 def extract_fenced_patch_body(text: str) -> str:
     """Extract raw multi-line code strictly between ``<|patch|>`` and ``<|/patch|>``.
 
@@ -1955,6 +1992,7 @@ class CodeAirlockBackend:
         # Ensure repo is a real git repo with HEAD immediately.
         _git_head_sha(self.repo_root)
         self.last_patch_card: CodePatchCard | None = None
+        self.last_normalized_unified_diff: str | None = None
         self._symbol_cache_key: tuple[str, tuple[tuple[str, int, int], ...]] | None = (
             None
         )
@@ -2526,6 +2564,12 @@ class CodeAirlockBackend:
             )
         )
         patch_sha = _sha256_bytes(unified_diff.encode("utf-8"))
+        if rel_path.endswith(".py"):
+            self.last_normalized_unified_diff = make_normalized_unified_diff(
+                rel_path, before_text, candidate_text
+            )
+        else:
+            self.last_normalized_unified_diff = unified_diff.strip()
 
         outcomes = self._run_in_ephemeral_worktree(
             head_sha=head_sha,
@@ -2765,6 +2809,8 @@ __all__ = [
     "discover_toolchains",
     "extract_fenced_patch_body",
     "is_bwrap_sandbox_available",
+    "make_normalized_unified_diff",
     "materialize_seed_git_repo",
+    "normalize_python_for_diff",
     "verify_patch_with_hidden_oracles",
 ]

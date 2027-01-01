@@ -18,6 +18,7 @@ Boundary invariants:
 from __future__ import annotations
 
 import hashlib
+import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -102,6 +103,99 @@ def format_waymark_patch_prompt(
         parts.append(clean_diff)
     parts.append("<|gate|>")
     return "\n".join(parts)
+
+
+def fit_waymark_patch_prompt_to_budget(
+    *,
+    schema_header: str,
+    path: str,
+    symbol: str,
+    user_prompt: str,
+    ir_ssa: str,
+    tokenizer: Any,
+    max_seq_len: int,
+    patch_handle: str | None = None,
+    unified_diff: str = "",
+    include_diff: bool = True,
+    max_diff_chars: int = _DEFAULT_WAYMARK_MAX_DIFF_CHARS,
+) -> tuple[str, int, bool]:
+    """Build a Waymark patch prompt guaranteed to fit within ``max_seq_len`` tokens.
+
+    Reserves full token budget for ``<|schema|>``, ``<|ingress|>``, ``<|ir|>``,
+    and ``<|gate|>`` first; allocates only the remaining budget to ``diff:``
+    (truncating strictly from the tail of the diff). Fails loudly with
+    ``ValueError`` if the non-diff prefix itself exceeds ``max_seq_len``.
+    Returns ``(prompt, prompt_tokens, diff_truncated)``.
+    """
+    if max_seq_len < 1:
+        raise ValueError(f"max_seq_len must be >= 1, got {max_seq_len}")
+    if max_diff_chars < 0:
+        raise ValueError(f"max_diff_chars must be >= 0, got {max_diff_chars}")
+
+    base_prompt = format_waymark_patch_prompt(
+        schema_header=schema_header,
+        path=path,
+        symbol=symbol,
+        user_prompt=user_prompt,
+        ir_ssa=ir_ssa,
+        patch_handle=patch_handle,
+        unified_diff="",
+        include_diff=False,
+        max_diff_chars=0,
+    )
+    base_tokens = len(tokenizer.encode(base_prompt, add_special_tokens=False).ids)
+    if base_tokens > max_seq_len:
+        raise ValueError(
+            f"waymark non-diff prefix ({base_tokens} tokens) exceeds "
+            f"max_seq_len ({max_seq_len})"
+        )
+
+    clean_diff = unified_diff.replace("\r\n", "\n").strip()
+    if not include_diff or not clean_diff or max_diff_chars == 0:
+        return base_prompt, base_tokens, False
+
+    char_truncated = len(clean_diff) > max_diff_chars
+    full_prompt = format_waymark_patch_prompt(
+        schema_header=schema_header,
+        path=path,
+        symbol=symbol,
+        user_prompt=user_prompt,
+        ir_ssa=ir_ssa,
+        patch_handle=patch_handle,
+        unified_diff=clean_diff,
+        include_diff=True,
+        max_diff_chars=max_diff_chars,
+    )
+    full_tokens = len(tokenizer.encode(full_prompt, add_special_tokens=False).ids)
+    if full_tokens <= max_seq_len:
+        return full_prompt, full_tokens, char_truncated
+
+    # Binary-search the largest char cap <= min(len(clean_diff), max_diff_chars)
+    # that keeps the rendered diff prompt within max_seq_len tokens.
+    lo, hi = 0, min(len(clean_diff), max_diff_chars)
+    best_prompt = base_prompt
+    best_tokens = base_tokens
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand_prompt = format_waymark_patch_prompt(
+            schema_header=schema_header,
+            path=path,
+            symbol=symbol,
+            user_prompt=user_prompt,
+            ir_ssa=ir_ssa,
+            patch_handle=patch_handle,
+            unified_diff=clean_diff,
+            include_diff=(mid > 0),
+            max_diff_chars=mid,
+        )
+        cand_tokens = len(tokenizer.encode(cand_prompt, add_special_tokens=False).ids)
+        if cand_tokens <= max_seq_len:
+            best_prompt = cand_prompt
+            best_tokens = cand_tokens
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best_prompt, best_tokens, True
 
 
 def format_code_synth_prompt(
@@ -237,6 +331,8 @@ class CodeSynthesisPassingCandidate:
     p_structural: float | None = None
     p_accept: float | None = None
     selected: bool = False
+    diff_truncated: bool = False
+    waymark_prompt_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,6 +370,7 @@ def run_code_patch_synthesis(
     waymark_loaded: Any | None = None,
     waymark_calibration: WaymarkCalibration | Path | None = None,
     waymark_veto_threshold: float | None = None,
+    waymark_min_p_accept: float | None = None,
     waymark_temperature: float | None = None,
     include_diff_for_waymark: bool | None = None,
     waymark_max_diff_chars: int = _DEFAULT_WAYMARK_MAX_DIFF_CHARS,
@@ -326,6 +423,7 @@ def run_code_patch_synthesis(
     # Resolve Waymark calibration cleanly (mirroring fabric_cli.py).
     resolved_temp = 1.0
     resolved_thresh = 0.05
+    resolved_min_p_accept: float | None = None
     resolved_bits = 4
     resolved_include_diff = (
         bool(include_diff_for_waymark)
@@ -344,6 +442,7 @@ def run_code_patch_synthesis(
             cal_obj.verify_against_loaded(waymark_loaded)
             resolved_temp = float(cal_obj.temperature)
             resolved_thresh = float(cal_obj.veto_threshold)
+            resolved_min_p_accept = cal_obj.min_p_accept
             resolved_bits = int(cal_obj.gate_bits)
             if include_diff_for_waymark is None:
                 resolved_include_diff = bool(cal_obj.diff_visible)
@@ -351,6 +450,17 @@ def run_code_patch_synthesis(
             resolved_temp = float(waymark_temperature)
         if waymark_veto_threshold is not None:
             resolved_thresh = float(waymark_veto_threshold)
+        if waymark_min_p_accept is not None:
+            if isinstance(waymark_min_p_accept, bool):
+                raise TypeError("waymark_min_p_accept cannot be bool")
+            if not math.isfinite(waymark_min_p_accept) or not (
+                0.0 <= float(waymark_min_p_accept) <= 1.0
+            ):
+                raise ValueError(
+                    "waymark_min_p_accept must be finite and in [0.0, 1.0], "
+                    f"got {waymark_min_p_accept!r}"
+                )
+            resolved_min_p_accept = float(waymark_min_p_accept)
 
     t_ctx0 = time.perf_counter()
     raw_sym = str(backend.call("GET_SYMBOL", (path, symbol)))
@@ -532,12 +642,19 @@ def run_code_patch_synthesis(
                     if isinstance(card_dict, dict)
                     else ""
                 )
+                waymark_diff = (
+                    backend.last_normalized_unified_diff
+                    if isinstance(backend.last_normalized_unified_diff, str)
+                    and backend.last_normalized_unified_diff.strip()
+                    else unified_diff
+                )
                 passing.append(
                     {
                         "candidate_index": c_idx,
                         "handle": handle,
                         "body": body,
                         "unified_diff": unified_diff,
+                        "waymark_diff": waymark_diff,
                         "ir_ssa": ir_ssa,
                         "trace": trace,
                         "card": card_dict,
@@ -566,22 +683,64 @@ def run_code_patch_synthesis(
             cand_scores: dict[str, tuple[float | None, float | None]] = {
                 str(c["handle"]): (None, None) for c in passing
             }
+            cand_prompt_meta: dict[str, tuple[bool, int | None]] = {
+                str(c["handle"]): (False, None) for c in passing
+            }
             if waymark_loaded is not None:
                 t_wm0 = time.perf_counter()
-                wm_prompts = [
-                    format_waymark_patch_prompt(
-                        schema_header=schema_header,
-                        path=path,
-                        symbol=symbol,
-                        user_prompt=user_prompt,
-                        ir_ssa=str(cand["ir_ssa"]),
-                        patch_handle=str(cand["handle"]),
-                        unified_diff=str(cand.get("unified_diff") or ""),
-                        include_diff=resolved_include_diff,
-                        max_diff_chars=waymark_max_diff_chars,
+                wm_tokenizer = getattr(waymark_loaded, "tokenizer", None)
+                wm_cfg = getattr(waymark_loaded, "config", None)
+                wm_max_seq_len = (
+                    int(wm_cfg.model.max_seq_len)
+                    if wm_cfg is not None
+                    and getattr(getattr(wm_cfg, "model", None), "max_seq_len", None)
+                    is not None
+                    else None
+                )
+                wm_prompts: list[str] = []
+                for cand in passing:
+                    w_diff = str(
+                        cand.get("waymark_diff") or cand.get("unified_diff") or ""
                     )
-                    for cand in passing
-                ]
+                    if wm_tokenizer is not None and wm_max_seq_len is not None:
+                        prompt_str, tok_n, is_trunc = (
+                            fit_waymark_patch_prompt_to_budget(
+                                schema_header=schema_header,
+                                path=path,
+                                symbol=symbol,
+                                user_prompt=user_prompt,
+                                ir_ssa=str(cand["ir_ssa"]),
+                                tokenizer=wm_tokenizer,
+                                max_seq_len=wm_max_seq_len,
+                                patch_handle=str(cand["handle"]),
+                                unified_diff=w_diff,
+                                include_diff=resolved_include_diff,
+                                max_diff_chars=waymark_max_diff_chars,
+                            )
+                        )
+                        wm_prompts.append(prompt_str)
+                        cand_prompt_meta[str(cand["handle"])] = (is_trunc, tok_n)
+                    else:
+                        clean_w_diff = w_diff.replace("\r\n", "\n").strip()
+                        char_trunc = (
+                            resolved_include_diff
+                            and bool(clean_w_diff)
+                            and len(clean_w_diff) > waymark_max_diff_chars
+                        )
+                        wm_prompts.append(
+                            format_waymark_patch_prompt(
+                                schema_header=schema_header,
+                                path=path,
+                                symbol=symbol,
+                                user_prompt=user_prompt,
+                                ir_ssa=str(cand["ir_ssa"]),
+                                patch_handle=str(cand["handle"]),
+                                unified_diff=w_diff,
+                                include_diff=resolved_include_diff,
+                                max_diff_chars=waymark_max_diff_chars,
+                            )
+                        )
+                        cand_prompt_meta[str(cand["handle"])] = (char_trunc, None)
                 scores = score_waymark_candidates(
                     waymark_loaded,
                     wm_prompts,
@@ -595,23 +754,32 @@ def run_code_patch_synthesis(
                 for cand, sc in zip(passing, scores, strict=True):
                     ps = float(sc["p_structural"])
                     pa = float(sc["p_accept"])
-                    cand_scores[str(cand["handle"])] = (ps, pa)
+                    h_key = str(cand["handle"])
+                    cand_scores[h_key] = (ps, pa)
+                    prev_trunc, prev_toks = cand_prompt_meta[h_key]
+                    sc_trunc = bool(sc.get("diff_truncated", False))
+                    sc_toks = sc.get("prompt_tokens")
+                    cand_prompt_meta[h_key] = (
+                        prev_trunc or sc_trunc,
+                        int(sc_toks) if sc_toks is not None else prev_toks,
+                    )
+                    passed_gate = ps >= resolved_thresh and (
+                        resolved_min_p_accept is None or pa >= resolved_min_p_accept
+                    )
                     attempts.append(
                         CodeSynthesisAttempt(
                             round_index=round_idx,
                             candidate_index=int(cand["candidate_index"]),
-                            status="PLAN_READY"
-                            if ps >= resolved_thresh
-                            else "WAYMARK_VETO",
+                            status="PLAN_READY" if passed_gate else "WAYMARK_VETO",
                             error_code=None,
-                            patch_handle=str(cand["handle"]),
+                            patch_handle=h_key,
                             ir_ssa=str(cand["ir_ssa"]),
                             feedback_line=None,
                             p_structural=ps,
                             p_accept=pa,
                         )
                     )
-                    if ps >= resolved_thresh:
+                    if passed_gate:
                         survivors.append((pa, ps, cand))
                 if not survivors:
                     pool_records = tuple(
@@ -624,6 +792,10 @@ def run_code_patch_synthesis(
                             p_structural=cand_scores[str(cand["handle"])][0],
                             p_accept=cand_scores[str(cand["handle"])][1],
                             selected=False,
+                            diff_truncated=cand_prompt_meta[str(cand["handle"])][0],
+                            waymark_prompt_tokens=cand_prompt_meta[str(cand["handle"])][
+                                1
+                            ],
                         )
                         for cand in passing
                     )
@@ -677,6 +849,8 @@ def run_code_patch_synthesis(
                     p_structural=cand_scores[str(cand["handle"])][0],
                     p_accept=cand_scores[str(cand["handle"])][1],
                     selected=(str(cand["handle"]) == chosen_handle),
+                    diff_truncated=cand_prompt_meta[str(cand["handle"])][0],
+                    waymark_prompt_tokens=cand_prompt_meta[str(cand["handle"])][1],
                 )
                 for cand in passing
             )
@@ -755,6 +929,7 @@ __all__ = [
     "CodeSynthesisAttempt",
     "CodeSynthesisPassingCandidate",
     "CodeSynthesisResult",
+    "fit_waymark_patch_prompt_to_budget",
     "format_code_synth_prompt",
     "format_code_synth_target",
     "format_waymark_patch_prompt",
