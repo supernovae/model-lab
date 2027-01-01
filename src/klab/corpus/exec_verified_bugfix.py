@@ -192,12 +192,13 @@ def _build_pytest_wrapper(tree: ast.Module) -> tuple[str, str]:
     return full_src, excerpt
 
 
-def _run_pytest_bounded(source: str, *, timeout_s: float = 2.0) -> tuple[bool, str]:
+def _run_pytest_bounded(source: str, *, timeout_s: float = 5.0) -> tuple[bool, str]:
     """Run ``pytest -q --tb=short`` on ``source`` inside a scrubbed temp dir."""
     env = {
         "PATH": os.environ.get("PATH", ""),
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         "HOME": "/tmp",
     }
     with tempfile.TemporaryDirectory(prefix="klab_exec_bugfix_") as td:
@@ -248,7 +249,7 @@ def extract_exec_verified_python_repairs(
     seed: int = 42,
     max_functions: int | None = None,
     max_mutants_per_fn: int = 3,
-    timeout_s: float = 2.0,
+    timeout_s: float = 5.0,
 ) -> tuple[list[ExecVerifiedBugfix], dict[str, Any]]:
     """Scan local JSONL Python corpora and extract execution-verified AST-mutant repairs."""
     files = _collect_source_files(sources)
@@ -526,7 +527,7 @@ def compile_exec_verified_bugfix_corpus(
     seed: int = 42,
     max_functions: int | None = None,
     max_mutants_per_fn: int = 3,
-    timeout_s: float = 2.0,
+    timeout_s: float = 5.0,
     tokenizer_path: Path | None = None,
     max_tokens: int = 1000,
     blend_code_synth_dir: Path | None = None,

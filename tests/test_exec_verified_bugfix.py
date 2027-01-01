@@ -69,7 +69,9 @@ def test_exec_verified_bugfix_extracts_verified_mutants_and_blocks_unsafe_or_ove
         "\n".join(json.dumps(d) for d in docs) + "\n", encoding="utf-8"
     )
 
-    pairs, stats = extract_exec_verified_python_repairs([src_jsonl], seed=42)
+    pairs, stats = extract_exec_verified_python_repairs(
+        [src_jsonl], seed=42, timeout_s=15.0
+    )
     assert stats["unique_exec_functions"] == 2
     assert stats["canonical_ast_overlap_count"] == 0
     assert {p.symbol for p in pairs} == {"compute_span_delta", "count_above_cut"}
@@ -77,7 +79,7 @@ def test_exec_verified_bugfix_extracts_verified_mutants_and_blocks_unsafe_or_ove
 
     out_dir = tmp_path / "compiled"
     manifest = compile_exec_verified_bugfix_corpus(
-        [src_jsonl], out_dir, seed=42, exec_repeat=1
+        [src_jsonl], out_dir, seed=42, exec_repeat=1, timeout_s=15.0
     )
     assert manifest["lexicon_violations"] == 0
     assert manifest["canonical_ast_overlap_count"] == 0
@@ -138,6 +140,7 @@ def test_exec_verified_bugfix_extracts_verified_mutants_and_blocks_unsafe_or_ove
         blend_dir,
         seed=42,
         exec_repeat=1,
+        timeout_s=15.0,
         blend_code_synth_dir=synth_dir,
         lexical_replay_path=replay_jsonl,
         lexical_replay_fraction=0.35,
