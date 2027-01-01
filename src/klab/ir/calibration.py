@@ -28,6 +28,7 @@ class WaymarkCalibration:
     run_id: str | None = None
     checkpoint_relative_path: str | None = None
     diff_visible: bool = False
+    spec_visible: bool = False
     min_p_accept: float | None = None
 
     def __post_init__(self) -> None:
@@ -90,6 +91,8 @@ class WaymarkCalibration:
             payload["checkpoint_relative_path"] = self.checkpoint_relative_path
         if self.diff_visible:
             payload["diff_visible"] = True
+        if self.spec_visible:
+            payload["spec_visible"] = True
         if self.min_p_accept is not None:
             payload["min_p_accept"] = float(self.min_p_accept)
         return payload
@@ -121,6 +124,9 @@ class WaymarkCalibration:
         raw_diff_vis = raw.get("diff_visible", False)
         if not isinstance(raw_diff_vis, bool):
             raise TypeError("WaymarkCalibration diff_visible must be bool")
+        raw_spec_vis = raw.get("spec_visible", False)
+        if not isinstance(raw_spec_vis, bool):
+            raise TypeError("WaymarkCalibration spec_visible must be bool")
         raw_min_pa = raw.get("min_p_accept")
         if isinstance(raw_min_pa, bool):
             raise TypeError("WaymarkCalibration min_p_accept cannot be bool")
@@ -137,6 +143,7 @@ class WaymarkCalibration:
                 else None
             ),
             diff_visible=raw_diff_vis,
+            spec_visible=raw_spec_vis,
             min_p_accept=float(raw_min_pa) if raw_min_pa is not None else None,
         )
 

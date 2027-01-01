@@ -17,8 +17,11 @@ Boundary invariants:
 
 from __future__ import annotations
 
+import ast
+import copy
 import hashlib
 import math
+import textwrap
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -35,10 +38,15 @@ from klab.ir.ast import (
 from klab.ir.backends import BackendRegistry, StepFabricRunner
 from klab.ir.calibration import WaymarkCalibration, discover_waymark_calibration
 from klab.ir.code_airlock import (
+    HUNK_FENCE_CLOSE,
+    HUNK_FENCE_OPEN,
     PATCH_FENCE_CLOSE,
     PATCH_FENCE_OPEN,
     CodeAirlockBackend,
+    apply_hunk_blocks_to_span,
+    encode_hunk_payload,
     extract_fenced_patch_body,
+    extract_fenced_patch_or_hunk,
 )
 from klab.ir.workflow import NormalizedStepFeedback
 
@@ -46,8 +54,100 @@ CODE_CONTEXT_OPEN: str = "<|code_context|>"
 _MAX_TEST_EXCERPT_CHARS: int = 1600
 _MAX_FAILED_ATTEMPT_CHARS: int = 1200
 _DEFAULT_WAYMARK_MAX_DIFF_CHARS: int = 1200
+_DEFAULT_WAYMARK_MAX_SPEC_CHARS: int = 400
 
 CandidateGenerator = Callable[[str, int, int], Sequence[str]]
+
+
+def extract_symbol_spec(
+    symbol_source: str, symbol: str, *, max_chars: int = _DEFAULT_WAYMARK_MAX_SPEC_CHARS
+) -> str:
+    """Extract a bounded ``def <name>(...) -> <ret>:`` signature + docstring via ``ast``.
+
+    Supports both top-level functions and indented/qualified class methods (e.g.
+    ``CounterBox.score`` from ``GET_SYMBOL``). Returns an empty string when
+    ``symbol_source`` cannot be parsed or contains no exact matching definition
+    (never substituting an unrelated function). Never executes untrusted code.
+    """
+    if max_chars <= 0:
+        return ""
+    src = textwrap.dedent(str(symbol_source).replace("\r\n", "\n"))
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return ""
+
+    target_name = str(symbol).strip()
+    if not target_name:
+        return ""
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | None = None
+    if "." in target_name:
+        cls_name, meth_name = target_name.rsplit(".", 1)
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                for child in node.body:
+                    if (
+                        isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and child.name == meth_name
+                    ):
+                        fn_node = child
+                        break
+                if fn_node is not None:
+                    break
+        if (
+            fn_node is None
+            and len(tree.body) == 1
+            and isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef))
+            and tree.body[0].name == meth_name
+        ):
+            # Dedented standalone method snippet returned by GET_SYMBOL(path, "Cls.meth").
+            fn_node = tree.body[0]
+    else:
+        for node in tree.body:
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node.name == target_name
+            ):
+                fn_node = node
+                break
+        if fn_node is None:
+            method_matches = [
+                child
+                for node in tree.body
+                if isinstance(node, ast.ClassDef)
+                for child in node.body
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and child.name == target_name
+            ]
+            if len(method_matches) == 1:
+                fn_node = method_matches[0]
+    if fn_node is None:
+        return ""
+
+    # Build canonical 1-line signature deterministically via ast.unparse on a stub copy.
+    stub = copy.copy(fn_node)
+    stub.decorator_list = []
+    stub.body = [ast.Pass()]
+    sig_line = ast.unparse(stub).splitlines()[0].strip()
+
+    doc = ast.get_docstring(fn_node, clean=True) or ""
+    doc_clean = " ".join(ln.strip() for ln in doc.splitlines() if ln.strip())
+    if not doc_clean and isinstance(fn_node, ast.ClassDef):
+        meth_sigs: list[str] = []
+        for child in fn_node.body:
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                cstub = copy.copy(child)
+                cstub.decorator_list = []
+                cstub.body = [ast.Pass()]
+                meth_sigs.append(ast.unparse(cstub).splitlines()[0].strip())
+        doc_clean = "; ".join(meth_sigs)
+    rendered = f"{sig_line}\n{doc_clean}" if doc_clean else sig_line
+    if len(rendered) > max_chars:
+        if max_chars > 4:
+            rendered = rendered[: max_chars - 3].rstrip() + "..."
+        else:
+            rendered = rendered[:max_chars]
+    return rendered
 
 
 def format_waymark_patch_prompt(
@@ -58,21 +158,25 @@ def format_waymark_patch_prompt(
     user_prompt: str,
     ir_ssa: str,
     patch_handle: str | None = None,
+    symbol_spec: str = "",
+    max_spec_chars: int = _DEFAULT_WAYMARK_MAX_SPEC_CHARS,
     unified_diff: str = "",
     include_diff: bool = True,
     max_diff_chars: int = _DEFAULT_WAYMARK_MAX_DIFF_CHARS,
 ) -> str:
     """Format a Waymark gate prompt for a ``code.PROPOSE_PATCH`` candidate.
 
+    When ``symbol_spec`` is non-empty, inserts a bounded ``spec:`` block
+    (signature + docstring) before ``diff:`` so Waymark can verify semantic
+    entailment without losing spec context under token-budget truncation.
     When ``include_diff=True`` and ``unified_diff`` is non-empty, appends a
     bounded read-only ``diff:`` block (truncated deterministically at
-    ``max_diff_chars``, zero hidden-oracle or secret content) before ``<|gate|>``
-    so Waymark inspects the actual proposed code delta instead of an opaque
-    ``patch:<sha16>`` handle alone. When ``include_diff=False`` (or no diff is
-    supplied), emits the exact legacy opaque-handle prompt for A/B comparison.
+    ``max_diff_chars``, zero hidden-oracle or secret content) before ``<|gate|>``.
     """
     if max_diff_chars < 0:
         raise ValueError(f"max_diff_chars must be >= 0, got {max_diff_chars}")
+    if max_spec_chars < 0:
+        raise ValueError(f"max_spec_chars must be >= 0, got {max_spec_chars}")
     handle_suffix = (
         f": {patch_handle.strip()}"
         if isinstance(patch_handle, str) and patch_handle.strip()
@@ -89,6 +193,15 @@ def format_waymark_patch_prompt(
         "<|ir|>",
         ir_ssa.strip(),
     ]
+    if symbol_spec.strip() and max_spec_chars > 0:
+        clean_spec = symbol_spec.replace("\r\n", "\n").strip()
+        if len(clean_spec) > max_spec_chars:
+            if max_spec_chars > 4:
+                clean_spec = clean_spec[: max_spec_chars - 3].rstrip() + "..."
+            else:
+                clean_spec = clean_spec[:max_spec_chars]
+        parts.append("spec:")
+        parts.append(clean_spec)
     if include_diff and unified_diff.strip() and max_diff_chars > 0:
         clean_diff = unified_diff.replace("\r\n", "\n").strip()
         if len(clean_diff) > max_diff_chars:
@@ -115,6 +228,8 @@ def fit_waymark_patch_prompt_to_budget(
     tokenizer: Any,
     max_seq_len: int,
     patch_handle: str | None = None,
+    symbol_spec: str = "",
+    max_spec_chars: int = _DEFAULT_WAYMARK_MAX_SPEC_CHARS,
     unified_diff: str = "",
     include_diff: bool = True,
     max_diff_chars: int = _DEFAULT_WAYMARK_MAX_DIFF_CHARS,
@@ -122,10 +237,10 @@ def fit_waymark_patch_prompt_to_budget(
     """Build a Waymark patch prompt guaranteed to fit within ``max_seq_len`` tokens.
 
     Reserves full token budget for ``<|schema|>``, ``<|ingress|>``, ``<|ir|>``,
-    and ``<|gate|>`` first; allocates only the remaining budget to ``diff:``
-    (truncating strictly from the tail of the diff). Fails loudly with
-    ``ValueError`` if the non-diff prefix itself exceeds ``max_seq_len``.
-    Returns ``(prompt, prompt_tokens, diff_truncated)``.
+    ``spec:`` (when provided), and ``<|gate|>`` first; allocates only the
+    remaining budget to ``diff:`` (truncating strictly from the tail of the
+    diff). Fails loudly with ``ValueError`` if the non-diff prefix itself exceeds
+    ``max_seq_len``. Returns ``(prompt, prompt_tokens, diff_truncated)``.
     """
     if max_seq_len < 1:
         raise ValueError(f"max_seq_len must be >= 1, got {max_seq_len}")
@@ -139,6 +254,8 @@ def fit_waymark_patch_prompt_to_budget(
         user_prompt=user_prompt,
         ir_ssa=ir_ssa,
         patch_handle=patch_handle,
+        symbol_spec=symbol_spec,
+        max_spec_chars=max_spec_chars,
         unified_diff="",
         include_diff=False,
         max_diff_chars=0,
@@ -162,6 +279,8 @@ def fit_waymark_patch_prompt_to_budget(
         user_prompt=user_prompt,
         ir_ssa=ir_ssa,
         patch_handle=patch_handle,
+        symbol_spec=symbol_spec,
+        max_spec_chars=max_spec_chars,
         unified_diff=clean_diff,
         include_diff=True,
         max_diff_chars=max_diff_chars,
@@ -184,6 +303,8 @@ def fit_waymark_patch_prompt_to_budget(
             user_prompt=user_prompt,
             ir_ssa=ir_ssa,
             patch_handle=patch_handle,
+            symbol_spec=symbol_spec,
+            max_spec_chars=max_spec_chars,
             unified_diff=clean_diff,
             include_diff=(mid > 0),
             max_diff_chars=mid,
@@ -242,6 +363,12 @@ def format_code_synth_target(raw_body: str) -> str:
     """Wrap a raw multi-line symbol body in ``<|patch|>...<|/patch|>`` fences."""
     clean = raw_body.replace("\r\n", "\n").strip("\n")
     return f"{PATCH_FENCE_OPEN}\n{clean}\n{PATCH_FENCE_CLOSE}"
+
+
+def format_code_synth_hunk_target(raw_hunk: str) -> str:
+    """Wrap ``<<<OLD ... === ... >>>`` hunk blocks in ``<|hunk|>...<|/hunk|>`` fences."""
+    clean = raw_hunk.replace("\r\n", "\n").strip("\n")
+    return f"{HUNK_FENCE_OPEN}\n{clean}\n{HUNK_FENCE_CLOSE}"
 
 
 def _read_bounded_test_excerpt(
@@ -333,6 +460,7 @@ class CodeSynthesisPassingCandidate:
     selected: bool = False
     diff_truncated: bool = False
     waymark_prompt_tokens: int | None = None
+    payload_kind: str = "patch"
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,11 +501,13 @@ def run_code_patch_synthesis(
     waymark_min_p_accept: float | None = None,
     waymark_temperature: float | None = None,
     include_diff_for_waymark: bool | None = None,
+    include_spec_for_waymark: bool | None = None,
     waymark_max_diff_chars: int = _DEFAULT_WAYMARK_MAX_DIFF_CHARS,
+    waymark_max_spec_chars: int = _DEFAULT_WAYMARK_MAX_SPEC_CHARS,
     rerank_k: int = 4,
     max_repair_rounds: int = 1,
     include_baseline_feedback: bool = False,
-    max_new_tokens: int = 256,
+    max_new_tokens: int = 512,
     temperature: float = 0.5,
     top_p: float = 0.9,
     seed: int = 42,
@@ -430,6 +560,11 @@ def run_code_patch_synthesis(
         if include_diff_for_waymark is not None
         else False
     )
+    resolved_include_spec = (
+        bool(include_spec_for_waymark)
+        if include_spec_for_waymark is not None
+        else False
+    )
     if waymark_loaded is not None:
         cal_obj: WaymarkCalibration | None = None
         if isinstance(waymark_calibration, WaymarkCalibration):
@@ -446,6 +581,8 @@ def run_code_patch_synthesis(
             resolved_bits = int(cal_obj.gate_bits)
             if include_diff_for_waymark is None:
                 resolved_include_diff = bool(cal_obj.diff_visible)
+            if include_spec_for_waymark is None:
+                resolved_include_spec = bool(cal_obj.spec_visible)
         if waymark_temperature is not None:
             resolved_temp = float(waymark_temperature)
         if waymark_veto_threshold is not None:
@@ -466,6 +603,11 @@ def run_code_patch_synthesis(
     raw_sym = str(backend.call("GET_SYMBOL", (path, symbol)))
     # Strip leading "rel_path:start-end\n" header returned by GET_SYMBOL.
     sym_source = raw_sym.split("\n", 1)[1] if "\n" in raw_sym else raw_sym
+    sym_spec = (
+        extract_symbol_spec(sym_source, symbol, max_chars=waymark_max_spec_chars)
+        if resolved_include_spec
+        else ""
+    )
     _test_paths, test_excerpt = _read_bounded_test_excerpt(backend, path)
     timing["context_ms"] = round((time.perf_counter() - t_ctx0) * 1000.0, 3)
 
@@ -514,6 +656,7 @@ def run_code_patch_synthesis(
     active_failed_attempt: str | None = None
     last_error_code = "CHECK_FAILED"
     rounds_used = 0
+    all_pool_records: list[CodeSynthesisPassingCandidate] = []
 
     for round_idx in range(max_repair_rounds + 1):
         rounds_used = round_idx + 1
@@ -554,7 +697,10 @@ def run_code_patch_synthesis(
         t_air0 = time.perf_counter()
         for c_idx, raw_cand in enumerate(raw_candidates):
             try:
-                body = extract_fenced_patch_body(raw_cand)
+                cand_kind, raw_inner = extract_fenced_patch_or_hunk(raw_cand)
+                stored_payload = (
+                    encode_hunk_payload(raw_inner) if cand_kind == "hunk" else raw_inner
+                )
             except ExecutionError as exc:
                 last_error_code = exc.code
                 attempts.append(
@@ -570,11 +716,11 @@ def run_code_patch_synthesis(
                 )
                 continue
 
-            norm_body = body.replace("\r\n", "\n")
+            norm_body = stored_payload.replace("\r\n", "\n")
             cand_sha16 = hashlib.sha256(norm_body.encode("utf-8")).hexdigest()[:16]
             cand_handle = f"patch:{cand_sha16}"
             existed_before = backend.payload_store.has(cand_handle)
-            handle = backend.payload_store.put(body)
+            handle = backend.payload_store.put(stored_payload)
             if not existed_before:
                 ephemeral_handles.add(handle)
             if handle in seen_handles:
@@ -587,12 +733,12 @@ def run_code_patch_synthesis(
                 "EMIT(r0)"
             )
             try:
-                ast = parse_ir(ir_ssa, IrFormat.SSA)
+                ast_prog = parse_ir(ir_ssa, IrFormat.SSA)
                 grounded_ingress = (
                     f"{user_prompt.strip()} {path.strip()} {symbol.strip()} {handle}"
                 )
-                verify_static_provenance(grounded_ingress, schema_header, ast)
-                trace = runner.execute(ast, execution_mode="plan")
+                verify_static_provenance(grounded_ingress, schema_header, ast_prog)
+                trace = runner.execute(ast_prog, execution_mode="plan")
             except ExecutionError as exc:
                 last_error_code = exc.code
                 nf = getattr(exc, "normalized_feedback", None)
@@ -603,7 +749,15 @@ def run_code_patch_synthesis(
                     fb_str = str(nf["line"])
                 if round_feedback is None and fb_str is not None:
                     round_feedback = fb_str
-                    round_failed_body = body
+                    if cand_kind == "hunk":
+                        try:
+                            round_failed_body = apply_hunk_blocks_to_span(
+                                sym_source, raw_inner
+                            ).rstrip("\n")
+                        except ExecutionError:
+                            round_failed_body = raw_inner
+                    else:
+                        round_failed_body = raw_inner
                 attempts.append(
                     CodeSynthesisAttempt(
                         round_index=round_idx,
@@ -652,7 +806,9 @@ def run_code_patch_synthesis(
                     {
                         "candidate_index": c_idx,
                         "handle": handle,
-                        "body": body,
+                        "body": stored_payload,
+                        "raw_inner": raw_inner,
+                        "payload_kind": cand_kind,
                         "unified_diff": unified_diff,
                         "waymark_diff": waymark_diff,
                         "ir_ssa": ir_ssa,
@@ -713,6 +869,8 @@ def run_code_patch_synthesis(
                                 tokenizer=wm_tokenizer,
                                 max_seq_len=wm_max_seq_len,
                                 patch_handle=str(cand["handle"]),
+                                symbol_spec=sym_spec,
+                                max_spec_chars=waymark_max_spec_chars,
                                 unified_diff=w_diff,
                                 include_diff=resolved_include_diff,
                                 max_diff_chars=waymark_max_diff_chars,
@@ -735,6 +893,8 @@ def run_code_patch_synthesis(
                                 user_prompt=user_prompt,
                                 ir_ssa=str(cand["ir_ssa"]),
                                 patch_handle=str(cand["handle"]),
+                                symbol_spec=sym_spec,
+                                max_spec_chars=waymark_max_spec_chars,
                                 unified_diff=w_diff,
                                 include_diff=resolved_include_diff,
                                 max_diff_chars=waymark_max_diff_chars,
@@ -782,7 +942,7 @@ def run_code_patch_synthesis(
                     if passed_gate:
                         survivors.append((pa, ps, cand))
                 if not survivors:
-                    pool_records = tuple(
+                    round_pool_records = [
                         CodeSynthesisPassingCandidate(
                             round_index=round_idx,
                             candidate_index=int(cand["candidate_index"]),
@@ -796,9 +956,78 @@ def run_code_patch_synthesis(
                             waymark_prompt_tokens=cand_prompt_meta[str(cand["handle"])][
                                 1
                             ],
+                            payload_kind=str(cand.get("payload_kind") or "patch"),
                         )
                         for cand in passing
-                    )
+                    ]
+                    all_pool_records.extend(round_pool_records)
+                    # Policy 3: when waymark_min_p_accept is set and rounds remain,
+                    # attach a 1-line NormalizedStepFeedback WAYMARK_VETO reporting
+                    # the exact failed predicate and scores, and allow the remaining
+                    # bounded Markov repair round before failing closed.
+                    if (
+                        resolved_min_p_accept is not None
+                        and round_idx < max_repair_rounds
+                    ):
+                        struct_passing_idxs = [
+                            i
+                            for i, sc in enumerate(scores)
+                            if float(sc["p_structural"]) >= resolved_thresh
+                        ]
+                        if struct_passing_idxs:
+                            best_idx = max(
+                                struct_passing_idxs,
+                                key=lambda i: (
+                                    float(scores[i]["p_accept"]),
+                                    float(scores[i]["p_structural"]),
+                                ),
+                            )
+                            best_ps = float(scores[best_idx]["p_structural"])
+                            best_pa = float(scores[best_idx]["p_accept"])
+                            veto_detail = (
+                                f"low_accept: p_accept={best_pa:.4f} < "
+                                f"min_p_accept={resolved_min_p_accept:.4f} "
+                                f"(p_structural={best_ps:.4f})"
+                            )
+                        else:
+                            best_idx = max(
+                                range(len(scores)),
+                                key=lambda i: (
+                                    float(scores[i]["p_structural"]),
+                                    float(scores[i]["p_accept"]),
+                                ),
+                            )
+                            best_ps = float(scores[best_idx]["p_structural"])
+                            best_pa = float(scores[best_idx]["p_accept"])
+                            veto_detail = (
+                                f"structural_veto: p_structural={best_ps:.4f} < "
+                                f"threshold={resolved_thresh:.4f} "
+                                f"(p_accept={best_pa:.4f})"
+                            )
+                        best_cand = passing[best_idx]
+                        wm_fb = NormalizedStepFeedback(
+                            code="WAYMARK_VETO",
+                            backend="code",
+                            op="PROPOSE_PATCH",
+                            target=path,
+                            detail=veto_detail,
+                        ).render()
+                        if best_cand.get("payload_kind") == "hunk":
+                            try:
+                                active_failed_attempt = apply_hunk_blocks_to_span(
+                                    sym_source, str(best_cand["raw_inner"])
+                                ).rstrip("\n")
+                            except ExecutionError:
+                                active_failed_attempt = str(best_cand["raw_inner"])
+                        else:
+                            active_failed_attempt = str(best_cand["body"])
+                        active_feedback = wm_fb
+                        last_error_code = "GATE_EXHAUSTED"
+                        if session is not None:
+                            session.last_feedback = {"line": wm_fb}
+                        _cleanup_unselected(keep_handle=None)
+                        continue
+
                     _cleanup_unselected(keep_handle=None)
                     timing["total_ms"] = round(
                         (time.perf_counter() - t_total0) * 1000.0, 3
@@ -821,7 +1050,7 @@ def run_code_patch_synthesis(
                         attempts=tuple(attempts),
                         timing_ms=timing,
                         round_index=None,
-                        passing_candidates=pool_records,
+                        passing_candidates=tuple(all_pool_records),
                     )
                 survivors.sort(key=lambda t: (t[0], t[1]), reverse=True)
                 chosen_p_acc, chosen_p_struct, chosen = survivors[0]
@@ -839,7 +1068,7 @@ def run_code_patch_synthesis(
                 )
 
             chosen_handle = str(chosen["handle"])
-            pool_records = tuple(
+            all_pool_records.extend(
                 CodeSynthesisPassingCandidate(
                     round_index=round_idx,
                     candidate_index=int(cand["candidate_index"]),
@@ -851,9 +1080,11 @@ def run_code_patch_synthesis(
                     selected=(str(cand["handle"]) == chosen_handle),
                     diff_truncated=cand_prompt_meta[str(cand["handle"])][0],
                     waymark_prompt_tokens=cand_prompt_meta[str(cand["handle"])][1],
+                    payload_kind=str(cand.get("payload_kind") or "patch"),
                 )
                 for cand in passing
             )
+            pool_records = tuple(all_pool_records)
             plan_hash: str | None = None
             if session is not None and chosen["trace"].plan_diff is not None:
                 session.last_feedback = None
@@ -920,6 +1151,7 @@ def run_code_patch_synthesis(
         attempts=tuple(attempts),
         timing_ms=timing,
         round_index=None,
+        passing_candidates=tuple(all_pool_records),
     )
 
 
@@ -929,7 +1161,11 @@ __all__ = [
     "CodeSynthesisAttempt",
     "CodeSynthesisPassingCandidate",
     "CodeSynthesisResult",
+    "extract_fenced_patch_body",
+    "extract_fenced_patch_or_hunk",
+    "extract_symbol_spec",
     "fit_waymark_patch_prompt_to_budget",
+    "format_code_synth_hunk_target",
     "format_code_synth_prompt",
     "format_code_synth_target",
     "format_waymark_patch_prompt",

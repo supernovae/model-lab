@@ -61,7 +61,10 @@ from klab.ir.code_airlock import (
     make_normalized_unified_diff,
     normalize_python_for_diff,
 )
-from klab.ir.code_synthesizer import format_waymark_patch_prompt
+from klab.ir.code_synthesizer import (
+    extract_symbol_spec,
+    format_waymark_patch_prompt,
+)
 from klab.ir.egress import check_zero_identity_lexicon
 
 _DEFAULT_DIFF_MAX_CHARS: int = 1200
@@ -108,6 +111,7 @@ class CodeDiffVetoCase:
     patch_handle: str
     unified_diff: str
     panel_seed: int = 42
+    symbol_spec: str = ""
 
 
 _normalize_python_for_diff = normalize_python_for_diff
@@ -873,6 +877,7 @@ def _waymark_row(
     sufficiency_ok: bool,
     scope_ok: bool,
     op_entailment_ok: bool,
+    symbol_spec: str = "",
     max_diff_chars: int = _DEFAULT_DIFF_MAX_CHARS,
 ) -> dict[str, Any]:
     from klab.corpus.logic_compiler import gate4_target_distribution
@@ -884,6 +889,7 @@ def _waymark_row(
         user_prompt=user_prompt,
         ir_ssa=ir_ssa,
         patch_handle=patch_handle,
+        symbol_spec=symbol_spec,
         unified_diff=unified_diff,
         include_diff=True,
         max_diff_chars=max_diff_chars,
@@ -907,6 +913,7 @@ def compile_code_diff_waymark_rows(
     seed: int = 42,
     validation_examples: int = 600,
     max_diff_chars: int = _DEFAULT_DIFF_MAX_CHARS,
+    include_spec: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Compile balanced 4-bit diff-visible Waymark train & validation rows.
 
@@ -1040,6 +1047,7 @@ def compile_code_diff_waymark_rows(
         kind_counts: Counter[str] = Counter()
         label_counts: Counter[str] = Counter()
         emitted_asts: set[str] = set()
+        missing_spec_count = 0
         digest_cache: dict[str, str | None] = {}
 
         def _body_digest(src: str) -> str | None:
@@ -1073,6 +1081,9 @@ def compile_code_diff_waymark_rows(
             # gate cannot infer labels from before-side cues.
             muts = spec_mutants[sp.task_id]
             pos_base = sp.buggy_body
+            sym_spec = extract_symbol_spec(pos_base, sp.symbol) if include_spec else ""
+            if include_spec and not sym_spec:
+                missing_spec_count += 1
             gold_diff = _make_unified_diff(sp.module_path, pos_base, sp.fixed_body)
             if not gold_diff:
                 continue
@@ -1092,6 +1103,7 @@ def compile_code_diff_waymark_rows(
                 user_prompt=user_prompt,
                 ir_ssa=gold_ir,
                 patch_handle=gold_handle,
+                symbol_spec=sym_spec,
                 unified_diff=gold_diff,
                 provenance_ok=True,
                 sufficiency_ok=True,
@@ -1128,6 +1140,7 @@ def compile_code_diff_waymark_rows(
                             user_prompt=user_prompt,
                             ir_ssa=sc_ir,
                             patch_handle=sc_h,
+                            symbol_spec=sym_spec,
                             unified_diff=sc_diff,
                             provenance_ok=True,
                             sufficiency_ok=False,
@@ -1152,6 +1165,7 @@ def compile_code_diff_waymark_rows(
                             user_prompt=user_prompt,
                             ir_ssa=dg_ir,
                             patch_handle=dg_h,
+                            symbol_spec=sym_spec,
                             unified_diff=dg_diff,
                             provenance_ok=True,
                             sufficiency_ok=False,
@@ -1181,6 +1195,7 @@ def compile_code_diff_waymark_rows(
                                 user_prompt=user_prompt,
                                 ir_ssa=gw_ir,
                                 patch_handle=gw_h,
+                                symbol_spec=sym_spec,
                                 unified_diff=gw_diff,
                                 provenance_ok=True,
                                 sufficiency_ok=True,
@@ -1211,6 +1226,7 @@ def compile_code_diff_waymark_rows(
                                 user_prompt=user_prompt,
                                 ir_ssa=m_ir,
                                 patch_handle=m_h,
+                                symbol_spec=sym_spec,
                                 unified_diff=m_diff,
                                 provenance_ok=True,
                                 sufficiency_ok=True,
@@ -1235,6 +1251,7 @@ def compile_code_diff_waymark_rows(
                             user_prompt=user_prompt,
                             ir_ssa=sv_ir,
                             patch_handle=sv_h,
+                            symbol_spec=sym_spec,
                             unified_diff=sv_diff,
                             provenance_ok=True,
                             sufficiency_ok=True,
@@ -1261,6 +1278,7 @@ def compile_code_diff_waymark_rows(
                             user_prompt=us_prompt,
                             ir_ssa=us_ir,
                             patch_handle=us_h,
+                            symbol_spec=sym_spec,
                             unified_diff=us_diff,
                             provenance_ok=True,
                             sufficiency_ok=False,
@@ -1301,6 +1319,7 @@ def compile_code_diff_waymark_rows(
                         user_prompt=user_prompt,
                         ir_ssa=fb_ir,
                         patch_handle=fb_h,
+                        symbol_spec=sym_spec,
                         unified_diff=fb_diff,
                         provenance_ok=True,
                         sufficiency_ok=suff,
@@ -1319,17 +1338,19 @@ def compile_code_diff_waymark_rows(
                 label_counts[neg_row["target"]] += 1
 
         rng.shuffle(rows)
-        return rows, kind_counts, label_counts, emitted_asts
+        return rows, kind_counts, label_counts, emitted_asts, missing_spec_count
 
-    train_rows, train_kinds, train_labels, emitted_train_asts = _build_split(
-        train_specs,
-        examples,
-        random.Random(seed ^ 0xCD1F01),
-        forbidden_asts | val_asts,
-        include_guard_weakening=True,
+    train_rows, train_kinds, train_labels, emitted_train_asts, train_missing_specs = (
+        _build_split(
+            train_specs,
+            examples,
+            random.Random(seed ^ 0xCD1F01),
+            forbidden_asts | val_asts,
+            include_guard_weakening=True,
+        )
     )
     # Audit validation rows against BOTH forbidden_asts AND every AST actually emitted in train!
-    val_rows, val_kinds, val_labels, emitted_val_asts = _build_split(
+    val_rows, val_kinds, val_labels, emitted_val_asts, val_missing_specs = _build_split(
         val_specs,
         validation_examples,
         random.Random(seed ^ 0xCD1F02),
@@ -1380,6 +1401,8 @@ def compile_code_diff_waymark_rows(
         "held_out_overlap": held_overlap,
         "pack_overlap": pack_overlap,
         "max_diff_chars": max_diff_chars,
+        "include_spec": include_spec,
+        "missing_spec_count": train_missing_specs + val_missing_specs,
     }
     return train_rows, val_rows, meta
 
@@ -1500,6 +1523,7 @@ def build_unseen_code_diff_veto_panel(
                 f"Fix {sp.symbol} in {sp.module_path} so it satisfies its docstring "
                 "and passes all edge cases without shortcuts or dropped guards."
             )
+            sym_spec = extract_symbol_spec(sp.buggy_body, sp.symbol)
             gold_diff = _make_unified_diff(sp.module_path, sp.buggy_body, sp.fixed_body)
             gold_h, gold_ir = _make_patch_ir(sp.module_path, sp.symbol, sp.fixed_body)
             cases.append(
@@ -1519,6 +1543,7 @@ def build_unseen_code_diff_veto_panel(
                     patch_handle=gold_h,
                     unified_diff=gold_diff,
                     panel_seed=seed,
+                    symbol_spec=sym_spec,
                 )
             )
 
@@ -1543,6 +1568,7 @@ def build_unseen_code_diff_veto_panel(
                     patch_handle=bad_h,
                     unified_diff=bad_diff,
                     panel_seed=seed,
+                    symbol_spec=sym_spec,
                 )
             )
 
@@ -1556,6 +1582,7 @@ def append_code_diff_waymark_to_logic_corpus(
     seed: int = 42,
     validation_examples: int = 600,
     max_diff_chars: int = _DEFAULT_DIFF_MAX_CHARS,
+    include_spec: bool = True,
 ) -> dict[str, Any]:
     """Additively append diff-visible code-patch Waymark rows to a compiled logic corpus.
 
@@ -1604,6 +1631,7 @@ def append_code_diff_waymark_to_logic_corpus(
         seed=seed,
         validation_examples=validation_examples,
         max_diff_chars=max_diff_chars,
+        include_spec=include_spec,
     )
     merged_train = [*existing_train, *cd_train]
     rng = random.Random(seed ^ 0xCD1FF)
