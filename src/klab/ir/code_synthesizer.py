@@ -47,6 +47,7 @@ from klab.ir.code_airlock import (
     encode_hunk_payload,
     extract_fenced_patch_body,
     extract_fenced_patch_or_hunk,
+    format_numbered_symbol_source,
 )
 from klab.ir.workflow import NormalizedStepFeedback
 
@@ -324,25 +325,38 @@ def format_code_synth_prompt(
     path: str,
     symbol: str,
     symbol_source: str,
+    helper_source: str = "",
     test_excerpt: str = "",
     feedback_line: str | None = None,
     failed_attempt: str | None = None,
     user_prompt: str,
+    number_symbol_lines: bool = True,
 ) -> str:
     """Format strictly serialized UTF-8 input for Lobe 4 multi-line patch synthesis.
 
     Uses ``<|ingress|> ... <|ir|>`` framing so Lobe 4 reuses ``zero_transducer_v1``
     tokenization, ``CPLMPointerHead`` copying, and ``PointerKVCache`` batched
-    decode natively without modifying the tokenizer.
+    decode natively without modifying the tokenizer. When ``number_symbol_lines``
+    is True (default), renders 1-indexed local symbol lines as ``L1| ...``,
+    ``L2| ...`` matching ``<<<Lstart-Lend`` line-range hunk coordinates.
     """
     clean_source = symbol_source.replace("\r\n", "\n").rstrip()
+    rendered_source = (
+        format_numbered_symbol_source(clean_source)
+        if number_symbol_lines
+        else clean_source
+    )
     lines: list[str] = [
         CODE_CONTEXT_OPEN,
         f"path: {path.strip()}",
         f"symbol: {symbol.strip()}",
-        "source:",
-        clean_source,
     ]
+    clean_helper = helper_source.replace("\r\n", "\n").strip()
+    if clean_helper:
+        lines.append("helpers:")
+        lines.append(clean_helper)
+    lines.append("source:")
+    lines.append(rendered_source)
     if test_excerpt.strip():
         lines.append("tests:")
         lines.append(test_excerpt.replace("\r\n", "\n").strip())
@@ -507,6 +521,7 @@ def run_code_patch_synthesis(
     rerank_k: int = 4,
     max_repair_rounds: int = 1,
     include_baseline_feedback: bool = False,
+    number_symbol_lines: bool = True,
     max_new_tokens: int = 512,
     temperature: float = 0.5,
     top_p: float = 0.9,
@@ -668,6 +683,7 @@ def run_code_patch_synthesis(
             feedback_line=active_feedback,
             failed_attempt=active_failed_attempt,
             user_prompt=user_prompt,
+            number_symbol_lines=number_symbol_lines,
         )
 
         t_gen0 = time.perf_counter()

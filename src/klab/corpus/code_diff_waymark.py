@@ -767,6 +767,144 @@ def _make_guard_operator_weakening_bodies(
     return out
 
 
+def _make_guard_replacement_bases(
+    sp: CodeSynthTaskSpec,
+    *,
+    max_bases: int = 3,
+) -> list[str]:
+    """Synthesize valid pre-replacement base sources for guard-replacement contrast.
+
+    Each returned ``gr_base`` replaces an existing early guard in ``sp.fixed_body``
+    with a distinct syntactically valid alternative guard phrasing so that:
+    - ``gr_base -> sp.fixed_body`` removes an ``if`` guard line and replaces it
+      with the specification-compliant guard (positive ``P = (1, 1, 1, 1)``), and
+    - ``gr_base -> dropped_guard_body`` removes the exact same ``if`` guard line
+      without replacement (matched negative ``K = (1, 0, 1, 0)`` / ``O = (1, 1, 1, 0)``).
+    """
+    try:
+        tree = ast.parse(sp.fixed_body)
+    except SyntaxError:
+        return []
+    fn = next(
+        (
+            n
+            for n in tree.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ),
+        None,
+    )
+    if fn is None or len(fn.body) < 2:
+        return []
+    norm_fixed = ast.unparse(tree).strip()
+    start_idx = (
+        1
+        if (
+            isinstance(fn.body[0], ast.Expr)
+            and isinstance(fn.body[0].value, ast.Constant)
+            and isinstance(fn.body[0].value.value, str)
+        )
+        else 0
+    )
+    first_arg = fn.args.args[0].arg if fn.args.args else None
+    results: list[str] = []
+    seen: set[str] = {norm_fixed, sp.fixed_body.strip(), sp.buggy_body.strip()}
+
+    def _try_emit(mut_tree: ast.Module) -> None:
+        src = ast.unparse(mut_tree).strip()
+        if src and src not in seen:
+            try:
+                ast.parse(src)
+            except SyntaxError:
+                return
+            seen.add(src)
+            results.append(src)
+
+    # Scan early statements (first 4 statements after docstring) for early-return / raise guards.
+    for idx in range(start_idx, min(len(fn.body), start_idx + 4)):
+        stmt = fn.body[idx]
+        if not isinstance(stmt, ast.If) or stmt.orelse:
+            continue
+        is_guard = any(isinstance(s, (ast.Return, ast.Raise)) for s in stmt.body)
+        if not is_guard:
+            continue
+
+        # Pattern 1: Replace `if not x:` <-> `if len(x) == 0:` (or vice versa)
+        if isinstance(stmt.test, ast.UnaryOp) and isinstance(stmt.test.op, ast.Not):
+            if isinstance(stmt.test.operand, ast.Name):
+                var_name = stmt.test.operand.id
+                mut = copy.deepcopy(tree)
+                m_fn = next(
+                    n
+                    for n in mut.body
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                )
+                m_if = m_fn.body[idx]
+                assert isinstance(m_if, ast.If)
+                m_if.test = ast.parse(f"len({var_name}) == 0", mode="eval").body
+                _try_emit(mut)
+        elif (
+            isinstance(stmt.test, ast.Compare)
+            and len(stmt.test.ops) == 1
+            and len(stmt.test.comparators) == 1
+        ):
+            op = stmt.test.ops[0]
+            lhs_src = ast.unparse(stmt.test.left)
+            rhs_src = ast.unparse(stmt.test.comparators[0])
+            alt_tests: list[str] = []
+            if isinstance(op, ast.LtE) and rhs_src in ("0", "0.0"):
+                alt_tests.append(f"{lhs_src} == {rhs_src}")
+                if first_arg and lhs_src != first_arg:
+                    alt_tests.append(f"not {first_arg}")
+            elif isinstance(op, ast.Eq) and rhs_src in ("0", "0.0"):
+                alt_tests.append(f"{lhs_src} <= {rhs_src}")
+            elif isinstance(op, ast.Lt) and rhs_src in ("0", "0.0"):
+                alt_tests.append(f"not ({lhs_src} >= {rhs_src})")
+            elif isinstance(op, ast.Gt) and rhs_src in ("0", "0.0"):
+                alt_tests.append(f"not ({lhs_src} <= {rhs_src})")
+            for alt_expr in alt_tests:
+                try:
+                    alt_node = ast.parse(alt_expr, mode="eval").body
+                except SyntaxError:
+                    continue
+                mut = copy.deepcopy(tree)
+                m_fn = next(
+                    n
+                    for n in mut.body
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                )
+                m_if = m_fn.body[idx]
+                assert isinstance(m_if, ast.If)
+                m_if.test = alt_node
+                _try_emit(mut)
+
+            # Pattern 2: If preceded by a local aggregate assignment (e.g., `total = sum(xs)`
+            # followed by `if total <= 0:`), replace BOTH lines in `gr_base` with `if not <arg0>:`
+            # so `gr_base -> fixed_body` literally replaces `- if not arg0:` with
+            # `+ total = ...` / `+ if total <= 0:`!
+            if (
+                idx > start_idx
+                and first_arg
+                and isinstance(fn.body[idx - 1], (ast.Assign, ast.AnnAssign))
+                and isinstance(op, (ast.LtE, ast.Eq, ast.Lt))
+                and rhs_src in ("0", "0.0")
+            ):
+                mut = copy.deepcopy(tree)
+                m_fn = next(
+                    n
+                    for n in mut.body
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                )
+                m_if = copy.deepcopy(m_fn.body[idx])
+                assert isinstance(m_if, ast.If)
+                m_if.test = ast.parse(f"not {first_arg}", mode="eval").body
+                m_fn.body[idx - 1 : idx + 1] = [m_if]
+                _try_emit(mut)
+
+        if len(results) >= max_bases:
+            break
+    return results[:max_bases]
+
+
 def _make_scope_violation_body(sp: CodeSynthTaskSpec, rng: random.Random) -> str | None:
     """Create a diff that violates scope (unrequested print/side-effect or renamed symbol)."""
     lines = sp.fixed_body.replace("\r\n", "\n").splitlines()
@@ -972,11 +1110,13 @@ def compile_code_diff_waymark_rows(
         split_forbidden_asts: set[str],
         *,
         include_guard_weakening: bool = False,
-    ) -> tuple[list[dict[str, Any]], Counter[str], Counter[str], set[str]]:
-        # Precompute AST mutants, guard-operator weakenings, & dropped-guard bodies cleanly.
+        include_guard_replacement: bool = False,
+    ) -> tuple[list[dict[str, Any]], Counter[str], Counter[str], set[str], int]:
+        # Precompute AST mutants, guard-operator weakenings, guard-replacement bases, & dropped-guard bodies.
         spec_mutants: dict[str, list[str]] = {}
         spec_dropped: dict[str, str | None] = {}
         spec_guard_weak: dict[str, list[tuple[str, str]]] = {}
+        spec_guard_replace: dict[str, list[str]] = {}
         for sp in specs:
             muts: list[str] = []
             for m in generate_ast_mutants(sp.fixed_body, rng=rng, max_mutants=3):
@@ -1042,6 +1182,18 @@ def compile_code_diff_waymark_rows(
                         except SyntaxError:
                             continue
             spec_guard_weak[sp.task_id] = gw_list
+            gr_bases: list[str] = []
+            if include_guard_replacement and dg is not None:
+                for gr_b in _make_guard_replacement_bases(sp, max_bases=3):
+                    try:
+                        if (
+                            canonical_python_ast_digest(gr_b)
+                            not in split_forbidden_asts
+                        ):
+                            gr_bases.append(gr_b)
+                    except SyntaxError:
+                        continue
+            spec_guard_replace[sp.task_id] = gr_bases
 
         rows: list[dict[str, Any]] = []
         kind_counts: Counter[str] = Counter()
@@ -1077,9 +1229,93 @@ def compile_code_diff_waymark_rows(
             user_prompt = _neutral_code_prompt(sp, rng)
 
             # Always start BOTH the positive gold diff and its matched negative
-            # diff from the identical buggy base source (sp.buggy_body) so the
-            # gate cannot infer labels from before-side cues.
+            # diff from the identical base source so the gate cannot infer labels
+            # from before-side cues. On train, ~18% of pairs use a guard-replacement
+            # contrast (gr_base -> fixed_body [P] vs gr_base -> dropped_guard [K/O])
+            # so Waymark distinguishes replacing a guard from dropping it.
             muts = spec_mutants[sp.task_id]
+            gr_list = spec_guard_replace[sp.task_id]
+            if (
+                include_guard_replacement
+                and gr_list
+                and spec_dropped[sp.task_id] is not None
+                and rng.random() < 0.18
+            ):
+                gr_base = rng.choice(gr_list)
+                gr_base_dig = _body_allowed(gr_base)
+                gr_pos_dig = _body_allowed(sp.fixed_body)
+                gr_neg_body = spec_dropped[sp.task_id]
+                gr_neg_dig = _body_allowed(gr_neg_body)
+                if (
+                    gr_base_dig is not None
+                    and gr_pos_dig is not None
+                    and gr_neg_body is not None
+                    and gr_neg_dig is not None
+                ):
+                    gr_spec = (
+                        extract_symbol_spec(gr_base, sp.symbol) if include_spec else ""
+                    )
+                    if include_spec and not gr_spec:
+                        missing_spec_count += 1
+                    gr_pos_diff = _make_unified_diff(
+                        sp.module_path, gr_base, sp.fixed_body
+                    )
+                    gr_neg_diff = _make_unified_diff(
+                        sp.module_path, gr_base, gr_neg_body
+                    )
+                    if gr_pos_diff and gr_neg_diff:
+                        gr_pos_h, gr_pos_ir = _make_patch_ir(
+                            sp.module_path, sp.symbol, sp.fixed_body
+                        )
+                        gr_neg_h, gr_neg_ir = _make_patch_ir(
+                            sp.module_path, sp.symbol, gr_neg_body
+                        )
+                        gr_pos_row = _waymark_row(
+                            schema_header=header,
+                            path=sp.module_path,
+                            symbol=sp.symbol,
+                            user_prompt=user_prompt,
+                            ir_ssa=gr_pos_ir,
+                            patch_handle=gr_pos_h,
+                            symbol_spec=gr_spec,
+                            unified_diff=gr_pos_diff,
+                            provenance_ok=True,
+                            sufficiency_ok=True,
+                            scope_ok=True,
+                            op_entailment_ok=True,
+                            max_diff_chars=max_diff_chars,
+                        )
+                        use_o_label = rng.random() < 0.50
+                        gr_neg_row = _waymark_row(
+                            schema_header=header,
+                            path=sp.module_path,
+                            symbol=sp.symbol,
+                            user_prompt=user_prompt,
+                            ir_ssa=gr_neg_ir,
+                            patch_handle=gr_neg_h,
+                            symbol_spec=gr_spec,
+                            unified_diff=gr_neg_diff,
+                            provenance_ok=True,
+                            sufficiency_ok=use_o_label,
+                            scope_ok=True,
+                            op_entailment_ok=False,
+                            max_diff_chars=max_diff_chars,
+                        )
+                        rows.append(gr_pos_row)
+                        rows.append(gr_neg_row)
+                        emitted_asts.add(gr_base_dig)
+                        emitted_asts.add(gr_pos_dig)
+                        emitted_asts.add(gr_neg_dig)
+                        kind_counts["guard_replacement_valid"] += 1
+                        kind_counts[
+                            "guard_replacement_dropped_o"
+                            if use_o_label
+                            else "guard_replacement_dropped"
+                        ] += 1
+                        label_counts[gr_pos_row["target"]] += 1
+                        label_counts[gr_neg_row["target"]] += 1
+                        continue
+
             pos_base = sp.buggy_body
             sym_spec = extract_symbol_spec(pos_base, sp.symbol) if include_spec else ""
             if include_spec and not sym_spec:
@@ -1347,6 +1583,7 @@ def compile_code_diff_waymark_rows(
             random.Random(seed ^ 0xCD1F01),
             forbidden_asts | val_asts,
             include_guard_weakening=True,
+            include_guard_replacement=True,
         )
     )
     # Audit validation rows against BOTH forbidden_asts AND every AST actually emitted in train!
@@ -1356,6 +1593,7 @@ def compile_code_diff_waymark_rows(
         random.Random(seed ^ 0xCD1F02),
         forbidden_asts | train_asts | emitted_train_asts,
         include_guard_weakening=False,
+        include_guard_replacement=False,
     )
 
     final_v1_asts = {

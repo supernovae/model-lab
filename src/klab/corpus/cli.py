@@ -275,6 +275,7 @@ def _run(args: argparse.Namespace) -> None:
             lexical_replay_fraction=args.lexical_replay_fraction,
             core_family_weight=args.core_family_weight,
             hunk_fraction=args.hunk_fraction,
+            hunk_style=args.hunk_style,
         )
         print(json.dumps(manifest, indent=2, sort_keys=True))
         return
@@ -312,6 +313,7 @@ def _run(args: argparse.Namespace) -> None:
             tokenizer_path=args.tokenizer,
             max_tokens=args.max_tokens,
             hunk_fraction=args.hunk_fraction,
+            hunk_style=args.hunk_style,
             blend_code_synth_dir=args.blend_code_synth,
             exec_repeat=args.exec_repeat,
             lexical_replay_path=args.lexical_replay_path,
@@ -2120,6 +2122,12 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         default=0.0,
         help="Fraction of repair/synthesis targets formatted as targeted <|hunk|> edits (default 0.0)",
     )
+    command.add_argument(
+        "--hunk-style",
+        choices=("line", "old"),
+        default="line",
+        help="Hunk addressing style: 1-indexed 'line' (<<<Lstart-Lend with L1| numbered source) or legacy 'old' (<<<OLD) (default: line)",
+    )
     command.set_defaults(handler=_handle)
     command = sub.add_parser(
         "compile-real-bugfix",
@@ -2167,6 +2175,12 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     command.add_argument("--tokenizer", type=Path, default=None)
     command.add_argument("--max-tokens", type=int, default=1000)
     command.add_argument("--hunk-fraction", type=float, default=0.0)
+    command.add_argument(
+        "--hunk-style",
+        choices=("line", "old"),
+        default="line",
+        help="Hunk addressing style: 'line' (<<<Lstart-Lend + L1| source) or legacy 'old' (<<<OLD) (default: line)",
+    )
     command.add_argument("--blend-code-synth", type=Path, default=None)
     command.add_argument("--exec-repeat", type=int, default=2)
     command.add_argument("--lexical-replay-path", type=Path, default=None)

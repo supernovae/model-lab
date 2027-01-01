@@ -163,6 +163,68 @@ def extract_fenced_patch_body(text: str) -> str:
     return body
 
 
+_HUNK_LINE_RANGE_RE = re.compile(r"^<<<L(\d+)-L(\d+)$")
+_HUNK_LINE_SINGLE_RE = re.compile(r"^<<<L(\d+)$")
+_HUNK_LINE_INSERT_RE = re.compile(r"^<<<L(\d+)\+$")
+_NUMBERED_LINE_PREFIX_RE = re.compile(r"^L\d+\| (.*)$")
+
+
+@dataclass(frozen=True, slots=True)
+class HunkLineOp:
+    """Single 1-indexed line-range hunk edit inside an AST-located symbol span."""
+
+    kind: Literal["replace", "insert"]
+    start: int
+    end: int
+    new_text: str
+
+    @property
+    def header_spec(self) -> str:
+        if self.kind == "insert":
+            return f"L{self.start}+"
+        if self.start == self.end:
+            return f"L{self.start}"
+        return f"L{self.start}-L{self.end}"
+
+
+def format_numbered_symbol_source(source: str) -> str:
+    """Render 1-indexed local symbol lines as ``L1| <line 1>``, ``L2| <line 2>``, ..."""
+    norm = str(source).replace("\r\n", "\n").rstrip("\n")
+    if not norm:
+        return ""
+    return "\n".join(
+        f"L{idx}| {ln}" for idx, ln in enumerate(norm.split("\n"), start=1)
+    )
+
+
+def strip_numbered_symbol_source(source: str) -> str:
+    """Strip ``L<n>| `` local line prefixes if present, preserving indentation strictly."""
+    norm = str(source).replace("\r\n", "\n")
+    lines = norm.split("\n")
+    out: list[str] = []
+    for ln in lines:
+        m = _NUMBERED_LINE_PREFIX_RE.match(ln)
+        out.append(m.group(1) if m is not None else ln)
+    return "\n".join(out)
+
+
+def _match_line_hunk_header(
+    line: str,
+) -> tuple[Literal["replace", "insert"], int, int] | None:
+    m_range = _HUNK_LINE_RANGE_RE.match(line)
+    if m_range is not None:
+        return ("replace", int(m_range.group(1)), int(m_range.group(2)))
+    m_single = _HUNK_LINE_SINGLE_RE.match(line)
+    if m_single is not None:
+        n = int(m_single.group(1))
+        return ("replace", n, n)
+    m_ins = _HUNK_LINE_INSERT_RE.match(line)
+    if m_ins is not None:
+        n = int(m_ins.group(1))
+        return ("insert", n, n)
+    return None
+
+
 def is_hunk_payload(payload: str) -> bool:
     """Return True when ``payload`` is a hunk-edit payload stored in ``PatchPayloadStore``."""
     norm = str(payload).replace("\r\n", "\n")
@@ -178,15 +240,18 @@ def encode_hunk_payload(raw_hunk: str) -> str:
         inner = norm[len(HUNK_PAYLOAD_SENTINEL) :].strip("\n")
     else:
         inner = norm.strip("\n")
-    parse_hunk_blocks(inner)
+    parse_hunk_operations(inner)
     return f"{HUNK_PAYLOAD_SENTINEL}{inner}\n"
 
 
-def parse_hunk_blocks(raw_hunk: str) -> list[tuple[str, str]]:
-    """Parse one or more ``<<<OLD ... === ... >>>`` hunk blocks strictly.
+def parse_hunk_operations(
+    raw_hunk: str,
+) -> tuple[Literal["old", "line"], list[tuple[str, str]] | list[HunkLineOp]]:
+    """Parse ``<<<OLD`` or ``<<<L<start>-L<end>`` / ``<<<L<n>`` / ``<<<L<n>+`` hunk blocks.
 
-    Fails closed with ``ExecutionError(code="PATCH_FENCE_INVALID")`` on missing,
-    empty, malformed, or unclosed blocks. Preserves exact line indentation.
+    Rejects mixed ``<<<OLD`` and ``<<<L...`` blocks inside one payload with
+    ``ExecutionError(code="HUNK_FORMAT_INVALID")`` and malformed/unterminated
+    blocks with ``ExecutionError(code="PATCH_FENCE_INVALID")``.
     """
     norm = str(raw_hunk).replace("\r\n", "\n")
     norm = norm.removeprefix(HUNK_PAYLOAD_SENTINEL)
@@ -195,70 +260,148 @@ def parse_hunk_blocks(raw_hunk: str) -> list[tuple[str, str]]:
         norm = stripped[len(HUNK_FENCE_OPEN) : -len(HUNK_FENCE_CLOSE)]
         norm = norm.removeprefix("\n").removesuffix("\n")
     lines = norm.split("\n")
-    blocks: list[tuple[str, str]] = []
+    old_blocks: list[tuple[str, str]] = []
+    line_blocks: list[HunkLineOp] = []
+    mode: Literal["old", "line"] | None = None
     i = 0
     n = len(lines)
     while i < n:
         if not lines[i].strip():
             i += 1
             continue
-        if lines[i] != HUNK_BLOCK_OLD:
-            raise ExecutionError(
-                f"expected {HUNK_BLOCK_OLD!r} at hunk line {i + 1}, got {lines[i]!r}",
-                code="PATCH_FENCE_INVALID",
-            )
-        i += 1
-        old_lines: list[str] = []
-        while i < n and lines[i] != HUNK_BLOCK_SEP:
-            if lines[i] in (HUNK_BLOCK_OLD, HUNK_BLOCK_END):
+        hdr = lines[i]
+        line_hdr = _match_line_hunk_header(hdr)
+        if hdr == HUNK_BLOCK_OLD:
+            if mode == "line":
                 raise ExecutionError(
-                    f"unexpected {lines[i]!r} before {HUNK_BLOCK_SEP!r} in hunk block",
+                    "cannot mix <<<L line-range and <<<OLD blocks in one hunk payload",
+                    code="HUNK_FORMAT_INVALID",
+                )
+            mode = "old"
+            i += 1
+            old_lines: list[str] = []
+            while i < n and lines[i] != HUNK_BLOCK_SEP:
+                if (
+                    lines[i] in (HUNK_BLOCK_OLD, HUNK_BLOCK_END)
+                    or _match_line_hunk_header(lines[i]) is not None
+                ):
+                    raise ExecutionError(
+                        f"unexpected {lines[i]!r} before {HUNK_BLOCK_SEP!r} in hunk block",
+                        code="PATCH_FENCE_INVALID",
+                    )
+                old_lines.append(lines[i])
+                i += 1
+            if i >= n or lines[i] != HUNK_BLOCK_SEP:
+                raise ExecutionError(
+                    f"unterminated hunk block: missing {HUNK_BLOCK_SEP!r}",
                     code="PATCH_FENCE_INVALID",
                 )
-            old_lines.append(lines[i])
             i += 1
-        if i >= n or lines[i] != HUNK_BLOCK_SEP:
-            raise ExecutionError(
-                f"unterminated hunk block: missing {HUNK_BLOCK_SEP!r}",
-                code="PATCH_FENCE_INVALID",
-            )
-        i += 1
-        new_lines: list[str] = []
-        while i < n and lines[i] != HUNK_BLOCK_END:
-            if lines[i] in (HUNK_BLOCK_OLD, HUNK_BLOCK_SEP):
+            new_lines: list[str] = []
+            while i < n and lines[i] != HUNK_BLOCK_END:
+                if (
+                    lines[i] in (HUNK_BLOCK_OLD, HUNK_BLOCK_SEP)
+                    or _match_line_hunk_header(lines[i]) is not None
+                ):
+                    raise ExecutionError(
+                        f"unexpected {lines[i]!r} before {HUNK_BLOCK_END!r} in hunk block",
+                        code="PATCH_FENCE_INVALID",
+                    )
+                new_lines.append(lines[i])
+                i += 1
+            if i >= n or lines[i] != HUNK_BLOCK_END:
                 raise ExecutionError(
-                    f"unexpected {lines[i]!r} before {HUNK_BLOCK_END!r} in hunk block",
+                    f"unterminated hunk block: missing {HUNK_BLOCK_END!r}",
                     code="PATCH_FENCE_INVALID",
                 )
-            new_lines.append(lines[i])
             i += 1
-        if i >= n or lines[i] != HUNK_BLOCK_END:
+            if not old_lines or not any(ln.strip() for ln in old_lines):
+                raise ExecutionError(
+                    "hunk OLD block must contain at least one non-empty line",
+                    code="PATCH_FENCE_INVALID",
+                )
+            old_blocks.append(("\n".join(old_lines), "\n".join(new_lines)))
+        elif line_hdr is not None:
+            if mode == "old":
+                raise ExecutionError(
+                    "cannot mix <<<OLD and <<<L line-range blocks in one hunk payload",
+                    code="HUNK_FORMAT_INVALID",
+                )
+            mode = "line"
+            op_kind, start_ln, end_ln = line_hdr
+            i += 1
+            if i >= n or lines[i] != HUNK_BLOCK_SEP:
+                raise ExecutionError(
+                    f"expected {HUNK_BLOCK_SEP!r} immediately after {hdr!r}",
+                    code="PATCH_FENCE_INVALID",
+                )
+            i += 1
+            new_lines = []
+            while i < n and lines[i] != HUNK_BLOCK_END:
+                if (
+                    lines[i] in (HUNK_BLOCK_OLD, HUNK_BLOCK_SEP)
+                    or _match_line_hunk_header(lines[i]) is not None
+                ):
+                    raise ExecutionError(
+                        f"unexpected {lines[i]!r} before {HUNK_BLOCK_END!r} in line-range hunk block",
+                        code="PATCH_FENCE_INVALID",
+                    )
+                new_lines.append(lines[i])
+                i += 1
+            if i >= n or lines[i] != HUNK_BLOCK_END:
+                raise ExecutionError(
+                    f"unterminated line-range hunk block: missing {HUNK_BLOCK_END!r}",
+                    code="PATCH_FENCE_INVALID",
+                )
+            i += 1
+            if op_kind == "insert" and not new_lines:
+                raise ExecutionError(
+                    f"insert hunk {hdr!r} must provide at least one replacement line",
+                    code="PATCH_FENCE_INVALID",
+                )
+            line_blocks.append(
+                HunkLineOp(
+                    kind=op_kind,
+                    start=start_ln,
+                    end=end_ln,
+                    new_text="\n".join(new_lines),
+                )
+            )
+        else:
             raise ExecutionError(
-                f"unterminated hunk block: missing {HUNK_BLOCK_END!r}",
+                f"expected {HUNK_BLOCK_OLD!r} or <<<L<start>-L<end> at hunk line {i + 1}, got {hdr!r}",
                 code="PATCH_FENCE_INVALID",
             )
-        i += 1
-        if not old_lines or not any(ln.strip() for ln in old_lines):
-            raise ExecutionError(
-                "hunk OLD block must contain at least one non-empty line",
-                code="PATCH_FENCE_INVALID",
-            )
-        blocks.append(("\n".join(old_lines), "\n".join(new_lines)))
-    if not blocks:
+
+    if mode is None:
         raise ExecutionError(
-            "hunk payload contains zero <<<OLD ... === ... >>> blocks",
+            "hunk payload contains zero <<<OLD or <<<L blocks",
             code="PATCH_FENCE_INVALID",
         )
-    return blocks
+    if mode == "line":
+        return "line", line_blocks
+    return "old", old_blocks
+
+
+def parse_hunk_blocks(raw_hunk: str) -> list[tuple[str, str]]:
+    """Parse one or more ``<<<OLD`` or ``<<<L...`` hunk blocks strictly.
+
+    Returns ``(old_text, new_text)`` tuples for ``<<<OLD`` payloads and
+    ``(header_spec, new_text)`` tuples (e.g. ``("L12-L14", ...)``) for
+    line-range payloads. Preserves exact line indentation.
+    """
+    mode, ops = parse_hunk_operations(raw_hunk)
+    if mode == "line":
+        return [(op.header_spec, op.new_text) for op in ops]  # type: ignore[union-attr]
+    return list(ops)  # type: ignore[arg-type]
 
 
 def extract_fenced_patch_or_hunk(text: str) -> tuple[Literal["hunk", "patch"], str]:
     """Extract either a ``<|hunk|>...<|/hunk|>`` or ``<|patch|>...<|/patch|>`` block.
 
     Returns ``("hunk", raw_hunk_payload)`` or ``("patch", raw_body)``.
-    Fails closed with ``ExecutionError(code="PATCH_FENCE_INVALID")`` if neither
-    fence is valid, if both fences appear in the same output, or if a hunk block
-    has invalid ``<<<OLD ... === ... >>>`` structure.
+    Fails closed with ``ExecutionError(code="PATCH_FENCE_INVALID")`` (or
+    ``HUNK_FORMAT_INVALID`` on mixed ``<<<OLD``/``<<<L`` headers) if malformed.
     """
     raw = str(text)
     has_hunk = HUNK_FENCE_OPEN in raw or HUNK_FENCE_CLOSE in raw
@@ -288,7 +431,7 @@ def extract_fenced_patch_or_hunk(text: str) -> tuple[Literal["hunk", "patch"], s
                 f"{HUNK_FENCE_OPEN}...{HUNK_FENCE_CLOSE} block is empty",
                 code="PATCH_FENCE_INVALID",
             )
-        parse_hunk_blocks(body)
+        parse_hunk_operations(body)
         return "hunk", body
     return "patch", extract_fenced_patch_body(raw)
 
@@ -296,45 +439,137 @@ def extract_fenced_patch_or_hunk(text: str) -> tuple[Literal["hunk", "patch"], s
 def apply_hunk_blocks_to_span(
     symbol_span_text: str, raw_hunk: str, *, target_label: str = ""
 ) -> str:
-    """Apply sequential ``<<<OLD ... === ... >>>`` blocks strictly inside a symbol span.
+    """Apply ``<<<OLD`` or 1-indexed ``<<<L...`` hunk blocks strictly inside a symbol span.
 
-    Normalizes only ``\\r\\n -> \\n`` and preserves indentation strictly. Requires
-    each ``<<<OLD`` block to match exact full lines with count == 1; raises
-    ``ExecutionError(code="HUNK_NOT_FOUND")`` on 0 matches and
-    ``ExecutionError(code="AMBIGUOUS_HUNK")`` on > 1 matches.
+    - ``<<<OLD`` mode requires each block to match exact full lines with count == 1
+      (``HUNK_NOT_FOUND`` / ``AMBIGUOUS_HUNK``).
+    - ``<<<L...`` mode validates bounds (``HUNK_LINE_OUT_OF_RANGE``) and strict
+      non-overlap (``HUNK_OVERLAPPING_RANGE``), then applies blocks bottom-up
+      in descending line order so earlier edits never shift later line indices.
     """
-    blocks = parse_hunk_blocks(raw_hunk)
+    mode, ops = parse_hunk_operations(raw_hunk)
     span_norm = str(symbol_span_text).replace("\r\n", "\n")
     span_lines = span_norm.rstrip("\n").split("\n") if span_norm.strip("\n") else []
     suffix = f" ({target_label.strip()})" if target_label.strip() else ""
 
-    for b_idx, (old_text, new_text) in enumerate(blocks):
-        old_lines = old_text.split("\n")
-        new_lines = new_text.split("\n") if new_text != "" else []
-        k = len(old_lines)
-        matches = [
-            pos
-            for pos in range(len(span_lines) - k + 1)
-            if span_lines[pos : pos + k] == old_lines
-        ]
-        if len(matches) == 0:
-            raise ExecutionError(
-                f"hunk OLD block {b_idx + 1} not found in symbol span{suffix}",
-                code="HUNK_NOT_FOUND",
-            )
-        if len(matches) > 1:
-            raise ExecutionError(
-                f"hunk OLD block {b_idx + 1} matched {len(matches)} locations in symbol span{suffix}; "
-                "must match exactly once",
-                code="AMBIGUOUS_HUNK",
-            )
-        pos = matches[0]
-        span_lines[pos : pos + k] = new_lines
+    if mode == "line":
+        line_ops: list[HunkLineOp] = ops  # type: ignore[assignment]
+        n_lines = len(span_lines)
+        for op in line_ops:
+            if op.kind == "replace":
+                if op.start < 1 or op.end < op.start or op.end > n_lines:
+                    raise ExecutionError(
+                        f"line-range hunk {op.header_spec} out of bounds for {n_lines}-line symbol span{suffix}",
+                        code="HUNK_LINE_OUT_OF_RANGE",
+                    )
+            else:
+                if op.start < 0 or op.start > n_lines:
+                    raise ExecutionError(
+                        f"insert hunk {op.header_spec} out of bounds for {n_lines}-line symbol span{suffix}",
+                        code="HUNK_LINE_OUT_OF_RANGE",
+                    )
+        # Strict pairwise non-overlap validation before mutating any line.
+        for idx_a in range(len(line_ops)):
+            a = line_ops[idx_a]
+            for idx_b in range(idx_a + 1, len(line_ops)):
+                b = line_ops[idx_b]
+                overlaps = False
+                if a.kind == "replace" and b.kind == "replace":
+                    overlaps = not (a.end < b.start or b.end < a.start)
+                elif a.kind == "insert" and b.kind == "insert":
+                    overlaps = a.start == b.start
+                else:
+                    ins = a if a.kind == "insert" else b
+                    rep = b if a.kind == "insert" else a
+                    overlaps = rep.start <= ins.start < rep.end
+                if overlaps:
+                    raise ExecutionError(
+                        f"overlapping line-range hunks {a.header_spec} and {b.header_spec}{suffix}",
+                        code="HUNK_OVERLAPPING_RANGE",
+                    )
+        # Apply bottom-up so higher line numbers mutate first without shifting lower indices.
+        ordered = sorted(
+            line_ops,
+            key=lambda op: (op.start, 1 if op.kind == "insert" else 0),
+            reverse=True,
+        )
+        for op in ordered:
+            new_lines = op.new_text.split("\n") if op.new_text != "" else []
+            if op.kind == "insert":
+                span_lines[op.start : op.start] = new_lines
+            else:
+                span_lines[op.start - 1 : op.end] = new_lines
+    else:
+        old_blocks: list[tuple[str, str]] = ops  # type: ignore[assignment]
+        for b_idx, (old_text, new_text) in enumerate(old_blocks):
+            old_lines = old_text.split("\n")
+            new_lines = new_text.split("\n") if new_text != "" else []
+            k = len(old_lines)
+            matches = [
+                pos
+                for pos in range(len(span_lines) - k + 1)
+                if span_lines[pos : pos + k] == old_lines
+            ]
+            if len(matches) == 0:
+                raise ExecutionError(
+                    f"hunk OLD block {b_idx + 1} not found in symbol span{suffix}",
+                    code="HUNK_NOT_FOUND",
+                )
+            if len(matches) > 1:
+                raise ExecutionError(
+                    f"hunk OLD block {b_idx + 1} matched {len(matches)} locations in symbol span{suffix}; "
+                    "must match exactly once",
+                    code="AMBIGUOUS_HUNK",
+                )
+            pos = matches[0]
+            span_lines[pos : pos + k] = new_lines
 
     result = "\n".join(span_lines)
     if not result.endswith("\n"):
         result += "\n"
     return result
+
+
+def build_line_range_hunk_payload(buggy_body: str, fixed_body: str) -> str:
+    """Build a deterministic 1-indexed ``<<<Lstart-Lend`` / ``<<<Ln`` / ``<<<Ln+`` hunk payload.
+
+    Uses ``difflib.SequenceMatcher`` opcodes and asserts exact round-trip equivalence
+    via ``apply_hunk_blocks_to_span(buggy_body, payload) == fixed_body``.
+    """
+    old_norm = str(buggy_body).replace("\r\n", "\n").rstrip("\n")
+    new_norm = str(fixed_body).replace("\r\n", "\n").rstrip("\n")
+    old_lines = old_norm.split("\n") if old_norm else []
+    new_lines = new_norm.split("\n") if new_norm else []
+    if not old_lines:
+        raise ValueError("buggy_body must be non-empty")
+    if old_lines == new_lines:
+        raise ValueError("buggy_body and fixed_body are identical")
+
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    blocks: list[str] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "insert":
+            hdr = f"<<<L{i1}+"
+            rep_lines = new_lines[j1:j2]
+            blocks.append("\n".join([hdr, HUNK_BLOCK_SEP, *rep_lines, HUNK_BLOCK_END]))
+        elif tag == "delete":
+            start = i1 + 1
+            end = i2
+            hdr = f"<<<L{start}" if start == end else f"<<<L{start}-L{end}"
+            blocks.append(f"{hdr}\n{HUNK_BLOCK_SEP}\n{HUNK_BLOCK_END}")
+        elif tag == "replace":
+            start = i1 + 1
+            end = i2
+            hdr = f"<<<L{start}" if start == end else f"<<<L{start}-L{end}"
+            rep_lines = new_lines[j1:j2]
+            blocks.append("\n".join([hdr, HUNK_BLOCK_SEP, *rep_lines, HUNK_BLOCK_END]))
+    payload = "\n".join(blocks)
+    reconstructed = apply_hunk_blocks_to_span(old_norm + "\n", payload).rstrip("\n")
+    if reconstructed != new_norm:
+        raise ValueError("build_line_range_hunk_payload round-trip verification failed")
+    return payload
 
 
 def build_minimal_hunk_payload(
@@ -3201,6 +3436,7 @@ __all__ = [
     "CheckOutcome",
     "CodeAirlockBackend",
     "CodePatchCard",
+    "HunkLineOp",
     "PatchPayloadStore",
     "PythonToolchainAdapter",
     "SymbolEntry",
@@ -3208,17 +3444,21 @@ __all__ = [
     "ToolchainBuilder",
     "ToolchainSpec",
     "apply_hunk_blocks_to_span",
+    "build_line_range_hunk_payload",
     "build_minimal_hunk_payload",
     "build_toolchain",
     "discover_toolchains",
     "encode_hunk_payload",
     "extract_fenced_patch_body",
     "extract_fenced_patch_or_hunk",
+    "format_numbered_symbol_source",
     "is_bwrap_sandbox_available",
     "is_hunk_payload",
     "make_normalized_unified_diff",
     "materialize_seed_git_repo",
     "normalize_python_for_diff",
     "parse_hunk_blocks",
+    "parse_hunk_operations",
+    "strip_numbered_symbol_source",
     "verify_patch_with_hidden_oracles",
 ]

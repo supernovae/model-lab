@@ -21,17 +21,21 @@ from klab.ir import (
     CodeAirlockBackend,
     ExecutionError,
     apply_hunk_blocks_to_span,
+    build_line_range_hunk_payload,
     build_minimal_hunk_payload,
     encode_hunk_payload,
     extract_fenced_patch_or_hunk,
     extract_symbol_spec,
     fit_waymark_patch_prompt_to_budget,
     format_code_synth_hunk_target,
+    format_code_synth_prompt,
+    format_numbered_symbol_source,
     format_waymark_patch_prompt,
     is_hunk_payload,
     materialize_seed_git_repo,
     parse_hunk_blocks,
     run_code_patch_synthesis,
+    strip_numbered_symbol_source,
     verify_patch_with_hidden_oracles,
 )
 from klab.ir.calibration import WaymarkCalibration
@@ -655,13 +659,14 @@ def test_compile_code_synth_hunk_fraction_preserves_prompts_modes_and_gold_bodie
             if kind8 == "patch":
                 assert body8.rstrip("\n") == gold0.rstrip("\n")
             else:
-                # Extract the source block from prompt and verify hunk decodes to the exact gold body.
+                # Extract the source block from prompt (stripping L<n>| prefixes) and
+                # verify hunk decodes to the exact gold body.
                 prompt_text = row8["prompt"]
-                src_block = prompt_text.split("\nsource:\n", 1)[1].split(
-                    "\ntests:\n", 1
-                )[0]
+                src_block = strip_numbered_symbol_source(
+                    prompt_text.split("\nsource:\n", 1)[1].split("\ntests:\n", 1)[0]
+                )
                 applied = apply_hunk_blocks_to_span(src_block, body8)
-                assert applied.rstrip("\n").endswith(gold0.rstrip("\n"))
+                assert applied.rstrip("\n") == gold0.rstrip("\n")
 
 
 def test_extract_symbol_spec_handles_indented_methods_classes_and_absent_symbol(
@@ -877,3 +882,160 @@ def test_standalone_exec_verified_groups_split_by_gold_ast_digest(
         if ln.strip()
     }
     assert tr_syms.isdisjoint(va_syms)
+
+
+def test_line_numbered_prompt_and_line_range_hunk_abi_and_safety(
+    tmp_path: Path,
+) -> None:
+    """Rung 35 Gate 1.1: L1| numbering, <<<Lstart-Lend / <<<Ln / <<<Ln+, deletion, bottom-up multi-hunk, & strict errors."""
+    buggy = (
+        "def compute_net(amount: float, rate: float) -> float:\n"
+        '    """Return net value after subtracting rate percentage."""\n'
+        "    if amount < 0.0:\n"
+        '        raise ValueError("negative amount")\n'
+        "    unused = 1\n"
+        "    scaled = amount * (1.0 + rate / 100.0)\n"
+        "    return round(scaled, 2)\n"
+    )
+    numbered = format_numbered_symbol_source(buggy)
+    assert (
+        numbered.splitlines()[0]
+        == "L1| def compute_net(amount: float, rate: float) -> float:"
+    )
+    assert numbered.splitlines()[4] == "L5|     unused = 1"
+    assert numbered.splitlines()[6] == "L7|     return round(scaled, 2)"
+    assert strip_numbered_symbol_source(numbered) == buggy.rstrip("\n")
+
+    prompt_num = format_code_synth_prompt(
+        path="src/mod/calc.py",
+        symbol="compute_net",
+        symbol_source=buggy,
+        helper_source="MAX_RATE = 50.0",
+        user_prompt="Fix compute_net.",
+        number_symbol_lines=True,
+    )
+    assert "\nhelpers:\nMAX_RATE = 50.0\nsource:\nL1| def compute_net(" in prompt_num
+    prompt_raw = format_code_synth_prompt(
+        path="src/mod/calc.py",
+        symbol="compute_net",
+        symbol_source=buggy,
+        user_prompt="Fix compute_net.",
+        number_symbol_lines=False,
+    )
+    assert "\nsource:\ndef compute_net(" in prompt_raw
+
+    # Multi-hunk bottom-up application: delete L5, replace L6, insert after L4 (out-of-order input)
+    multi_hunk = (
+        "<<<L6\n"
+        "===\n"
+        "    scaled = amount * (1.0 - rate / 100.0)\n"
+        ">>>\n"
+        "<<<L4+\n"
+        "===\n"
+        "    if rate < 0.0:\n"
+        '        raise ValueError("negative rate")\n'
+        ">>>\n"
+        "<<<L5-L5\n"
+        "===\n"
+        ">>>"
+    )
+    rebuilt = apply_hunk_blocks_to_span(buggy, multi_hunk)
+    assert "unused = 1" not in rebuilt
+    assert 'raise ValueError("negative rate")' in rebuilt
+    assert "scaled = amount * (1.0 - rate / 100.0)" in rebuilt
+
+    # <<<L0+ inserts cleanly at top
+    with_top = apply_hunk_blocks_to_span(buggy, "<<<L0+\n===\n# top comment\n>>>")
+    assert with_top.splitlines()[0] == "# top comment"
+    assert (
+        with_top.splitlines()[1]
+        == "def compute_net(amount: float, rate: float) -> float:"
+    )
+
+    # Deterministic builder round-trips exact multi-region edits
+    fixed = (
+        "def compute_net(amount: float, rate: float) -> float:\n"
+        '    """Return net value after subtracting rate percentage."""\n'
+        "    if amount < 0.0:\n"
+        '        raise ValueError("negative amount")\n'
+        "    if rate < 0.0:\n"
+        '        raise ValueError("negative rate")\n'
+        "    scaled = amount * (1.0 - rate / 100.0)\n"
+        "    return round(scaled, 2)\n"
+    )
+    built = build_line_range_hunk_payload(buggy, fixed)
+    assert "<<<L" in built and "<<<OLD" not in built
+    assert apply_hunk_blocks_to_span(buggy, built) == fixed
+
+    # Mixed <<<OLD + <<<L fails closed with HUNK_FORMAT_INVALID
+    with pytest.raises(ExecutionError) as exc_mix:
+        apply_hunk_blocks_to_span(
+            buggy,
+            "<<<OLD\n    unused = 1\n===\n>>>\n<<<L6\n===\n    scaled = amount\n>>>",
+        )
+    assert exc_mix.value.code == "HUNK_FORMAT_INVALID"
+
+    # Out-of-range line fails closed with HUNK_LINE_OUT_OF_RANGE
+    for bad_range in (
+        "<<<L0\n===\n    pass\n>>>",
+        "<<<L8\n===\n    pass\n>>>",
+        "<<<L5-L3\n===\n    pass\n>>>",
+        "<<<L9+\n===\n    pass\n>>>",
+    ):
+        with pytest.raises(ExecutionError) as exc_oor:
+            apply_hunk_blocks_to_span(buggy, bad_range)
+        assert exc_oor.value.code == "HUNK_LINE_OUT_OF_RANGE"
+
+    # Overlapping ranges fail closed with HUNK_OVERLAPPING_RANGE
+    for bad_overlap in (
+        "<<<L3-L5\n===\n    pass\n>>>\n<<<L5-L6\n===\n    pass\n>>>",
+        "<<<L4+\n===\n    a = 1\n>>>\n<<<L4+\n===\n    b = 2\n>>>",
+        "<<<L3-L6\n===\n    pass\n>>>\n<<<L4+\n===\n    a = 1\n>>>",
+    ):
+        with pytest.raises(ExecutionError) as exc_ov:
+            apply_hunk_blocks_to_span(buggy, bad_overlap)
+        assert exc_ov.value.code == "HUNK_OVERLAPPING_RANGE"
+
+    # Public CodeAirlockBackend.propose enforces both line-range hunks AND symbol boundary!
+    repo = _seed_demo_repo(tmp_path)
+    be = CodeAirlockBackend(
+        repo_root=repo,
+        toolchain="python",
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=True,
+    )
+    ok_hunk = encode_hunk_payload(
+        "<<<L7\n===\n    scaled = amount * (1.0 - rate / 100.0)\n>>>"
+    )
+    h_ok = be.payload_store.put(ok_hunk)
+    diff = be.propose("PROPOSE_PATCH", ("src/mod/calc.py", "compute_net", h_ok))
+    assert diff["field"] == "compute_net"
+
+    # Out-of-range hunk through public propose attaches NormalizedStepFeedback
+    oor_hunk = encode_hunk_payload("<<<L99\n===\n    return 0.0\n>>>")
+    h_oor = be.payload_store.put(oor_hunk)
+    with pytest.raises(ExecutionError) as exc_pub_oor:
+        be.propose("PROPOSE_PATCH", ("src/mod/calc.py", "compute_net", h_oor))
+    assert exc_pub_oor.value.code == "HUNK_LINE_OUT_OF_RANGE"
+    nf = getattr(exc_pub_oor.value, "normalized_feedback", None)
+    assert isinstance(nf, dict) and "HUNK_LINE_OUT_OF_RANGE" in str(nf.get("line"))
+
+
+def test_code_diff_waymark_guard_replacement_contrast_zero_ast_overlap() -> None:
+    """Rung 35 Gate 1.2: train-only guard_replacement_valid (P) vs guard_replacement_dropped (K/O) with 0% AST overlap."""
+    train_rows, val_rows, meta = compile_code_diff_waymark_rows(
+        examples=400, validation_examples=40, seed=42, include_spec=True
+    )
+    assert meta["canonical_ast_overlap_count"] == 0
+    assert meta["missing_spec_count"] == 0
+    kinds = meta["train_kind_counts"]
+    assert kinds.get("guard_replacement_valid", 0) > 0
+    assert (
+        kinds.get("guard_replacement_dropped", 0)
+        + kinds.get("guard_replacement_dropped_o", 0)
+    ) == kinds.get("guard_replacement_valid", 0)
+    # Guard-replacement contrast stays strictly on train split (val unchanged)
+    val_kinds = meta["validation_kind_counts"]
+    assert val_kinds.get("guard_replacement_valid", 0) == 0
+    assert all("\nspec:\n" in r["prompt"] for r in train_rows)
+    assert all("\nspec:\n" in r["prompt"] for r in val_rows)
