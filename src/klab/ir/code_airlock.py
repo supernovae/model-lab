@@ -163,10 +163,12 @@ def extract_fenced_patch_body(text: str) -> str:
     return body
 
 
-_HUNK_LINE_RANGE_RE = re.compile(r"^<<<L(\d+)-L(\d+)$")
-_HUNK_LINE_SINGLE_RE = re.compile(r"^<<<L(\d+)$")
-_HUNK_LINE_INSERT_RE = re.compile(r"^<<<L(\d+)\+$")
+_HUNK_LINE_RANGE_RE = re.compile(r"^<<<L(\d{1,7})-L(\d{1,7})$")
+_HUNK_LINE_SINGLE_RE = re.compile(r"^<<<L(\d{1,7})$")
+_HUNK_LINE_INSERT_RE = re.compile(r"^<<<L(\d{1,7})\+$")
 _NUMBERED_LINE_PREFIX_RE = re.compile(r"^L\d+\| (.*)$")
+HUNK_BASE_BLOB_HEADER_PREFIX: str = "# klab-base-blob-sha256: "
+_HUNK_BASE_BLOB_RE = re.compile(r"^# klab-base-blob-sha256: ([0-9a-f]{64})$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,14 +235,38 @@ def is_hunk_payload(payload: str) -> bool:
     )
 
 
-def encode_hunk_payload(raw_hunk: str) -> str:
-    """Normalize a raw hunk block payload with the sentinel header for ``PatchPayloadStore``."""
+def extract_hunk_base_blob_sha256(payload: str) -> str | None:
+    """Return the bound base-file SHA-256 hex digest from a hunk payload header, if present."""
+    norm = str(payload).replace("\r\n", "\n")
+    norm = norm.removeprefix(HUNK_PAYLOAD_SENTINEL)
+    first_line = norm.split("\n", 1)[0]
+    m = _HUNK_BASE_BLOB_RE.match(first_line)
+    return m.group(1) if m is not None else None
+
+
+def encode_hunk_payload(raw_hunk: str, *, base_blob_sha256: str | None = None) -> str:
+    """Normalize a raw hunk block payload with sentinel (and optional snapshot SHA-256)."""
     norm = str(raw_hunk).replace("\r\n", "\n")
     if norm.startswith(HUNK_PAYLOAD_SENTINEL):
-        inner = norm[len(HUNK_PAYLOAD_SENTINEL) :].strip("\n")
+        inner = norm[len(HUNK_PAYLOAD_SENTINEL) :]
     else:
-        inner = norm.strip("\n")
+        inner = norm
+    existing_sha = extract_hunk_base_blob_sha256(inner)
+    if existing_sha is not None:
+        inner = inner.split("\n", 1)[1] if "\n" in inner else ""
+    inner = inner.strip("\n")
     parse_hunk_operations(inner)
+    resolved_sha = (
+        str(base_blob_sha256).strip().lower()
+        if base_blob_sha256 is not None
+        else existing_sha
+    )
+    if resolved_sha is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", resolved_sha):
+            raise ValueError(
+                f"base_blob_sha256 must be a 64-hex SHA-256 digest, got {base_blob_sha256!r}"
+            )
+        return f"{HUNK_PAYLOAD_SENTINEL}{HUNK_BASE_BLOB_HEADER_PREFIX}{resolved_sha}\n{inner}\n"
     return f"{HUNK_PAYLOAD_SENTINEL}{inner}\n"
 
 
@@ -255,6 +281,8 @@ def parse_hunk_operations(
     """
     norm = str(raw_hunk).replace("\r\n", "\n")
     norm = norm.removeprefix(HUNK_PAYLOAD_SENTINEL)
+    if extract_hunk_base_blob_sha256(norm) is not None:
+        norm = norm.split("\n", 1)[1] if "\n" in norm else ""
     stripped = norm.strip()
     if stripped.startswith(HUNK_FENCE_OPEN) and stripped.endswith(HUNK_FENCE_CLOSE):
         norm = stripped[len(HUNK_FENCE_OPEN) : -len(HUNK_FENCE_CLOSE)]
@@ -2600,6 +2628,7 @@ class CodeAirlockBackend:
         _git_head_sha(self.repo_root)
         self.last_patch_card: CodePatchCard | None = None
         self.last_normalized_unified_diff: str | None = None
+        self.last_read_blob_sha256: dict[str, str] = {}
         self._symbol_cache_key: tuple[str, tuple[tuple[str, int, int], ...]] | None = (
             None
         )
@@ -2670,7 +2699,12 @@ class CodeAirlockBackend:
         return entries
 
     def _compute_candidate_text(
-        self, op: str, args: tuple[int | float | str, ...], original_text: str
+        self,
+        op: str,
+        args: tuple[int | float | str, ...],
+        original_text: str,
+        *,
+        before_blob_sha: str | None = None,
     ) -> tuple[str, str | None]:
         if op == "PROPOSE_REPLACE":
             if len(args) != 3 or not all(isinstance(a, str) for a in args):
@@ -2719,6 +2753,17 @@ class CodeAirlockBackend:
             orig_lines = original_text.splitlines(keepends=True)
 
             if is_hunk_payload(new_body):
+                expected_blob_sha = extract_hunk_base_blob_sha256(new_body)
+                if (
+                    expected_blob_sha is not None
+                    and before_blob_sha is not None
+                    and expected_blob_sha != before_blob_sha
+                ):
+                    raise ExecutionError(
+                        f"source file {args[0]!r} changed since symbol context was read "
+                        f"(expected {expected_blob_sha[:12]}, got {before_blob_sha[:12]})",
+                        code="STALE_SOURCE_CONTEXT",
+                    )
                 span_text = "".join(orig_lines[start_line - 1 : end_line])
                 updated_span = apply_hunk_blocks_to_span(
                     span_text,
@@ -3035,7 +3080,9 @@ class CodeAirlockBackend:
                     read_only_globs=self.read_only_globs,
                     allow_write=False,
                 )
-                src = full_path.read_text(encoding="utf-8")
+                raw_bytes = full_path.read_bytes()
+                src = raw_bytes.decode("utf-8")
+                self.last_read_blob_sha256[rel_path] = _sha256_bytes(raw_bytes)
                 sym = str(args[1]).strip()
                 start_line, end_line = self.adapter.locate_symbol_span(src, sym)
             except ExecutionError as exc:
@@ -3175,7 +3222,7 @@ class CodeAirlockBackend:
 
         try:
             candidate_text, symbol_name = self._compute_candidate_text(
-                op, args, before_text
+                op, args, before_text, before_blob_sha=before_blob_sha
             )
         except ExecutionError as exc:
             from klab.ir.workflow import normalize_execution_error_feedback
@@ -3423,6 +3470,7 @@ __all__ = [
     "DEFAULT_READ_ONLY_GLOBS",
     "DEFAULT_SECRET_GLOBS",
     "DEFAULT_TIMEOUT_S",
+    "HUNK_BASE_BLOB_HEADER_PREFIX",
     "HUNK_BLOCK_END",
     "HUNK_BLOCK_OLD",
     "HUNK_BLOCK_SEP",
@@ -3451,6 +3499,7 @@ __all__ = [
     "encode_hunk_payload",
     "extract_fenced_patch_body",
     "extract_fenced_patch_or_hunk",
+    "extract_hunk_base_blob_sha256",
     "format_numbered_symbol_source",
     "is_bwrap_sandbox_available",
     "is_hunk_payload",

@@ -767,19 +767,22 @@ def _make_guard_operator_weakening_bodies(
     return out
 
 
-def _make_guard_replacement_bases(
+def _make_guard_replacement_triples(
     sp: CodeSynthTaskSpec,
     *,
-    max_bases: int = 3,
-) -> list[str]:
-    """Synthesize valid pre-replacement base sources for guard-replacement contrast.
+    max_triples: int = 3,
+) -> list[tuple[str, str, str]]:
+    """Synthesize matched ``(gr_base, fixed_body, gr_dropped_same_site)`` triples.
 
-    Each returned ``gr_base`` replaces an existing early guard in ``sp.fixed_body``
-    with a distinct syntactically valid alternative guard phrasing so that:
-    - ``gr_base -> sp.fixed_body`` removes an ``if`` guard line and replaces it
-      with the specification-compliant guard (positive ``P = (1, 1, 1, 1)``), and
-    - ``gr_base -> dropped_guard_body`` removes the exact same ``if`` guard line
-      without replacement (matched negative ``K = (1, 0, 1, 0)`` / ``O = (1, 1, 1, 0)``).
+    Each triple targets ONE specific early guard site in ``sp.fixed_body``:
+    - ``gr_base`` replaces ONLY that guard site with an alternative phrasing
+      (leaving every other guard in the function untouched);
+    - ``gr_base -> fixed_body`` replaces that guard with the specification-compliant
+      guard (positive ``P = (1, 1, 1, 1)``); and
+    - ``gr_base -> gr_dropped_same_site`` deletes ONLY that exact guard site
+      from ``gr_base`` (preserving all other guards so the diff differs purely in
+      whether the replaced guard is kept or dropped; deterministic negative
+      ``K = (1, 0, 1, 0)``).
     """
     try:
         tree = ast.parse(sp.fixed_body)
@@ -806,18 +809,33 @@ def _make_guard_replacement_bases(
         else 0
     )
     first_arg = fn.args.args[0].arg if fn.args.args else None
-    results: list[str] = []
-    seen: set[str] = {norm_fixed, sp.fixed_body.strip(), sp.buggy_body.strip()}
+    results: list[tuple[str, str, str]] = []
+    seen_bases: set[str] = {norm_fixed, sp.fixed_body.strip(), sp.buggy_body.strip()}
 
-    def _try_emit(mut_tree: ast.Module) -> None:
+    def _try_emit(mut_tree: ast.Module, drop_slice: tuple[int, int]) -> None:
         src = ast.unparse(mut_tree).strip()
-        if src and src not in seen:
-            try:
-                ast.parse(src)
-            except SyntaxError:
-                return
-            seen.add(src)
-            results.append(src)
+        if not src or src in seen_bases:
+            return
+        dropped_tree = copy.deepcopy(mut_tree)
+        d_fn = next(
+            n
+            for n in dropped_tree.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        )
+        lo, hi = drop_slice
+        if hi <= lo or len(d_fn.body) - (hi - lo) < 1:
+            return
+        del d_fn.body[lo:hi]
+        dropped_src = ast.unparse(dropped_tree).strip()
+        if not dropped_src or dropped_src == src or dropped_src == norm_fixed:
+            return
+        try:
+            ast.parse(src)
+            ast.parse(dropped_src)
+        except SyntaxError:
+            return
+        seen_bases.add(src)
+        results.append((src, sp.fixed_body, dropped_src))
 
     # Scan early statements (first 4 statements after docstring) for early-return / raise guards.
     for idx in range(start_idx, min(len(fn.body), start_idx + 4)):
@@ -841,7 +859,7 @@ def _make_guard_replacement_bases(
                 m_if = m_fn.body[idx]
                 assert isinstance(m_if, ast.If)
                 m_if.test = ast.parse(f"len({var_name}) == 0", mode="eval").body
-                _try_emit(mut)
+                _try_emit(mut, (idx, idx + 1))
         elif (
             isinstance(stmt.test, ast.Compare)
             and len(stmt.test.ops) == 1
@@ -875,12 +893,13 @@ def _make_guard_replacement_bases(
                 m_if = m_fn.body[idx]
                 assert isinstance(m_if, ast.If)
                 m_if.test = alt_node
-                _try_emit(mut)
+                _try_emit(mut, (idx, idx + 1))
 
             # Pattern 2: If preceded by a local aggregate assignment (e.g., `total = sum(xs)`
             # followed by `if total <= 0:`), replace BOTH lines in `gr_base` with `if not <arg0>:`
             # so `gr_base -> fixed_body` literally replaces `- if not arg0:` with
-            # `+ total = ...` / `+ if total <= 0:`!
+            # `+ total = ...` / `+ if total <= 0:` while `gr_base -> gr_dropped_same_site`
+            # drops that exact guard and keeps the remaining body intact.
             if (
                 idx > start_idx
                 and first_arg
@@ -898,11 +917,11 @@ def _make_guard_replacement_bases(
                 assert isinstance(m_if, ast.If)
                 m_if.test = ast.parse(f"not {first_arg}", mode="eval").body
                 m_fn.body[idx - 1 : idx + 1] = [m_if]
-                _try_emit(mut)
+                _try_emit(mut, (idx - 1, idx))
 
-        if len(results) >= max_bases:
+        if len(results) >= max_triples:
             break
-    return results[:max_bases]
+    return results[:max_triples]
 
 
 def _make_scope_violation_body(sp: CodeSynthTaskSpec, rng: random.Random) -> str | None:
@@ -1116,7 +1135,7 @@ def compile_code_diff_waymark_rows(
         spec_mutants: dict[str, list[str]] = {}
         spec_dropped: dict[str, str | None] = {}
         spec_guard_weak: dict[str, list[tuple[str, str]]] = {}
-        spec_guard_replace: dict[str, list[str]] = {}
+        spec_guard_replace: dict[str, list[tuple[str, str, str]]] = {}
         for sp in specs:
             muts: list[str] = []
             for m in generate_ast_mutants(sp.fixed_body, rng=rng, max_mutants=3):
@@ -1182,18 +1201,22 @@ def compile_code_diff_waymark_rows(
                         except SyntaxError:
                             continue
             spec_guard_weak[sp.task_id] = gw_list
-            gr_bases: list[str] = []
-            if include_guard_replacement and dg is not None:
-                for gr_b in _make_guard_replacement_bases(sp, max_bases=3):
+            gr_triples: list[tuple[str, str, str]] = []
+            if include_guard_replacement:
+                for gr_b, gr_pos, gr_neg in _make_guard_replacement_triples(
+                    sp, max_triples=3
+                ):
                     try:
                         if (
                             canonical_python_ast_digest(gr_b)
                             not in split_forbidden_asts
+                            and canonical_python_ast_digest(gr_neg)
+                            not in split_forbidden_asts
                         ):
-                            gr_bases.append(gr_b)
+                            gr_triples.append((gr_b, gr_pos, gr_neg))
                     except SyntaxError:
                         continue
-            spec_guard_replace[sp.task_id] = gr_bases
+            spec_guard_replace[sp.task_id] = gr_triples
 
         rows: list[dict[str, Any]] = []
         kind_counts: Counter[str] = Counter()
@@ -1230,26 +1253,20 @@ def compile_code_diff_waymark_rows(
 
             # Always start BOTH the positive gold diff and its matched negative
             # diff from the identical base source so the gate cannot infer labels
-            # from before-side cues. On train, ~18% of pairs use a guard-replacement
-            # contrast (gr_base -> fixed_body [P] vs gr_base -> dropped_guard [K/O])
-            # so Waymark distinguishes replacing a guard from dropping it.
+            # from before-side cues. On train, ~18% of pairs use a per-site matched
+            # guard-replacement contrast (gr_base -> fixed_body [P] vs
+            # gr_base -> gr_dropped_same_site [K]) so Waymark distinguishes replacing
+            # a guard from dropping it without label ambiguity.
             muts = spec_mutants[sp.task_id]
             gr_list = spec_guard_replace[sp.task_id]
-            if (
-                include_guard_replacement
-                and gr_list
-                and spec_dropped[sp.task_id] is not None
-                and rng.random() < 0.18
-            ):
-                gr_base = rng.choice(gr_list)
+            if include_guard_replacement and gr_list and rng.random() < 0.18:
+                gr_base, gr_pos_body, gr_neg_body = rng.choice(gr_list)
                 gr_base_dig = _body_allowed(gr_base)
-                gr_pos_dig = _body_allowed(sp.fixed_body)
-                gr_neg_body = spec_dropped[sp.task_id]
+                gr_pos_dig = _body_allowed(gr_pos_body)
                 gr_neg_dig = _body_allowed(gr_neg_body)
                 if (
                     gr_base_dig is not None
                     and gr_pos_dig is not None
-                    and gr_neg_body is not None
                     and gr_neg_dig is not None
                 ):
                     gr_spec = (
@@ -1258,14 +1275,14 @@ def compile_code_diff_waymark_rows(
                     if include_spec and not gr_spec:
                         missing_spec_count += 1
                     gr_pos_diff = _make_unified_diff(
-                        sp.module_path, gr_base, sp.fixed_body
+                        sp.module_path, gr_base, gr_pos_body
                     )
                     gr_neg_diff = _make_unified_diff(
                         sp.module_path, gr_base, gr_neg_body
                     )
                     if gr_pos_diff and gr_neg_diff:
                         gr_pos_h, gr_pos_ir = _make_patch_ir(
-                            sp.module_path, sp.symbol, sp.fixed_body
+                            sp.module_path, sp.symbol, gr_pos_body
                         )
                         gr_neg_h, gr_neg_ir = _make_patch_ir(
                             sp.module_path, sp.symbol, gr_neg_body
@@ -1285,7 +1302,6 @@ def compile_code_diff_waymark_rows(
                             op_entailment_ok=True,
                             max_diff_chars=max_diff_chars,
                         )
-                        use_o_label = rng.random() < 0.50
                         gr_neg_row = _waymark_row(
                             schema_header=header,
                             path=sp.module_path,
@@ -1296,7 +1312,7 @@ def compile_code_diff_waymark_rows(
                             symbol_spec=gr_spec,
                             unified_diff=gr_neg_diff,
                             provenance_ok=True,
-                            sufficiency_ok=use_o_label,
+                            sufficiency_ok=False,
                             scope_ok=True,
                             op_entailment_ok=False,
                             max_diff_chars=max_diff_chars,
@@ -1307,11 +1323,7 @@ def compile_code_diff_waymark_rows(
                         emitted_asts.add(gr_pos_dig)
                         emitted_asts.add(gr_neg_dig)
                         kind_counts["guard_replacement_valid"] += 1
-                        kind_counts[
-                            "guard_replacement_dropped_o"
-                            if use_o_label
-                            else "guard_replacement_dropped"
-                        ] += 1
+                        kind_counts["guard_replacement_dropped"] += 1
                         label_counts[gr_pos_row["target"]] += 1
                         label_counts[gr_neg_row["target"]] += 1
                         continue
@@ -1572,6 +1584,19 @@ def compile_code_diff_waymark_rows(
                 emitted_asts.add(neg_dig)
                 kind_counts[neg_kind] += 1
                 label_counts[neg_row["target"]] += 1
+
+        # Fail loudly if any exact prompt receives contradictory target labels.
+        seen_prompt_labels: dict[str, str] = {}
+        for row in rows:
+            p_text = str(row["prompt"])
+            t_label = str(row["target"])
+            prev = seen_prompt_labels.get(p_text)
+            if prev is not None and prev != t_label:
+                raise ValueError(
+                    f"contradictory Waymark labels ({prev!r} vs {t_label!r}) "
+                    "emitted for identical code-diff prompt"
+                )
+            seen_prompt_labels[p_text] = t_label
 
         rng.shuffle(rows)
         return rows, kind_counts, label_counts, emitted_asts, missing_spec_count

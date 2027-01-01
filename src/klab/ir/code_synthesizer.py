@@ -341,22 +341,24 @@ def format_code_synth_prompt(
     ``L2| ...`` matching ``<<<Lstart-Lend`` line-range hunk coordinates.
     """
     clean_source = symbol_source.replace("\r\n", "\n").rstrip()
-    rendered_source = (
-        format_numbered_symbol_source(clean_source)
-        if number_symbol_lines
-        else clean_source
-    )
+    clean_helper = helper_source.replace("\r\n", "\n").strip()
     lines: list[str] = [
         CODE_CONTEXT_OPEN,
         f"path: {path.strip()}",
         f"symbol: {symbol.strip()}",
     ]
-    clean_helper = helper_source.replace("\r\n", "\n").strip()
-    if clean_helper:
-        lines.append("helpers:")
-        lines.append(clean_helper)
-    lines.append("source:")
-    lines.append(rendered_source)
+    if number_symbol_lines:
+        if clean_helper:
+            lines.append("helpers:")
+            lines.append(clean_helper)
+        lines.append("source:")
+        lines.append(format_numbered_symbol_source(clean_source))
+    else:
+        combined_source = (
+            f"{clean_helper}\n\n{clean_source}" if clean_helper else clean_source
+        )
+        lines.append("source:")
+        lines.append(combined_source)
     if test_excerpt.strip():
         lines.append("tests:")
         lines.append(test_excerpt.replace("\r\n", "\n").strip())
@@ -617,6 +619,9 @@ def run_code_patch_synthesis(
     t_ctx0 = time.perf_counter()
     raw_sym = str(backend.call("GET_SYMBOL", (path, symbol)))
     # Strip leading "rel_path:start-end\n" header returned by GET_SYMBOL.
+    sym_header = raw_sym.split("\n", 1)[0]
+    sym_rel_path = sym_header.split(":", 1)[0] if ":" in sym_header else path.strip()
+    snapshot_blob_sha = backend.last_read_blob_sha256.get(sym_rel_path)
     sym_source = raw_sym.split("\n", 1)[1] if "\n" in raw_sym else raw_sym
     sym_spec = (
         extract_symbol_spec(sym_source, symbol, max_chars=waymark_max_spec_chars)
@@ -715,7 +720,9 @@ def run_code_patch_synthesis(
             try:
                 cand_kind, raw_inner = extract_fenced_patch_or_hunk(raw_cand)
                 stored_payload = (
-                    encode_hunk_payload(raw_inner) if cand_kind == "hunk" else raw_inner
+                    encode_hunk_payload(raw_inner, base_blob_sha256=snapshot_blob_sha)
+                    if cand_kind == "hunk"
+                    else raw_inner
                 )
             except ExecutionError as exc:
                 last_error_code = exc.code
@@ -785,6 +792,31 @@ def run_code_patch_synthesis(
                         feedback_line=fb_str,
                     )
                 )
+                if exc.code == "STALE_SOURCE_CONTEXT":
+                    _cleanup_unselected(keep_handle=None)
+                    timing["total_ms"] = round(
+                        (time.perf_counter() - t_total0) * 1000.0, 3
+                    )
+                    return CodeSynthesisResult(
+                        status="STALE_SOURCE_CONTEXT",
+                        path=path,
+                        symbol=symbol,
+                        rounds_used=rounds_used,
+                        patch_handle=None,
+                        patch_body=None,
+                        ir_ssa=None,
+                        trace=None,
+                        code_patch_card=None,
+                        feedback_line=fb_str or active_feedback,
+                        plan_hash=None,
+                        p_structural=None,
+                        p_accept=None,
+                        gate_exhausted=False,
+                        attempts=tuple(attempts),
+                        timing_ms=timing,
+                        round_index=None,
+                        passing_candidates=tuple(all_pool_records),
+                    )
                 continue
             except (SyntaxReject, ProvenanceError, ValueError) as exc:
                 last_error_code = type(exc).__name__

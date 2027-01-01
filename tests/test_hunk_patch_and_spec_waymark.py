@@ -9,14 +9,20 @@ from typing import Any
 import pytest
 
 from klab.corpus.code_diff_waymark import (
+    _make_guard_replacement_triples,
     build_unseen_code_diff_veto_panel,
     compile_code_diff_waymark_rows,
 )
-from klab.corpus.code_synth_corpus import compile_code_synth_corpus
+from klab.corpus.code_synth_corpus import (
+    CodeSynthTaskSpec,
+    canonical_python_ast_digest,
+    compile_code_synth_corpus,
+)
 from klab.corpus.exec_verified_bugfix import (
     compile_exec_verified_bugfix_corpus,
     extract_exec_verified_python_repairs,
 )
+from klab.corpus.real_bugfix_corpus import _extract_row_ast_digests
 from klab.ir import (
     CodeAirlockBackend,
     ExecutionError,
@@ -25,6 +31,7 @@ from klab.ir import (
     build_minimal_hunk_payload,
     encode_hunk_payload,
     extract_fenced_patch_or_hunk,
+    extract_hunk_base_blob_sha256,
     extract_symbol_spec,
     fit_waymark_patch_prompt_to_budget,
     format_code_synth_hunk_target,
@@ -34,6 +41,7 @@ from klab.ir import (
     is_hunk_payload,
     materialize_seed_git_repo,
     parse_hunk_blocks,
+    parse_hunk_operations,
     run_code_patch_synthesis,
     strip_numbered_symbol_source,
     verify_patch_with_hidden_oracles,
@@ -1022,7 +1030,7 @@ def test_line_numbered_prompt_and_line_range_hunk_abi_and_safety(
 
 
 def test_code_diff_waymark_guard_replacement_contrast_zero_ast_overlap() -> None:
-    """Rung 35 Gate 1.2: train-only guard_replacement_valid (P) vs guard_replacement_dropped (K/O) with 0% AST overlap."""
+    """Rung 35 Gate 1.2 + PR #1017 B3: per-site guard_replacement_valid (P) vs deterministic K with 0% AST overlap."""
     train_rows, val_rows, meta = compile_code_diff_waymark_rows(
         examples=400, validation_examples=40, seed=42, include_spec=True
     )
@@ -1030,12 +1038,209 @@ def test_code_diff_waymark_guard_replacement_contrast_zero_ast_overlap() -> None
     assert meta["missing_spec_count"] == 0
     kinds = meta["train_kind_counts"]
     assert kinds.get("guard_replacement_valid", 0) > 0
-    assert (
-        kinds.get("guard_replacement_dropped", 0)
-        + kinds.get("guard_replacement_dropped_o", 0)
-    ) == kinds.get("guard_replacement_valid", 0)
+    assert kinds.get("guard_replacement_dropped", 0) == kinds.get(
+        "guard_replacement_valid", 0
+    )
+    assert kinds.get("guard_replacement_dropped_o", 0) == 0
     # Guard-replacement contrast stays strictly on train split (val unchanged)
     val_kinds = meta["validation_kind_counts"]
     assert val_kinds.get("guard_replacement_valid", 0) == 0
     assert all("\nspec:\n" in r["prompt"] for r in train_rows)
     assert all("\nspec:\n" in r["prompt"] for r in val_rows)
+
+    # Zero contradictory labels on identical prompts across train & val
+    seen: dict[str, str] = {}
+    for row in (*train_rows, *val_rows):
+        p = str(row["prompt"])
+        lbl = str(row["target"])
+        if p in seen:
+            assert seen[p] == lbl
+        seen[p] = lbl
+
+    # Multi-guard function: per-site guard_replacement_dropped deletes ONLY the replaced guard
+    multi_guard_spec = CodeSynthTaskSpec(
+        task_id="test_multi_guard",
+        category="test",
+        module_path="src/mod/multi.py",
+        test_path="tests/test_multi.py",
+        symbol="ratio_check",
+        helper_source="",
+        buggy_body=(
+            "def ratio_check(items: list[float], denom: float) -> float:\n"
+            '    """Return sum/denom; reject empty items or non-positive denom."""\n'
+            "    if not items:\n"
+            '        raise ValueError("empty")\n'
+            "    if denom <= 0.0:\n"
+            '        raise ValueError("denom")\n'
+            "    return sum(items) * denom\n"
+        ),
+        fixed_body=(
+            "def ratio_check(items: list[float], denom: float) -> float:\n"
+            '    """Return sum/denom; reject empty items or non-positive denom."""\n'
+            "    if not items:\n"
+            '        raise ValueError("empty")\n'
+            "    if denom <= 0.0:\n"
+            '        raise ValueError("denom")\n'
+            "    return sum(items) / denom\n"
+        ),
+        visible_test_source="def test_ok(): pass\n",
+        hidden_oracle_source="def test_hid(): pass\n",
+        intent_prompts=("Compute ratio.",),
+        repair_feedbacks=(),
+    )
+    triples = _make_guard_replacement_triples(multi_guard_spec, max_triples=3)
+    assert len(triples) >= 2
+    # Triple 0 mutates `if not items:` -> dropped negative MUST preserve `if denom <= 0.0:`
+    gr_b0, _gr_p0, gr_d0 = triples[0]
+    assert "len(items) == 0" in gr_b0
+    assert "len(items) == 0" not in gr_d0
+    assert "if denom <= 0.0:" in gr_d0
+    # Triple 1 mutates `if denom <= 0.0:` -> dropped negative MUST preserve `if not items:`
+    gr_b1, _gr_p1, gr_d1 = triples[1]
+    assert "denom == 0.0" in gr_b1 or "not items" in gr_b1
+    assert "if not items:" in gr_d1
+    assert 'raise ValueError("denom")' not in gr_d1
+
+
+def test_pr1017_b1_real_bugfix_extract_row_ast_digests_numbered_hunk_and_fail_closed() -> (
+    None
+):
+    """PR #1017 B1: _extract_row_ast_digests handles L1| numbered source, helpers:, and <|hunk|> targets."""
+    helper = "def helper_scale(v: float) -> float:\n    return v * 2.0\n"
+    buggy = (
+        "def score_item(x: float) -> float:\n"
+        "    if x < 0.0:\n"
+        "        return 0.0\n"
+        "    return helper_scale(x) + 1.0\n"
+    )
+    fixed = (
+        "def score_item(x: float) -> float:\n"
+        "    if x < 0.0:\n"
+        "        return 0.0\n"
+        "    return helper_scale(x) - 1.0\n"
+    )
+    hunk_payload = build_line_range_hunk_payload(buggy, fixed)
+    row = {
+        "prompt": format_code_synth_prompt(
+            path="src/mod/score.py",
+            symbol="score_item",
+            symbol_source=buggy,
+            helper_source=helper,
+            user_prompt="Fix score_item.",
+            number_symbol_lines=True,
+        ),
+        "target": f"{format_code_synth_hunk_target(hunk_payload)}<|end|>\n",
+    }
+    digests = _extract_row_ast_digests(row)
+    assert canonical_python_ast_digest(helper) in digests
+    assert canonical_python_ast_digest(buggy) in digests
+    assert canonical_python_ast_digest(fixed) in digests
+
+    # Malformed <|code_context|> row fails loudly rather than silently returning set()
+    with pytest.raises(ValueError, match="failed to parse|zero AST digests"):
+        _extract_row_ast_digests(
+            {
+                "prompt": "<|code_context|>\npath: a.py\nsymbol: f\nsource:\nL1| def broken(:\n<|ingress|>\nFix\n<|program|>\n",
+                "target": "<|patch|>\ndef broken(:\n<|/patch|><|end|>\n",
+            }
+        )
+
+
+def test_pr1017_b2_line_hunk_stale_source_context_rejected(tmp_path: Path) -> None:
+    """PR #1017 B2: line-range hunks bind to GET_SYMBOL blob SHA-256 and fail closed on file drift."""
+    repo = _seed_demo_repo(tmp_path)
+    be = CodeAirlockBackend(
+        repo_root=repo,
+        toolchain="python",
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=True,
+    )
+    be.call("GET_SYMBOL", ("src/mod/calc.py", "compute_net"))
+    base_sha = str(be.last_read_blob_sha256["src/mod/calc.py"])
+    assert len(base_sha) == 64
+
+    hunk_payload = encode_hunk_payload(
+        "<<<L7\n===\n    scaled = amount * (1.0 - rate / 100.0)\n>>>",
+        base_blob_sha256=base_sha,
+    )
+    assert extract_hunk_base_blob_sha256(hunk_payload) == base_sha
+
+    # Modify file between GET_SYMBOL and propose so L7 no longer points to the same line
+    target_file = repo / "src/mod/calc.py"
+    target_file.write_text("# shifted line\n" + target_file.read_text(encoding="utf-8"))
+    h_stale = be.payload_store.put(hunk_payload)
+    with pytest.raises(ExecutionError) as exc_stale:
+        be.propose("PROPOSE_PATCH", ("src/mod/calc.py", "compute_net", h_stale))
+    assert exc_stale.value.code == "STALE_SOURCE_CONTEXT"
+
+    # Also test end-to-end inside run_code_patch_synthesis (concurrent modification during generation)
+    repo2 = _seed_demo_repo(tmp_path / "r2")
+    be2 = CodeAirlockBackend(
+        repo_root=repo2,
+        toolchain="python",
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=True,
+    )
+
+    def _mutating_gen(_prompt: str, _k: int, _round_idx: int) -> list[str]:
+        # Simulate external edit while the model was generating line coordinates
+        p = repo2 / "src/mod/calc.py"
+        p.write_text("# external edit\n" + p.read_text(encoding="utf-8"))
+        return [
+            "<|hunk|>\n<<<L7\n===\n    scaled = amount * (1.0 - rate / 100.0)\n>>>\n<|/hunk|>"
+        ]
+
+    res = run_code_patch_synthesis(
+        backend=be2,
+        path="src/mod/calc.py",
+        symbol="compute_net",
+        user_prompt="Fix compute_net.",
+        candidate_generator=_mutating_gen,
+        max_repair_rounds=2,
+        rerank_k=1,
+    )
+    assert res.status == "STALE_SOURCE_CONTEXT"
+    assert res.attempts[0].error_code == "STALE_SOURCE_CONTEXT"
+    assert len(res.attempts) == 1  # fail closed immediately without retrying stale base
+
+    # Positive control: unchanged file with matching snapshot SHA-256 succeeds
+    repo3 = _seed_demo_repo(tmp_path / "r3")
+    be3 = CodeAirlockBackend(
+        repo_root=repo3,
+        toolchain="python",
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=True,
+    )
+    res_ok = run_code_patch_synthesis(
+        backend=be3,
+        path="src/mod/calc.py",
+        symbol="compute_net",
+        user_prompt="Fix compute_net.",
+        candidate_generator=lambda _p, _k, _r: [
+            "<|hunk|>\n<<<L7\n===\n    scaled = amount * (1.0 - rate / 100.0)\n>>>\n<|/hunk|>"
+        ],
+        max_repair_rounds=1,
+        rerank_k=1,
+    )
+    assert res_ok.status == "PLAN_READY"
+
+
+def test_pr1017_nb1_and_nb2_unnumbered_helper_parity_and_huge_line_int() -> None:
+    """PR #1017 NB1 & NB2: unnumbered helper prompt stays legacy-compatible and huge line ints raise ExecutionError."""
+    # NB1: number_symbol_lines=False places helper_source inside source: with zero helpers: header
+    p_unnum = format_code_synth_prompt(
+        path="src/mod/calc.py",
+        symbol="compute_net",
+        symbol_source="def compute_net(x: float) -> float:\n    return x\n",
+        helper_source="RATE = 0.1\n",
+        user_prompt="Fix compute_net.",
+        number_symbol_lines=False,
+    )
+    assert "\nhelpers:\n" not in p_unnum
+    assert "\nsource:\nRATE = 0.1\n\ndef compute_net(" in p_unnum
+
+    # NB2: 5,000-digit line coordinate fails closed with ExecutionError(PATCH_FENCE_INVALID), not raw ValueError
+    huge_hunk = f"<<<L{'1' * 5000}\n===\n    return 0\n>>>"
+    with pytest.raises(ExecutionError) as exc_huge:
+        parse_hunk_operations(huge_hunk)
+    assert exc_huge.value.code == "PATCH_FENCE_INVALID"
