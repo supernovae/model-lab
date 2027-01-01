@@ -46,6 +46,11 @@ from klab.corpus.logic_compiler import (
     load_zero_identity_replay_records,
     validate_lexical_replay,
 )
+from klab.ir.code_airlock import (
+    apply_hunk_blocks_to_span,
+    extract_fenced_patch_or_hunk,
+    strip_numbered_symbol_source,
+)
 from klab.ir.code_synthesizer import (
     extract_fenced_patch_body,
     format_code_synth_prompt,
@@ -150,6 +155,7 @@ def _format_bugfix_record(pair: RealBugfixPair) -> dict[str, Any]:
         feedback_line=None,
         failed_attempt=None,
         user_prompt=f"Fix {pair.symbol} in {pair.module_path}: {pair.subject}",
+        number_symbol_lines=False,
     )
     target_core = format_code_synth_target(pair.fixed_body)
     if extract_fenced_patch_body(target_core) != pair.fixed_body.replace("\r\n", "\n"):
@@ -397,21 +403,51 @@ def _atomic_write_jsonl(path: Path, rows: Sequence[dict[str, Any]]) -> str:
     return h.hexdigest()
 
 
-def _extract_row_ast_digests(row: dict[str, Any]) -> set[str]:
-    """Extract canonical-AST digests of every parseable Python body emitted in a Lobe 4 row."""
+def _parse_python_body_digests(source: str, *, allow_module_defs: bool) -> set[str]:
+    """Return canonical AST digests for ``source`` (either top-level defs or full body)."""
     digests: set[str] = set()
-    target_text = row.get("target")
-    if isinstance(target_text, str) and "<|patch|>" in target_text:
-        body = extract_fenced_patch_body(target_text)
-        if body:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", SyntaxWarning)
-                try:
-                    digests.add(canonical_python_ast_digest(body))
-                except SyntaxError, ValueError, TypeError:
-                    pass
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        tree = ast.parse(source)
+    if allow_module_defs:
+        found_def = False
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                found_def = True
+                digests.add(canonical_python_ast_digest(ast.unparse(node)))
+        if found_def:
+            return digests
+    digests.add(canonical_python_ast_digest(source))
+    return digests
+
+
+def _extract_row_ast_digests(row: dict[str, Any]) -> set[str]:
+    """Extract canonical-AST digests of every Python body in a Lobe 4 row.
+
+    Handles both legacy unnumbered ``<|patch|>`` rows and Rung 34/35 numbered
+    ``L1| `` / ``helpers:`` / ``<|hunk|>`` rows, failing loudly if a
+    ``<|code_context|>`` row cannot be parsed or yields zero AST digests.
+    """
+    digests: set[str] = set()
     prompt = row.get("prompt")
+    target_text = row.get("target")
+    is_code_row = isinstance(prompt, str) and "<|code_context|>" in prompt
+
+    unnumbered_source = ""
     if isinstance(prompt, str):
+        if "\nhelpers:\n" in prompt:
+            after_helpers = prompt.split("\nhelpers:\n", 1)[1]
+            helpers_body = after_helpers.split("\nsource:\n", 1)[0].strip()
+            if helpers_body:
+                try:
+                    digests.update(
+                        _parse_python_body_digests(helpers_body, allow_module_defs=True)
+                    )
+                except SyntaxError, ValueError, TypeError:
+                    if is_code_row:
+                        raise ValueError(
+                            "failed to parse helpers block in <|code_context|> row"
+                        ) from None
         if "\nsource:\n" in prompt:
             after_src = prompt.split("\nsource:\n", 1)[1]
             for marker in (
@@ -421,32 +457,60 @@ def _extract_row_ast_digests(row: dict[str, Any]) -> set[str]:
                 "\n<|ingress|>",
             ):
                 after_src = after_src.split(marker, 1)[0]
-            src_body = after_src.strip()
-            if src_body and src_body != "# new symbol":
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", SyntaxWarning)
-                    try:
-                        tree = ast.parse(src_body)
-                        for node in tree.body:
-                            if isinstance(
-                                node,
-                                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
-                            ):
-                                digests.add(
-                                    canonical_python_ast_digest(ast.unparse(node))
-                                )
-                    except SyntaxError, ValueError, TypeError:
-                        pass
+            src_raw = after_src.strip()
+            if src_raw and src_raw != "# new symbol":
+                unnumbered_source = strip_numbered_symbol_source(src_raw).strip()
+                try:
+                    digests.update(
+                        _parse_python_body_digests(
+                            unnumbered_source, allow_module_defs=True
+                        )
+                    )
+                except SyntaxError, ValueError, TypeError:
+                    if is_code_row:
+                        raise ValueError(
+                            "failed to parse source block in <|code_context|> row"
+                        ) from None
         if "\nfailed_attempt:\n" in prompt:
             after_fa = prompt.split("\nfailed_attempt:\n", 1)[1]
-            fa_body = after_fa.split("\nfeedback ", 1)[0].strip()
+            fa_body = strip_numbered_symbol_source(
+                after_fa.split("\nfeedback ", 1)[0].strip()
+            ).strip()
             if fa_body:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", SyntaxWarning)
-                    try:
-                        digests.add(canonical_python_ast_digest(fa_body))
-                    except SyntaxError, ValueError, TypeError:
-                        pass
+                try:
+                    digests.update(
+                        _parse_python_body_digests(fa_body, allow_module_defs=True)
+                    )
+                except SyntaxError, ValueError, TypeError:
+                    # Failed attempts may intentionally contain a syntax error.
+                    pass
+
+    if isinstance(target_text, str) and (
+        "<|patch|>" in target_text or "<|hunk|>" in target_text
+    ):
+        kind, payload = extract_fenced_patch_or_hunk(target_text)
+        if kind == "patch":
+            target_body = payload
+        else:
+            if not unnumbered_source:
+                raise ValueError(
+                    "cannot reconstruct <|hunk|> target AST without non-empty source block"
+                )
+            target_body = apply_hunk_blocks_to_span(unnumbered_source, payload)
+        try:
+            digests.update(
+                _parse_python_body_digests(target_body, allow_module_defs=True)
+            )
+        except SyntaxError, ValueError, TypeError:
+            if is_code_row:
+                raise ValueError(
+                    f"failed to parse reconstructed {kind} target in <|code_context|> row"
+                ) from None
+
+    if is_code_row and not digests:
+        raise ValueError(
+            "extracted zero AST digests from <|code_context|> row; format drift suspected"
+        )
     return digests
 
 

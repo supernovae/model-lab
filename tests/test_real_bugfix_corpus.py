@@ -416,3 +416,90 @@ def test_pr1000_review_regressions_dedupe_outside_edit_subsample_and_quotas(
     exp_w025 = (0.25 * base_share) / (0.25 * base_share + (1.0 - base_share))
     assert abs(m_w3["realized_core_train_share"] - exp_w3) < 0.01
     assert abs(m_w025["realized_core_train_share"] - exp_w025) < 0.01
+
+
+def test_real_bugfix_blend_excludes_numbered_line_hunk_val_overlap(
+    tmp_path: Path,
+) -> None:
+    """PR #1017 B1 public blend regression: both line-hunk (numbered) and old-style blends enforce 0 AST overlap."""
+    from klab.corpus.real_bugfix_corpus import _extract_row_ast_digests
+    from klab.ir.code_airlock import strip_numbered_symbol_source
+
+    # Compile a numbered line-hunk synthetic corpus AND an unnumbered old-style synthetic corpus
+    synth_line = tmp_path / "synth_line"
+    compile_code_synth_corpus(
+        synth_line,
+        examples=160,
+        seed=42,
+        validation_fraction=0.1,
+        hunk_fraction=0.85,
+        hunk_style="line",
+    )
+    synth_old = tmp_path / "synth_old"
+    compile_code_synth_corpus(
+        synth_old,
+        examples=160,
+        seed=42,
+        validation_fraction=0.1,
+        hunk_fraction=0.5,
+        hunk_style="old",
+    )
+
+    # Plant a real commit whose old_contents shares an exact canonical AST with a numbered
+    # validation source row in synth_line — must be excluded from train during blend!
+    val_rows = [
+        json.loads(ln)
+        for ln in (synth_line / "code_synth.validation.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if ln.strip()
+    ]
+    sample_prompt = next(
+        r["prompt"] for r in val_rows if "\nsource:\nL1| " in r["prompt"]
+    )
+    raw_src = sample_prompt.split("\nsource:\n", 1)[1].split("\ntests:\n", 1)[0].strip()
+    unnum_val_fn = strip_numbered_symbol_source(raw_src).strip()
+    planted_digest = canonical_python_ast_digest(unnum_val_fn)
+    planted_commit = {
+        "old_file": "src/planted_overlap.py",
+        "new_file": "src/planted_overlap.py",
+        "subject": "Fix planted validation-overlapping function logic",
+        "old_contents": unnum_val_fn + "\n",
+        "new_contents": unnum_val_fn.replace("return ", "return 1 + ", 1) + "\n",
+    }
+
+    commits = [_make_clean_commit(i) for i in range(24)] + [planted_commit]
+    src_jsonl = _write_jsonl(tmp_path / "commits_with_overlap.jsonl", commits)
+
+    for tag, sdir in (("line", synth_line), ("old", synth_old)):
+        out_dir = tmp_path / f"blend_{tag}"
+        manifest = compile_real_bugfix_corpus(
+            [src_jsonl],
+            out_dir,
+            seed=42,
+            blend_code_synth_dir=sdir,
+            real_fraction=0.5,
+        )
+        assert manifest["canonical_ast_overlap_count"] == 0
+        train_digs: set[str] = set()
+        val_digs: set[str] = set()
+        for row in [
+            json.loads(ln)
+            for ln in (out_dir / "code_synth.train.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if ln.strip()
+        ]:
+            train_digs.update(_extract_row_ast_digests(row))
+        for row in [
+            json.loads(ln)
+            for ln in (out_dir / "code_synth.validation.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if ln.strip()
+        ]:
+            val_digs.update(_extract_row_ast_digests(row))
+        assert train_digs and val_digs
+        assert not (train_digs & val_digs)
+        assert planted_digest in val_digs
+        assert planted_digest not in train_digs

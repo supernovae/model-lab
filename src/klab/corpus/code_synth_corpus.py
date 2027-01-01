@@ -55,6 +55,7 @@ from klab.corpus.code_synth_algos import (
 )
 from klab.ir.code_airlock import (
     apply_hunk_blocks_to_span,
+    build_line_range_hunk_payload,
     build_minimal_hunk_payload,
     extract_fenced_patch_body,
     extract_fenced_patch_or_hunk,
@@ -2516,6 +2517,7 @@ def compile_code_synth_corpus(
     lexical_replay_max_chars: int = 400,
     core_family_weight: float = 1.0,
     hunk_fraction: float = 0.0,
+    hunk_style: str = "line",
 ) -> dict[str, Any]:
     """Compile mechanically verified Lobe 4 multi-line code synthesis & repair corpus."""
     from klab.corpus.logic_compiler import (
@@ -2545,6 +2547,9 @@ def compile_code_synth_corpus(
         raise ValueError(
             f"hunk_fraction must be a finite number in [0.0, 1.0], got {hunk_fraction!r}"
         )
+    if hunk_style not in ("line", "old"):
+        raise ValueError(f"hunk_style must be 'line' or 'old', got {hunk_style!r}")
+    use_numbered_lines = hunk_style == "line"
     validate_lexical_replay(lexical_replay_path, lexical_replay_fraction)
 
     grouped_archetypes = _all_archetype_specs(seed)
@@ -2986,19 +2991,16 @@ def compile_code_synth_corpus(
                 except SyntaxError:
                     pass
 
-            src_ctx = (
-                f"{sp.helper_source.rstrip()}\n\n{base_buggy}"
-                if sp.helper_source.strip()
-                else base_buggy
-            )
             prompt = format_code_synth_prompt(
                 path=sp.module_path,
                 symbol=sp.symbol,
-                symbol_source=src_ctx,
+                symbol_source=base_buggy,
+                helper_source=sp.helper_source,
                 test_excerpt=f"# {sp.test_path}\n{sp.visible_test_source.strip()}",
                 feedback_line=fb,
                 failed_attempt=failed_attempt,
                 user_prompt=intent,
+                number_symbol_lines=use_numbered_lines,
             )
             # Consume target-format RNG strictly independently of problem RNG so
             # hunk_fraction never perturbs prompts, mutants, modes, or splits.
@@ -3011,9 +3013,14 @@ def compile_code_synth_corpus(
                 and fmt_draw < float(hunk_fraction)
             )
             if use_hunk:
-                hunk_inner = build_minimal_hunk_payload(
-                    base_buggy, sp.fixed_body, context_lines=1
-                )
+                if hunk_style == "line":
+                    hunk_inner = build_line_range_hunk_payload(
+                        base_buggy, sp.fixed_body
+                    )
+                else:
+                    hunk_inner = build_minimal_hunk_payload(
+                        base_buggy, sp.fixed_body, context_lines=1
+                    )
                 target_core = format_code_synth_hunk_target(hunk_inner)
                 kind_rt, parsed_hunk = extract_fenced_patch_or_hunk(target_core)
                 if kind_rt != "hunk":
@@ -3157,6 +3164,8 @@ def compile_code_synth_corpus(
         "lexical_replay_fraction": lexical_replay_fraction,
         "lexical_replay_unique": replay_unique,
         "hunk_fraction": float(hunk_fraction),
+        "hunk_style": hunk_style,
+        "number_symbol_lines": use_numbered_lines,
         "target_format_counts": dict(sorted(target_format_counts.items())),
         "mode_counts": dict(sorted(mode_counts.items())),
         "category_counts": dict(sorted(category_counts.items())),

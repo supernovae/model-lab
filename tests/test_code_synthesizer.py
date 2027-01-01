@@ -844,6 +844,7 @@ def test_rung29_pr995_mutant_leakage_repair_labels_and_ruff_config(
         canonical_python_ast_digest,
         compile_code_synth_corpus,
     )
+    from klab.ir.code_airlock import strip_numbered_symbol_source
     from klab.ir.code_synthesizer import extract_fenced_patch_body
 
     # P2: default max_repair_rounds is 1 (callers can still pass 2 or 3 explicitly)
@@ -889,7 +890,7 @@ def test_rung29_pr995_mutant_leakage_repair_labels_and_ruff_config(
                         "\n<|ingress|>",
                     ):
                         after_src = after_src.split(marker, 1)[0]
-                    src_body = after_src.strip()
+                    src_body = strip_numbered_symbol_source(after_src).strip()
                     if src_body and src_body != "# new symbol":
                         src_tree = py_ast.parse(src_body)
                         for node in src_tree.body:

@@ -56,6 +56,7 @@ from klab.corpus.logic_compiler import (
 )
 from klab.ir.code_airlock import (
     apply_hunk_blocks_to_span,
+    build_line_range_hunk_payload,
     build_minimal_hunk_payload,
     extract_fenced_patch_body,
     extract_fenced_patch_or_hunk,
@@ -765,6 +766,7 @@ def _pairs_to_transducer_rows(
     tokenizer_path: Path | None = None,
     max_tokens: int = 1000,
     hunk_fraction: float = 0.0,
+    hunk_style: str = "line",
     seed: int = 42,
 ) -> tuple[list[dict[str, Any]], dict[str, int], list[str]]:
     tok = None
@@ -773,6 +775,7 @@ def _pairs_to_transducer_rows(
 
         tok = Tokenizer.from_file(str(tokenizer_path))
 
+    use_numbered_lines = hunk_style == "line"
     rng = random.Random(seed ^ 0x4C4B01)
     fmt_counts: Counter[str] = Counter()
     rows: list[dict[str, Any]] = []
@@ -794,6 +797,7 @@ def _pairs_to_transducer_rows(
             user_prompt=(
                 f"Fix {p.symbol} in {p.module_path} so all tests pass. {p.prompt_hint}"
             ),
+            number_symbol_lines=use_numbered_lines,
         )
         prompt_novel = format_code_synth_prompt(
             path=p.module_path,
@@ -805,13 +809,19 @@ def _pairs_to_transducer_rows(
                 f"Repair {p.symbol} in {p.module_path} to satisfy its assertions. "
                 f"{p.prompt_hint}"
             ),
+            number_symbol_lines=use_numbered_lines,
         )
         for prompt in (prompt_delta, prompt_novel):
             use_hunk = hunk_fraction > 0.0 and rng.random() < hunk_fraction
             if use_hunk:
-                hunk_inner = build_minimal_hunk_payload(
-                    p.buggy_body, p.gold_body, context_lines=1
-                )
+                if hunk_style == "line":
+                    hunk_inner = build_line_range_hunk_payload(
+                        p.buggy_body, p.gold_body
+                    )
+                else:
+                    hunk_inner = build_minimal_hunk_payload(
+                        p.buggy_body, p.gold_body, context_lines=1
+                    )
                 target_core = format_code_synth_hunk_target(hunk_inner)
                 kind_rt, parsed_hunk = extract_fenced_patch_or_hunk(target_core)
                 if kind_rt != "hunk":
@@ -868,6 +878,7 @@ def compile_exec_verified_bugfix_corpus(
     tokenizer_path: Path | None = None,
     max_tokens: int = 1000,
     hunk_fraction: float = 0.0,
+    hunk_style: str = "line",
     blend_code_synth_dir: Path | None = None,
     exec_repeat: int = 2,
     lexical_replay_path: Path | None = None,
@@ -885,6 +896,8 @@ def compile_exec_verified_bugfix_corpus(
         raise ValueError(
             f"hunk_fraction must be a finite number in [0.0, 1.0], got {hunk_fraction!r}"
         )
+    if hunk_style not in ("line", "old"):
+        raise ValueError(f"hunk_style must be 'line' or 'old', got {hunk_style!r}")
     validate_lexical_replay(lexical_replay_path, lexical_replay_fraction)
 
     pairs, extract_stats = extract_exec_verified_python_repairs(
@@ -902,6 +915,7 @@ def compile_exec_verified_bugfix_corpus(
         tokenizer_path=tokenizer_path,
         max_tokens=max_tokens,
         hunk_fraction=float(hunk_fraction),
+        hunk_style=hunk_style,
         seed=seed,
     )
     if not exec_rows:
@@ -1002,6 +1016,7 @@ def compile_exec_verified_bugfix_corpus(
         "format": "klab-exec-verified-bugfix-corpus-v1",
         "seed": seed,
         "hunk_fraction": float(hunk_fraction),
+        "hunk_style": hunk_style,
         "exec_target_format_counts": exec_fmt_counts,
         "lexicon_violations": 0,
         "canonical_ast_overlap_count": split_ast_overlap,
