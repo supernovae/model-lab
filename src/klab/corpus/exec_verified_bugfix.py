@@ -510,10 +510,10 @@ def _pairs_to_transducer_rows(
                     continue
             rows.append(
                 {
-                    "messages": [
-                        {"role": "user", "content": prompt},
-                        {"role": "assistant", "content": target},
-                    ]
+                    "format_version": 2,
+                    "loss_mode": "target_only",
+                    "prompt": prompt,
+                    "target": target,
                 }
             )
     return rows
@@ -570,7 +570,7 @@ def compile_exec_verified_bugfix_corpus(
                     continue
                 row = json.loads(line)
                 # Strip prior lexical replay rows so lexical_replay_fraction controls exact share
-                if row.get("loss_mode") == "target_only":
+                if "<|code_context|>" not in str(row.get("prompt") or ""):
                     continue
                 synth_train_rows.append(row)
         with va_path.open("r", encoding="utf-8") as fh:
@@ -588,11 +588,12 @@ def compile_exec_verified_bugfix_corpus(
 
     core_train = [*synth_train_rows, *repeated_exec]
     replay_rows: list[dict[str, Any]] = []
+    replay_unique = 0
     if lexical_replay_path is not None and lexical_replay_fraction > 0.0:
         target_replay = math.floor(
             len(core_train) * lexical_replay_fraction / (1.0 - lexical_replay_fraction)
         )
-        replay_rows = load_zero_identity_replay_records(
+        replay_rows, replay_unique = load_zero_identity_replay_records(
             lexical_replay_path,
             count=max(1, target_replay),
             seed=seed ^ 0x51A1,
@@ -639,6 +640,7 @@ def compile_exec_verified_bugfix_corpus(
             "exec_repeated_rows": len(repeated_exec),
             "synth_train_rows": len(synth_train_rows),
             "lexical_replay_rows": len(replay_rows),
+            "lexical_replay_unique": replay_unique,
             "train": len(merged_train),
             "validation": len(val_rows),
         },

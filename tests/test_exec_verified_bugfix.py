@@ -84,3 +84,69 @@ def test_exec_verified_bugfix_extracts_verified_mutants_and_blocks_unsafe_or_ove
     assert manifest["records"]["train"] > 0
     assert (out_dir / "code_synth.train.jsonl").is_file()
     assert (out_dir / "code_synth.validation.jsonl").is_file()
+    first_row = json.loads(
+        (out_dir / "code_synth.train.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    )
+    assert first_row["format_version"] == 2
+    assert first_row["loss_mode"] == "target_only"
+    assert "<|code_context|>" in first_row["prompt"]
+    assert "<|patch|>" in first_row["target"]
+
+    # Also test blending with code_synth + lexical replay (verifying exact row schema & counts)
+    synth_dir = tmp_path / "mini_synth"
+    synth_dir.mkdir()
+    synth_rows = [
+        {
+            "format_version": 2,
+            "loss_mode": "target_only",
+            "prompt": "<|code_context|>\npath: src/a.py\n<|ingress|>\nFix a\n<|ir|>\n",
+            "target": "<|patch|>\ndef a(): return 1\n<|/patch|>",
+        },
+        {
+            "format_version": 2,
+            "loss_mode": "target_only",
+            "prompt": "old replay lead",
+            "target": "old replay tail",
+        },
+    ]
+    (synth_dir / "code_synth.train.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in synth_rows) + "\n", encoding="utf-8"
+    )
+    (synth_dir / "code_synth.validation.jsonl").write_text(
+        json.dumps(synth_rows[0]) + "\n", encoding="utf-8"
+    )
+    replay_jsonl = tmp_path / "replay.jsonl"
+    replay_jsonl.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "text": (
+                        f"def helper_{i}(values: list[int], scale: int) -> int:\n"
+                        f"    # Deterministic accumulator helper number {i} for replay testing.\n"
+                        f"    return sum(v * scale for v in values) + {i}\n"
+                    )
+                }
+            )
+            for i in range(12)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    blend_dir = tmp_path / "blended"
+    m_blend = compile_exec_verified_bugfix_corpus(
+        [src_jsonl],
+        blend_dir,
+        seed=42,
+        exec_repeat=1,
+        blend_code_synth_dir=synth_dir,
+        lexical_replay_path=replay_jsonl,
+        lexical_replay_fraction=0.35,
+    )
+    assert m_blend["records"]["synth_train_rows"] == 1
+    assert m_blend["records"]["lexical_replay_rows"] >= 1
+    assert (
+        m_blend["records"]["train"]
+        == m_blend["records"]["synth_train_rows"]
+        + m_blend["records"]["exec_repeated_rows"]
+        + m_blend["records"]["lexical_replay_rows"]
+    )
