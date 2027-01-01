@@ -1054,6 +1054,76 @@ def enumerate_symbolic_siblings(ast: IrProgram) -> list[IrProgram]:
     return siblings
 
 
+def _fit_waymark_prompt_tokens(
+    tokenizer: Any, prompt: str, max_seq_len: int
+) -> tuple[list[int], bool]:
+    """Encode a Waymark prompt within ``max_seq_len`` without dropping head tokens.
+
+    Preserves 100% of ``<|schema|>``, ``<|ingress|>``, ``<|ir|>``, and ``<|gate|>``
+    by shrinking only the ``diff:`` block from the tail when a diff-visible
+    prompt exceeds ``max_seq_len``. Raises ``ValueError`` loudly if the non-diff
+    prefix itself (or a diff-free prompt) exceeds ``max_seq_len``.
+    """
+    token_ids = list(tokenizer.encode(prompt, add_special_tokens=False).ids)
+    if not token_ids:
+        raise ValueError("waymark gate prompt encoded to zero tokens")
+    if len(token_ids) <= max_seq_len:
+        return token_ids, False
+
+    diff_marker = "\ndiff:\n"
+    gate_marker = "\n<|gate|>"
+    diff_idx = prompt.find(diff_marker)
+    gate_idx = prompt.rfind(gate_marker)
+    if diff_idx == -1 or gate_idx == -1 or gate_idx <= diff_idx:
+        # Legacy non-diff prompt: preserve head (<|schema|> / <|ingress|>) and
+        # keep the trailing <|gate|> marker instead of left-truncating the head.
+        if gate_idx != -1:
+            tail_ids = list(
+                tokenizer.encode(prompt[gate_idx:], add_special_tokens=False).ids
+            )
+            if len(tail_ids) >= max_seq_len:
+                raise ValueError(
+                    f"waymark gate suffix ({len(tail_ids)} tokens) exceeds "
+                    f"max_seq_len ({max_seq_len})"
+                )
+            head_ids = list(
+                tokenizer.encode(prompt[:gate_idx], add_special_tokens=False).ids
+            )
+            return head_ids[: max_seq_len - len(tail_ids)] + tail_ids, False
+        return token_ids[:max_seq_len], False
+
+    head = prompt[:diff_idx]
+    diff_body = prompt[diff_idx + len(diff_marker) : gate_idx]
+    tail = prompt[gate_idx:]
+    base_ids = list(tokenizer.encode(head + tail, add_special_tokens=False).ids)
+    if len(base_ids) > max_seq_len:
+        raise ValueError(
+            f"waymark non-diff prefix ({len(base_ids)} tokens) exceeds "
+            f"max_seq_len ({max_seq_len})"
+        )
+
+    trunc_suffix = "\n... [diff truncated]"
+    lo, hi = 0, len(diff_body)
+    best_ids: list[int] | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if mid == 0:
+            cand_prompt = head + tail
+        else:
+            body_piece = diff_body[:mid].rstrip()
+            cand_diff = body_piece + trunc_suffix if body_piece else ""
+            cand_prompt = (
+                f"{head}{diff_marker}{cand_diff}{tail}" if cand_diff else head + tail
+            )
+        cand_ids = list(tokenizer.encode(cand_prompt, add_special_tokens=False).ids)
+        if len(cand_ids) <= max_seq_len:
+            best_ids = cand_ids
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return (best_ids if best_ids is not None else base_ids), True
+
+
 def score_waymark_candidates(
     waymark_loaded: Any,
     prompts: list[str],
@@ -1104,18 +1174,14 @@ def score_waymark_candidates(
         pad_id = 0
     uses_byte_memory = config.model.memory == "byte"
 
-    encoded: list[tuple[int, list[int]]] = []
+    encoded: list[tuple[int, list[int], bool]] = []
     for idx, prompt in enumerate(prompts):
-        token_ids = waymark_loaded.tokenizer.encode(
-            prompt, add_special_tokens=False
-        ).ids
-        if not token_ids:
-            raise ValueError("waymark gate prompt encoded to zero tokens")
-        if len(token_ids) > max_seq_len:
-            token_ids = token_ids[-max_seq_len:]
-        encoded.append((idx, token_ids))
+        token_ids, diff_truncated = _fit_waymark_prompt_tokens(
+            waymark_loaded.tokenizer, prompt, max_seq_len
+        )
+        encoded.append((idx, token_ids, diff_truncated))
 
-    encoded.sort(key=lambda pair: len(pair[1]))
+    encoded.sort(key=lambda item: len(item[1]))
     indices = torch.tensor(
         option_tokens, dtype=torch.long, device=waymark_loaded.device
     )
@@ -1125,9 +1191,9 @@ def score_waymark_candidates(
     with torch.inference_mode():
         for start in range(0, len(encoded), batch_size):
             chunk = encoded[start : start + batch_size]
-            max_len = max(len(ids) for _, ids in chunk)
-            padded = [ids + [pad_id] * (max_len - len(ids)) for _, ids in chunk]
-            lengths = [len(ids) - 1 for _, ids in chunk]
+            max_len = max(len(ids) for _, ids, _ in chunk)
+            padded = [ids + [pad_id] * (max_len - len(ids)) for _, ids, _ in chunk]
+            lengths = [len(ids) - 1 for _, ids, _ in chunk]
             inputs = torch.tensor(
                 padded, dtype=torch.long, device=waymark_loaded.device
             )
@@ -1142,7 +1208,7 @@ def score_waymark_candidates(
                         config.model.memory_ngram_size,
                     )
                     + [0] * (max_len - len(ids))
-                    for _, ids in chunk
+                    for _, ids, _ in chunk
                 ]
                 forward_kwargs["byte_addresses"] = torch.tensor(
                     byte_rows, dtype=torch.long, device=waymark_loaded.device
@@ -1165,7 +1231,7 @@ def score_waymark_candidates(
             batch_probs = torch.softmax(scaled_logits, dim=-1).cpu().tolist()
             batch_logits = logits.cpu().tolist() if include_logits else None
 
-            for row_offset, (probs, (orig_idx, _)) in enumerate(
+            for row_offset, (probs, (orig_idx, tok_ids, was_trunc)) in enumerate(
                 zip(batch_probs, chunk, strict=True)
             ):
                 pred_idx = max(range(num_states), key=probs.__getitem__)
@@ -1191,6 +1257,8 @@ def score_waymark_candidates(
                     "p_sufficiency": p_suff,
                     "p_scope": p_scope,
                     "pred_label": labels[pred_idx],
+                    "prompt_tokens": len(tok_ids),
+                    "diff_truncated": bool(was_trunc),
                 }
                 if resolved_bits == 4:
                     entry["p_op_entailment"] = float(

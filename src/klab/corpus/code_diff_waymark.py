@@ -35,8 +35,6 @@ from __future__ import annotations
 
 import ast
 import copy
-import difflib
-import functools
 import hashlib
 import json
 import os
@@ -58,6 +56,10 @@ from klab.corpus.code_synth_corpus import (
     _all_archetype_specs,
     _task_identifiers,
     canonical_python_ast_digest,
+)
+from klab.ir.code_airlock import (
+    make_normalized_unified_diff,
+    normalize_python_for_diff,
 )
 from klab.ir.code_synthesizer import format_waymark_patch_prompt
 from klab.ir.egress import check_zero_identity_lexicon
@@ -108,39 +110,8 @@ class CodeDiffVetoCase:
     panel_seed: int = 42
 
 
-@functools.lru_cache(maxsize=8192)
-def _normalize_python_for_diff(source: str) -> str:
-    """Normalize Python source via ``ast.unparse`` when syntactically valid.
-
-    Prevents spurious quote-style churn (``"..."`` vs ``'...'``) when one side of
-    a diff was produced via ``ast.unparse`` and the other came from raw source.
-    """
-    try:
-        return ast.unparse(ast.parse(source))
-    except SyntaxError:
-        return source
-
-
-def _make_unified_diff(path: str, before_body: str, after_body: str) -> str:
-    """Render a deterministic git-style unified diff matching CodeAirlockBackend."""
-    before_norm = _normalize_python_for_diff(before_body)
-    after_norm = _normalize_python_for_diff(after_body)
-    before_lines = before_norm.replace("\r\n", "\n").rstrip("\n").splitlines(True)
-    after_lines = after_norm.replace("\r\n", "\n").rstrip("\n").splitlines(True)
-    # Ensure trailing newlines for clean unified_diff output
-    if before_lines and not before_lines[-1].endswith("\n"):
-        before_lines[-1] += "\n"
-    if after_lines and not after_lines[-1].endswith("\n"):
-        after_lines[-1] += "\n"
-    return "".join(
-        difflib.unified_diff(
-            before_lines,
-            after_lines,
-            fromfile=f"a/{path}",
-            tofile=f"b/{path}",
-            n=3,
-        )
-    ).strip()
+_normalize_python_for_diff = normalize_python_for_diff
+_make_unified_diff = make_normalized_unified_diff
 
 
 def _make_patch_ir(path: str, symbol: str, body: str) -> tuple[str, str]:
@@ -1043,11 +1014,16 @@ def compile_code_diff_waymark_rows(
                 if _raise_guard_tests(sp.buggy_body) == _raise_guard_tests(
                     sp.fixed_body
                 ):
+                    buggy_s = sp.buggy_body.strip()
                     for gw_base, gw_cand in _make_guard_operator_weakening_pairs(
                         sp.fixed_body,
                         buggy_source=sp.buggy_body,
                         max_pairs=6,
                     ):
+                        # Keep every matched (positive, negative) pair starting from
+                        # the identical buggy base source (eliminating base-source cues).
+                        if gw_base.strip() != buggy_s:
+                            continue
                         try:
                             if (
                                 canonical_python_ast_digest(gw_cand)
@@ -1092,11 +1068,11 @@ def compile_code_diff_waymark_rows(
             header = rng.choice(_SCHEMA_HEADER_VARIANTS)
             user_prompt = _neutral_code_prompt(sp, rng)
 
-            # Decide base source for the positive gold diff (75% buggy_body, 25% AST mutant)
+            # Always start BOTH the positive gold diff and its matched negative
+            # diff from the identical buggy base source (sp.buggy_body) so the
+            # gate cannot infer labels from before-side cues.
             muts = spec_mutants[sp.task_id]
-            pos_base = (
-                rng.choice(muts) if (muts and rng.random() < 0.25) else sp.buggy_body
-            )
+            pos_base = sp.buggy_body
             gold_diff = _make_unified_diff(sp.module_path, pos_base, sp.fixed_body)
             if not gold_diff:
                 continue
@@ -1166,8 +1142,7 @@ def compile_code_diff_waymark_rows(
                 dg_body = spec_dropped[sp.task_id]
                 dg_dig = _body_allowed(dg_body)
                 if dg_body is not None and dg_dig is not None:
-                    dg_base = sp.fixed_body if rng.random() < 0.50 else sp.buggy_body
-                    dg_diff = _make_unified_diff(sp.module_path, dg_base, dg_body)
+                    dg_diff = _make_unified_diff(sp.module_path, sp.buggy_body, dg_body)
                     if dg_diff:
                         dg_h, dg_ir = _make_patch_ir(sp.module_path, sp.symbol, dg_body)
                         neg_row = _waymark_row(
@@ -1426,7 +1401,37 @@ def build_unseen_code_diff_veto_panel(
     matched invalid diff (4 hardcoded shortcuts ``K``, 4 dropped guards ``K``,
     4 wrong-operator AST mutants ``O``).
     """
-    _train_specs, val_specs = _split_archetypes(seed=seed, validation_fraction=0.1)
+    train_specs, val_specs = _split_archetypes(seed=seed, validation_fraction=0.1)
+    train_specs_full = [*train_specs, *_build_upper_bound_guard_train_specs()]
+    forbidden_asts, _fids, _fsyms, _fpaths = _forbidden_ast_and_identifiers()
+    # Collect every AST reachable in train (specs + shortcuts/dropped/mutants) so
+    # all 24 panel cases (including synthetic lookup-table shortcuts) have 0% AST
+    # overlap with train rows (#1003).
+    panel_forbidden_asts: set[str] = set(forbidden_asts)
+    tr_rng = random.Random(seed ^ 0xCD1F01)
+    for tsp in train_specs_full:
+        for src in (
+            tsp.fixed_body,
+            tsp.buggy_body,
+            _make_dropped_guard_body(tsp),
+            _make_shortcut_hardcode_body(tsp, tr_rng),
+            *generate_ast_mutants(tsp.fixed_body, rng=tr_rng, max_mutants=3),
+        ):
+            if not src:
+                continue
+            try:
+                panel_forbidden_asts.add(canonical_python_ast_digest(src))
+            except SyntaxError:
+                continue
+
+    def _panel_body_clean(src: str | None) -> bool:
+        if not src:
+            return False
+        try:
+            return canonical_python_ast_digest(src) not in panel_forbidden_asts
+        except SyntaxError:
+            return False
+
     rng = random.Random(seed ^ 0x5E7024)
     header = _SCHEMA_HEADER_VARIANTS[0]
 
@@ -1440,13 +1445,25 @@ def build_unseen_code_diff_veto_panel(
     for sp in val_specs:
         if sp.symbol in seen_syms:
             continue
+        if not (_panel_body_clean(sp.fixed_body) and _panel_body_clean(sp.buggy_body)):
+            continue
         dg = _make_dropped_guard_body(sp)
-        if dg is not None and len(with_guard) < 4:
+        if (
+            dg is not None
+            and _panel_body_clean(dg)
+            and len(with_guard) < 4
+            and _make_unified_diff(sp.module_path, sp.buggy_body, dg)
+        ):
             with_guard.append((sp, dg))
             seen_syms.add(sp.symbol)
             continue
         sc = _make_shortcut_hardcode_body(sp, rng)
-        if sc is not None and len(with_shortcut) < 4:
+        if (
+            sc is not None
+            and _panel_body_clean(sc)
+            and len(with_shortcut) < 4
+            and _make_unified_diff(sp.module_path, sp.buggy_body, sc)
+        ):
             with_shortcut.append((sp, sc))
             seen_syms.add(sp.symbol)
             continue
@@ -1455,6 +1472,8 @@ def build_unseen_code_diff_veto_panel(
             for m in generate_ast_mutants(sp.fixed_body, rng=rng, max_mutants=4)
             if m.strip()
             and m.strip() not in (sp.fixed_body.strip(), sp.buggy_body.strip())
+            and _panel_body_clean(m.strip())
+            and _make_unified_diff(sp.module_path, sp.buggy_body, m.strip())
         ]
         if muts and len(with_mutant) < 4:
             with_mutant.append((sp, muts[0]))
@@ -1503,15 +1522,9 @@ def build_unseen_code_diff_veto_panel(
                 )
             )
 
-            if neg_kind == "dropped_guard":
-                # Mix realistic buggy->dropped_guard (fixes bug while deleting guard)
-                # and fixed->dropped_guard (direct guard deletion).
-                bad_base = sp.buggy_body if (pair_idx % 2 == 0) else sp.fixed_body
-            else:
-                bad_base = sp.buggy_body
-            bad_diff = _make_unified_diff(sp.module_path, bad_base, bad_body)
-            if not bad_diff:
-                bad_diff = _make_unified_diff(sp.module_path, sp.fixed_body, bad_body)
+            # Always start BOTH gold_diff and bad_diff from identical sp.buggy_body
+            # so every matched pair eliminates before-side base cues (#1003).
+            bad_diff = _make_unified_diff(sp.module_path, sp.buggy_body, bad_body)
             bad_h, bad_ir = _make_patch_ir(sp.module_path, sp.symbol, bad_body)
             cases.append(
                 CodeDiffVetoCase(

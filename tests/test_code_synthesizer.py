@@ -986,3 +986,79 @@ def test_rung29_pr995_mutant_leakage_repair_labels_and_ruff_config(
     assert chk_meta.startswith("PASS:"), (
         f"metadata-only pyproject.toml unexpectedly broke Ruff check: {chk_meta}"
     )
+
+
+def test_code_synthesizer_preserves_head_on_long_diff_with_real_tokenizer_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1004 end-to-end telemetry in run_code_patch_synthesis when waymark_loaded exposes tokenizer + max_seq_len."""
+    repo = _make_transitive_repo(tmp_path)
+    cb = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+    # Valid multi-line patch with many harmless local bindings to force a >4,000-char diff
+    filler = "\n".join(f"    _pad_{i} = {i}" for i in range(180))
+    long_valid_body = (
+        "def net_amount(base: float, pct: float) -> float:\n"
+        '    """Compute net amount after bounded percentage reduction."""\n'
+        f"{filler}\n"
+        "    if base < 0.0:\n"
+        '        raise ValueError("base must be non-negative")\n'
+        "    p = bound_pct(pct)\n"
+        "    return round(base * (1.0 - p / 100.0), 2)"
+    )
+
+    class _MiniTok:
+        class _Enc:
+            def __init__(self, ids: list[int]) -> None:
+                self.ids = ids
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> _Enc:
+            return self._Enc(list(range(max(1, (len(text) + 3) // 4))))
+
+    class _MiniModelCfg:
+        max_seq_len = 180
+
+    class _MiniCfg:
+        model = _MiniModelCfg()
+
+    class _MiniWaymark:
+        tokenizer = _MiniTok()
+        config = _MiniCfg()
+
+    captured: list[str] = []
+
+    def fake_score(
+        _wm: object, prompts: list[str], **_kwargs: object
+    ) -> list[dict[str, float]]:
+        captured.extend(prompts)
+        return [{"p_structural": 0.95, "p_accept": 0.91} for _ in prompts]
+
+    monkeypatch.setattr("klab.probes.concordance.score_waymark_candidates", fake_score)
+    res = run_code_patch_synthesis(
+        backend=cb,
+        path="src/mod/calc.py",
+        symbol="net_amount",
+        user_prompt="Fix net_amount so it subtracts bounded pct.",
+        candidate_generator=lambda _p, _k, _r: [
+            format_code_synth_target(long_valid_body)
+        ],
+        waymark_loaded=_MiniWaymark(),
+        waymark_veto_threshold=0.05,
+        waymark_temperature=1.0,
+        include_diff_for_waymark=True,
+        waymark_max_diff_chars=5000,
+        rerank_k=1,
+        max_repair_rounds=0,
+    )
+    assert res.status == "PLAN_READY"
+    assert len(captured) == 1
+    assert captured[0].startswith("<|schema|>\n")
+    assert "<|ingress|>\nPatch symbol net_amount in src/mod/calc.py" in captured[0]
+    assert captured[0].endswith("\n<|gate|>")
+    assert "[diff truncated]" in captured[0]
+    assert res.passing_candidates[0].diff_truncated is True
+    assert res.passing_candidates[0].waymark_prompt_tokens is not None
+    assert res.passing_candidates[0].waymark_prompt_tokens <= 180

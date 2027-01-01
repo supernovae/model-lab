@@ -28,6 +28,7 @@ class WaymarkCalibration:
     run_id: str | None = None
     checkpoint_relative_path: str | None = None
     diff_visible: bool = False
+    min_p_accept: float | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -62,6 +63,16 @@ class WaymarkCalibration:
                 f"WaymarkCalibration selection_policy must be one of {sorted(_VALID_SELECTION_POLICIES)}, "
                 f"got {self.selection_policy!r}"
             )
+        if self.min_p_accept is not None:
+            if isinstance(self.min_p_accept, bool):
+                raise TypeError("WaymarkCalibration min_p_accept cannot be bool")
+            if not math.isfinite(self.min_p_accept) or not (
+                0.0 <= self.min_p_accept <= 1.0
+            ):
+                raise ValueError(
+                    "WaymarkCalibration min_p_accept must be in [0.0, 1.0], "
+                    f"got {self.min_p_accept!r}"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -79,6 +90,8 @@ class WaymarkCalibration:
             payload["checkpoint_relative_path"] = self.checkpoint_relative_path
         if self.diff_visible:
             payload["diff_visible"] = True
+        if self.min_p_accept is not None:
+            payload["min_p_accept"] = float(self.min_p_accept)
         return payload
 
     @classmethod
@@ -108,6 +121,9 @@ class WaymarkCalibration:
         raw_diff_vis = raw.get("diff_visible", False)
         if not isinstance(raw_diff_vis, bool):
             raise TypeError("WaymarkCalibration diff_visible must be bool")
+        raw_min_pa = raw.get("min_p_accept")
+        if isinstance(raw_min_pa, bool):
+            raise TypeError("WaymarkCalibration min_p_accept cannot be bool")
         return cls(
             checkpoint_identity=str(ident),
             temperature=float(raw_temp),
@@ -121,6 +137,7 @@ class WaymarkCalibration:
                 else None
             ),
             diff_visible=raw_diff_vis,
+            min_p_accept=float(raw_min_pa) if raw_min_pa is not None else None,
         )
 
     @classmethod

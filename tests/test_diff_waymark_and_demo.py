@@ -25,9 +25,11 @@ from klab.ir import (
     CodeAirlockBackend,
     CodeSynthesisPassingCandidate,
     CodeSynthesisResult,
+    fit_waymark_patch_prompt_to_budget,
     format_code_synth_target,
     format_waymark_patch_prompt,
     is_bwrap_sandbox_available,
+    make_normalized_unified_diff,
     run_code_patch_synthesis,
 )
 from klab.ir.calibration import WaymarkCalibration
@@ -621,3 +623,280 @@ presets:
         assert live_state_both.loaded is sentinel_a
     finally:
         live_state_both.close()
+
+
+class _FakeWhitespaceTokenizer:
+    """Deterministic byte-level stand-in tokenizer for exact token-budget tests (#1004)."""
+
+    class _Encoded:
+        def __init__(self, ids: list[int]) -> None:
+            self.ids = ids
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> _Encoded:
+        # 1 token per 4 chars so token counts are deterministic & monotonic
+        n = max(1, (len(text) + 3) // 4) if text else 0
+        return self._Encoded(list(range(1, n + 1)))
+
+
+def test_budget_preserving_waymark_diff_truncation_and_overflow_guards() -> None:
+    """#1004 regression: over-long diffs shrink diff tail only, preserving 100% head & failing loudly on prefix overflow."""
+    from klab.probes.concordance import _fit_waymark_prompt_tokens
+
+    tok = _FakeWhitespaceTokenizer()
+    schema = (
+        "backend code(LIST_FILES, LIST_SYMBOLS, READ_SYMBOL, LIST_TESTS, PROPOSE_PATCH)"
+    )
+    ir = 'r0 = CALL(backend=code, op=PROPOSE_PATCH, args=[ " src/a.py", " fn", " patch:0123456789abcdef" ])\nEMIT(r0)'
+    huge_diff = "--- a/src/a.py\n+++ b/src/a.py\n@@ -1,50 +1,50 @@\n" + "\n".join(
+        f"+    x_{i} = {i} * 2" for i in range(300)
+    )
+    assert len(huge_diff) > 4000
+
+    prompt, n_toks, truncated = fit_waymark_patch_prompt_to_budget(
+        schema_header=schema,
+        path="src/a.py",
+        symbol="fn",
+        user_prompt="Fix fn in src/a.py cleanly.",
+        ir_ssa=ir,
+        tokenizer=tok,
+        max_seq_len=160,
+        patch_handle="patch:0123456789abcdef",
+        unified_diff=huge_diff,
+        include_diff=True,
+        max_diff_chars=5000,
+    )
+    assert truncated is True
+    assert n_toks <= 160
+    assert prompt.startswith("<|schema|>\n" + schema)
+    assert "<|ingress|>\nPatch symbol fn in src/a.py" in prompt
+    assert "<|ir|>\n" + ir in prompt
+    assert prompt.endswith("\n<|gate|>")
+    assert "[diff truncated]" in prompt
+
+    # Direct _fit_waymark_prompt_tokens on an un-budgeted >4,000-char diff prompt
+    # preserves 100% of <|schema|> / <|ingress|> / <|ir|> / <|gate|> and marks truncated=True!
+    raw_huge = format_waymark_patch_prompt(
+        schema_header=schema,
+        path="src/a.py",
+        symbol="fn",
+        user_prompt="Fix fn in src/a.py cleanly.",
+        ir_ssa=ir,
+        patch_handle="patch:0123456789abcdef",
+        unified_diff=huge_diff,
+        include_diff=True,
+        max_diff_chars=5000,
+    )
+    ids, was_trunc = _fit_waymark_prompt_tokens(tok, raw_huge, max_seq_len=160)
+    assert was_trunc is True
+    assert len(ids) <= 160
+
+    # Fail loudly if the non-diff prefix itself exceeds max_seq_len (never drop schema/ingress!)
+    with pytest.raises(ValueError, match="non-diff prefix"):
+        fit_waymark_patch_prompt_to_budget(
+            schema_header=schema,
+            path="src/a.py",
+            symbol="fn",
+            user_prompt="Fix fn",
+            ir_ssa=ir,
+            tokenizer=tok,
+            max_seq_len=10,
+            unified_diff=huge_diff,
+            include_diff=True,
+        )
+    with pytest.raises(ValueError, match="non-diff prefix"):
+        _fit_waymark_prompt_tokens(tok, raw_huge, max_seq_len=10)
+
+    # Non-diff prompt exceeding max_seq_len preserves head + <|gate|> (never drops head!)
+    opaque = format_waymark_patch_prompt(
+        schema_header=schema,
+        path="src/a.py",
+        symbol="fn",
+        user_prompt="Fix fn",
+        ir_ssa=ir,
+        include_diff=False,
+    )
+    opaque_ids, opaque_diff_trunc = _fit_waymark_prompt_tokens(
+        tok, opaque, max_seq_len=20
+    )
+    assert opaque_diff_trunc is False
+    assert len(opaque_ids) <= 20
+
+
+def test_runtime_diff_normalization_parity_and_min_p_accept_veto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1012 runtime AST-normalized diff parity + #1004 telemetry + waymark_min_p_accept solo wrong-op veto."""
+    repo = _init_mini_repo(tmp_path / "repo_norm")
+    # Add a comment & double-quoted string so raw diff differs from AST-normalized diff
+    calc_path = repo / "src" / "demo" / "calc.py"
+    calc_path.write_text(
+        "# Module header comment\n"
+        "def subtract_fee(amount: float, fee: float) -> float:\n"
+        '    """Subtract non-negative fee from amount, floored at 0.0."""\n'
+        "    if amount < 0.0 or fee < 0.0:\n"
+        '        raise ValueError("negative input")  # inline note\n'
+        "    return round(max(0.0, amount + fee), 2)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add comments"], cwd=repo, check=True)
+
+    backend = CodeAirlockBackend(
+        repo_root=repo,
+        checks=("syntax", "pytest"),
+        allow_unsandboxed_checks=_ALLOW_UNSANDBOXED,
+    )
+    # Candidate uses single quotes where file had double quotes (would create quote churn if un-normalized!)
+    gold_single_quotes = (
+        "def subtract_fee(amount: float, fee: float) -> float:\n"
+        "    '''Subtract non-negative fee from amount, floored at 0.0.'''\n"
+        "    if amount < 0.0 or fee < 0.0:\n"
+        "        raise ValueError('negative input')\n"
+        "    return round(max(0.0, amount - fee), 2)"
+    )
+
+    seen_prompts: list[str] = []
+
+    def fake_score(
+        _wm: Any, prompts: list[str], **_kwargs: Any
+    ) -> list[dict[str, Any]]:
+        seen_prompts.extend(prompts)
+        return [
+            {
+                "p_structural": 0.96,
+                "p_accept": 0.0027,
+                "prompt_tokens": 92,
+                "diff_truncated": False,
+            }
+            for _ in prompts
+        ]
+
+    monkeypatch.setattr("klab.probes.concordance.score_waymark_candidates", fake_score)
+
+    # 1. Default waymark_min_p_accept=None accepts structural pass (p_struct=0.96 >= 0.05)
+    #    AND hands Waymark an AST-normalized diff with 0 quote-only churn while keeping raw CodePatchCard!
+    res_default = run_code_patch_synthesis(
+        backend=backend,
+        path="src/demo/calc.py",
+        symbol="subtract_fee",
+        user_prompt="Fix subtract_fee so it subtracts fee from amount.",
+        candidate_generator=lambda _p, _k, _r: [
+            format_code_synth_target(gold_single_quotes)
+        ],
+        waymark_loaded=object(),
+        waymark_veto_threshold=0.05,
+        waymark_temperature=1.0,
+        include_diff_for_waymark=True,
+        rerank_k=1,
+        max_repair_rounds=0,
+    )
+    assert res_default.status == "PLAN_READY"
+    assert res_default.code_patch_card is not None
+    # Raw diff on CodePatchCard preserves inline comment / quote lines untouched
+    assert "negative input" in res_default.code_patch_card["unified_diff"]
+    # Waymark prompt received AST-normalized diff (no quote-only churn on ValueError line!)
+    wm_diff_block = seen_prompts[0].split("diff:\n", 1)[1].split("\n<|gate|>", 1)[0]
+    assert "# inline note" not in wm_diff_block
+    assert "-        raise ValueError" not in wm_diff_block
+    assert "+    return round(max(0.0, amount - fee), 2)" in wm_diff_block
+    assert res_default.passing_candidates[0].waymark_prompt_tokens == 92
+    assert res_default.passing_candidates[0].diff_truncated is False
+
+    # Confirm make_normalized_unified_diff produces identical output directly
+    assert (
+        make_normalized_unified_diff(
+            "src/demo/calc.py",
+            calc_path.read_text(encoding="utf-8"),
+            gold_single_quotes,
+        )
+        == wm_diff_block
+    )
+
+    # 2. Setting waymark_min_p_accept=0.05 vetoes the low-p_accept (0.0027) solo candidate cleanly!
+    res_vetoed = run_code_patch_synthesis(
+        backend=backend,
+        path="src/demo/calc.py",
+        symbol="subtract_fee",
+        user_prompt="Fix subtract_fee so it subtracts fee from amount.",
+        candidate_generator=lambda _p, _k, _r: [
+            format_code_synth_target(gold_single_quotes)
+        ],
+        waymark_loaded=object(),
+        waymark_veto_threshold=0.05,
+        waymark_min_p_accept=0.05,
+        waymark_temperature=1.0,
+        include_diff_for_waymark=True,
+        rerank_k=1,
+        max_repair_rounds=0,
+    )
+    assert res_vetoed.status == "GATE_EXHAUSTED"
+    assert res_vetoed.gate_exhausted is True
+    assert any(a.status == "WAYMARK_VETO" for a in res_vetoed.attempts)
+
+    # 3. WaymarkCalibration.min_p_accept round-trips & validates cleanly (None omitted from legacy JSON)
+    cal_with_min = WaymarkCalibration(
+        checkpoint_identity="abc123",
+        temperature=0.95,
+        veto_threshold=0.05,
+        gate_bits=4,
+        diff_visible=True,
+        min_p_accept=0.10,
+    )
+    assert WaymarkCalibration.from_dict(cal_with_min.to_dict()).min_p_accept == 0.10
+    cal_without_min = WaymarkCalibration(
+        checkpoint_identity="abc123",
+        temperature=0.95,
+        veto_threshold=0.05,
+    )
+    assert "min_p_accept" not in cal_without_min.to_dict()
+    assert WaymarkCalibration.from_dict(cal_without_min.to_dict()).min_p_accept is None
+    with pytest.raises(ValueError, match="min_p_accept"):
+        WaymarkCalibration(
+            checkpoint_identity="abc123",
+            temperature=1.0,
+            veto_threshold=0.05,
+            min_p_accept=1.5,
+        )
+
+
+def test_code_diff_waymark_full_split_disjointness_and_identical_buggy_base() -> None:
+    """#1003 regression: 0% AST overlap across ALL negative categories + identical buggy base on matched pairs."""
+    for seed in (0, 42):
+        _tr, _va, meta = compile_code_diff_waymark_rows(
+            examples=800, validation_examples=120, seed=seed
+        )
+        assert meta["canonical_ast_overlap_count"] == 0
+        assert meta["cross_split_ast_overlap"] == 0
+        assert meta["sealed_code_final_v1_overlap"] == 0
+        assert meta["held_out_overlap"] == 0
+        assert meta["pack_overlap"] == 0
+        # Verify panel builds cleanly on both seeds and every pair shares the exact same buggy base
+        panel = build_unseen_code_diff_veto_panel(seed=seed)
+        assert len(panel) == 24
+        for idx in range(0, len(panel), 2):
+            pos, neg = panel[idx], panel[idx + 1]
+            assert pos.expected_accept is True and neg.expected_accept is False
+            assert pos.task_id == neg.task_id
+            assert pos.user_prompt == neg.user_prompt
+            # Every matched (pos, neg) pair starts from identical sp.buggy_body (never fixed_body!)
+            pos_hunk_minus = {
+                ln[1:]
+                for ln in pos.unified_diff.splitlines()
+                if ln.startswith("-") and not ln.startswith("---")
+            }
+            neg_hunk_minus = {
+                ln[1:]
+                for ln in neg.unified_diff.splitlines()
+                if ln.startswith("-") and not ln.startswith("---")
+            }
+            assert pos_hunk_minus
+            # Every matched (pos, neg) pair starts from identical sp.buggy_body (never fixed_body!)
+            # Note: pure-insertion shortcuts on sp.buggy_body legitimately have empty neg_hunk_minus.
+            pos_only_plus = {
+                ln[1:]
+                for ln in pos.unified_diff.splitlines()
+                if ln.startswith("+") and not ln.startswith("+++")
+            } - pos_hunk_minus
+            assert not (neg_hunk_minus & pos_only_plus), (
+                f"panel pair {pos.case_id}/{neg.case_id} started from different base sources"
+            )
